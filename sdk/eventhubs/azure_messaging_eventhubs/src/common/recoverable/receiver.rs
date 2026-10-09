@@ -1716,7 +1716,7 @@ mod tests {
             });
             timeout(
                 LOCAL_PEER_TIMEOUT,
-                connection.ensure_receiver(&source_url, &source, &receiver_options),
+                connection.ensure_receiver(&source_url, &source, &receiver_options, None),
             )
             .await
             .unwrap()
