@@ -7,6 +7,7 @@ use crate::{
     error::{find_link_stolen, ErrorKind, EventHubsError, Result},
     models::ReceivedEventData,
 };
+use async_lock::Mutex as AsyncMutex;
 use async_stream::try_stream;
 use azure_core::{
     http::Url,
@@ -144,7 +145,7 @@ pub struct EventReceiver {
     connection: Arc<RecoverableConnection>,
     receiver_options: AmqpReceiverOptions,
     message_source: AmqpSource,
-    resume_position: Mutex<Option<StartPosition>>,
+    resume_position: AsyncMutex<Option<StartPosition>>,
     source_url: Url,
     partition_id: String,
     timeout: Option<Duration>,
@@ -176,7 +177,7 @@ impl EventReceiver {
             connection,
             receiver_options,
             message_source,
-            resume_position: Mutex::new(None),
+            resume_position: AsyncMutex::new(None),
             partition_id,
             timeout,
             closed: AtomicBool::new(false),
@@ -206,6 +207,9 @@ impl EventReceiver {
     /// position is retained. Before the first usable position, the configured source remains in
     /// effect, so a [`StartLocation::Latest`] selector can skip events that arrive before a
     /// recovery attachment.
+    ///
+    /// Streams created from this receiver share the resume position and receive one event
+    /// at a time. A pending receive retains its turn until it completes or its stream is dropped.
     ///
     /// # Returns
     ///
@@ -250,17 +254,6 @@ impl EventReceiver {
         );
         Box::pin(try_stream! {
             loop {
-                // Stop here if `request_close` has been called; otherwise
-                // `get_receiver` below would reattach a new link.
-                if self.closed.load(Ordering::Acquire) {
-                    span.in_scope(|| debug!(
-                        partition_id = %self.partition_id,
-                        source_url = %self.source_url,
-                        "Event stream terminating: receiver was closed by request_close()."
-                    ));
-                    Err(EventHubsError::from(ErrorKind::ConsumerDisconnected(None)))?;
-                }
-
                 let result = {
                     let closing = self.closing.clone().fuse();
                     let receive = self.receive_event().instrument(span.clone()).fuse();
@@ -276,7 +269,6 @@ impl EventReceiver {
                 if self.closed.load(Ordering::Acquire) {
                     Err(EventHubsError::from(ErrorKind::ConsumerDisconnected(None)))?;
                 }
-                self.update_resume_position(&message);
                 // SENSITIVE-DATA: `{:?}` on a ReceivedEventData dumps the
                 // raw AMQP message, including the customer payload body and any PII in
                 // application properties. This is redacted by the SafeDebug derive ONLY
@@ -292,6 +284,19 @@ impl EventReceiver {
     }
 
     async fn receive_event(&self) -> Result<ReceivedEventData> {
+        // Serialize source selection, recovery, and cursor advancement across streams.
+        // Keep the guard outside the stream so it is released before yielding errors too.
+        let mut resume_position = self.resume_position.lock().await;
+        // Check after acquiring the lock so a queued receive cannot reattach after close.
+        if self.closed.load(Ordering::Acquire) {
+            debug!(
+                partition_id = %self.partition_id,
+                source_url = %self.source_url,
+                "Event stream terminating: receiver was closed by request_close()."
+            );
+            return Err(EventHubsError::from(ErrorKind::ConsumerDisconnected(None)));
+        }
+
         self.connection
             .diagnostics()
             .run(
@@ -299,26 +304,21 @@ impl EventReceiver {
                 "receive",
                 SpanKind::Client,
                 1,
-                |parent| self.receive_event_with_parent(parent),
+                |parent| self.receive_event_with_parent(&mut resume_position, parent),
             )
             .await
     }
 
-    fn message_source_for_receive(&self) -> AmqpSource {
-        let resume_position = self
-            .resume_position
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let Some(resume_position) = resume_position else {
+    fn message_source_for_receive(&self, resume_position: &Option<StartPosition>) -> AmqpSource {
+        if resume_position.is_none() {
             return self.message_source.clone();
-        };
+        }
 
         let mut message_source = self.message_source.clone();
         let selector_key = AmqpSourceFilter::selector_filter().description().into();
         let selector = Box::new(AmqpDescribed::new(
             AmqpSourceFilter::selector_filter().code(),
-            StartPosition::start_expression(&Some(resume_position)),
+            StartPosition::start_expression(resume_position),
         ));
         if let Some(filter) = &mut message_source.filter {
             filter.remove(&selector_key);
@@ -329,7 +329,7 @@ impl EventReceiver {
         message_source
     }
 
-    fn update_resume_position(&self, message: &ReceivedEventData) {
+    fn update_resume_position(position: &mut Option<StartPosition>, message: &ReceivedEventData) {
         let resume_position = message
             .offset()
             .as_ref()
@@ -346,15 +346,13 @@ impl EventReceiver {
                     })
             });
         if let Some(resume_position) = resume_position {
-            *self
-                .resume_position
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(resume_position);
+            *position = Some(resume_position);
         }
     }
 
     async fn receive_event_with_parent(
         &self,
+        resume_position: &mut Option<StartPosition>,
         parent: Option<Arc<dyn Span>>,
     ) -> Result<ReceivedEventData> {
         #[cfg(test)]
@@ -364,11 +362,12 @@ impl EventReceiver {
                 return forced.await.expect("the test must supply a delivery");
             }
         }
+        let message_source = self.message_source_for_receive(resume_position);
         let receiver = self
             .connection
             .get_receiver(
                 &self.source_url,
-                self.message_source_for_receive(),
+                message_source,
                 self.receiver_options.clone(),
                 &self.partition_id,
                 self.timeout,
@@ -380,7 +379,9 @@ impl EventReceiver {
             .receive_delivery_with_parent(parent)
             .await
             .map_err(|e| translate_receive_error(e, &self.partition_id, &self.source_url))?;
-        Ok(ReceivedEventData::from(delivery.into_message()))
+        let message = ReceivedEventData::from(delivery.into_message());
+        Self::update_resume_position(resume_position, &message);
+        Ok(message)
     }
 
     /// Closes the event receiver, detaching from the remote.
@@ -673,6 +674,26 @@ mod tests {
             "expected AmqpError, got {:?}",
             error.kind
         );
+    }
+
+    #[tokio::test]
+    async fn stream_events_releases_receive_after_error() {
+        let receiver = receiver_with_failing_attach("0", stolen());
+        let mut first = receiver.stream_events();
+        assert!(first.next().await.unwrap().is_err());
+
+        receiver.connection.force_attach_error(stolen()).unwrap();
+        let mut second = receiver.stream_events();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), second.next())
+            .await
+            .expect("an errored stream must release the receive before yielding")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            error.kind,
+            ErrorKind::ConsumerDisconnected(Some(_))
+        ));
+        drop((first, second));
     }
 
     // An attach that fails for any other reason keeps its kind, so callers that
