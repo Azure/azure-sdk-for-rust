@@ -67,6 +67,8 @@
     "iothub",
     "keyvault",
     "lastexitcode",
+    "libtest",
+    "linkme",
     "linuxpool",
     "linuxvmimage",
     "lldb",
