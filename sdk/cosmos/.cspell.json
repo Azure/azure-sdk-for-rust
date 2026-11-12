@@ -17,6 +17,7 @@
     "argtypes",
     "asyncio",
     "asyncness",
+    "cosspec",
     "australiacentral",
     "australiaeast",
     "australiasoutheast",
