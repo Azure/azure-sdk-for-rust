@@ -4,7 +4,7 @@
 
 ### Features Added
 
-- Added the container-scoped `CosmosOperation::delete_by_partition_key` operation and in-memory emulator support.
+- Added the container-scoped `CosmosOperation::delete_by_partition_key` operation and in-memory emulator support. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 - Added UTC timestamps to operation, attempt, and event diagnostics, with `SystemTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
 - Added in-memory emulator service-style aggregate, GROUP BY, and canonical distinct-count plans and split-safe partition partials for account-free testing of the production query pipeline. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))
 - Added client-side merging of cross-partition aggregates, `GROUP BY`, and distinct counts from native or Gateway query plans, preserving live iteration and split recovery without introducing a retained-state memory cap. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
