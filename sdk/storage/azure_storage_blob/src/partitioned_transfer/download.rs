@@ -4,7 +4,9 @@
 use std::{
     cmp::min,
     collections::VecDeque,
+    future::Future,
     ops::Range,
+    panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -22,12 +24,18 @@ use azure_core::{
 };
 use bytes::Bytes;
 use futures::{
-    channel::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    channel::{
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
+        oneshot,
+    },
     future::{self, Either},
-    SinkExt, StreamExt,
+    stream::FuturesUnordered,
+    FutureExt, SinkExt, StreamExt,
 };
 
 use crate::models::{drains::SequentialBoundedDrain, http_ranges::ContentRange};
+
+use super::raw_destination::{CopyFence, CopyGate, RawDestination};
 
 use super::*;
 
@@ -289,6 +297,340 @@ where
         .map_err(map_spawned_task_error)?;
 
     Ok((status, headers, total_read))
+}
+
+/// Downloads into caller-owned memory, with each worker copying body fragments straight into
+/// its own disjoint region of the destination.
+///
+/// This follows [`download_into`], with the same initial request and range analysis, but
+/// avoids funnelling every write through one task. The first response supplies the blob's
+/// size and ETag. Capacity is checked against that size before any destination byte is
+/// written, and every later range request is locked to that ETag.
+///
+/// Errors stop new ranges from being scheduled, and already started workers are drained
+/// before the error is returned. Workers are spawned, and aborting or dropping a spawned task
+/// does not join it, so a [`CopyFence`] guards the destination instead: dropping this future
+/// synchronously revokes every worker's access, waiting for any copy in progress. HTTP reads
+/// may outlive the future, but their later copies fail without touching the destination.
+///
+/// On error or cancellation the destination may be partially written.
+pub(crate) async fn download_into_raw<Behavior>(
+    destination: RawDestination,
+    range: Option<HttpRange>,
+    parallel: NonZero<usize>,
+    partition_size: NonZero<usize>,
+    client: Arc<Behavior>,
+) -> AzureResult<(StatusCode, Headers, usize)>
+where
+    Behavior: PartitionedDownloadBehavior + Send + Sync + 'static,
+{
+    let invalid = |message: &'static str| Error::with_message(ErrorKind::Other, message);
+
+    destination.validate()?;
+    let max_download_range = checked_range(range)?.unwrap_or(0..usize::MAX);
+    if max_download_range.is_empty() {
+        return Err(invalid("Provided range must have length > 0."));
+    }
+    let requested_start = max_download_range.start;
+    let parallel = parallel.get();
+    let partition_size = partition_size.get();
+
+    let initial_response = download_with_empty_blob_safety(
+        client.as_ref(),
+        requested_start
+            ..min(
+                max_download_range.end,
+                requested_start.saturating_add(partition_size),
+            ),
+    )
+    .await?;
+    // The shared analysis parses this header, so reject one it cannot parse safely first.
+    parse_content_range_checked(initial_response.headers())?;
+    let response_analysis =
+        analyze_initial_response(&initial_response, partition_size, max_download_range.end)?;
+
+    let status = initial_response.status();
+    let headers = initial_response.headers().clone();
+    let etag_lock = headers.get_optional_str(&"etag".into()).map(Etag::from);
+
+    // Without range information the only legitimate response is an empty resource.
+    let Some(mut response_analysis) = response_analysis else {
+        let mut body = initial_response.into_body();
+        while let Some(bytes) = body.next().await {
+            if !bytes?.is_empty() {
+                return Err(invalid("Download response has data but no Content-Range."));
+            }
+        }
+        return Ok((status, headers, 0));
+    };
+
+    let total_len = parse_content_range_checked(&headers)?
+        .and_then(|content_range| content_range.total_len)
+        .ok_or_else(|| invalid("Download response has no total length."))?;
+    let overall = response_analysis.overall_download_range.clone();
+    let initial = response_analysis.initial_download_range.clone();
+    if overall.start != requested_start
+        || initial.start != overall.start
+        || initial.is_empty()
+        || initial.end > overall.end
+    {
+        return Err(invalid(
+            "Download response range does not match the requested range.",
+        ));
+    }
+    // Fail before any destination write.
+    if overall.len() > destination.capacity() {
+        return Err(Error::with_message(
+            ErrorKind::Io,
+            "Insufficient buffer length.",
+        ));
+    }
+    if !response_analysis.remaining_download_ranges.is_empty() {
+        if etag_lock.is_none() {
+            return Err(invalid("Download response has no ETag to lock ranges to."));
+        }
+        client.prepare(&headers, etag_lock.as_ref()).await?;
+    }
+
+    let workers = parallel.min(1 + response_analysis.remaining_download_ranges.len());
+    let fence = CopyFence::new(destination, workers);
+    let mut free_workers: Vec<usize> = (0..workers).collect();
+    let mut active = FuturesUnordered::new();
+    let mut initial_response = Some(initial_response);
+    let mut total_written = 0usize;
+    let mut first_error = None;
+    loop {
+        while first_error.is_none() {
+            let Some(worker) = free_workers.pop() else {
+                break;
+            };
+            let (range, response) = match initial_response.take() {
+                Some(response) => (initial.clone(), Some(response)),
+                None => match response_analysis.remaining_download_ranges.pop_front() {
+                    Some(range) => (range, None),
+                    None => {
+                        free_workers.push(worker);
+                        break;
+                    }
+                },
+            };
+            active.push(start_download_task_raw(
+                worker,
+                client.clone(),
+                response,
+                RawRange {
+                    destination_offset: range.start - overall.start,
+                    range,
+                    total_len,
+                },
+                etag_lock.clone(),
+                fence.gate(worker),
+            ));
+        }
+        let Some((worker, result)) = active.next().await else {
+            break;
+        };
+        free_workers.push(worker);
+        match result {
+            Ok(written) => total_written += written,
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    if total_written != overall.len() {
+        return Err(Error::with_message(
+            ErrorKind::Other,
+            format!(
+                "Download incomplete. Expected to read {} bytes, but read {total_written} bytes.",
+                overall.len()
+            ),
+        ));
+    }
+    Ok((status, headers, total_written))
+}
+
+/// Converts a range to `usize` offsets, failing instead of overflowing.
+fn checked_range(range: Option<HttpRange>) -> AzureResult<Option<Range<usize>>> {
+    let out_of_range = || {
+        Error::with_message(
+            ErrorKind::Other,
+            "Download range does not fit in this platform's address space.",
+        )
+    };
+    range
+        .map(|range| {
+            let start = usize::try_from(range.offset()).map_err(|_| out_of_range())?;
+            let end = match range.length() {
+                Some(len) => start
+                    .checked_add(usize::try_from(len).map_err(|_| out_of_range())?)
+                    .ok_or_else(out_of_range)?,
+                None => usize::MAX,
+            };
+            Ok(start..end)
+        })
+        .transpose()
+}
+
+/// Parses the `Content-Range` header, rejecting an inclusive end of `usize::MAX`.
+///
+/// The shared parser converts the inclusive end to an exclusive one by adding 1, which would
+/// overflow for that value. Raw downloads use the parsed range to bound memory writes, so they
+/// fail instead of relying on a wrapped or panicking result.
+fn parse_content_range_checked(headers: &Headers) -> AzureResult<Option<ContentRange>> {
+    let inclusive_end = headers
+        .get_optional_str(&"content-range".into())
+        .and_then(|value| value.strip_prefix("bytes "))
+        .and_then(|value| value.split_once('/'))
+        .and_then(|(range, _)| range.split_once('-'))
+        .and_then(|(_, end)| end.parse::<usize>().ok());
+    if inclusive_end == Some(usize::MAX) {
+        return Err(Error::with_message(
+            ErrorKind::DataConversion,
+            "Content-Range end is out of range.",
+        ));
+    }
+    headers.get_optional_as::<ContentRange, _>(&"content-range".into())
+}
+
+/// A range for one raw download worker.
+struct RawRange {
+    /// The range of the remote resource to download.
+    range: Range<usize>,
+    /// Where in the destination the range starts.
+    destination_offset: usize,
+    /// The expected total length of the remote resource.
+    total_len: usize,
+}
+
+/// Spawns a worker for one range, and returns a future for its worker index and result.
+///
+/// The worker uses `initial_response` when given, and otherwise requests the range under the
+/// ETag lock. It validates the response, and streams the body through `gate` into the
+/// destination. Panics in the worker become errors.
+fn start_download_task_raw<Behavior: PartitionedDownloadBehavior + Send + Sync + 'static>(
+    worker: usize,
+    client: Arc<Behavior>,
+    initial_response: Option<AsyncRawResponse>,
+    raw_range: RawRange,
+    etag_lock: Option<Etag>,
+    gate: CopyGate,
+) -> impl Future<Output = (usize, AzureResult<usize>)> {
+    let (sender, receiver) = oneshot::channel();
+    let handle = get_async_runtime().spawn(Box::pin(async move {
+        let work = async {
+            let response = match initial_response {
+                Some(response) => response,
+                None => {
+                    client
+                        .transfer_range(Some(raw_range.range.clone()), etag_lock.clone())
+                        .await?
+                }
+            };
+            validate_raw_response(&response, &raw_range, etag_lock.as_ref())?;
+            copy_body_into_gate(
+                response.into_body(),
+                &gate,
+                raw_range.destination_offset,
+                raw_range.range.len(),
+            )
+            .await
+        };
+        let result = AssertUnwindSafe(work)
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::with_message(
+                    ErrorKind::Other,
+                    "Download worker panicked.",
+                ))
+            });
+        // The receiver is gone only if the download future was dropped, in which case the
+        // fence has already revoked this worker's access to the destination.
+        let _ = sender.send(result);
+    }));
+    async move {
+        let result = match handle.await {
+            Ok(()) => receiver.await.unwrap_or_else(|_| {
+                Err(Error::with_message(
+                    ErrorKind::Other,
+                    "Download worker returned no result.",
+                ))
+            }),
+            Err(error) => Err(map_spawned_task_error(error)),
+        };
+        (worker, result)
+    }
+}
+
+/// Checks that a response is exactly the requested range of the expected resource.
+fn validate_raw_response(
+    response: &AsyncRawResponse,
+    raw_range: &RawRange,
+    etag_lock: Option<&Etag>,
+) -> AzureResult<()> {
+    let mismatch = |message: &'static str| Error::with_message(ErrorKind::Other, message);
+    let headers = response.headers();
+    if response.status() != StatusCode::PartialContent {
+        return Err(mismatch("Download range request did not return HTTP 206."));
+    }
+    let content_range = parse_content_range_checked(headers)?
+        .ok_or_else(|| mismatch("Download response is missing Content-Range."))?;
+    if content_range.range != Some((raw_range.range.start, raw_range.range.end))
+        || content_range.total_len != Some(raw_range.total_len)
+    {
+        return Err(mismatch(
+            "Download response Content-Range does not match the request.",
+        ));
+    }
+    if let Some(etag) = etag_lock {
+        if headers.get_optional_str(&"etag".into()) != Some(etag.as_ref()) {
+            return Err(mismatch("Download response ETag changed."));
+        }
+    }
+    if headers
+        .get_optional_as::<u64, _>(&"content-length".into())?
+        .is_some_and(|len| len != raw_range.range.len() as u64)
+    {
+        return Err(mismatch(
+            "Download response Content-Length does not match the request.",
+        ));
+    }
+    Ok(())
+}
+
+/// Streams a response body into the destination at `offset`, requiring exactly `count` bytes.
+async fn copy_body_into_gate(
+    mut body: AsyncResponseBody,
+    gate: &CopyGate,
+    offset: usize,
+    count: usize,
+) -> AzureResult<usize> {
+    let mut written = 0;
+    while let Some(bytes) = body.next().await {
+        let bytes = bytes?;
+        if bytes.len() > count - written {
+            return Err(Error::with_message(
+                ErrorKind::Other,
+                "Download body exceeds the requested range.",
+            ));
+        }
+        gate.copy(offset + written, &bytes)?;
+        written += bytes.len();
+    }
+    if written != count {
+        return Err(Error::with_message(
+            ErrorKind::Other,
+            format!(
+                "Download incomplete. Expected to read {count} bytes, but read {written} bytes."
+            ),
+        ));
+    }
+    Ok(written)
 }
 
 async fn get_initial_response_and_analyze<Behavior>(
@@ -589,6 +931,7 @@ mod tests {
         },
         stream::BytesStream,
     };
+    use futures::channel::oneshot;
 
     use azure_core_test::ErrorKind;
     use tokio::{
@@ -612,6 +955,9 @@ mod tests {
         pub data: Bytes,
         pub delay_millis: Option<Range<u64>>,
         pub etag: Mutex<Option<Etag>>,
+        pub fault: Option<MockFault>,
+        pub pause: Option<MockPause>,
+        pub stats: Arc<MockStats>,
     }
 
     #[derive(Clone, Default)]
@@ -621,6 +967,78 @@ mod tests {
 
         /// Sets the initial ETag to match against and return in responses.
         etag: Option<Etag>,
+
+        /// Makes the response for one range invalid.
+        fault: Option<MockFault>,
+
+        /// Holds response bodies back until `MockStats::release()`.
+        pause: Option<MockPause>,
+    }
+
+    /// Breaks the response to the request starting at `start`.
+    #[derive(Clone, Copy)]
+    struct MockFault {
+        start: usize,
+        kind: MockFaultKind,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum MockFaultKind {
+        WrongRange,
+        OverflowingRange,
+        WrongTotal,
+        WrongLength,
+        WrongStatus,
+        WrongEtag,
+        MissingContentRange,
+        ShortBody,
+        LongBody,
+        TransferError,
+        BodyError,
+        Panic,
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockPause {
+        All,
+        Start(usize),
+    }
+
+    /// Observes requests and bodies that are still in flight.
+    #[derive(Default)]
+    struct MockStats {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        paused: std::sync::Mutex<Vec<oneshot::Sender<()>>>,
+    }
+
+    impl MockStats {
+        fn paused_count(&self) -> usize {
+            self.paused.lock().unwrap().len()
+        }
+
+        fn release(&self) {
+            for sender in self.paused.lock().unwrap().drain(..) {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    /// Counts a request as active until its response body is dropped.
+    struct ActiveGuard(Arc<MockStats>);
+
+    impl ActiveGuard {
+        fn new(stats: Arc<MockStats>) -> Self {
+            let active = stats.active.fetch_add(1, Ordering::SeqCst) + 1;
+            stats.max_active.fetch_max(active, Ordering::SeqCst);
+            Self(stats)
+        }
+    }
+
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.active.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl MockPartitionedDownloadBehavior {
@@ -630,6 +1048,9 @@ mod tests {
                 data: data.into(),
                 delay_millis: options.clone().and_then(|o| o.delay_millis_range),
                 etag: Mutex::new(options.clone().and_then(|o| o.etag)),
+                fault: options.clone().and_then(|o| o.fault),
+                pause: options.and_then(|o| o.pause),
+                stats: Arc::default(),
             }
         }
     }
@@ -667,6 +1088,7 @@ mod tests {
                 }
             }
 
+            let active_guard = ActiveGuard::new(self.stats.clone());
             if let Some(delay_millis_range) = self.delay_millis.clone() {
                 let millis = rand::random_range(delay_millis_range);
                 sleep(Duration::from_millis(millis)).await
@@ -695,20 +1117,87 @@ mod tests {
                         }
                         .into_error());
                     }
+                    let requested_start = range.start;
                     let range = range.start..min(range.end, data_len);
-                    if !range.is_empty() {
-                        headers.add(ContentRange {
-                            range: Some((range.start, range.end - 1)),
-                            total_len: Some(self.data.len()),
-                        })?
+                    let fault = self
+                        .fault
+                        .filter(|fault| fault.start == requested_start)
+                        .map(|fault| fault.kind);
+                    if fault == Some(MockFaultKind::TransferError) {
+                        return Err(Error::with_message(
+                            ErrorKind::Other,
+                            "Injected transfer failure",
+                        ));
+                    }
+
+                    let mut status = StatusCode::PartialContent;
+                    let mut content_range = ContentRange {
+                        range: Some((range.start, range.end.saturating_sub(1))),
+                        total_len: Some(self.data.len()),
                     };
-                    headers.add(ContentLength(range.len()))?;
-                    let range = range.start..range.end;
-                    Ok(AsyncRawResponse::new(
-                        StatusCode::PartialContent,
-                        headers,
-                        Box::pin(BytesStream::from(self.data.slice(range))),
-                    ))
+                    let mut content_length = range.len();
+                    let mut body = self.data.slice(range.clone());
+                    match fault {
+                        Some(MockFaultKind::WrongRange) => {
+                            content_range.range = Some((range.start + 1, range.end))
+                        }
+                        Some(MockFaultKind::OverflowingRange) => {
+                            content_range.range = Some((range.start, usize::MAX))
+                        }
+                        Some(MockFaultKind::WrongTotal) => {
+                            content_range.total_len = Some(data_len + 1)
+                        }
+                        Some(MockFaultKind::WrongLength) => content_length += 1,
+                        Some(MockFaultKind::WrongStatus) => status = StatusCode::Ok,
+                        Some(MockFaultKind::WrongEtag) => headers.insert("etag", "\"changed\""),
+                        Some(MockFaultKind::ShortBody) => body = body.slice(..body.len() - 1),
+                        Some(MockFaultKind::LongBody) => {
+                            let mut longer = body.to_vec();
+                            longer.push(255);
+                            body = longer.into();
+                        }
+                        _ => {}
+                    }
+                    if !range.is_empty() && fault != Some(MockFaultKind::MissingContentRange) {
+                        headers.add(content_range)?
+                    };
+                    headers.add(ContentLength(content_length))?;
+
+                    let pause = match self.pause {
+                        Some(MockPause::All) => true,
+                        Some(MockPause::Start(start)) => start == requested_start,
+                        None => false,
+                    }
+                    .then(|| {
+                        let (sender, receiver) = oneshot::channel();
+                        self.stats.paused.lock().unwrap().push(sender);
+                        receiver
+                    });
+                    if pause.is_none()
+                        && !matches!(fault, Some(MockFaultKind::BodyError | MockFaultKind::Panic))
+                    {
+                        return Ok(AsyncRawResponse::new(
+                            status,
+                            headers,
+                            Box::pin(BytesStream::from(body)),
+                        ));
+                    }
+                    let stream = async_stream::try_stream! {
+                        let _active_guard = active_guard;
+                        if let Some(pause) = pause {
+                            pause
+                                .await
+                                .map_err(|_| Error::with_message(ErrorKind::Other, "Pause dropped"))?;
+                        }
+                        let middle = body.len() / 2;
+                        yield body.slice(..middle);
+                        if fault == Some(MockFaultKind::BodyError) {
+                            Err(Error::with_message(ErrorKind::Other, "Injected body failure"))?;
+                        }
+                        assert!(fault != Some(MockFaultKind::Panic), "Injected worker panic");
+                        yield body.slice(middle..);
+                    };
+                    Ok(AsyncRawResponse::new(status, headers, Box::pin(stream)))
                 }
                 (None, 0) => {
                     headers.add(ContentRange {
@@ -1179,6 +1668,7 @@ mod tests {
                 delay_millis_range: Some(
                     individual_request_delay_ms..individual_request_delay_ms + 1,
                 ),
+                ..Default::default()
             }),
         ));
 
@@ -1222,6 +1712,7 @@ mod tests {
                 delay_millis_range: Some(
                     individual_request_delay_ms..individual_request_delay_ms + 1,
                 ),
+                ..Default::default()
             }),
         ));
 
@@ -1273,6 +1764,581 @@ mod tests {
                     assert!(download_result.is_err(), "Expected error for buffer_len: {}, range: {:?}, parallel: {}, partition_len: {}", buffer_len, http_range, parallel, partition_len);
                 }
             }
+        }
+
+        Ok(())
+    }
+
+    const GUARD: u8 = 231;
+    /// Guard bytes on each side of the destination region in raw download tests.
+    const GUARD_LEN: usize = 4;
+
+    /// Runs `download_into_raw` over `destination`.
+    async fn download_raw(
+        destination: &mut [u8],
+        range: Option<HttpRange>,
+        parallel: usize,
+        partition_len: usize,
+        mock: Arc<MockPartitionedDownloadBehavior>,
+    ) -> AzureResult<(StatusCode, Headers, usize)> {
+        // SAFETY: `destination` is exclusively borrowed until the returned future completes
+        // or is dropped.
+        let destination =
+            unsafe { RawDestination::new(destination.as_mut_ptr(), destination.len()) };
+        download_into_raw(
+            destination,
+            range,
+            NonZero::new(parallel).unwrap(),
+            NonZero::new(partition_len).unwrap(),
+            mock,
+        )
+        .await
+    }
+
+    /// A buffer of guard bytes with `len` bytes of destination between them.
+    fn guarded(len: usize) -> Vec<u8> {
+        vec![GUARD; GUARD_LEN + len + GUARD_LEN]
+    }
+
+    fn assert_guards_intact(buffer: &[u8]) {
+        assert_eq!(buffer[..GUARD_LEN], [GUARD; GUARD_LEN]);
+        assert_eq!(buffer[buffer.len() - GUARD_LEN..], [GUARD; GUARD_LEN]);
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_single_range() -> AzureResult<()> {
+        const DATA_LEN: usize = 1024;
+        const PARALLEL: usize = 2;
+
+        let data = get_random_data(DATA_LEN);
+
+        for SingleRangeArgSet {
+            partition_len,
+            download_range,
+        } in single_range_args(DATA_LEN)
+        {
+            let mock = Arc::new(MockPartitionedDownloadBehavior::new(data.clone(), None));
+            let download_len = download_range.map_or(DATA_LEN, |r| r.1 - r.0);
+            let mut buffer = guarded(download_len);
+
+            let (_, _, copied) = download_raw(
+                &mut buffer[GUARD_LEN..GUARD_LEN + download_len],
+                download_range.map(|r| (r.0..r.1).into()),
+                PARALLEL,
+                partition_len,
+                mock.clone(),
+            )
+            .await?;
+
+            assert_eq!(copied, download_len);
+            assert_eq!(
+                &buffer[GUARD_LEN..GUARD_LEN + download_len],
+                download_range.map_or(&data[..], |r| &data[r.0..r.1])
+            );
+            assert_guards_intact(&buffer);
+            assert_eq!(mock.invocations.lock().await.len(), 1);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_multi_range() -> AzureResult<()> {
+        const DATA_LEN: usize = 4096;
+
+        let data = get_random_data(DATA_LEN);
+
+        for MultiRangeArgSet {
+            parallel,
+            partition_len,
+            download_range,
+            expected_parts,
+        } in multi_range_args(DATA_LEN)
+        {
+            let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+                data.clone(),
+                Some(MockOptions {
+                    etag: Some(Etag::from("some_etag")),
+                    ..Default::default()
+                }),
+            ));
+            let download_len = download_range.map_or(DATA_LEN, |r| r.1 - r.0);
+            let mut buffer = guarded(download_len);
+
+            let (_, _, copied) = download_raw(
+                &mut buffer[GUARD_LEN..GUARD_LEN + download_len],
+                download_range.map(|r| (r.0..r.1).into()),
+                parallel,
+                partition_len,
+                mock.clone(),
+            )
+            .await?;
+
+            assert_eq!(
+                copied, download_len,
+                "partition_len={partition_len}. download_range={download_range:?}"
+            );
+            assert_eq!(
+                &buffer[GUARD_LEN..GUARD_LEN + download_len],
+                download_range.map_or(&data[..], |r| &data[r.0..r.1]),
+                "partition_len={partition_len}. download_range={download_range:?}"
+            );
+            assert_guards_intact(&buffer);
+            assert_eq!(
+                mock.invocations.lock().await.len(),
+                expected_parts,
+                "partition_len={partition_len}. download_range={download_range:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_short_final_chunk_and_open_ended_range() -> AzureResult<()> {
+        const DATA_LEN: usize = 45;
+        let data = get_random_data(DATA_LEN);
+
+        for (range, expected) in [
+            (None, &data[..]),
+            (Some(HttpRange::from_offset(11)), &data[11..]),
+            (Some(HttpRange::new(11, 1000)), &data[11..]),
+            (Some(HttpRange::new(11, 30)), &data[11..41]),
+        ] {
+            let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+                data.clone(),
+                Some(MockOptions {
+                    etag: Some(Etag::from("some_etag")),
+                    ..Default::default()
+                }),
+            ));
+            let mut buffer = guarded(expected.len());
+
+            let (_, _, copied) = download_raw(
+                &mut buffer[GUARD_LEN..GUARD_LEN + expected.len()],
+                range,
+                3,
+                7,
+                mock,
+            )
+            .await?;
+
+            assert_eq!(copied, expected.len());
+            assert_eq!(&buffer[GUARD_LEN..GUARD_LEN + expected.len()], expected);
+            assert_guards_intact(&buffer);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_empty_resource() -> AzureResult<()> {
+        let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+            get_random_data(0),
+            None,
+        ));
+        let mut buffer = guarded(8);
+
+        let (_, _, copied) = download_raw(
+            &mut buffer[GUARD_LEN..GUARD_LEN + 8],
+            None,
+            1,
+            MB,
+            mock.clone(),
+        )
+        .await?;
+
+        assert_eq!(copied, 0);
+        assert_eq!(buffer, guarded(8));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_etag_lock() -> AzureResult<()> {
+        let configured_etag = Some(Etag::from("some_etag"));
+        const DATA_LEN: usize = 1024;
+
+        let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+            get_random_data(DATA_LEN),
+            Some(MockOptions {
+                etag: configured_etag.clone(),
+                ..Default::default()
+            }),
+        ));
+
+        download_raw(&mut [0; DATA_LEN], None, 2, DATA_LEN / 4, mock.clone()).await?;
+
+        let invocations = mock.invocations.lock().await.clone();
+        assert_eq!(invocations.len(), 4);
+        for (i, invocation) in invocations.into_iter().enumerate() {
+            let MockPartitionedDownloadBehaviorInvocation::TransferRange(_, received_etag) =
+                invocation;
+            // The first request has no ETag to lock on yet.
+            assert_eq!(
+                received_etag,
+                (i != 0).then(|| configured_etag.clone().unwrap())
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_requires_etag_for_multiple_ranges() -> AzureResult<()> {
+        const DATA_LEN: usize = 1024;
+        let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+            get_random_data(DATA_LEN),
+            None,
+        ));
+        let mut buffer = guarded(DATA_LEN);
+
+        download_raw(
+            &mut buffer[GUARD_LEN..GUARD_LEN + DATA_LEN],
+            None,
+            2,
+            DATA_LEN / 4,
+            mock.clone(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(buffer, guarded(DATA_LEN));
+        assert_eq!(mock.invocations.lock().await.len(), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_fails_on_etag_update() -> AzureResult<()> {
+        const DATA_LEN: usize = 2048;
+        let total_partitions = 8;
+        let individual_request_delay_ms = 5;
+        let etag_edit_delay_ms = individual_request_delay_ms * total_partitions as u64 / 2;
+
+        let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+            get_random_data(DATA_LEN),
+            Some(MockOptions {
+                etag: Some(Etag::from("some_etag")),
+                delay_millis_range: Some(
+                    individual_request_delay_ms..individual_request_delay_ms + 1,
+                ),
+                ..Default::default()
+            }),
+        ));
+
+        let (download_result, _) = futures::future::join(
+            download_raw(
+                &mut [0; DATA_LEN],
+                None,
+                1,
+                DATA_LEN / total_partitions,
+                mock.clone(),
+            ),
+            async {
+                sleep(Duration::from_millis(etag_edit_delay_ms)).await;
+                *mock.etag.lock().await = Some(Etag::from("another_etag"));
+            },
+        )
+        .await;
+
+        assert!(download_result.is_err());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_insufficient_buffer_writes_nothing() -> AzureResult<()> {
+        const DATA_LEN: usize = 1024;
+        let data = get_random_data(DATA_LEN);
+        for (buffer_len, range) in [
+            (0, None),
+            (DATA_LEN - 1, None),
+            (DATA_LEN / 2, None),
+            (0, Some(0..1)),
+            (0, Some(101..102)),
+            (0, Some(0..DATA_LEN)),
+            (DATA_LEN - 1, Some(0..DATA_LEN)),
+            (DATA_LEN / 2, Some(0..DATA_LEN / 2 + 1)),
+        ] {
+            let http_range = range.map(HttpRange::from);
+            for parallel in [1, 8] {
+                for partition_len in [DATA_LEN * 2, DATA_LEN / 8] {
+                    let mut buffer = guarded(buffer_len);
+                    let result = download_raw(
+                        &mut buffer[GUARD_LEN..GUARD_LEN + buffer_len],
+                        http_range.clone(),
+                        parallel,
+                        partition_len,
+                        Arc::new(MockPartitionedDownloadBehavior::new(
+                            data.clone(),
+                            Some(MockOptions {
+                                etag: Some(Etag::from("some_etag")),
+                                ..Default::default()
+                            }),
+                        )),
+                    )
+                    .await;
+                    assert!(result.is_err(), "Expected error for buffer_len: {buffer_len}, range: {http_range:?}, parallel: {parallel}, partition_len: {partition_len}");
+                    assert_eq!(buffer, guarded(buffer_len));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_rejects_invalid_ranges_and_destinations() -> AzureResult<()> {
+        const DATA_LEN: usize = 1024;
+        let data = get_random_data(DATA_LEN);
+
+        // Rejected before any request is made.
+        for range in [
+            HttpRange::new(u64::MAX, 19),
+            HttpRange::new(usize::MAX as u64 - 4, 10),
+        ] {
+            let mock = Arc::new(MockPartitionedDownloadBehavior::new(data.clone(), None));
+            let mut buffer = guarded(DATA_LEN);
+            download_raw(
+                &mut buffer[GUARD_LEN..GUARD_LEN + DATA_LEN],
+                Some(range.clone()),
+                2,
+                128,
+                mock.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(buffer, guarded(DATA_LEN), "{range:?}");
+            assert!(mock.invocations.lock().await.is_empty(), "{range:?}");
+        }
+
+        // Rejected after the service reports the range is empty or beyond the blob.
+        for range in [
+            HttpRange::new(0, 0),
+            HttpRange::new(DATA_LEN as u64, 1),
+            HttpRange::from_offset(DATA_LEN as u64 + 1),
+            HttpRange::from_offset(u64::MAX),
+        ] {
+            let mut buffer = guarded(DATA_LEN);
+            download_raw(
+                &mut buffer[GUARD_LEN..GUARD_LEN + DATA_LEN],
+                Some(range.clone()),
+                2,
+                128,
+                Arc::new(MockPartitionedDownloadBehavior::new(data.clone(), None)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(buffer, guarded(DATA_LEN), "{range:?}");
+        }
+
+        // A null destination is never written to, and nothing is requested.
+        let mock = Arc::new(MockPartitionedDownloadBehavior::new(data, None));
+        // SAFETY: The null pointer is rejected before it is used.
+        let destination = unsafe { RawDestination::new(std::ptr::null_mut(), 0) };
+        download_into_raw(
+            destination,
+            None,
+            NonZero::new(2).unwrap(),
+            NonZero::new(128).unwrap(),
+            mock.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(mock.invocations.lock().await.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_rejects_invalid_responses() -> AzureResult<()> {
+        const DATA_LEN: usize = 30;
+        const PARTITION_LEN: usize = 7;
+        let data = get_random_data(DATA_LEN);
+
+        for kind in [
+            MockFaultKind::WrongRange,
+            MockFaultKind::OverflowingRange,
+            MockFaultKind::WrongTotal,
+            MockFaultKind::WrongLength,
+            MockFaultKind::WrongStatus,
+            MockFaultKind::WrongEtag,
+            MockFaultKind::MissingContentRange,
+            MockFaultKind::ShortBody,
+            MockFaultKind::LongBody,
+            MockFaultKind::TransferError,
+            MockFaultKind::BodyError,
+            MockFaultKind::Panic,
+        ] {
+            // The first range is the initial response, and the second is a later range request.
+            for start in [0, PARTITION_LEN] {
+                let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+                    data.clone(),
+                    Some(MockOptions {
+                        etag: Some(Etag::from("some_etag")),
+                        fault: Some(MockFault { start, kind }),
+                        ..Default::default()
+                    }),
+                ));
+                let mut buffer = guarded(DATA_LEN);
+
+                let error = download_raw(
+                    &mut buffer[GUARD_LEN..GUARD_LEN + DATA_LEN],
+                    None,
+                    2,
+                    PARTITION_LEN,
+                    mock.clone(),
+                )
+                .await
+                .unwrap_err();
+
+                let context = format!("start={start}");
+                if kind == MockFaultKind::Panic && start == PARTITION_LEN {
+                    assert!(error.to_string().contains("panicked"), "{context}");
+                }
+                assert_guards_intact(&buffer);
+                // Metadata problems are found before any of that range's body is copied. The
+                // initial response defines the ETag, so a changed ETag there is only found
+                // when the later, ETag-locked requests fail.
+                let body_fault = matches!(
+                    kind,
+                    MockFaultKind::ShortBody
+                        | MockFaultKind::LongBody
+                        | MockFaultKind::BodyError
+                        | MockFaultKind::Panic
+                );
+                let etag_defined_by_initial = kind == MockFaultKind::WrongEtag && start == 0;
+                if !body_fault && !etag_defined_by_initial {
+                    let region = GUARD_LEN + start..GUARD_LEN + start + PARTITION_LEN;
+                    assert_eq!(buffer[region], [GUARD; PARTITION_LEN], "{context}");
+                }
+                assert_eq!(mock.stats.active.load(Ordering::SeqCst), 0, "{context}");
+            }
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_drains_started_workers_before_returning_an_error() -> AzureResult<()>
+    {
+        const DATA_LEN: usize = 30;
+        const PARTITION_LEN: usize = 7;
+        let data = get_random_data(DATA_LEN);
+        // The initial range is held back while the second range fails immediately.
+        let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+            data.clone(),
+            Some(MockOptions {
+                etag: Some(Etag::from("some_etag")),
+                fault: Some(MockFault {
+                    start: PARTITION_LEN,
+                    kind: MockFaultKind::TransferError,
+                }),
+                pause: Some(MockPause::Start(0)),
+                ..Default::default()
+            }),
+        ));
+        let mut buffer = guarded(DATA_LEN);
+
+        let mut download = Box::pin(download_raw(
+            &mut buffer[GUARD_LEN..GUARD_LEN + DATA_LEN],
+            None,
+            2,
+            PARTITION_LEN,
+            mock.clone(),
+        ));
+        tokio::time::timeout(Duration::from_millis(100), &mut download)
+            .await
+            .expect_err("The error must not be returned while a started worker is running.");
+        assert_eq!(mock.stats.active.load(Ordering::SeqCst), 1);
+
+        mock.stats.release();
+        download.await.unwrap_err();
+
+        // No further ranges were requested, and the started worker finished its range.
+        assert_eq!(mock.invocations.lock().await.len(), 2);
+        assert_eq!(mock.stats.active.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            buffer[GUARD_LEN..GUARD_LEN + PARTITION_LEN],
+            data[..PARTITION_LEN]
+        );
+        assert_guards_intact(&buffer);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_raw_bounds_concurrency() -> AzureResult<()> {
+        let parallel = 4;
+        let segments = 20;
+        let partition_len = 3;
+        let data = get_random_data(partition_len * segments);
+        let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+            data.clone(),
+            Some(MockOptions {
+                etag: Some(Etag::from("some_etag")),
+                delay_millis_range: Some(1..4),
+                ..Default::default()
+            }),
+        ));
+        let mut buffer = vec![0; data.len()];
+
+        download_raw(&mut buffer, None, parallel, partition_len, mock.clone()).await?;
+
+        assert_eq!(buffer, data);
+        assert_eq!(mock.invocations.lock().await.len(), segments);
+        let max_active = mock.stats.max_active.load(Ordering::SeqCst);
+        assert!(
+            (2..=parallel).contains(&max_active),
+            "max_active={max_active}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn download_into_raw_cancellation_prevents_late_writes() -> AzureResult<()> {
+        const DATA_LEN: usize = 30;
+        for _ in 0..10 {
+            let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+                get_random_data(DATA_LEN),
+                Some(MockOptions {
+                    etag: Some(Etag::from("some_etag")),
+                    pause: Some(MockPause::All),
+                    ..Default::default()
+                }),
+            ));
+            let mut buffer = guarded(DATA_LEN);
+
+            let mut download = Box::pin(download_raw(
+                &mut buffer[GUARD_LEN..GUARD_LEN + DATA_LEN],
+                None,
+                2,
+                7,
+                mock.clone(),
+            ));
+            // Both workers are now waiting for their response bodies.
+            tokio::select! {
+                _ = &mut download => panic!("The download finished while bodies were paused."),
+                _ = async { while mock.stats.paused_count() < 2 { tokio::task::yield_now().await } } => {}
+            }
+
+            // Destroy the future, then immediately reuse the destination while the HTTP
+            // bodies are still pending.
+            drop(download);
+            buffer.fill(99);
+
+            // The detached workers now read their bodies, and must not write them.
+            mock.stats.release();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while mock.stats.active.load(Ordering::SeqCst) != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Detached workers did not finish.");
+            assert_eq!(buffer, vec![99; GUARD_LEN + DATA_LEN + GUARD_LEN]);
         }
 
         Ok(())

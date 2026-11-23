@@ -15,7 +15,7 @@ use crate::{
         BlobClientUploadOptions, BlobClientUploadResult, BlobDownloadProperties, HttpRange,
         LayoutAwareRouting, StorageErrorCode,
     },
-    partitioned_transfer::{self, PartitionedDownloadBehavior},
+    partitioned_transfer::{self, PartitionedDownloadBehavior, RawDestination},
     AppendBlobClient, BlockBlobClient, PageBlobClient, SessionOptions,
 };
 use async_trait::async_trait;
@@ -30,6 +30,7 @@ use azure_core::{
     tracing, Bytes, Result,
 };
 use std::{
+    future::Future,
     ops::Range,
     sync::{Arc, OnceLock},
 };
@@ -271,6 +272,120 @@ impl BlobClient {
         );
         let (_, headers, len) = partitioned_transfer::download_into(
             buffer,
+            range,
+            parallel,
+            partition_size,
+            Arc::new(behavior),
+        )
+        .await?;
+        Ok(BlobClientDownloadIntoResult {
+            len,
+            properties: BlobDownloadProperties::from_headers(&headers)?,
+            headers,
+        })
+    }
+
+    /// Downloads a blob or range into caller-owned memory.
+    ///
+    /// This is the unsafe counterpart of [`BlobClient::download_into()`]. It performs the
+    /// same managed (multi-part) download with the same options, but each of up to
+    /// `parallel` workers copies the HTTP body directly into its own region of the
+    /// destination, instead of one task copying everything. The HTTP transport still
+    /// buffers response bodies, so this isn't zero-copy.
+    ///
+    /// The first response supplies the blob's size and ETag. Capacity is checked against it
+    /// before any destination byte is written, and later range requests are locked to that
+    /// ETag. Conditions in `options` apply to the first request. The result's `len` is the
+    /// number of bytes written, and its properties and headers come from the first response.
+    ///
+    /// If an error occurs, no new ranges are started and started ranges are drained before
+    /// the error is returned. Errors and cancellation can leave the destination partially
+    /// written, without reporting which bytes changed.
+    ///
+    /// Dropping the returned future stops all writes before the destructor returns, and
+    /// **can block** briefly while a copy that's already in progress finishes. Background
+    /// HTTP reads can continue after that, but they can't touch the destination again.
+    ///
+    /// # Arguments
+    ///
+    /// * `destination` - Pointer to the first byte to write.
+    /// * `capacity` - Number of bytes available at `destination`.
+    /// * `options` - Optional configuration for the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `destination` is null, `capacity` is larger than [`isize::MAX`],
+    /// the range is invalid or doesn't fit in `usize`, the data is larger than `capacity`,
+    /// a response doesn't match the requested range, ETag, or length, or a request or worker
+    /// fails.
+    ///
+    /// # Safety
+    ///
+    /// * `destination` must be valid for writes of `capacity` bytes within a single live
+    ///   allocation. Byte alignment is enough, and the memory can be uninitialized.
+    ///   `destination` must be non-null even when `capacity` is zero.
+    /// * The allocation must stay at the same address, and nothing else may read or write
+    ///   the `capacity` bytes, from this call until the returned future completes or is
+    ///   dropped. That includes device access.
+    /// * After that, you can reuse or free the memory immediately.
+    ///
+    /// Prefer [`BlobClient::download_into()`] if you have a mutable slice.
+    ///
+    /// # Examples
+    ///
+    /// ```rust no_run
+    /// # use azure_storage_blob::BlobClient;
+    /// # async fn example(blob: &BlobClient) -> azure_core::Result<()> {
+    /// let mut buffer = vec![0u8; 64 * 1024 * 1024];
+    /// // SAFETY: `buffer` isn't moved or accessed until the download completes.
+    /// let result = unsafe {
+    ///     blob.download_into_raw(buffer.as_mut_ptr(), buffer.len(), None)
+    /// }
+    /// .await?;
+    /// assert!(result.len <= buffer.len());
+    /// # Ok(()) }
+    /// ```
+    pub unsafe fn download_into_raw<'a>(
+        &'a self,
+        destination: *mut u8,
+        capacity: usize,
+        options: Option<BlobClientDownloadOptions<'a>>,
+    ) -> impl Future<Output = Result<BlobClientDownloadIntoResult>> + Send + 'a {
+        // SAFETY: The caller upholds this method's safety contract, which matches the
+        // constructor's. Wrapping the pointer here keeps it out of the future's captured state.
+        let destination = unsafe { RawDestination::new(destination, capacity) };
+        self.download_into_raw_internal(destination, options)
+    }
+
+    #[tracing::function("Storage.Blob.Blob.download_into_raw")]
+    async fn download_into_raw_internal(
+        &self,
+        destination: RawDestination,
+        options: Option<BlobClientDownloadOptions<'_>>,
+    ) -> Result<BlobClientDownloadIntoResult> {
+        let options = options.unwrap_or_default();
+        let parallel = options
+            .parallel
+            .unwrap_or_else(crate::partitioned_transfer::defaults::default_concurrency);
+        let partition_size = options
+            .partition_size
+            .unwrap_or(crate::partitioned_transfer::defaults::DEFAULT_DOWNLOAD_PARTITION_SIZE);
+        let inner_client = GeneratedBlobClient {
+            endpoint: self.endpoint.clone(),
+            pipeline: self.pipeline.clone(),
+            version: self.version.clone(),
+            tracer: self.tracer.clone(),
+        };
+        let range = options.range.clone();
+        let layout_aware_routing = options.layout_aware_routing;
+        let behavior = BlobClientDownloadBehavior::new(
+            inner_client,
+            options.into(),
+            layout_aware_routing,
+            range.clone(),
+        );
+        let (_, headers, len) = partitioned_transfer::download_into_raw(
+            destination,
             range,
             parallel,
             partition_size,
