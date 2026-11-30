@@ -5,6 +5,7 @@
 ### Features Added
 
 - Added flat versioned runtime and client construction, with one initializer per record, for transport, diagnostics retention, topology/failover, ordered backup endpoints, per-client identity, and nanosecond-precision operation-duration defaults. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
+- Added `CosmosOperationKindDeleteByPartitionKey` through the existing operation submission and completion APIs. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 
 ### Breaking Changes
 

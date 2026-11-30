@@ -428,6 +428,8 @@ pub(crate) struct RegionPin {
 /// constrains hedging and the STAGE 2 routing decision.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OperationOverrides {
+    /// Cache-owned PK-range fills do not inherit an initiating caller's deadline.
+    pub independent_metadata_fill: bool,
     /// Feed range to constrain the request to (emits `x-ms-start-epk` / `x-ms-end-epk`).
     pub feed_range: Option<crate::models::FeedRange>,
 
@@ -831,9 +833,13 @@ pub(crate) async fn execute_operation_pipeline(
     // duration) into `evaluate_hedge_eligibility` / `maybe_upgrade_to_hedge`
     // below so the threshold stays stable across retry-driven upgrades.
     let configured_request_timeout = options.end_to_end_latency_policy().map(|p| p.timeout());
-    let deadline = operation
-        .absolute_deadline()
-        .or_else(|| configured_request_timeout.map(|t| Instant::now() + t));
+    let deadline = if overrides.independent_metadata_fill {
+        None
+    } else {
+        operation
+            .absolute_deadline()
+            .or_else(|| configured_request_timeout.map(|t| Instant::now() + t))
+    };
 
     loop {
         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
@@ -5655,6 +5661,49 @@ mod tests {
             transport_mode: TransportMode::Gateway,
             routing_fallback: None,
         }
+    }
+
+    #[test]
+    fn delete_by_partition_key_transport_uses_post_and_container_authorization() {
+        let operation = CosmosOperation::delete_by_partition_key(
+            test_container(),
+            PartitionKey::from("tenant"),
+        );
+        let routing = test_routing();
+        let activity_id = ActivityId::new_uuid();
+        let ctx = TransportRequestContext {
+            routing: &routing,
+            activity_id: &activity_id,
+            execution_context: ExecutionContext::OperationRetry,
+            deadline: None,
+            effective_consistency: DefaultConsistencyLevel::Session,
+            read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
+            resolved_session_token: None,
+            throughput_control: None,
+        };
+        let overrides = OperationOverrides {
+            partition_key: operation.partition_key().cloned(),
+            ..Default::default()
+        };
+        let request = build_transport_request(&operation, &overrides, None, &ctx).unwrap();
+        assert_eq!(request.method, azure_core::http::Method::Post);
+        assert_eq!(
+            request.url.path(),
+            "/dbs/testdb/colls/testcontainer/operations/partitionkeydelete"
+        );
+        assert_eq!(request.auth_context.resource_type.path_segment(), "colls");
+        assert_eq!(
+            request.auth_context.resource_link.as_str(),
+            "dbs/testdb/colls/testcontainer"
+        );
+        assert_eq!(
+            request.headers.get_optional_str(&HeaderName::from_static(
+                request_header_names::PARTITION_KEY
+            )),
+            Some("[\"tenant\"]"),
+        );
+        assert!(request.body.is_none());
+        assert_eq!(request.transport_mode, TransportMode::Gateway);
     }
 
     #[test]
