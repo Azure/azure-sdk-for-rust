@@ -61,6 +61,7 @@ pub(crate) struct GroupBy {
     child: Box<dyn PipelineNode>,
     info: QueryInfo,
     groups: HashMap<GroupKey, usize>,
+    max_group_count: u64,
     values: VecDeque<SingleGroupAggregator>,
     pages: Option<PageAggregator>,
     session_token: Option<SessionToken>,
@@ -72,11 +73,28 @@ pub(crate) struct GroupBy {
 }
 
 impl GroupBy {
+    #[cfg(test)]
     pub(crate) fn new(
         child: Box<dyn PipelineNode>,
         info: &QueryInfo,
         max_item_count: Option<MaxItemCountHint>,
         emit_binary: bool,
+    ) -> Result<Self> {
+        Self::new_with_max_group_count(
+            child,
+            info,
+            max_item_count,
+            emit_binary,
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+        )
+    }
+
+    pub(crate) fn new_with_max_group_count(
+        child: Box<dyn PipelineNode>,
+        info: &QueryInfo,
+        max_item_count: Option<MaxItemCountHint>,
+        emit_binary: bool,
+        max_group_count: u64,
     ) -> Result<Self> {
         // Validate even when no input rows will create an actual group.
         SingleGroupAggregator::validate(info)?;
@@ -88,6 +106,7 @@ impl GroupBy {
             child,
             info: info.clone(),
             groups: HashMap::new(),
+            max_group_count,
             values: VecDeque::new(),
             pages: Some(PageAggregator::new(emit_binary)),
             session_token: None,
@@ -135,9 +154,21 @@ impl GroupBy {
                 hash: hash_value(&raw_keys)?,
                 value: OrderByItem::from_json(&raw_keys),
             };
+            let existing_group_count = self.groups.len();
             let index = match self.groups.entry(key) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
+                    if existing_group_count as u64 >= self.max_group_count {
+                        return Err(CosmosError::builder()
+                            .with_status(
+                                status_codes::CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED,
+                            )
+                            .with_message(format!(
+                                "cross-partition GROUP BY exceeded max_buffered_query_window ({} groups); increase the configured maximum or reduce the number of groups",
+                                self.max_group_count
+                            ))
+                            .build());
+                    }
                     let aggregator = SingleGroupAggregator::new(&self.info)?;
                     let index = self.values.len();
                     self.values.push_back(aggregator);
@@ -688,6 +719,104 @@ mod tests {
             }
             assert_drained(pull(&mut node).await);
         }
+    }
+
+    #[tokio::test]
+    async fn group_limit_counts_unique_keys_across_partitions_and_pages() {
+        let child = SequentialDrain::new(vec![
+            Box::new(MockLeaf::with_pages(vec![page(
+                json!([row(json!("a"), json!({"item": 1}))]),
+                true,
+            )])),
+            Box::new(MockLeaf::with_pages(vec![page(
+                json!([
+                    row(json!("a"), json!({"item": 1})),
+                    row(json!("b"), json!({"item": 1}))
+                ]),
+                true,
+            )])),
+        ]);
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(
+            items(&unwrap_page(pull(&mut node).await)),
+            vec![json!(2), json!(1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn group_limit_rejects_the_first_excess_unique_key() {
+        let child = MockLeaf::with_pages(vec![
+            page(
+                json!([
+                    row(json!("a"), json!({"item": 1})),
+                    row(json!("b"), json!({"item": 1}))
+                ]),
+                false,
+            ),
+            page(
+                json!([
+                    row(json!("a"), json!({"item": 1})),
+                    row(json!("c"), json!({"item": 1}))
+                ]),
+                true,
+            ),
+        ]);
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            2,
+        )
+        .unwrap();
+
+        let error = pull(&mut node).await.unwrap_err();
+        assert_eq!(
+            error.status(),
+            status_codes::CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED
+        );
+        assert!(error.to_string().contains("max_buffered_query_window"));
+    }
+
+    #[tokio::test]
+    async fn zero_group_limit_allows_empty_input() {
+        let child = MockLeaf::with_pages(vec![Ok(PageResult::Drained)]);
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+
+        assert!(items(&unwrap_page(pull(&mut node).await)).is_empty());
+
+        let child = MockLeaf::with_pages(vec![page(
+            json!([row(json!("a"), json!({"item": 1}))]),
+            true,
+        )]);
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        let error = pull(&mut node).await.unwrap_err();
+        assert_eq!(
+            error.status(),
+            status_codes::CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED
+        );
     }
 
     #[tokio::test]

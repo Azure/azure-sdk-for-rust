@@ -513,11 +513,29 @@ pub(crate) async fn build_hybrid_search(
 }
 
 /// Composes aggregate, grouped, and distinct-count execution above the merge source.
+#[cfg(test)]
 pub(crate) async fn build_advanced_query_pipeline(
     query_plan: &QueryPlan,
     topology_provider: &mut dyn TopologyProvider,
     operation: &Arc<CosmosOperation>,
     resume: Option<PipelineNodeState>,
+) -> crate::error::Result<Pipeline> {
+    build_advanced_query_pipeline_with_max_buffered_query_window(
+        query_plan,
+        topology_provider,
+        operation,
+        resume,
+        crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+    )
+    .await
+}
+
+pub(crate) async fn build_advanced_query_pipeline_with_max_buffered_query_window(
+    query_plan: &QueryPlan,
+    topology_provider: &mut dyn TopologyProvider,
+    operation: &Arc<CosmosOperation>,
+    resume: Option<PipelineNodeState>,
+    max_buffered_query_window: u64,
 ) -> crate::error::Result<Pipeline> {
     let info = query_plan
         .query_info
@@ -607,11 +625,12 @@ pub(crate) async fn build_advanced_query_pipeline(
         root
     };
     let root: Box<dyn PipelineNode> = if info.has_group_by() {
-        Box::new(GroupBy::new(
+        Box::new(GroupBy::new_with_max_group_count(
             root,
             info,
             operation.request_headers().max_item_count,
             operation.emits_binary_payload(),
+            max_buffered_query_window,
         )?)
     } else {
         root
@@ -3522,8 +3541,14 @@ mod tests {
             );
             let mut topology =
                 MockTopologyProvider::new(vec![Ok(vec![rr("", "80", "0")?, rr("80", "FF", "1")?])]);
-            let mut pipeline =
-                build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
+            let mut pipeline = build_advanced_query_pipeline_with_max_buffered_query_window(
+                &plan,
+                &mut topology,
+                &operation,
+                None,
+                2,
+            )
+            .await?;
             let mut executor = MockRequestExecutor::new(pages.into_iter().map(Ok).collect());
             let mut context = PipelineContext::new(&mut executor, Some(&mut topology));
             let page = pipeline
