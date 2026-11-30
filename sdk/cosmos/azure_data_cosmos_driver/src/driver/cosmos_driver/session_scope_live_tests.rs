@@ -398,14 +398,20 @@ async fn scenarios(account: AccountReference, database: &str) {
             false,
         );
     }
-    let key = keys.values().next().unwrap();
+    let (range, key) = keys.iter().next().unwrap();
     let operation = CosmosOperation::read_item(item(&lazy_container, key, "lazy"));
     let explicit = lazy
         .session_manager
         .resolve_session_token(&operation, None, None)
         .expect("real response tokens must be cached");
     assert_eq!(range_ids(explicit.as_str()).len(), keys.len());
-    *lazy_recorder.expected_token.lock().unwrap() = Some(explicit.as_str().to_owned());
+    // With topology cached, classic Gateway scopes the explicit token to the target range.
+    let scoped = explicit
+        .as_str()
+        .split(',')
+        .find(|segment| segment.split_once(':').is_some_and(|(id, _)| id == range))
+        .expect("explicit token covers the target range");
+    *lazy_recorder.expected_token.lock().unwrap() = Some(scoped.to_owned());
     for disabled in [false, true] {
         read(
             &lazy,
@@ -423,7 +429,7 @@ async fn scenarios(account: AccountReference, database: &str) {
             } else {
                 "explicit-enabled"
             },
-            &all_ids,
+            std::slice::from_ref(range),
             true,
         );
     }

@@ -253,13 +253,15 @@ The shared attempt resolver applies this precedence for both sequential and
 hedged requests:
 
 1. **Caller-supplied progress wins.** No cached session state is merged into an
-   explicit token. Classic Gateway and non-compound tokens retain their existing
-   passthrough behavior. Gateway V2 scopes compound tokens using the attempt's
+   explicit token. Non-compound tokens retain their existing passthrough
+   behavior. Gateway V2 scopes compound tokens using the attempt's
    physical range and a routing snapshot, merging required parent and target
    vectors with the shared version-aware rules. If lazy topology is not
    initialized, the attempt loads it on demand using the operation's options and
-   deadline. The original token is retained for subsequent retries, hedge legs,
-   and pages.
+   deadline. Classic Gateway applies the same scoping rules to compound tokens
+   when the attempt has a physical range, using only the cached routing snapshot
+   (see below). The original token is retained for subsequent retries, hedge
+   legs, and pages.
 2. **Partition-scoped token**, when the attempt has a resolved partition key
    range ID: use that range's cached token, or merge its known parent vectors
    and re-key them to the target range. Classic Gateway additionally requires
@@ -277,14 +279,35 @@ This intentionally gives up the caller's read-your-writes guarantee for that
 attempt and emits a warning without logging the token. Non-session consistency
 settings are preserved. Malformed tokens fail before topology is loaded.
 Single-range tokens and attempts already
-routed through classic Gateway retain passthrough behavior and do not trigger
-this lookup. The lookup is independent of `session_capturing_disabled`, does not
+routed through classic Gateway do not trigger this lookup. The lookup is
+independent of `session_capturing_disabled`, does not
 read or update the session cache, and uses the operation's existing deadline.
 Each V2 retry or hedge uses a topology snapshot for its attempt and the original
 caller token. The consistency downgrade is local to an attempt whose token
 cannot be safely scoped;
 subsequent attempts re-evaluate the original token and consistency settings.
 Automatic capture gates remain unchanged.
+
+Classic Gateway sends only the caller progress for an attempt's physical range,
+so fan-out and partition-targeted requests do not repeat every caller segment.
+It scopes against the routing snapshot already cached for the attempt and never
+loads topology for this purpose. Attempts without a resolved physical
+range, such as non-partitioned requests or cold-cache logical-key requests, keep
+passthrough. If a response supplies a physical range, subsequent retries must
+scope the token or omit it, even if the topology cache is still cold.
+Segments for split ranges outside the target lineage are ignored only after
+validating the complete token. Valid caller progress without a segment for the
+target lineage sends no token. If the snapshot is missing, the target is unknown
+or offline, or the token is malformed, ambiguous, or names a range the snapshot
+does not know, the attempt omits the token without changing consistency and
+emits a warning with reason `compound_session_token_scope_unresolved`, without
+logging the token.
+
+**Omitting caller progress loses its read-your-writes guarantee for that attempt.**
+This includes valid tokens containing newer range IDs absent from a stale
+snapshot; a warning does not refresh the topology or restore the guarantee.
+The cold-cache passthrough limitation applies only while no physical range can
+be resolved. Query-plan requests never carry a session token.
 
 Gateway V2 retains its existing automatic-token behavior for logical-partition
 requests: without a resolved range or an available range/parent token, no

@@ -889,7 +889,8 @@ async fn eventual_fallback_is_per_attempt_and_preserves_caller_and_cached_progre
     let requests = client.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(!requests[2].thin);
-    assert_eq!(requests[2].session.as_deref(), Some(original));
+    // Classic Gateway scopes against the cached topology; the unknown segment makes scoping unsafe.
+    assert_eq!(requests[2].session, None);
 }
 
 #[tokio::test]

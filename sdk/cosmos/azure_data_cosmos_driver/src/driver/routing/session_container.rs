@@ -61,6 +61,17 @@ impl SessionContainer {
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
     ) -> Option<SessionToken> {
+        Self::try_scope_explicit_token(token, partition_key_range_id, topology).flatten()
+    }
+
+    /// Like [`Self::scope_explicit_token`], but distinguishes unsafe scoping from absent progress.
+    ///
+    /// Returns `None` when scoping is unsafe and `Some(None)` when the target lineage has no progress.
+    pub(crate) fn try_scope_explicit_token(
+        token: &SessionToken,
+        partition_key_range_id: Option<&str>,
+        topology: Option<&ContainerRoutingMap>,
+    ) -> Option<Option<SessionToken>> {
         let map = topology?;
         let range = map.range(partition_key_range_id?)?;
         if range.status != PartitionKeyRangeStatus::Online {
@@ -105,7 +116,47 @@ impl SessionContainer {
             }
             kind = Some(current);
         }
-        Self::build_parent_token(&tokens, &range.id, &sources)
+        Some(Self::build_parent_token(&tokens, &range.id, &sources))
+    }
+
+    /// Classic Gateway variant of [`Self::try_scope_explicit_token`].
+    ///
+    /// Ignores well-formed segments for split ranges outside the target lineage, which cannot affect it.
+    pub(crate) fn try_scope_classic_explicit_token(
+        token: &SessionToken,
+        partition_key_range_id: Option<&str>,
+        topology: &ContainerRoutingMap,
+    ) -> Option<Option<SessionToken>> {
+        // Validate before filtering so malformed or duplicate retired-range progress still warns.
+        if !Self::is_valid_explicit_token(token) {
+            return None;
+        }
+        let range = topology.range(partition_key_range_id?)?;
+        if range.status != PartitionKeyRangeStatus::Online {
+            return None;
+        }
+        let parents = range.parents.as_deref().unwrap_or(&[]);
+        let segments: Vec<&str> = token.as_str().split(',').collect();
+        let relevant: Vec<&str> = segments
+            .iter()
+            .copied()
+            .filter(|segment| {
+                !segment.trim().split_once(':').is_some_and(|(id, _)| {
+                    topology.is_gone(id) && !parents.iter().any(|parent| parent == id)
+                })
+            })
+            .collect();
+        if relevant.len() == segments.len() {
+            return Self::try_scope_explicit_token(token, Some(&range.id), Some(topology));
+        }
+        if relevant.is_empty() {
+            return Some(None);
+        }
+        Self::try_scope_explicit_token(
+            &SessionToken::new(relevant.join(",")),
+            Some(&range.id),
+            Some(topology),
+        )
     }
 
     pub(crate) fn is_valid_explicit_token(token: &SessionToken) -> bool {

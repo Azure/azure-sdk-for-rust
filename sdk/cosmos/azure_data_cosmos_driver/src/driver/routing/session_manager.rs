@@ -70,6 +70,15 @@ impl SessionManager {
         SessionContainer::scope_explicit_token(token, pk_range_id, topology)
     }
 
+    /// Scopes caller-owned progress for classic Gateway, returning `Some(None)` when the target lineage has none.
+    pub(crate) fn try_scope_classic_explicit_token(
+        token: &SessionToken,
+        pk_range_id: Option<&str>,
+        topology: &ContainerRoutingMap,
+    ) -> Option<Option<SessionToken>> {
+        SessionContainer::try_scope_classic_explicit_token(token, pk_range_id, topology)
+    }
+
     pub(crate) fn is_valid_explicit_token(token: &SessionToken) -> bool {
         SessionContainer::is_valid_explicit_token(token)
     }
