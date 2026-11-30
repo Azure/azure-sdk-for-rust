@@ -5,6 +5,7 @@
 ### Features Added
 
 - Added retained-feed options for exact buffered-window limits and distinct unset, server-decided, and full-width positive page hints without changing legacy layouts. ([#5661](https://github.com/Azure/azure-sdk-for-rust/pull/5661))
+- Added `CosmosOperationKindDeleteByPartitionKey` through the existing operation submission and completion APIs. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 
 ### Breaking Changes
 
