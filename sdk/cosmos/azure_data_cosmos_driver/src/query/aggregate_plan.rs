@@ -309,7 +309,7 @@ fn aggregate_cell(expression: &SqlScalarExpression, source: &str) -> Result<Stri
     {
         return Err(LocalPlanFallbackReason::Aggregates);
     }
-    let argument = source[tokens[1].span.end..tokens[tokens.len() - 1].span.start].trim();
+    let argument = &source[tokens[1].span.end..tokens[tokens.len() - 1].span.start];
     Ok(match operator {
         "Average" => {
             format!(r#"{{"item": {{"sum": SUM({argument}), "count": COUNT({argument})}}}}"#)
@@ -458,7 +458,10 @@ impl<'a> QueryText<'a> {
 #[cfg(test)]
 mod tests {
     use super::{full_query_range, PartitionKeyDefinition, QueryInfo, QueryPlan};
-    use crate::query::local_plan_adapter::{try_local_plan, ProviderResolution};
+    use crate::query::{
+        local_plan_adapter::{try_local_plan, ProviderResolution},
+        parse,
+    };
 
     fn generate(sql: &str) -> QueryPlan {
         let body = serde_json::to_vec(&serde_json::json!({"query": sql})).unwrap();
@@ -507,6 +510,47 @@ mod tests {
                 r#"SELECT [{{"item": c.key}}] AS groupByItems, [{partial}] AS payload FROM c GROUP BY c.key"#
             ));
             assert_eq!(grouped.query_info, Some(expected));
+        }
+    }
+
+    #[test]
+    fn argument_line_comments_survive_partial_rewrites() {
+        for (function, copies) in [("COUNT", 1), ("SUM", 1), ("AVG", 2), ("MIN", 3), ("MAX", 3)] {
+            for newline in ["\n", "\r\n"] {
+                let argument = format!("  c.x -- preserve argument{newline} ");
+                let call = format!("{function}({argument})");
+                for (sql, uncommented) in [
+                    (
+                        format!("SELECT VALUE {call} FROM c"),
+                        format!("SELECT VALUE {function}(c.x) FROM c"),
+                    ),
+                    (
+                        format!("SELECT {call} AS n FROM c"),
+                        format!("SELECT {function}(c.x) AS n FROM c"),
+                    ),
+                    (
+                        format!("SELECT c.key, ({call}) AS n FROM c GROUP BY c.key"),
+                        format!("SELECT c.key, ({function}(c.x)) AS n FROM c GROUP BY c.key"),
+                    ),
+                ] {
+                    let rewrite = generate(&sql).query_info.unwrap().rewritten_query.unwrap();
+                    let expected = generate(&uncommented)
+                        .query_info
+                        .unwrap()
+                        .rewritten_query
+                        .unwrap();
+                    assert_eq!(
+                        parse(&rewrite).unwrap(),
+                        parse(&expected).unwrap(),
+                        "{sql}: {rewrite}"
+                    );
+                    assert_eq!(
+                        rewrite.matches(&argument).count(),
+                        copies,
+                        "{sql}: {rewrite}"
+                    );
+                }
+            }
         }
     }
 
