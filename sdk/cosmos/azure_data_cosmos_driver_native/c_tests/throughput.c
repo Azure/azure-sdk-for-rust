@@ -87,7 +87,7 @@ static int test_typed_throughput_headers(void) {
             }
             if (mode == 3) throughput = unset;
             status = 0;
-            op = cosmos_submit_singleton_operation_with_throughput(driver, &request.operation, &throughput,
+            op = cosmos_submit_singleton_operation_with_throughput_submit(driver, &request.operation, &throughput,
                 queue, 99, &status);
             if (mode >= 4) {
                 ASSERT(!op && status != 0, "opposite-mode inherited headers reject before dispatch");
@@ -131,7 +131,7 @@ static int test_typed_throughput_headers(void) {
     invalid.throughput_kind = 1;
     invalid.manual_throughput = 400;
     invalid.autoscale_max_throughput = 4000;
-    ASSERT(!cosmos_submit_singleton_operation_with_throughput(driver, NULL, &invalid, queue, 0, &status)
+    ASSERT(!cosmos_submit_singleton_operation_with_throughput_submit(driver, NULL, &invalid, queue, 0, &status)
         && status != 0, "manual/autoscale conflict rejects before async submission");
 cleanup:
     if (has_completion) cosmos_completion_queue_free_completions(&completion, 1);

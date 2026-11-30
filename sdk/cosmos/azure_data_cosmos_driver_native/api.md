@@ -819,7 +819,7 @@ pub mod submit {
     #[no_mangle]
     pub extern "C" fn cosmos_submit_singleton_operation(driver: *const crate::driver::DriverHandle, request: *const crate::op_request::CosmosOperationRequest, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
     #[no_mangle]
-    pub extern "C" fn cosmos_submit_singleton_operation_with_throughput(driver: *const crate::driver::DriverHandle, request: *const crate::op_request::CosmosOperationRequest, throughput: *const crate::throughput::CosmosThroughputOptions, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
+    pub extern "C" fn cosmos_submit_singleton_operation_with_throughput_submit(driver: *const crate::driver::DriverHandle, request: *const crate::op_request::CosmosOperationRequest, throughput: *const crate::throughput::CosmosThroughputOptions, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
 }
 pub mod throughput {
     #[repr(C)]

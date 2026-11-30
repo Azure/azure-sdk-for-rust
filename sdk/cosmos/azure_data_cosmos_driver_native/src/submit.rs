@@ -501,7 +501,7 @@ pub extern "C" fn cosmos_submit_singleton_operation(
 /// Invalid records or unsupported operation kinds fail before submission via
 /// `out_pre_error`. Other parameters follow [`cosmos_submit_singleton_operation()`].
 #[no_mangle]
-pub extern "C" fn cosmos_submit_singleton_operation_with_throughput(
+pub extern "C" fn cosmos_submit_singleton_operation_with_throughput_submit(
     driver: *const DriverHandle,
     request: *const CosmosOperationRequest,
     throughput: *const CosmosThroughputOptions,

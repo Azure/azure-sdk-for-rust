@@ -3246,12 +3246,12 @@ struct cosmos_operation_handle_t *cosmos_submit_singleton_operation(const struct
  * Invalid records or unsupported operation kinds fail before submission via
  * `out_pre_error`. Other parameters follow [`cosmos_submit_singleton_operation()`].
  */
-struct cosmos_operation_handle_t *cosmos_submit_singleton_operation_with_throughput(const struct cosmos_driver_t *driver,
-                                                                                    const struct cosmos_operation_request_t *request,
-                                                                                    const struct cosmos_throughput_options_t *throughput,
-                                                                                    struct cosmos_completion_queue_t *queue,
-                                                                                    intptr_t user_data,
-                                                                                    cosmos_status_code_t *out_pre_error);
+struct cosmos_operation_handle_t *cosmos_submit_singleton_operation_with_throughput_submit(const struct cosmos_driver_t *driver,
+                                                                                           const struct cosmos_operation_request_t *request,
+                                                                                           const struct cosmos_throughput_options_t *throughput,
+                                                                                           struct cosmos_completion_queue_t *queue,
+                                                                                           intptr_t user_data,
+                                                                                           cosmos_status_code_t *out_pre_error);
 
 /**
  * Asynchronous variant of [`crate::driver::cosmos_driver_get_or_create_blocking`].

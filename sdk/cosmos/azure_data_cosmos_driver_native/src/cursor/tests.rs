@@ -43,7 +43,7 @@ use crate::{
     runtime::{cosmos_runtime_free, RuntimeContext},
     string::view,
     submit::{
-        cosmos_submit_singleton_operation, cosmos_submit_singleton_operation_with_throughput,
+        cosmos_submit_singleton_operation, cosmos_submit_singleton_operation_with_throughput_submit,
     },
     throughput::CosmosThroughputOptions,
 };
@@ -189,7 +189,7 @@ fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_inpu
                         &mut status,
                     )
                 } else {
-                    cosmos_submit_singleton_operation_with_throughput(
+                    cosmos_submit_singleton_operation_with_throughput_submit(
                         fixture.driver,
                         &request,
                         if mode == 0 { ptr::null() } else { &throughput },
@@ -307,7 +307,7 @@ fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_inpu
     request.options = &request_options;
     let rejected = |request: &CosmosOperationRequest, out_pre_error: bool| {
         let mut status = COSMOS_STATUS_SUCCESS;
-        assert!(cosmos_submit_singleton_operation_with_throughput(
+        assert!(cosmos_submit_singleton_operation_with_throughput_submit(
             fixture.driver,
             request,
             &throughput,
@@ -351,7 +351,7 @@ fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_inpu
     request_options.custom_headers_len = request_headers.len();
     request.options = &request_options;
     let mut status = COSMOS_STATUS_SUCCESS;
-    let op = cosmos_submit_singleton_operation_with_throughput(
+    let op = cosmos_submit_singleton_operation_with_throughput_submit(
         fixture.driver,
         &request,
         &throughput,

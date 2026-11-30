@@ -67,7 +67,7 @@ for the full design.
 
 ## Typed creation throughput
 
-For database and container creation, `cosmos_submit_singleton_operation_with_throughput`
+For database and container creation, `cosmos_submit_singleton_operation_with_throughput_submit`
 accepts `cosmos_throughput_options_t`. No initializer function is needed:
 
 ```c
