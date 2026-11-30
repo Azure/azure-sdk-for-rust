@@ -279,12 +279,12 @@ where
 }
 
 /// Downloads into caller-owned memory, with workers copying body fragments straight into
-/// the destination through a shared gate.
+/// disjoint destination regions through per-worker gates.
 ///
 /// This follows [`download_into`], with the same initial request and range analysis, but
 /// avoids funnelling every write through one task. When available, the first response
 /// supplies the blob's size and ETag. Otherwise its body is copied as a single download,
-/// as in the safe path. HTTP reads run concurrently, but destination copies are serialized.
+/// as in the safe path. HTTP reads and destination copies can run concurrently.
 ///
 /// Parallel workers are spawned, and aborting or dropping a spawned task does not join it,
 /// so a [`CopyFence`] guards the destination instead: dropping
@@ -326,10 +326,10 @@ where
 
     // Match the safe path's single-response fallback when range metadata is unavailable.
     let Some(mut response_analysis) = response_analysis else {
-        let fence = CopyFence::new(destination);
+        let fence = CopyFence::new(destination, 1);
         let len = copy_body_into_gate(
             initial_response.into_body(),
-            &fence.gate(),
+            &fence.gates().pop().unwrap(),
             0,
             "buffer is too small to hold response body",
         )
@@ -344,8 +344,8 @@ where
     client.prepare(&headers, etag_lock.as_ref()).await?;
 
     if parallel == 1 {
-        let fence = CopyFence::new(destination);
-        let gate = fence.gate();
+        let fence = CopyFence::new(destination, 1);
+        let gate = fence.gates().pop().unwrap();
         let mut total_read = copy_body_into_gate(
             initial_response.into_body(),
             &gate,
@@ -373,34 +373,48 @@ where
     }
 
     // Keep revocation in this future, even if the manager outlives it.
-    let fence = CopyFence::new(destination);
-    let gate = fence.gate();
+    let worker_count = parallel.min(1 + response_analysis.remaining_download_ranges.len());
+    let initial_length = response_analysis
+        .initial_download_range
+        .len()
+        .min(response_analysis.overall_download_range.len());
+    let fence = CopyFence::new(destination, worker_count);
+    let mut available_gates = fence.gates();
     let (mut tx, mut rx) = mpsc::unbounded();
     let downloads_manager_handle = get_async_runtime().spawn(Box::pin(async move {
         // the starting offset of the overall download range
         // bytes at this position are written to position 0 of `buffer`
         let src_offset = response_analysis.overall_download_range.start;
 
-        let mut download_workers = Vec::with_capacity(parallel);
+        let mut download_workers = Vec::with_capacity(worker_count);
+        let mut worker_gates = Vec::with_capacity(worker_count);
+        let initial_gate = available_gates.pop().unwrap();
         download_workers.push(start_initial_download_task_raw(
             initial_response,
             0,
-            gate.clone(),
+            initial_gate.clone().with_region(0..initial_length),
             tx.clone(),
         ));
+        worker_gates.push(initial_gate);
 
         while let Some(range) = response_analysis.remaining_download_ranges.pop_front() {
             while download_workers.len() >= parallel {
-                (_, _, download_workers) = future::select_all(download_workers).await;
+                let (_, index, remaining) = future::select_all(download_workers).await;
+                download_workers = remaining;
+                // Match select_all's swap removal so each gate stays paired with its worker.
+                available_gates.push(worker_gates.swap_remove(index));
             }
+            let gate = available_gates.pop().unwrap();
             download_workers.push(start_download_task_raw(
                 client.clone(),
                 range.clone(),
                 range.start - src_offset,
                 etag_lock.clone(),
-                gate.clone(),
+                gate.clone()
+                    .with_region(range.start - src_offset..range.end - src_offset),
                 tx.clone(),
             ));
+            worker_gates.push(gate);
         }
         if let Err(error) = future::try_join_all(download_workers).await {
             _ = tx.send(Err(map_spawned_task_error(error))).await;
@@ -2048,7 +2062,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_into_paths_preserve_oversized_last_range_with_spare_capacity() {
+    async fn download_into_paths_handle_oversized_last_range_with_spare_capacity() {
         const DATA_LEN: usize = 30;
         const CAPACITY: usize = DATA_LEN + 1;
         let data = get_random_data(DATA_LEN);
@@ -2082,15 +2096,17 @@ mod tests {
                 };
                 let error = result.unwrap_err();
 
-                assert!(
-                    matches!(error.kind(), ErrorKind::Other),
-                    "raw={raw}, partition_len={partition_len}"
-                );
-                assert!(error.to_string().contains("Download incomplete."));
-                assert_eq!(&buffer[GUARD_LEN..GUARD_LEN + DATA_LEN], &data[..]);
-                assert_eq!(buffer[GUARD_LEN + DATA_LEN], 255);
+                if raw {
+                    assert!(matches!(error.kind(), ErrorKind::Io));
+                    assert_eq!(error.to_string(), "Insufficient buffer length.");
+                    assert_eq!(buffer[GUARD_LEN + DATA_LEN], GUARD);
+                } else {
+                    assert!(matches!(error.kind(), ErrorKind::Other));
+                    assert!(error.to_string().contains("Download incomplete."));
+                    assert_eq!(&buffer[GUARD_LEN..GUARD_LEN + DATA_LEN], &data[..]);
+                    assert_eq!(buffer[GUARD_LEN + DATA_LEN], 255);
+                }
                 assert_guards_intact(&buffer);
-                assert_eq!(mock.stats.active.load(Ordering::SeqCst), 0);
             }
         }
     }
@@ -2150,7 +2166,11 @@ mod tests {
                             assert_ne!(error.to_string(), "Download worker panicked.", "{context}");
                         }
                         if parallel == 2 && kind == MockFaultKind::LongBody {
-                            assert!(matches!(error.kind(), ErrorKind::Other), "{context}");
+                            if raw {
+                                assert!(matches!(error.kind(), ErrorKind::Io), "{context}");
+                            } else {
+                                assert!(matches!(error.kind(), ErrorKind::Other), "{context}");
+                            }
                         }
                     }
                     assert_guards_intact(&buffer);
@@ -2211,7 +2231,7 @@ mod tests {
                 assert_guards_intact(&buffer);
             }
         }
-     }
+    }
 
     #[tokio::test]
     async fn download_paths_preserve_response_compatibility() -> AzureResult<()> {

@@ -292,8 +292,9 @@ impl BlobClient {
     /// `parallel` workers copies the HTTP body directly at its range offset in the
     /// destination, instead of one task copying everything. The HTTP transport still
     /// buffers response bodies, so this isn't zero-copy.
-    /// Network reads can run concurrently, but destination copies are serialized through
-    /// a shared gate.
+    /// Network reads and copies to disjoint destination regions can run concurrently.
+    /// In parallel mode, a response body that exceeds its assigned range is rejected
+    /// before it can overwrite another range, even if the destination has spare capacity.
     ///
     /// When the first response supplies range and total-length metadata, capacity is checked
     /// before any destination byte is written. Otherwise, its body is copied as a single
@@ -319,7 +320,7 @@ impl BlobClient {
     /// # Errors
     ///
     /// Returns an error if `destination` is null, `capacity` is larger than [`isize::MAX`],
-    /// the range is empty, the data is larger than `capacity`,
+    /// the range is empty, the data is larger than `capacity`, a parallel response body exceeds its range,
     /// the download is incomplete, or a request or worker fails.
     ///
     /// # Panics

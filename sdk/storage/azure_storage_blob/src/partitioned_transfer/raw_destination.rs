@@ -3,7 +3,10 @@
 
 use super::AzureResult;
 use azure_core::{error::ErrorKind, Error};
-use std::sync::{Arc, Mutex};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 fn invalid(message: &'static str) -> Error {
     Error::with_message(ErrorKind::Other, message)
@@ -21,7 +24,8 @@ pub(crate) struct RawDestination {
 
 // SAFETY: Only the unsafe constructor creates this type, and its contract makes the caller
 // guarantee exclusive access to a stable allocation for the lifetime of the download. Workers
-// touch the memory only through a shared `CopyGate`, which checks bounds and serializes copies.
+// touch the memory only through `CopyGate`s, which check bounds. Live workers using distinct
+// gates are assigned disjoint regions; clones of a gate serialize their copies.
 unsafe impl Send for RawDestination {}
 
 impl RawDestination {
@@ -63,8 +67,8 @@ impl RawDestination {
         }
         if !bytes.is_empty() {
             // SAFETY: The bounds are checked above. The constructor's contract guarantees the
-            // allocation is valid and exclusively ours. The caller holds this gate for the whole
-            // synchronous copy, so destination writes are serialized. The source HTTP bytes
+            // allocation is valid and exclusively ours. The caller holds its gate for the whole
+            // synchronous copy, and workers using other gates have disjoint regions. The source HTTP bytes
             // cannot overlap the caller's exclusively held destination.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -80,44 +84,75 @@ impl RawDestination {
 
 type Gate = Arc<Mutex<Option<RawDestination>>>;
 
-/// Gives download workers a shared gate onto the destination, and revokes access on drop.
+/// Gives download workers separate gates onto the destination, and revokes access on drop.
 ///
-/// Dropping the fence locks the gate, which waits for any copy in progress, then removes
+/// Dropping the fence locks each gate, which waits for any copy in progress, then removes
 /// the destination. After `drop` returns no worker can touch the destination, even
 /// though spawned tasks may still be running: aborting or dropping a task handle does not join
-/// the task. All workers share the same gate, so destination copies are serialized.
-pub(crate) struct CopyFence(Gate);
+/// the task. Distinct live workers must be assigned disjoint regions.
+pub(crate) struct CopyFence(Vec<Gate>);
 
 impl CopyFence {
-    pub(crate) fn new(destination: RawDestination) -> Self {
-        Self(Arc::new(Mutex::new(Some(destination))))
+    pub(crate) fn new(destination: RawDestination, count: usize) -> Self {
+        Self(
+            (0..count)
+                .map(|_| Arc::new(Mutex::new(Some(destination))))
+                .collect(),
+        )
     }
 
-    pub(crate) fn gate(&self) -> CopyGate {
-        CopyGate(self.0.clone())
+    pub(crate) fn gates(&self) -> Vec<CopyGate> {
+        self.0
+            .iter()
+            .map(|gate| CopyGate {
+                gate: gate.clone(),
+                region: 0..usize::MAX,
+            })
+            .collect()
     }
 }
 
 impl Drop for CopyFence {
     fn drop(&mut self) {
-        let mut destination = self.0.lock().unwrap_or_else(|error| {
-            tracing::error!("Raw download copy gate was poisoned during cleanup");
-            error.into_inner()
-        });
-        *destination = None;
+        for gate in &self.0 {
+            let mut destination = gate.lock().unwrap_or_else(|error| {
+                tracing::error!("Raw download copy gate was poisoned during cleanup");
+                error.into_inner()
+            });
+            *destination = None;
+        }
     }
 }
 
 /// One worker's revocable access to the destination.
 #[derive(Clone)]
-pub(crate) struct CopyGate(Gate);
+pub(crate) struct CopyGate {
+    gate: Gate,
+    region: Range<usize>,
+}
 
 impl CopyGate {
+    /// Restricts this handle to a region disjoint from other live workers' regions.
+    pub(crate) fn with_region(mut self, region: Range<usize>) -> Self {
+        self.region = region;
+        self
+    }
+
     /// Copies `bytes` to `offset`, or fails once the fence has been dropped.
     ///
     /// The lock is held only for this synchronous call, never across an await point.
     pub(crate) fn copy(&self, offset: usize, bytes: &[u8]) -> AzureResult<()> {
-        self.0
+        if offset < self.region.start
+            || offset
+                .checked_add(bytes.len())
+                .is_none_or(|end| end > self.region.end)
+        {
+            return Err(Error::with_message(
+                ErrorKind::Io,
+                "Insufficient buffer length.",
+            ));
+        }
+        self.gate
             .lock()
             .map_err(|_| invalid("Raw download copy gate was poisoned."))?
             .as_ref()
@@ -163,14 +198,15 @@ mod tests {
     }
 
     #[test]
-    fn shared_gate_serializes_copies() {
+    fn separate_gates_allow_concurrent_copies() {
         let mut buffer = [231u8; 8];
         // SAFETY: `buffer` is valid and exclusive until the fence is dropped after the worker joins.
         let destination = unsafe { RawDestination::new(buffer.as_mut_ptr(), buffer.len()) };
-        let fence = CopyFence::new(destination);
-        let busy = fence.gate();
-        let other = fence.gate();
-        let in_progress = busy.0.lock().unwrap();
+        let fence = CopyFence::new(destination, 2);
+        let mut gates = fence.gates();
+        let busy = gates.pop().unwrap().with_region(0..4);
+        let other = gates.pop().unwrap().with_region(4..8);
+        let in_progress = busy.gate.lock().unwrap();
         let (started, start) = mpsc::channel();
         let (done, finish) = mpsc::channel();
         let worker = thread::spawn(move || {
@@ -180,13 +216,27 @@ mod tests {
         });
 
         start.recv().unwrap();
-        finish.recv_timeout(Duration::from_millis(50)).unwrap_err();
+        finish.recv_timeout(Duration::from_secs(5)).unwrap();
         in_progress.as_ref().unwrap().copy(0, &[1, 2]).unwrap();
         drop(in_progress);
-        finish.recv_timeout(Duration::from_secs(5)).unwrap();
         worker.join().unwrap();
         drop(fence);
         assert_eq!(buffer, [1, 2, 231, 231, 3, 4, 231, 231]);
+    }
+
+    #[test]
+    fn gate_rejects_writes_outside_its_region() {
+        let mut buffer = [231u8; 8];
+        // SAFETY: The buffer is valid and exclusive until the fence is dropped.
+        let destination = unsafe { RawDestination::new(buffer.as_mut_ptr(), buffer.len()) };
+        let fence = CopyFence::new(destination, 1);
+        let gate = fence.gates().pop().unwrap().with_region(2..4);
+        gate.copy(1, &[9]).unwrap_err();
+        gate.copy(3, &[9, 9]).unwrap_err();
+        gate.copy(usize::MAX, &[9]).unwrap_err();
+        gate.copy(2, &[7, 8]).unwrap();
+        drop(fence);
+        assert_eq!(buffer, [231, 231, 7, 8, 231, 231, 231, 231]);
     }
 
     #[test]
@@ -194,12 +244,13 @@ mod tests {
         let mut buffer = [231u8; 8];
         // SAFETY: `buffer` is valid and exclusive; the fence is dropped before it is reused.
         let destination = unsafe { RawDestination::new(buffer.as_mut_ptr(), buffer.len()) };
-        let fence = CopyFence::new(destination);
-        let busy = fence.gate();
-        let idle = fence.gate();
+        let fence = CopyFence::new(destination, 2);
+        let mut gates = fence.gates();
+        let busy = gates.pop().unwrap().with_region(0..4);
+        let idle = gates.pop().unwrap().with_region(4..8);
 
-        // Hold the shared gate's lock as a copy in progress would.
-        let in_progress = busy.0.lock().unwrap();
+        // Hold one gate's lock as a copy in progress would.
+        let in_progress = busy.gate.lock().unwrap();
         let (started, start) = mpsc::channel();
         let (done, finish) = mpsc::channel();
         let destructor = thread::spawn(move || {
@@ -216,7 +267,7 @@ mod tests {
         destructor.join().unwrap();
 
         busy.copy(2, &[9]).unwrap_err();
-        idle.copy(2, &[9]).unwrap_err();
+        idle.copy(4, &[9]).unwrap_err();
         buffer.fill(99);
         assert_eq!(buffer, [99; 8]);
     }
