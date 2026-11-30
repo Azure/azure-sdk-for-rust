@@ -15,7 +15,7 @@ use crate::models::{
 };
 
 /// Options for managed content validation on uploads.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, SafeDebug)]
 pub enum UploadContentValidation {
     /// Automatically choose an appropriate validation method.
     #[default]
@@ -28,7 +28,7 @@ pub enum UploadContentValidation {
 }
 
 /// Options for managed content validation on downloads.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, SafeDebug)]
 pub enum DownloadContentValidation {
     #[default]
     Auto,
