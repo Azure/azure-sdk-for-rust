@@ -4,6 +4,7 @@
 
 ### Features Added
 
+- Added UTC timestamps to operation, attempt, and event diagnostics, with `SystemTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
 - Added in-memory emulator service-style aggregate, GROUP BY, and canonical distinct-count plans and split-safe partition partials for account-free testing of the production query pipeline. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))
 - Added client-side merging of cross-partition aggregates, `GROUP BY`, and distinct counts from native or Gateway query plans, preserving live iteration and split recovery without introducing a retained-state memory cap. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
 - Added server-side PATCH filter predicates to `PatchInstructions` through the standard `condition` request envelope, with explicit rejection when execution resolves to client-side read-modify-write. ([#5572](https://github.com/Azure/azure-sdk-for-rust/pull/5572))
@@ -23,6 +24,7 @@
 - A durably aborted distributed write transaction (`452`) is retried under a new idempotency token. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 - Distributed transaction session tokens are captured from eligible non-success sub-operations, and malformed tokens fail under Session consistency before retrying. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 - Distributed write retry headers now advance after bodyless HTTP `429` responses without counting socket resends; DTX token validation rejects legacy V1 payloads without changing ordinary session-token support. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- Keep shared partition-key-range fills running when an initiating caller times out or cancels, preserving pagination progress for other callers. Dropping the final external driver owner aborts pending fills, including overlapping fills for different containers. Token acquisition remains unbounded while the driver is owned. ([#5603](https://github.com/Azure/azure-sdk-for-rust/pull/5603))
 - Retain partition-key-range pages across 429 retries regardless of throttling caps, until success, a non-429 result, deadline, or cancellation; persistent throttling can wait indefinitely without a deadline or cancellation. ([#5595](https://github.com/Azure/azure-sdk-for-rust/pull/5595))
 - Preserve complete single-partition emulator aggregate, GROUP BY, and DISTINCT results across pages, and retain quoted aliases and floating-point literals in query rewrites. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))
 - Apply `DISTINCT` to completed `GROUP BY` projections before result windows, preserving identical partition-local aggregate contributions and deduplicating equal final projections. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))

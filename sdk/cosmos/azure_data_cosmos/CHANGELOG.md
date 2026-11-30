@@ -4,6 +4,7 @@
 
 ### Features Added
 
+- Added UTC timestamps to diagnostics JSON and `DiagnosticsContext::start_time()` for correlating operations with service incidents. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
 - Added cross-partition `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, and distinct-count queries using `COUNT` over a `DISTINCT` subquery; grouped results support live paging, but aggregates and groups do not support external continuation tokens. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
 - Added SQL filter predicates to unstable PATCH instruction payloads for atomic conditional server-side PATCH execution. ([#5572](https://github.com/Azure/azure-sdk-for-rust/pull/5572))
 - Added `DiagnosticsContext::clone_with_status` to copy diagnostics with an updated operation status while preserving request history. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
@@ -22,6 +23,7 @@
 - A durably aborted distributed write transaction (`452`) is retried under a new idempotency token; other retriable responses reuse the same token. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 - Distributed transaction session tokens from `304`, `404`, `409`, and `412` sub-operations are now captured (except sub-status `1002`), and malformed tokens fail under Session consistency before retrying. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 - Distributed write retry headers now advance after bodyless HTTP `429` responses, and DTX session-token validation rejects legacy V1 payloads. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- Keep shared partition topology loading independent of caller deadlines and cancellation, so other callers can reuse completed pages without restarting the fill. Dropping the final external driver owner aborts pending fills, including overlapping fills for different containers. Token acquisition remains unbounded while the driver is owned. ([#5603](https://github.com/Azure/azure-sdk-for-rust/pull/5603))
 - Retain partition-key-range pages across HTTP 429 retries, bypassing configured throttle caps until success, a non-429 result, deadline, or cancellation; persistent throttling without a deadline or cancellation can wait indefinitely, while joined callers keep independent deadlines. ([#5595](https://github.com/Azure/azure-sdk-for-rust/pull/5595))
 - Report query-page deserialization failures in operation-level diagnostics while preserving request statuses and charges. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
 - Restore checkpoint-owned change-feed starts, preserve round-robin progress across resumes, and correctly scope hierarchical-prefix feeds across overlapping partitions. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
