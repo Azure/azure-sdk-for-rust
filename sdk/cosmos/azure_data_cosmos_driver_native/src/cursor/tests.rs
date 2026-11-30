@@ -266,6 +266,93 @@ fn epk_scopes_keep_exact_bounds_and_rejections_never_widen_including_points() {
 }
 
 #[test]
+fn disjoint_partition_equality_opens_and_resumes_at_end() {
+    let fixture = Fixture::new(2);
+    // Hash V2 keys (including the fixture's pk-0) are below 40.
+    let range = CosmosFeedRange {
+        min_inclusive: view(b"80"),
+        max_exclusive: view(b"C0"),
+    };
+    let query = br#"{"query":"SELECT * FROM c WHERE c.pk = 'pk-0'"}"#;
+    let mut request = fixture.request();
+    request.operation.feed_range = &range;
+    request.operation.body = query.as_ptr();
+    request.operation.body_len = query.len();
+    let cursor = fixture.open(&request);
+    let end = fixture.receive_owned(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
+    assert_eq!(end.common.status, COSMOS_STATUS_SUCCESS);
+    assert_eq!(end.result_kind, 4);
+    let checkpoint =
+        fixture.receive_owned(cosmos_cursor_checkpoint_submit(cursor, 0, ptr::null_mut()));
+    assert_eq!(checkpoint.common.status, COSMOS_STATUS_SUCCESS);
+    assert_ne!(checkpoint.checkpoint.len, 0);
+    cosmos_cursor_free(cursor);
+    request.operation.continuation_token = checkpoint.checkpoint;
+    let resumed = fixture.open(&request);
+    let end = fixture.receive_owned(cosmos_cursor_next_submit(resumed, 0, ptr::null_mut()));
+    assert_eq!(end.common.status, COSMOS_STATUS_SUCCESS);
+    assert_eq!(end.result_kind, 4);
+    cosmos_cursor_free(resumed);
+}
+
+#[test]
+fn change_feed_resumes_only_remaining_changes_in_explicit_bounds() {
+    let fixture = Fixture::scripted();
+    let range = CosmosFeedRange {
+        min_inclusive: view(b"10"),
+        max_exclusive: view(b"20"),
+    };
+    let mut request = fixture.request();
+    request.operation.kind = 0;
+    request.operation.feed_range = &range;
+    request.change_feed_mode = 1;
+    request.start_from = 1;
+    let cursor = fixture.open(&request);
+    let next =
+        |cursor| fixture.receive_owned(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
+    let first = next(cursor);
+    assert_eq!(
+        documents(first.as_ptr()),
+        [serde_json::json!({"id":"first"})]
+    );
+    let checkpoint =
+        fixture.receive_owned(cosmos_cursor_checkpoint_submit(cursor, 0, ptr::null_mut()));
+    assert_eq!(checkpoint.common.status, COSMOS_STATUS_SUCCESS);
+    assert_ne!(checkpoint.checkpoint.len, 0);
+    cosmos_cursor_free(cursor);
+    request.operation.continuation_token = checkpoint.checkpoint;
+    request.start_from = 0;
+    let resumed = fixture.open(&request);
+    let second = next(resumed);
+    assert_eq!(
+        documents(second.as_ptr()),
+        [serde_json::json!({"id":"second"})]
+    );
+    let idle = next(resumed);
+    assert_eq!(idle.common.http_status_code, 304);
+    assert!(documents(idle.as_ptr()).is_empty());
+    cosmos_cursor_free(resumed);
+}
+
+#[test]
+fn too_many_partition_key_components_clear_native_bounds() {
+    let fixture = Fixture::scripted();
+    let key = PartitionKeyHandle {
+        inner: ("tenant", "user").into(),
+    };
+    let mut out = CosmosFeedRangeOwned::default();
+    out.range.min_inclusive = view(b"10");
+    out.range.max_exclusive = view(b"20");
+    out.storage.len = 1;
+    let status = cosmos_feed_range_for_partition_key(fixture.container, &key, &mut out);
+    assert_eq!((status.0 >> 16, status.0 & 0xffff), (400, 20101));
+    assert!(out.range.min_inclusive.is_unset());
+    assert!(out.range.max_exclusive.is_unset());
+    assert!(out.storage.ptr.is_null());
+    assert_eq!(out.storage.len, 0);
+}
+
+#[test]
 fn logical_scope_is_carried_by_key_not_bounds_in_queries_and_change_feeds() {
     let fixture = Fixture::from_handles(fixture::scripted_hpk(true), 2);
     let ordinary_queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());

@@ -1822,6 +1822,7 @@ pub mod models {
     #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct FeedRange(/* private fields */);
     impl FeedRange {
+        pub fn bounds_for_partition(partition_key: &PartitionKey, definition: &PartitionKeyDefinition) -> crate::error::Result<Self>;
         pub fn for_partition(partition_key: PartitionKey, definition: &PartitionKeyDefinition) -> Self;
         pub fn full() -> Self;
         pub fn is_logical_partition(&self) -> bool;

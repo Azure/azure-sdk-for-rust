@@ -280,9 +280,9 @@ Read feeds preserve the driver's existing scope limits: database/container and
 single-partition item reads are supported; full-container item read-all returns
 `400/20112` (fan-out required). The cursor does not add read-feed range traversal.
 
-Initialize `cosmos_cursor_request_t` with `cosmos_cursor_request_init`. Its
-`abi_version` is 1; the size/version header belongs to the new cursor record and
-does not change any legacy record. Ordinary queries/read feeds use
+Initialize `cosmos_cursor_request_t` with `cosmos_cursor_request_init`, which
+sets `abi_version` to 2. Open rejects version 1 before reading nested pointers.
+Ordinary queries/read feeds use
 `request.operation.kind`; change feeds set that kind to 0 and select
 `change_feed_mode` (1: LatestVersion, 2: AllVersionsAndDeletes).
 The fresh change-feed `start_from` values are 1: Beginning, 2: Now, 3: PointInTime

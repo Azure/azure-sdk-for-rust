@@ -2931,6 +2931,7 @@ struct cosmos_fault_injection_rule_t cosmos_fault_injection_rule_default(void);
  *
  * `out` must be writable and must not own an unfreed buffer. Success transfers
  * its `storage` to the caller; failure clears the output. NULL pointers fail.
+ * The key must match the container's path count or be a nonempty MultiHash prefix.
  * Preserve the original partition key for logical query/change-feed targeting;
  * the returned bounds alone do not retain that identity.
  */

@@ -55,6 +55,41 @@ fn header<'a>(request: &'a HttpRequest, name: &'static str) -> Option<&'a str> {
         .get_optional_str(&HeaderName::from_static(name))
 }
 
+fn scoped_change_page(request: &HttpRequest, min: &str, max: &str) -> HttpResponse {
+    let changes = [
+        ("0F", "below"),
+        ("10", "first"),
+        ("0E", "also-below"),
+        ("20", "above"),
+        ("1F", "second"),
+    ];
+    let offset = header(request, "if-none-match")
+        .map(|etag| etag.parse::<usize>().unwrap())
+        .unwrap_or(0);
+    let mut headers = Headers::new();
+    let next = changes
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .find(|(_, (epk, _))| min <= *epk && *epk < max);
+    if let Some((index, (_, id))) = next {
+        headers.insert("etag", (index + 1).to_string());
+        HttpResponse {
+            status: 200,
+            headers,
+            body: serde_json::to_vec(&serde_json::json!({"Documents":[{"id":id}],"_count":1}))
+                .unwrap(),
+        }
+    } else {
+        headers.insert("etag", changes.len().to_string());
+        HttpResponse {
+            status: 304,
+            headers,
+            body: Vec::new(),
+        }
+    }
+}
+
 fn referenced_feed(body: &serde_json::Value) -> Vec<u8> {
     fn object(fields: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut payload = Vec::new();
@@ -389,6 +424,16 @@ impl TransportClient for ScriptedTransport {
                             header(request, "x-ms-start-epk").expect("prefix EPK lower bound");
                         let max = header(request, "x-ms-end-epk").expect("prefix EPK upper bound");
                         assert!(!min.is_empty() && max != "FF" && min < max);
+                    } else if let (Some(min), Some(max)) = (
+                        header(request, "x-ms-start-epk"),
+                        header(request, "x-ms-end-epk"),
+                    ) {
+                        assert_eq!(
+                            header(request, "x-ms-read-key-type"),
+                            Some("EffectivePartitionKeyRange")
+                        );
+                        assert!(header(request, "x-ms-documentdb-partitionkey").is_none());
+                        return Ok(scoped_change_page(request, min, max));
                     }
                     let continuation = header(request, "if-none-match");
                     if mode == "Full-Fidelity Feed"

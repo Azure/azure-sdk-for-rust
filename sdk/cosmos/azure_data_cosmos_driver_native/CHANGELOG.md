@@ -4,7 +4,7 @@
 
 ### Features Added
 
-- Added completion-borrowed native feed-range discovery, caller-constructed EPK bounds, and partition-key-derived bounds backed by `cosmos_bytes_t`. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
+- Added completion-borrowed native feed-range discovery, caller-constructed EPK bounds, and partition-key-derived bounds backed by `cosmos_bytes_t`. Key conversion accepts complete keys and MultiHash prefixes; invalid arity returns an error and clears the output. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Added `CosmosOperationKindDeleteByPartitionKey` through the existing operation submission and completion APIs. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 
 ### Breaking Changes

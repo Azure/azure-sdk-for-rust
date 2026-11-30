@@ -4,6 +4,7 @@
 
 ### Features Added
 
+- Added `FeedRange::bounds_for_partition` to compute EPK bounds for a complete key or MultiHash prefix and reject invalid key arity. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Added the container-scoped `CosmosOperation::delete_by_partition_key` operation and in-memory emulator support. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 - Added UTC timestamps to operation, attempt, and event diagnostics, with `SystemTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
 - Added in-memory emulator service-style aggregate, GROUP BY, and canonical distinct-count plans and split-safe partition partials for account-free testing of the production query pipeline. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))
@@ -19,6 +20,7 @@
 
 ### Bugs Fixed
 
+- Scoped queries no longer fail with `500/20302` when every partition-key predicate range falls outside the requested EPK bounds. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Keep shared partition-key-range fills running when an initiating caller times out or cancels, preserving pagination progress for other callers. Dropping the final external driver owner aborts pending fills, including overlapping fills for different containers. Token acquisition remains unbounded while the driver is owned. ([#5603](https://github.com/Azure/azure-sdk-for-rust/pull/5603))
 - `FeedRange::is_subset_of` and `FeedRange::overlaps` now treat equal-bound ranges, including complete logical-partition ranges, as single EPK points under half-open `[min, max)` containment. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Retain partition-key-range pages across 429 retries regardless of throttling caps, until success, a non-429 result, deadline, or cancellation; persistent throttling can wait indefinitely without a deadline or cancellation. ([#5595](https://github.com/Azure/azure-sdk-for-rust/pull/5595))
