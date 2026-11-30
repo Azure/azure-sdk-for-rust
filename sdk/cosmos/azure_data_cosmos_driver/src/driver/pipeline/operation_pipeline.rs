@@ -2986,7 +2986,7 @@ fn apply_tentative_writes_header(
 
 /// Returns true when `content_response_on_write` governs the operation, i.e.
 /// it is a non-read item-level operation whose response body can be suppressed.
-fn suppresses_write_response_content(operation: &CosmosOperation) -> bool {
+fn can_suppress_content_response(operation: &CosmosOperation) -> bool {
     if operation.operation_type().is_read_only() {
         return false;
     }
@@ -3022,7 +3022,7 @@ fn apply_optional_request_headers(
             options.content_response_on_write(),
             Some(&crate::options::ContentResponseOnWrite::Enabled)
         );
-    if suppresses_write_response_content(operation) && !content_response_enabled {
+    if can_suppress_content_response(operation) && !content_response_enabled {
         transport_request.headers.insert(
             request_header_names::PREFER,
             HeaderValue::from_static("return=minimal"),
