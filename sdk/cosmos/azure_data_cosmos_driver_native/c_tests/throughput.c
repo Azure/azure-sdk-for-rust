@@ -103,6 +103,7 @@ static int test_typed_throughput_headers(void) {
                 "receive actual wire response");
             has_completion = 1;
             REQUIRE(!completion.status && completion.user_data == 99, "throughput succeeded");
+            ASSERT(completion.http_status_code == 201, "create returned HTTP 201");
             ASSERT(body_contains(&completion, use_client ?
                 "\"inherited\":\"client\"" : "\"inherited\":\"runtime\""),
                 "native-resolved inherited headers survive");
@@ -131,8 +132,24 @@ static int test_typed_throughput_headers(void) {
     invalid.throughput_kind = 1;
     invalid.manual_throughput = 400;
     invalid.autoscale_max_throughput = 4000;
-    ASSERT(!cosmos_submit_singleton_operation_with_throughput_submit(driver, NULL, &invalid, queue, 0, &status)
-        && status != 0, "manual/autoscale conflict rejects before async submission");
+    defaults.custom_headers_len = 1;
+    REQUIRE(!cosmos_runtime_set_operation_options(runtime, &defaults),
+        "remove inherited throughput before mode conflict check");
+    cosmos_cursor_request_t request;
+    cosmos_cursor_request_init(&request);
+    request.operation.kind = 1;
+    request.operation.account = account;
+    request.operation.body = (const uint8_t *)"{\"id\":\"created\"}";
+    request.operation.body_len = strlen((const char *)request.operation.body);
+    status = COSMOS_STATUS_SUCCESS;
+    op = cosmos_submit_singleton_operation_with_throughput_submit(
+        driver, &request.operation, &invalid, queue, 0, &status);
+    REQUIRE(!op, "manual/autoscale conflict rejects before async submission");
+    ASSERT(COSMOS_STATUS_HTTP(status) == 400
+        && COSMOS_STATUS_SUB(status) == COSMOS_SUB_STATUS_CLIENT_FFI_INVALID_OPTION_VALUE,
+        "mixed modes return invalid-option status 400/20353 (status=%d)", status);
+    ASSERT(cosmos_completion_queue_wait(queue, &completion, 1, 0) == 0,
+        "mode conflict does not enqueue a completion");
 cleanup:
     if (has_completion) cosmos_completion_queue_free_completions(&completion, 1);
     cosmos_operation_options_snapshot_free(snapshot);

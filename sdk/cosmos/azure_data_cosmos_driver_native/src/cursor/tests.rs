@@ -165,7 +165,7 @@ fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_inpu
                 }
                 request.precondition_kind = 1;
                 request.precondition_etag = view(b"typed-etag");
-                let body = br#"{"id":"created","partitionKey":{"paths":["/pk"],"kind":"Hash","version":2}}"#;
+                let body = creation_body(kind);
                 request.body = body.as_ptr();
                 request.body_len = body.len();
                 let mut throughput = unset_throughput();
@@ -236,6 +236,7 @@ fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_inpu
                 // SAFETY: queue initialized the completion and owns its live body bytes.
                 let mut completion = unsafe { completion.assume_init() };
                 assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
+                assert_eq!(completion.http_status_code, 201);
                 // SAFETY: the completion retains its body allocation until freed below.
                 let echoed: serde_json::Value = serde_json::from_slice(unsafe {
                     std::slice::from_raw_parts(completion.body, completion.body_len)
@@ -282,7 +283,7 @@ fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_inpu
     let mut throughput = unset_throughput();
     throughput.throughput_kind = 1;
     throughput.manual_throughput = 400;
-    let body = br#"{"id":"created"}"#;
+    let body = creation_body(9);
     let mut request = fixture.request().operation;
     request.account = account;
     request.database = database;
@@ -331,6 +332,9 @@ fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_inpu
     // Per-request opposite-mode headers conflict like inherited ones.
     for kind in [1, 9] {
         request.kind = kind;
+        let body = creation_body(kind);
+        request.body = body.as_ptr();
+        request.body_len = body.len();
         rejected(&request, true);
         rejected(&request, false);
     }
@@ -370,6 +374,7 @@ fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_inpu
     // SAFETY: queue initialized the completion and owns its live body bytes.
     let mut completion = unsafe { completion.assume_init() };
     assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
+    assert_eq!(completion.http_status_code, 201);
     // SAFETY: the completion retains its body allocation until freed below.
     let echoed: serde_json::Value = serde_json::from_slice(unsafe {
         std::slice::from_raw_parts(completion.body, completion.body_len)
@@ -383,6 +388,80 @@ fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_inpu
     cosmos_completion_queue_free(queue);
     cosmos_database_ref_free(database);
     cosmos_account_ref_free(account);
+}
+
+#[test]
+fn typed_throughput_rejects_unsupported_kind_before_reading_body() {
+    let fixture = Fixture::scripted();
+    let queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+    let unset = unset_throughput();
+    let mut throughput = unset_throughput();
+    throughput.throughput_kind = 1;
+    throughput.manual_throughput = 400;
+    for kind in [10, 17] {
+        let mut request = fixture.request().operation;
+        request.kind = kind;
+        request.body = ptr::null();
+        request.body_len = 1;
+        for (options, expected) in [
+            (ptr::null(), CosmosErrorCode::CosmosErrorCodeInvalidArgument),
+            (
+                &unset as *const _,
+                CosmosErrorCode::CosmosErrorCodeInvalidArgument,
+            ),
+            (
+                &throughput as *const _,
+                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue,
+            ),
+        ] {
+            let mut status = COSMOS_STATUS_SUCCESS;
+            let op = cosmos_submit_singleton_operation_with_throughput_submit(
+                fixture.driver,
+                &request,
+                options,
+                queue,
+                0,
+                &mut status,
+            );
+            assert!(op.is_null());
+            assert_eq!(status, expected.as_status_code());
+            assert_no_completion(queue);
+        }
+    }
+    cosmos_completion_queue_free(queue);
+}
+
+#[test]
+fn typed_throughput_rejects_null_request() {
+    let fixture = Fixture::scripted();
+    let queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+    let mut throughput = unset_throughput();
+    throughput.throughput_kind = 1;
+    throughput.manual_throughput = 400;
+    let mut status = COSMOS_STATUS_SUCCESS;
+    let op = cosmos_submit_singleton_operation_with_throughput_submit(
+        fixture.driver,
+        ptr::null(),
+        &throughput,
+        queue,
+        0,
+        &mut status,
+    );
+    assert!(op.is_null());
+    assert_eq!(
+        status,
+        CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code()
+    );
+    assert_no_completion(queue);
+    cosmos_completion_queue_free(queue);
+}
+
+fn creation_body(kind: i32) -> &'static [u8] {
+    match kind {
+        1 => br#"{"id":"created"}"#,
+        9 => br#"{"id":"created","partitionKey":{"paths":["/pk"],"kind":"Hash","version":2}}"#,
+        _ => unreachable!("unsupported create kind"),
+    }
 }
 
 fn unset_throughput() -> CosmosThroughputOptions {

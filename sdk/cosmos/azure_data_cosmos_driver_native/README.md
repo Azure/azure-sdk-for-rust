@@ -87,6 +87,10 @@ preserves absent or present-empty auto-upgrade policies, an optional nested
 throughput policy, and the full `uint32_t` increment percentage. Presence flags
 accept only 0 or 1; a nested policy requires its parent.
 
+Positive-value validation at the ABI boundary is basic. Service-specific throughput
+limits and policy constraints can still fail asynchronously and are reported in
+the operation completion.
+
 These are native typed request headers: inherited runtime/client custom headers
 remain available, and typed throughput wins a conflicting header name. Do not
 inject typed throughput through the replacement `custom_headers` map. NULL or an

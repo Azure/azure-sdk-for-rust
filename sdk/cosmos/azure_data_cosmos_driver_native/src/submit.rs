@@ -530,12 +530,14 @@ pub extern "C" fn cosmos_submit_singleton_operation_with_throughput_submit(
         }
     };
     submit_singleton_operation_with_builder(driver, queue, user_data, out_pre_error, |driver| {
-        // SAFETY: caller keeps the request and its borrowed inputs readable until return.
-        let mut built = unsafe { build_request(request)? };
-        // SAFETY: build_request validated the non-NULL request.
-        if !matches!(unsafe { (*request).kind }, 1 | 9) {
+        // SAFETY: caller guarantees a complete request or NULL.
+        let request =
+            unsafe { request.as_ref() }.ok_or(CosmosErrorCode::CosmosErrorCodeInvalidArgument)?;
+        if !matches!(request.kind, 1 | 9) {
             return Err(CosmosErrorCode::CosmosErrorCodeInvalidOptionValue);
         }
+        // SAFETY: caller keeps the request and its borrowed inputs readable until return.
+        let mut built = unsafe { build_request(request)? };
         if built.options.resolution_snapshot_view().is_none() {
             let runtime = driver.runtime();
             built.options = built.options.with_resolution_snapshot(
