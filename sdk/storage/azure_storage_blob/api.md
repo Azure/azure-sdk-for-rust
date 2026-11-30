@@ -1911,7 +1911,7 @@ pub mod models {
     pub enum DownloadContentValidation {
         #[default]
         Auto,
-        None,
+        Disabled,
         Crc64Nvme,
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2420,7 +2420,7 @@ pub mod models {
     pub enum UploadContentValidation {
         #[default]
         Auto,
-        None,
+        Disabled,
         Crc64Nvme(Option<[u8; 8]>),
     }
     pub trait AppendBlobClientAppendBlockFromUrlResultHeaders: private::Sealed {
@@ -2613,7 +2613,7 @@ pub mod models {
         fn encryption_scope(&self) -> Result<Option<String>>;
         fn is_server_encrypted(&self) -> Result<Option<bool>>;
     }
-    pub trait BlockBlobClientStageBlockResultHeaders {
+    pub trait BlockBlobClientStageBlockResultHeaders: private::Sealed {
         fn content_crc64(&self) -> Result<Option<Vec<u8>>>;
         fn content_md5(&self) -> Result<Option<Vec<u8>>>;
         fn encryption_key_sha256(&self) -> Result<Option<String>>;
