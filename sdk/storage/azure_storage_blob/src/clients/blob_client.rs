@@ -289,17 +289,21 @@ impl BlobClient {
     ///
     /// This is the unsafe counterpart of [`BlobClient::download_into()`]. It performs the
     /// same managed (multi-part) download with the same options, but each of up to
-    /// `parallel` workers copies the HTTP body directly into its own region of the
+    /// `parallel` workers copies the HTTP body directly at its range offset in the
     /// destination, instead of one task copying everything. The HTTP transport still
     /// buffers response bodies, so this isn't zero-copy.
+    /// Network reads can run concurrently, but destination copies are serialized through
+    /// a shared gate.
     ///
-    /// The first response supplies the blob's size and ETag. Capacity is checked against it
-    /// before any destination byte is written, and later range requests are locked to that
-    /// ETag. Conditions in `options` apply to the first request. The result's `len` is the
-    /// number of bytes written, and its properties and headers come from the first response.
+    /// When the first response supplies range and total-length metadata, capacity is checked
+    /// before any destination byte is written. Otherwise, its body is copied as a single
+    /// download, and insufficient capacity can be detected after partial writes.
+    /// Later range requests use the first response's ETag when available; an ETag isn't
+    /// required. Conditions in `options` apply to the first request. The result's `len` is
+    /// the number of bytes written, and its properties and headers come from the first response.
     ///
-    /// If an error occurs, no new ranges are started and started ranges are drained before
-    /// the error is returned. Errors and cancellation can leave the destination partially
+    /// An error can be returned while other HTTP reads are still running.
+    /// Errors and cancellation can leave the destination partially
     /// written, without reporting which bytes changed.
     ///
     /// Dropping the returned future stops all writes before the destructor returns, and
@@ -315,9 +319,13 @@ impl BlobClient {
     /// # Errors
     ///
     /// Returns an error if `destination` is null, `capacity` is larger than [`isize::MAX`],
-    /// the range is invalid or doesn't fit in `usize`, the data is larger than `capacity`,
-    /// a response doesn't match the requested range, ETag, or length, or a request or worker
-    /// fails.
+    /// the range is empty, the data is larger than `capacity`,
+    /// the download is incomplete, or a request or worker fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if computing the range's exclusive end overflows `usize` while arithmetic
+    /// overflow checks are enabled.
     ///
     /// # Safety
     ///
