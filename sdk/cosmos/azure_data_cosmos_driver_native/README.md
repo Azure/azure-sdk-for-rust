@@ -67,35 +67,41 @@ for the full design.
 
 ## Feed ranges
 
+`cosmos_feed_range_t` is a caller-constructible value containing two counted
+`cosmos_string_view_t` bounds: `min_inclusive` and `max_exclusive`. There are no
+native range constructors, parsers, comparison helpers, or destructors.
+Hosts can construct the full range as `""..FF` and serialize bounds locally.
+Inputs accept either hexadecimal case; outputs use uppercase and preserve
+trailing zero bytes. Comparison ignores case and trailing zero bytes:
+`3A00` and `3A0000` denote the same EPK. Equal bounds denote a point;
+other ranges use half-open `[min, max)` semantics.
+
 Discover ranges with `cosmos_container_read_feed_ranges_submit` on an ordinary
-completion queue. A failed refresh can return cached ranges. Detach the list with
-`cosmos_completion_take_feed_ranges`, then read its `ranges` array and `count`
-directly. Each entry contains NUL-terminated bounds, a logical-partition flag,
-and canonical bounds-only `serialized` text. Copy all needed strings into
-host-owned storage, then call `cosmos_feed_range_list_free` once; never free
-individual entries or their strings. An empty successful list has `count == 0`
-and `ranges == NULL`; a NULL list means no discovery result. Detached lists
-outlive their completions.
+completion queue. A failed refresh can return cached ranges. Read the result
+using `cosmos_completion_feed_ranges`, which borrows a contiguous `ranges` array
+and `count` from the completion. Each entry is a `cosmos_feed_range_t`.
+Copy bound bytes before `cosmos_completion_queue_free_completions`; never free
+the list, entries, or strings separately. Repeated accessor calls do not detach
+anything. An empty successful list has `count == 0` and `ranges == NULL`;
+a NULL list means no discovery result.
 
-Every `cosmos_feed_range_t` handle exposes the same information directly as
-`range->info`, with no native call: NUL-terminated `min_inclusive` and
-`max_exclusive`, `is_logical_partition`, and canonical bounds-only `serialized`
-text. The strings are read-only, borrowed from the handle, and valid until
-`cosmos_feed_range_free`; copy what you need and never modify or free them.
-`info` bounds equal the bounds of `cosmos_feed_range_parse(info.serialized)`.
-Use only handle pointers returned by the library; never allocate or copy the
-struct by value. Bounds are uppercase hexadecimal with trailing `00` padding
-preserved, so `3A00` and `3A0000` are one EPK: compare ranges with
-`cosmos_feed_range_relate`, not string equality.
+For partition-key-derived bounds, `cosmos_feed_range_for_partition_key` uses
+the container definition and fills `cosmos_feed_range_owned_t { range, storage }`.
+The views borrow from one `cosmos_bytes_t` buffer containing `min\0max\0`;
+their lengths exclude the terminators. Copy the bytes before freeing storage
+with `cosmos_bytes_free`, or keep storage until submit returns. Free it once;
+copying the output struct does not create another owner.
 
-For a query or change feed, parse a copied `serialized` text with
-`cosmos_feed_range_parse`, or construct a range with `cosmos_feed_range_from_epk`
-or `cosmos_feed_range_for_partition_key`. Set `operation.feed_range` to that
-handle; submit copies it. Free handles with `cosmos_feed_range_free`.
-Equal-bound ranges relate as single EPK points. Queries and change feeds reject
-explicit equal-bound EPK ranges, not ranges created from a complete logical
-partition key. Do not widen a rejected range. A serialized range preserves only
-bounds, not progress or the logical partition key.
+For queries or change feeds, set `operation.feed_range` to a bounds value.
+Submit synchronously copies and validates it; malformed or inverted bounds
+fail before dispatch. The empty minimum requires a non-NULL, zero-length view.
+Bounds alone never carry logical identity. To target a logical key or prefix,
+supply `operation.partition_key` or inline `partition_key_components`.
+Bounds and a key are mutually exclusive: supplying both fails synchronously,
+even for identical or padding-equivalent bounds.
+With neither input, the operation targets the full range.
+Explicit equal-bound EPK ranges are rejected by query and change-feed planning;
+complete logical keys remain supported. Do not widen a rejected range.
 
 To resume, callers must reuse the same container, query, and feed scope.
 Client-issued checkpoints validate operation kind, container RID, and change-feed
@@ -106,7 +112,15 @@ they validate the query and scope; older ones without it only check saved-range
 containment and pipeline shape. Opaque server tokens are passed through only
 where supported and do not provide client-side scope validation.
 
-Use a matching header and native library; these APIs are not in v0.3.0.
+This is the native 0.4.0 contract; 0.3.x used opaque range handles.
+`cosmos_cursor_request_init` sets request `abi_version = 2`; version 1 is
+rejected before nested pointers are read. Ordinary operation requests have no
+version field: hosts must rebuild bindings and bundle the matching 0.4.0
+header/library together, checking exact version and artifact hashes before use.
+Dynamic loaders must check `cosmos_version()` before initialization.
+Neither request size nor a pointer value identifies an old opaque range;
+never pass one to these APIs. Local previews require their exact matching
+header and library hashes, not just the version string.
 
 ## Read-many cursors
 
@@ -165,10 +179,10 @@ relative to another API is guaranteed without measuring the workload.
 
 ## Building
 
-Version **0.3.0** is a breaking C ABI revision. Check `cosmos_version()` against
+Version **0.4.0** is a breaking C ABI revision. Check `cosmos_version()` against
 `AZURECOSMOSDRIVER_H_VERSION` before any layout-sensitive call, including options
 returned by value. Rebuild host bindings and vendor the generated header together
-with the matching library; do not mix 0.2.x headers and 0.3.x libraries.
+with the matching library; do not mix headers and libraries from different versions.
 
 ### Operation defaults and admission snapshots
 
@@ -357,7 +371,7 @@ original start, saved ETags, and the next range to poll. On resume, set
 checkpoint-owned state. Unpolled LatestVersion `Now` is evaluated at request time,
 not at Open or Checkpoint.
 
-A feed-range handle created from an incomplete hierarchical key selects its
+A partition key with fewer components than the container's hierarchy selects its
 prefix and fans out across every overlapping physical range. New query and
 change-feed checkpoints use `c2.`; drivers that only support `c1.` reject them.
 Query checkpoint payloads are unchanged, and legacy `c1.` query checkpoints

@@ -4,9 +4,11 @@
 
 ### Features Added
 
-- Added native feed-range discovery as a Rust-owned flat array of bounds, identity, and canonical serialization with one list free, plus EPK construction, feed-range handles that expose their bounds, logical flag, and bounds-only serialization directly, and subset/overlap relations. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
+- Added completion-borrowed native feed-range discovery, caller-constructed EPK bounds, and partition-key-derived bounds backed by `cosmos_bytes_t`. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 
 ### Breaking Changes
+
+- Replaced native feed-range handles with counted bounds values; query and change-feed bounds and partition keys are mutually exclusive. Native 0.4.0 requires matching rebuilt bindings; cursor request version 2 rejects version 1. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 
 ### Bugs Fixed
 

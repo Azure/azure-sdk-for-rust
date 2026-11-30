@@ -44,6 +44,8 @@ pub mod bytes {
 }
 pub mod completion {
     #[no_mangle]
+    pub extern "C" fn cosmos_completion_feed_ranges(completion: *const CosmosCompletion) -> *const crate::feed_range::CosmosFeedRangeList;
+    #[no_mangle]
     pub extern "C" fn cosmos_completion_patch_tracking_id(completion: *const CosmosCompletion) -> *const std::ffi::c_char;
     #[no_mangle]
     pub extern "C" fn cosmos_completion_queue_create(runtime: *const crate::runtime::RuntimeContext, options: *const CosmosCompletionQueueOptions) -> *mut CompletionQueue;
@@ -63,8 +65,6 @@ pub mod completion {
     pub extern "C" fn cosmos_completion_take_container(c: *mut CosmosCompletion) -> *mut crate::container_ref::ContainerRefHandle;
     #[no_mangle]
     pub extern "C" fn cosmos_completion_take_driver(c: *mut CosmosCompletion) -> *mut crate::driver::DriverHandle;
-    #[no_mangle]
-    pub extern "C" fn cosmos_completion_take_feed_ranges(completion: *mut CosmosCompletion) -> *mut crate::feed_range::FeedRangeListHandle;
     #[no_mangle]
     pub extern "C" fn cosmos_operation_handle_free(op: *mut OperationHandle);
     #[no_mangle]
@@ -493,40 +493,25 @@ pub mod fault_injection {
 }
 pub mod feed_range {
     #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_for_partition_key(container: *const crate::container_ref::ContainerRefHandle, pk: *const crate::partition_key::PartitionKeyHandle, out_fr: *mut *mut FeedRangeHandle) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_free(fr: *mut FeedRangeHandle);
-    #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_from_epk(min: crate::string::CosmosStringView, max: crate::string::CosmosStringView, out: *mut *mut FeedRangeHandle) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_full(out_fr: *mut *mut FeedRangeHandle) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_list_free(list: *mut FeedRangeListHandle);
-    #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_parse(serialized: crate::string::CosmosStringView, out: *mut *mut FeedRangeHandle) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_relate(range: *const FeedRangeHandle, other: *const FeedRangeHandle, out: *mut CosmosFeedRangeRelation) -> crate::error::CosmosStatusCode;
+    pub extern "C" fn cosmos_feed_range_for_partition_key(container: *const crate::container_ref::ContainerRefHandle, pk: *const crate::partition_key::PartitionKeyHandle, out: *mut CosmosFeedRangeOwned) -> crate::error::CosmosStatusCode;
+    #[derive(Clone, Copy, Default)]
     #[repr(C)]
-    pub struct CosmosFeedRangeInfo {
-        pub min_inclusive: *const std::ffi::c_char,
-        pub max_exclusive: *const std::ffi::c_char,
-        pub is_logical_partition: u8,
-        pub serialized: *const std::ffi::c_char,
-    }
-    #[derive(Default)]
-    #[repr(C)]
-    pub struct CosmosFeedRangeRelation {
-        pub is_subset: u8,
-        pub overlaps: u8,
+    pub struct CosmosFeedRange {
+        pub min_inclusive: crate::string::CosmosStringView,
+        pub max_exclusive: crate::string::CosmosStringView,
     }
     #[repr(C)]
-    pub struct FeedRangeHandle {
-        pub info: CosmosFeedRangeInfo,
-    }
-    #[repr(C)]
-    pub struct FeedRangeListHandle {
-        pub ranges: *const CosmosFeedRangeInfo,
+    pub struct CosmosFeedRangeList {
+        pub ranges: *const CosmosFeedRange,
         pub count: usize,
+    }
+    #[repr(C)]
+    pub struct CosmosFeedRangeOwned {
+        pub range: CosmosFeedRange,
+        pub storage: crate::bytes::CosmosBytes,
+    }
+    impl Default for CosmosFeedRangeOwned {
+        fn default() -> Self;
     }
 }
 pub mod op_request {
@@ -574,7 +559,7 @@ pub mod op_request {
         pub partition_key: *const crate::partition_key::PartitionKeyHandle,
         pub partition_key_components: *const crate::partition_key::CosmosPartitionKeyComponent,
         pub partition_key_len: usize,
-        pub feed_range: *const crate::feed_range::FeedRangeHandle,
+        pub feed_range: *const crate::feed_range::CosmosFeedRange,
         pub body: *const u8,
         pub body_len: usize,
         pub session_token: crate::string::CosmosStringView,

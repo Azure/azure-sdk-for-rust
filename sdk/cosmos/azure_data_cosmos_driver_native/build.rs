@@ -105,11 +105,6 @@ fn generate_c_header() {
     // table can list the full naming policy in one place.
     let rename = HashMap::from([
         ("CosmosCursorRequest".into(), "cursor_request_t".into()),
-        ("CosmosFeedRangeInfo".into(), "feed_range_info_t".into()),
-        (
-            "CosmosFeedRangeRelation".into(),
-            "feed_range_relation_t".into(),
-        ),
         (
             "CosmosCursorCompletion".into(),
             "cursor_completion_t".into(),
@@ -150,8 +145,9 @@ fn generate_c_header() {
             "operation_options_builder_t".into(),
         ),
         ("FeedRange".into(), "feed_range_t".into()),
-        ("FeedRangeHandle".into(), "feed_range_t".into()),
-        ("FeedRangeListHandle".into(), "feed_range_list_t".into()),
+        ("CosmosFeedRange".into(), "feed_range_t".into()),
+        ("CosmosFeedRangeList".into(), "feed_range_list_t".into()),
+        ("CosmosFeedRangeOwned".into(), "feed_range_owned_t".into()),
         ("DiagnosticsContext".into(), "diagnostics_t".into()),
         ("CosmosDiagnostics".into(), "diagnostics_t".into()),
         (

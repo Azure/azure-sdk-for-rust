@@ -8,6 +8,7 @@ use super::{
     cosmos_cursor_status, fixture, CosmosCursorCompletion, CursorHandle, ResultData,
 };
 use crate::{
+    bytes::cosmos_bytes_free,
     completion::{
         cosmos_completion_queue_create, cosmos_completion_queue_free,
         cosmos_completion_queue_shutdown, cosmos_completion_queue_wait,
@@ -23,7 +24,7 @@ use crate::{
     },
     driver::{cosmos_driver_free, DriverHandle},
     error::{CosmosErrorCode, COSMOS_STATUS_SUCCESS},
-    feed_range::{cosmos_feed_range_for_partition_key, cosmos_feed_range_free},
+    feed_range::{cosmos_feed_range_for_partition_key, CosmosFeedRange, CosmosFeedRangeOwned},
     op_request::cosmos_operation_options_default,
     partition_key::{
         cosmos_partition_key_free, CosmosPartitionKeyComponent, CosmosPartitionKeyComponentValue,
@@ -35,7 +36,7 @@ use crate::{
     },
     response_header::{CosmosHeaderId, CosmosValueKind},
     runtime::{cosmos_runtime_free, RuntimeContext},
-    string::view,
+    string::{copy_utf8, view},
 };
 use azure_data_cosmos_driver::options::OperationOptions;
 use std::{
@@ -47,9 +48,8 @@ use std::{
 };
 
 #[test]
-fn discovery_force_refresh_and_detached_list_lifetimes() {
-    use crate::completion::cosmos_completion_take_feed_ranges;
-    use crate::feed_range::{cosmos_feed_range_list_free, cosmos_feed_range_parse};
+fn discovery_force_refresh_and_borrowed_list_lifetimes() {
+    use crate::completion::cosmos_completion_feed_ranges;
     use crate::submit::cosmos_container_read_feed_ranges_submit;
     let gate = Arc::new(fixture::Gate::default());
     let fixture = Fixture::from_handles(fixture::scripted_gated(true, Some(Arc::clone(&gate))), 2);
@@ -90,43 +90,22 @@ fn discovery_force_refresh_and_detached_list_lifetimes() {
         let mut completion = unsafe { completion.assume_init() };
         assert_eq!(completion.user_data, 42);
         assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
-        let list = cosmos_completion_take_feed_ranges(&mut completion);
-        assert!(cosmos_completion_take_feed_ranges(&mut completion).is_null());
-        completion.free_inner();
-        cosmos_operation_handle_free(op);
+        let list = cosmos_completion_feed_ranges(&completion);
+        assert_eq!(cosmos_completion_feed_ranges(&completion), list);
         assert!(!list.is_null());
-        // SAFETY: the detached list outlives the completion; copy before freeing it.
-        let serialized = unsafe {
+        // SAFETY: completion owns the entries; copy before freeing it.
+        let copied = unsafe {
             assert_eq!((*list).count, 2);
             let ranges = std::slice::from_raw_parts((*list).ranges, (*list).count);
-            assert_eq!(
-                std::ffi::CStr::from_ptr(ranges[1].min_inclusive).to_bytes(),
-                b"80"
-            );
-            assert_eq!(
-                std::ffi::CStr::from_ptr(ranges[1].max_exclusive).to_bytes(),
-                b"FF"
-            );
-            assert_eq!(ranges[1].is_logical_partition, 0);
-            std::ffi::CStr::from_ptr(ranges[1].serialized)
-                .to_bytes()
-                .to_vec()
+            (
+                copy_utf8(ranges[1].min_inclusive).unwrap(),
+                copy_utf8(ranges[1].max_exclusive).unwrap(),
+            )
         };
-        cosmos_feed_range_list_free(list);
-        let mut range = ptr::null_mut();
-        assert_eq!(
-            cosmos_feed_range_parse(view(&serialized), &mut range),
-            COSMOS_STATUS_SUCCESS
-        );
-        assert_eq!(
-            crate::feed_range::FeedRangeHandle::from_ptr(range)
-                .unwrap()
-                .inner
-                .min_inclusive()
-                .to_hex(),
-            "80"
-        );
-        cosmos_feed_range_free(range);
+        completion.free_inner();
+        cosmos_operation_handle_free(op);
+        assert_eq!(copied, ("80".to_owned(), "FF".to_owned()));
+        assert!(cosmos_completion_feed_ranges(&completion).is_null());
         assert_eq!(
             gate.routing_reads.load(Ordering::SeqCst),
             initial + refresh as usize
@@ -150,19 +129,18 @@ fn discovery_force_refresh_and_detached_list_lifetimes() {
     // SAFETY: wait returned one initialized completion.
     let mut completion = unsafe { completion.assume_init() };
     assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
-    let list = cosmos_completion_take_feed_ranges(&mut completion);
+    let list = cosmos_completion_feed_ranges(&completion);
+    assert!(!list.is_null());
+    // SAFETY: completion still owns the list.
+    assert_eq!(unsafe { (*list).count }, 2);
     completion.free_inner();
     cosmos_operation_handle_free(op);
-    assert!(!list.is_null());
-    // SAFETY: the list has been detached and remains live.
-    assert_eq!(unsafe { (*list).count }, 2);
-    cosmos_feed_range_list_free(list);
     cosmos_completion_queue_free(queue);
 }
 
 #[test]
 fn discovery_without_resolvable_topology_fails_with_topology_substatus() {
-    use crate::completion::cosmos_completion_take_feed_ranges;
+    use crate::completion::cosmos_completion_feed_ranges;
     use crate::submit::cosmos_container_read_feed_ranges_submit;
     let warm = Fixture::scripted();
     let container = ContainerRefHandle::from_ptr(warm.container)
@@ -202,28 +180,26 @@ fn discovery_without_resolvable_topology_fails_with_topology_substatus() {
     assert_eq!(completion.status.0 >> 16, 503);
     assert_eq!(completion.status.0 & 0xffff, 20305);
     assert!(gate.routing_reads.load(Ordering::SeqCst) > 0);
-    assert!(cosmos_completion_take_feed_ranges(&mut completion).is_null());
+    assert!(cosmos_completion_feed_ranges(&completion).is_null());
     completion.free_inner();
     cosmos_operation_handle_free(op);
 }
 
 #[test]
 fn epk_scopes_keep_exact_bounds_and_rejections_never_widen_including_points() {
-    use crate::feed_range::cosmos_feed_range_from_epk;
     for (min, max) in [("10", "20"), ("10", "10")] {
         for mode in [0, 1, 2] {
             let gate = Arc::new(fixture::Gate::default());
             *gate.expected_scope.lock().unwrap() = Some((min.to_owned(), max.to_owned()));
             let fixture =
                 Fixture::from_handles(fixture::scripted_gated(true, Some(Arc::clone(&gate))), 2);
-            let mut range = ptr::null_mut();
-            assert_eq!(
-                cosmos_feed_range_from_epk(view(min.as_bytes()), view(max.as_bytes()), &mut range),
-                COSMOS_STATUS_SUCCESS
-            );
+            let range = CosmosFeedRange {
+                min_inclusive: view(min.as_bytes()),
+                max_exclusive: view(max.as_bytes()),
+            };
             let mut request = fixture.request();
             request.operation.partition_key = ptr::null();
-            request.operation.feed_range = range;
+            request.operation.feed_range = &range;
             request.change_feed_mode = mode;
             request.operation.kind = if mode == 0 { 17 } else { 0 };
             request.start_from = u32::from(mode != 0);
@@ -251,7 +227,6 @@ fn epk_scopes_keep_exact_bounds_and_rejections_never_widen_including_points() {
                 assert_eq!(status.0 & 0xffff, if mode == 0 { 20302 } else { 20305 });
                 assert_eq!(gate.scoped_reads.load(Ordering::SeqCst), 0);
                 cosmos_cursor_completion_free(opened);
-                cosmos_feed_range_free(range);
                 continue;
             }
             // SAFETY: this test owns the completion until after diagnostics are read.
@@ -269,7 +244,6 @@ fn epk_scopes_keep_exact_bounds_and_rejections_never_widen_including_points() {
             );
             let cursor = cosmos_cursor_completion_take_cursor(opened);
             cosmos_cursor_completion_free(opened);
-            cosmos_feed_range_free(range);
             let page = fixture.receive(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
             // SAFETY: this test owns the live completion until it is freed below.
             let completion =
@@ -288,6 +262,228 @@ fn epk_scopes_keep_exact_bounds_and_rejections_never_widen_including_points() {
             cosmos_cursor_completion_free(page);
             cosmos_cursor_free(cursor);
         }
+    }
+}
+
+#[test]
+fn logical_scope_is_carried_by_key_not_bounds_in_queries_and_change_feeds() {
+    let fixture = Fixture::from_handles(fixture::scripted_hpk(true), 2);
+    let ordinary_queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+    for mode in [0, 1, 2] {
+        for levels in 1..=3 {
+            let components = ["tenant", "user", "device"]
+                .iter()
+                .map(|s| CosmosPartitionKeyComponent {
+                    kind: 0,
+                    value: CosmosPartitionKeyComponentValue {
+                        string_value: view(s.as_bytes()),
+                    },
+                })
+                .collect::<Vec<_>>();
+            // SAFETY: components are initialized and live.
+            let pk = unsafe {
+                crate::partition_key::partition_key_from_components(components.as_ptr(), levels)
+            }
+            .unwrap();
+            let key = Box::new(PartitionKeyHandle { inner: pk.clone() });
+            let mut output = CosmosFeedRangeOwned::default();
+            assert_eq!(
+                cosmos_feed_range_for_partition_key(fixture.container, &*key, &mut output),
+                COSMOS_STATUS_SUCCESS
+            );
+            let mut request = fixture.request();
+            request.change_feed_mode = mode;
+            request.operation.kind = if mode == 0 { 17 } else { 0 };
+            request.start_from = u32::from(mode != 0);
+            request.operation.feed_range = &output.range;
+            // SAFETY: the initialized request and bound storage are live.
+            let bounds_only = unsafe { build_cursor_request(&request) }.unwrap();
+            assert!(bounds_only.operation.partition_key().is_none());
+            assert!(!bounds_only
+                .operation
+                .target()
+                .unwrap()
+                .is_logical_partition());
+            for inline in [false, true] {
+                request.operation.partition_key = if inline { ptr::null() } else { &*key };
+                request.operation.partition_key_components = if inline {
+                    components.as_ptr()
+                } else {
+                    ptr::null()
+                };
+                request.operation.partition_key_len = if inline { levels } else { 0 };
+                // SAFETY: computed views stay live until output.storage is freed.
+                let min = unsafe { copy_utf8(output.range.min_inclusive) }.unwrap();
+                // SAFETY: same output lifetime.
+                let max = unsafe { copy_utf8(output.range.max_exclusive) }.unwrap();
+                for (lowercase, padding) in [(false, ""), (true, ""), (true, "00")] {
+                    let min = format!(
+                        "{}{padding}",
+                        if lowercase {
+                            min.to_lowercase()
+                        } else {
+                            min.clone()
+                        }
+                    );
+                    let max = format!(
+                        "{}{padding}",
+                        if lowercase {
+                            max.to_lowercase()
+                        } else {
+                            max.clone()
+                        }
+                    );
+                    let equivalent = CosmosFeedRange {
+                        min_inclusive: view(min.as_bytes()),
+                        max_exclusive: view(max.as_bytes()),
+                    };
+                    request.operation.feed_range = &equivalent;
+                    let mut status = COSMOS_STATUS_SUCCESS;
+                    assert!(cosmos_cursor_open_submit(
+                        fixture.driver,
+                        &request,
+                        fixture.queue,
+                        0,
+                        &mut status,
+                    )
+                    .is_null());
+                    assert_eq!(
+                        status,
+                        CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+                    );
+                    if mode == 0 {
+                        for submit in [
+                            crate::submit::cosmos_submit_operation,
+                            crate::submit::cosmos_submit_singleton_operation,
+                        ] {
+                            assert!(submit(
+                                fixture.driver,
+                                &request.operation,
+                                ordinary_queue,
+                                0,
+                                &mut status
+                            )
+                            .is_null());
+                            assert_eq!(
+                                status,
+                                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+                            );
+                        }
+                    }
+                }
+                request.operation.feed_range = ptr::null();
+                // SAFETY: the initialized request, bound storage, and key are live.
+                let built = unsafe { build_cursor_request(&request) }.unwrap();
+                assert_eq!(built.operation.partition_key(), Some(&pk));
+                assert!(built.operation.target().unwrap().is_logical_partition());
+                assert_eq!(
+                    built.operation.target().unwrap().min_inclusive(),
+                    bounds_only.operation.target().unwrap().min_inclusive()
+                );
+                if mode == 0 {
+                    // SAFETY: the same inputs also exercise the non-cursor query submit conversion.
+                    let direct =
+                        unsafe { crate::op_request::build_request(&request.operation) }.unwrap();
+                    assert_eq!(direct.operation.partition_key(), Some(&pk));
+                }
+                // SAFETY: key-only input is live.
+                assert_eq!(
+                    unsafe { build_cursor_request(&request) }
+                        .unwrap()
+                        .operation
+                        .partition_key(),
+                    Some(&pk)
+                );
+            }
+            // SAFETY: all inputs remain live until this final conversion.
+            let retained = unsafe { build_cursor_request(&request) }.unwrap();
+            cosmos_bytes_free(output.storage);
+            drop(key);
+            drop(components);
+            assert!(!bounds_only
+                .operation
+                .target()
+                .unwrap()
+                .is_logical_partition());
+            assert_eq!(retained.operation.partition_key(), Some(&pk));
+        }
+    }
+    cosmos_completion_queue_free(ordinary_queue);
+}
+
+#[test]
+fn invalid_bounds_or_combined_selectors_fail_synchronously_without_execution() {
+    let fixture = Fixture::scripted();
+    for mode in [0, 1, 2] {
+        for (min, max, with_key) in [
+            ("80", "10", false),
+            ("0", "FF", false),
+            ("GG", "FF", false),
+            ("", "FF", true),
+            ("10", "20", true),
+        ] {
+            let range = CosmosFeedRange {
+                min_inclusive: view(min.as_bytes()),
+                max_exclusive: view(max.as_bytes()),
+            };
+            let mut request = fixture.request();
+            request.operation.kind = if mode == 0 { 17 } else { 0 };
+            request.change_feed_mode = mode;
+            request.start_from = u32::from(mode != 0);
+            request.operation.feed_range = &range;
+            request.operation.partition_key = if with_key {
+                fixture.partition_key
+            } else {
+                ptr::null()
+            };
+            let mut status = COSMOS_STATUS_SUCCESS;
+            assert!(cosmos_cursor_open_submit(
+                fixture.driver,
+                &request,
+                fixture.queue,
+                0,
+                &mut status
+            )
+            .is_null());
+            assert_eq!(
+                status,
+                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+            );
+            if mode == 0 {
+                // SAFETY: same invalid inputs are checked by the non-cursor path.
+                assert!(unsafe { crate::op_request::build_request(&request.operation) }.is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn range_and_key_inputs_are_owned_after_request_conversion() {
+    let fixture = Fixture::scripted();
+    for mode in [0, 1, 2] {
+        let mut min = b"10".to_vec();
+        let mut max = b"20".to_vec();
+        let range = CosmosFeedRange {
+            min_inclusive: view(&min),
+            max_exclusive: view(&max),
+        };
+        let mut request = fixture.request();
+        request.operation.kind = if mode == 0 { 17 } else { 0 };
+        request.change_feed_mode = mode;
+        request.start_from = u32::from(mode != 0);
+        request.operation.feed_range = &range;
+        // SAFETY: host-owned bounds are live during conversion.
+        let built = unsafe { build_cursor_request(&request) }.unwrap();
+        min.fill(b'X');
+        max.fill(b'X');
+        assert_eq!(
+            built.operation.target().unwrap().min_inclusive().to_hex(),
+            "10"
+        );
+        assert_eq!(
+            built.operation.target().unwrap().max_exclusive().to_hex(),
+            "20"
+        );
     }
 }
 
@@ -848,20 +1044,11 @@ fn change_feed_checkpoint_before_next_preserves_start() {
             }
             for logical in [false, true] {
                 let fixture = Fixture::scripted();
-                let mut range = ptr::null_mut();
-                if logical {
-                    assert_eq!(
-                        cosmos_feed_range_for_partition_key(
-                            fixture.container,
-                            fixture.partition_key,
-                            &mut range,
-                        ),
-                        COSMOS_STATUS_SUCCESS
-                    );
-                }
                 let mut request = fixture.request();
                 request.operation.kind = 0;
-                request.operation.feed_range = range;
+                if logical {
+                    request.operation.partition_key = fixture.partition_key;
+                }
                 request.change_feed_mode = mode;
                 request.start_from = start;
                 if start == 3 {
@@ -900,7 +1087,6 @@ fn change_feed_checkpoint_before_next_preserves_start() {
                     cosmos_cursor_free(resumed);
                 }
                 cosmos_cursor_free(cursor);
-                cosmos_feed_range_free(range);
             }
         }
     }
@@ -928,14 +1114,9 @@ fn hierarchical_prefix_cursor_checkpoints_traverse_both_overlapping_ranges() {
     ] {
         let fixture = Fixture::from_handles(fixture::scripted_hpk(true), 2);
         let key = Box::into_raw(Box::new(PartitionKeyHandle { inner: key }));
-        let mut range = ptr::null_mut();
-        assert_eq!(
-            cosmos_feed_range_for_partition_key(fixture.container, key, &mut range),
-            COSMOS_STATUS_SUCCESS
-        );
         let mut request = fixture.request();
         request.operation.kind = 0;
-        request.operation.feed_range = range;
+        request.operation.partition_key = key;
         request.change_feed_mode = mode;
         request.start_from = if mode == 2 { 2 } else { 1 };
         let mut cursor = fixture.open(&request);
@@ -968,7 +1149,6 @@ fn hierarchical_prefix_cursor_checkpoints_traverse_both_overlapping_ranges() {
         ids.sort();
         assert_eq!(ids, ["0d0", "0d1", "1d0", "1d1"]);
         cosmos_cursor_free(cursor);
-        cosmos_feed_range_free(range);
         cosmos_partition_key_free(key);
     }
 }
@@ -1051,7 +1231,6 @@ impl Fixture {
         request.operation.kind = 17;
         request.operation.container = self.container;
         request.operation.max_item_count = 1;
-        request.operation.partition_key = self.partition_key;
         request
     }
 
@@ -1428,6 +1607,7 @@ fn admission_busy_shutdown_and_abandon_are_observable() {
     let mut fixture = Fixture::new(1);
     let mut request = fixture.request();
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let cursor = fixture.open(&request);
     let op = cosmos_cursor_next_submit(cursor, 0, ptr::null_mut());
     let mut status = COSMOS_STATUS_SUCCESS;
@@ -1466,6 +1646,7 @@ fn admission_busy_shutdown_and_abandon_are_observable() {
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let cursor = fixture.open(&request);
     let op = cosmos_cursor_next_submit(cursor, 0, ptr::null_mut());
     cosmos_completion_queue_shutdown(fixture.queue);
@@ -1485,6 +1666,7 @@ fn published_page_survives_cursor_free() {
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let cursor = fixture.open(&request);
     let op = cosmos_cursor_next_submit(cursor, 7, ptr::null_mut());
     fixture.drive(op);
@@ -1505,6 +1687,7 @@ fn page_and_error_diagnostics_live_until_completion_free() {
         let fixture = Fixture::from_handles(fixture::scripted_gated(true, Some(gate.clone())), 1);
         let mut request = fixture.request();
         request.operation.kind = 15;
+        request.operation.partition_key = fixture.partition_key;
         let cursor = fixture.open(&request);
         gate.failure
             .store(if failed { 2 } else { 0 }, Ordering::Release);
@@ -1560,12 +1743,12 @@ fn page_and_error_diagnostics_live_until_completion_free() {
 fn versions_kinds_and_queue_format_fail_before_execution() {
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
-    for version in [0, 2] {
+    for version in [0, 1, 3] {
         request.abi_version = version;
         // SAFETY: full initialized request.
         assert!(unsafe { build_cursor_request(&request) }.is_err());
     }
-    request.abi_version = 1;
+    request.abi_version = 2;
     request.struct_size_bytes = 8;
     // SAFETY: full allocation with deliberately short declared prefix.
     assert!(unsafe { build_cursor_request(&request) }.is_err());
@@ -1576,6 +1759,7 @@ fn versions_kinds_and_queue_format_fail_before_execution() {
         assert!(unsafe { build_cursor_request(&request) }.is_err());
     }
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let legacy = cosmos_completion_queue_create(fixture.runtime, ptr::null());
     let mut status = COSMOS_STATUS_SUCCESS;
     assert!(cosmos_cursor_open_submit(fixture.driver, &request, legacy, 0, &mut status).is_null());
@@ -1635,6 +1819,7 @@ fn concurrent_admission_has_one_winner_and_preserves_capacity() {
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let cursor = fixture.open(&request);
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
     let workers: Vec<_> = [false, true]
@@ -1868,6 +2053,7 @@ fn panic_error_and_timeout_during_io_are_terminal() {
         let fixture = Fixture::from_handles(fixture::scripted_gated(true, Some(gate.clone())), 1);
         let mut request = fixture.request();
         request.operation.kind = 15;
+        request.operation.partition_key = fixture.partition_key;
         let mut options = cosmos_operation_options_default();
         options.end_to_end_timeout_ms = 1_000;
         request.operation.options = &options;
@@ -1922,6 +2108,7 @@ fn abandon_during_io_and_free_during_io_retain_task_owners() {
             Fixture::from_handles(fixture::scripted_gated(true, Some(gate.clone())), 1);
         let mut request = fixture.request();
         request.operation.kind = 15;
+        request.operation.partition_key = fixture.partition_key;
         let cursor = fixture.open(&request);
         let op = cosmos_cursor_next_submit(cursor, 0, ptr::null_mut());
         let rt = RuntimeContext::inner_arc(fixture.runtime).unwrap();

@@ -514,18 +514,8 @@ impl PendingCompletion {
         user_data: isize,
         op_inner: Arc<OperationInner>,
         ranges: Vec<azure_data_cosmos_driver::models::FeedRange>,
-    ) -> azure_data_cosmos_driver::error::Result<Self> {
-        let list = crate::feed_range::OwnedFeedRangeList::new(ranges).map_err(|error| {
-            DriverCosmosError::builder()
-                .with_status(
-                    CosmosErrorCode::CosmosErrorCodeInternalError
-                        .to_status()
-                        .unwrap(),
-                )
-                .with_message("failed to encode feed-range discovery strings")
-                .with_source(error)
-                .build()
-        })?;
+    ) -> Self {
+        let list = crate::feed_range::OwnedFeedRangeList::new(ranges);
         let mut p = Self::base(
             CosmosCompletionOutcome::CosmosCompletionOutcomeOk,
             COSMOS_STATUS_SUCCESS,
@@ -533,7 +523,7 @@ impl PendingCompletion {
             op_inner,
         );
         p.feed_ranges = Some(Box::new(list));
-        Ok(p)
+        p
     }
 
     /// Error completion. When `include_details` is set the rich error fields
@@ -661,25 +651,23 @@ impl PendingCompletion {
     }
 }
 
-/// Detaches an owned discovery list once; returns NULL for other or already-detached completions.
+/// Borrows a discovery list; returns NULL for NULL or non-discovery completions.
 ///
-/// The list, its contiguous entries, and their strings outlive the completion.
-/// Read `ranges` and `count` directly; an empty list has NULL `ranges` and zero `count`.
-/// Copy all needed strings before freeing the list with `cosmos_feed_range_list_free`.
+/// The returned list, contiguous entries, and bound bytes are borrowed until
+/// [`cosmos_completion_queue_free_completions()`] frees this completion.
+/// Copy bound bytes before freeing; repeated calls return the same list.
+/// An empty result has a non-NULL list with NULL `ranges` and zero `count`.
 #[no_mangle]
-pub extern "C" fn cosmos_completion_take_feed_ranges(
-    completion: *mut CosmosCompletion,
-) -> *mut crate::feed_range::FeedRangeListHandle {
+pub extern "C" fn cosmos_completion_feed_ranges(
+    completion: *const CosmosCompletion,
+) -> *const crate::feed_range::CosmosFeedRangeList {
     // SAFETY: non-NULL completion and backing are live library-owned allocations.
     unsafe {
         completion
-            .as_mut()
-            .and_then(|completion| completion.backing.as_mut())
-            .and_then(|backing| backing.feed_ranges.take())
-            .map_or(
-                std::ptr::null_mut(),
-                crate::feed_range::OwnedFeedRangeList::into_raw,
-            )
+            .as_ref()
+            .and_then(|completion| completion.backing.as_ref())
+            .and_then(|backing| backing.feed_ranges.as_ref())
+            .map_or(std::ptr::null(), |list| list.view())
     }
 }
 
@@ -1598,22 +1586,22 @@ mod tests {
     use std::mem::MaybeUninit;
 
     #[test]
-    fn empty_feed_range_completion_detaches_a_non_null_list() {
+    fn empty_feed_range_completion_borrows_a_non_null_list() {
         let pending =
-            PendingCompletion::ok_feed_ranges(42, Arc::new(OperationInner::new()), Vec::new())
-                .unwrap();
+            PendingCompletion::ok_feed_ranges(42, Arc::new(OperationInner::new()), Vec::new());
         let mut completion = pending.into_ffi();
         assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
-        let list = cosmos_completion_take_feed_ranges(&mut completion);
+        let list = cosmos_completion_feed_ranges(&completion);
         assert!(!list.is_null());
-        assert!(cosmos_completion_take_feed_ranges(&mut completion).is_null());
-        completion.free_inner();
-        // SAFETY: the empty list remains live after freeing its source completion.
+        assert_eq!(cosmos_completion_feed_ranges(&completion), list);
+        // SAFETY: the completion still owns the empty list.
         unsafe {
             assert_eq!((*list).count, 0);
             assert!((*list).ranges.is_null());
         }
-        crate::feed_range::cosmos_feed_range_list_free(list);
+        completion.free_inner();
+        assert!(cosmos_completion_feed_ranges(&completion).is_null());
+        assert!(cosmos_completion_feed_ranges(std::ptr::null()).is_null());
     }
 
     #[tokio::test]

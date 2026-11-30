@@ -187,14 +187,6 @@ fn spawn_oneshot<Fut, R>(
             Ok(Ok(success)) => match success {
                 SuccessKind::FeedRanges(ranges) => {
                     PendingCompletion::ok_feed_ranges(user_data, ctx.op_inner.clone(), ranges)
-                        .unwrap_or_else(|error| {
-                            PendingCompletion::error(
-                                user_data,
-                                ctx.op_inner.clone(),
-                                error,
-                                ctx.include_error_details,
-                            )
-                        })
                 }
                 SuccessKind::Response {
                     response,
@@ -285,8 +277,8 @@ fn spawn_oneshot<Fut, R>(
 
 /// Discovers ranges using the driver's routing cache and an ordinary completion queue.
 ///
-/// `force_refresh` must be 0 or 1. Detach the result with
-/// `cosmos_completion_take_feed_ranges`; unresolved topology fails with HTTP 503 and sub-status 20305.
+/// `force_refresh` must be 0 or 1. Borrow the result with
+/// `cosmos_completion_feed_ranges`; unresolved topology fails with HTTP 503 and sub-status 20305.
 #[no_mangle]
 pub extern "C" fn cosmos_container_read_feed_ranges_submit(
     driver: *const DriverHandle,
