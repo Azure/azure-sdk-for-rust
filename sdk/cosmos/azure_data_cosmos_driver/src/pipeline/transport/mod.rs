@@ -73,12 +73,19 @@ pub(crate) struct TransportPipelineServices<'a> {
     pub clock: Clock,
 }
 
+/// Carries operation-owned response state into subsequent sends without changing retry policy.
+pub(crate) trait TransportRequestObserver: Send {
+    fn before_send(&mut self, request: &mut TransportRequest);
+    fn on_response(&mut self, result: &TransportResult);
+}
+
 /// Prepares and dispatches a request, recovering failures only against the same target.
 pub(crate) async fn execute(
-    request: TransportRequest,
+    mut request: TransportRequest,
     config: &TransportPipelineConfig<'_>,
     services: &TransportPipelineServices<'_>,
     diagnostics: &mut DiagnosticsContextBuilder,
+    mut observer: Option<&mut dyn TransportRequestObserver>,
 ) -> TransportResult {
     let mut progress = TransportRetryProgress::default();
     loop {
@@ -87,6 +94,9 @@ pub(crate) async fn execute(
             return TransportResult::deadline_exceeded(RequestSentStatus::NotSent);
         }
 
+        if let Some(observer) = observer.as_mut() {
+            observer.before_send(&mut request);
+        }
         let mut request_diagnostics =
             diagnostics::start_attempt(&request, config, services, &progress, diagnostics);
         let prepared = match request::prepare(
@@ -129,6 +139,9 @@ pub(crate) async fn execute(
             Err(error) => error.result(),
         };
         tracing::debug!(outcome = ?result.outcome, "transport request complete");
+        if let Some(observer) = observer.as_mut() {
+            observer.on_response(result);
+        }
 
         match outcome {
             Ok(result) => return result,

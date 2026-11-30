@@ -9,7 +9,7 @@
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use azure_core::http::headers::{AsHeaders, HeaderName, HeaderValue};
@@ -51,7 +51,7 @@ use crate::{
         },
         types::{TransportMode, TransportOutcome, TransportRequest, TransportResult},
         AuthorizationContext, CosmosTransport, EndpointKey, TransportPipelineConfig,
-        TransportPipelineServices,
+        TransportPipelineServices, TransportRequestObserver,
     },
 };
 
@@ -362,6 +362,70 @@ fn prepare_session_token_for_attempt(
             })
             .flatten(),
     )
+}
+
+struct GatewaySessionTokenObserver<'a> {
+    operation: &'a CosmosOperation,
+    token: &'a SessionToken,
+    overrides: &'a OperationOverrides,
+    context: TransportRequestContext<'a>,
+    target: &'a OnceLock<PartitionKeyRangeId>,
+    prepared_with_target: bool,
+}
+
+impl<'a> GatewaySessionTokenObserver<'a> {
+    fn new(
+        operation: &'a CosmosOperation,
+        overrides: &'a OperationOverrides,
+        context: TransportRequestContext<'a>,
+        target: &'a OnceLock<PartitionKeyRangeId>,
+    ) -> Option<Self> {
+        let token = operation.request_headers().session_token.as_ref()?;
+        token.as_str().contains(',').then(|| Self {
+            operation,
+            token,
+            overrides,
+            context,
+            target,
+            prepared_with_target: target.get().is_some(),
+        })
+    }
+}
+
+impl TransportRequestObserver for GatewaySessionTokenObserver<'_> {
+    fn before_send(&mut self, request: &mut TransportRequest) {
+        if self.context.routing.transport_mode != TransportMode::Gateway {
+            return;
+        }
+        let Some(target) = self.target.get().filter(|_| !self.prepared_with_target) else {
+            return;
+        };
+        scope_classic_gateway_explicit_token(
+            self.operation,
+            self.token,
+            Some(target),
+            self.overrides,
+        )
+        .apply(&mut self.context, self.operation.is_read_only());
+        let name = HeaderName::from_static(request_header_names::SESSION_TOKEN);
+        request.headers.remove(name.clone());
+        if let Some(token) = &self.context.resolved_session_token {
+            request
+                .headers
+                .insert(name, HeaderValue::from(token.as_str().to_owned()));
+        }
+        self.prepared_with_target = true;
+    }
+
+    fn on_response(&mut self, result: &TransportResult) {
+        if let Some(id) = result
+            .cosmos_headers()
+            .and_then(|headers| headers.partition_key_range_id.as_deref())
+        {
+            self.target
+                .get_or_init(|| PartitionKeyRangeId::from(id.to_owned()));
+        }
+    }
 }
 
 fn use_classic_gateway(routing: &mut RoutingDecision) {
@@ -1211,6 +1275,13 @@ pub(crate) async fn execute_operation_pipeline(
 
         // ── STAGE 4: Execute via transport pipeline ────────────────────
 
+        let session_target = retry_state
+            .partition_key_range_id
+            .clone()
+            .map(OnceLock::from)
+            .unwrap_or_default();
+        let mut session_observer =
+            GatewaySessionTokenObserver::new(operation, &overrides, ctx, &session_target);
         let result = transport::execute(
             transport_request,
             &TransportPipelineConfig {
@@ -1234,9 +1305,15 @@ pub(crate) async fn execute_operation_pipeline(
                 clock: Default::default(),
             },
             &mut diagnostics,
+            session_observer
+                .as_mut()
+                .map(|observer| observer as &mut dyn TransportRequestObserver),
         )
         .await;
 
+        if retry_state.partition_key_range_id.is_none() {
+            retry_state.partition_key_range_id = session_target.get().cloned();
+        }
         // Fallback: capture the partition key range ID from response headers
         // only if pre-resolution (from the request's partition key / EPK range)
         // did not already seed it. Set once, on the first response that carries it.
@@ -3794,12 +3871,17 @@ async fn perform_single_attempt(
     shared_hub_region_latch: Option<&Arc<AtomicBool>>,
     sent_hub_region_header: Option<&AtomicBool>,
     diagnostics: &mut DiagnosticsContextBuilder,
+    session_target: &OnceLock<PartitionKeyRangeId>,
 ) -> crate::error::Result<TransportResult> {
     let attempt_session_token = prepare_session_token_for_attempt(
         ctx.session_manager,
         ctx.operation,
         routing.transport_mode,
-        ctx.partition_key_range_id.as_ref(),
+        ctx.partition_key_range_id.as_ref().or_else(|| {
+            (routing.transport_mode == TransportMode::Gateway)
+                .then(|| session_target.get())
+                .flatten()
+        }),
         ctx.overrides,
         ctx.session_token_resolution_active,
     );
@@ -3864,6 +3946,8 @@ async fn perform_single_attempt(
         .copied()
         .unwrap_or(default_wait);
 
+    let mut session_observer =
+        GatewaySessionTokenObserver::new(ctx.operation, ctx.overrides, request_ctx, session_target);
     let result = transport::execute(
         transport_request,
         &TransportPipelineConfig {
@@ -3887,6 +3971,9 @@ async fn perform_single_attempt(
             clock: Default::default(),
         },
         diagnostics,
+        session_observer
+            .as_mut()
+            .map(|observer| observer as &mut dyn TransportRequestObserver),
     )
     .await;
 
@@ -4320,6 +4407,13 @@ async fn execute_hedged(
 ) -> HedgedRaceResult {
     let primary_region = primary_routing.endpoint.region().cloned();
     let secondary_region = secondary_routing.endpoint.region().cloned();
+    // Transport responses can identify the range before another hedge leg starts sending.
+    let session_target = ctx
+        .partition_key_range_id
+        .clone()
+        .map(OnceLock::from)
+        .unwrap_or_default();
+    let session_target = &session_target;
     // `HedgeDiagnostics` is attached iff `execute_hedged` ran,
     // regardless of whether the routed endpoints carry a named region
     // (global-endpoint accounts do not). For diagnostics-construction
@@ -4373,6 +4467,7 @@ async fn execute_hedged(
             None,
             None,
             &mut diag,
+            session_target,
         )
         .await;
         (result, diag)
@@ -4585,6 +4680,7 @@ async fn execute_hedged(
             secondary_shared_latch.as_ref(),
             Some(&sent_hub_region_header),
             &mut diag,
+            session_target,
         )
         .await;
         (result, diag)
@@ -4771,8 +4867,9 @@ async fn execute_hedged(
     match race {
         Either::Left(((primary_result, primary_diag), secondary_remaining)) => {
             parent_diagnostics.merge_hedge_attempt(primary_diag);
-            captured_pk_range_id =
-                captured_pk_range_id.or_else(|| pk_range_id_from_result(&primary_result));
+            captured_pk_range_id = captured_pk_range_id
+                .or_else(|| pk_range_id_from_result(&primary_result))
+                .or_else(|| session_target.get().cloned());
             if !leg_effects_applied {
                 apply_hedge_leg_effects(
                     ctx,
@@ -4856,8 +4953,9 @@ async fn execute_hedged(
                         )));
                     };
                     parent_diagnostics.merge_hedge_attempt(secondary_diag);
-                    captured_pk_range_id =
-                        captured_pk_range_id.or_else(|| pk_range_id_from_result(&secondary_result));
+                    captured_pk_range_id = captured_pk_range_id
+                        .or_else(|| pk_range_id_from_result(&secondary_result))
+                        .or_else(|| session_target.get().cloned());
                     let hub_only_read = ctx.operation.is_read_only()
                         && secondary_sent_hub_region_header.load(Ordering::Relaxed);
                     if !leg_effects_applied {
@@ -4944,8 +5042,9 @@ async fn execute_hedged(
         }
         Either::Right(((secondary_result, secondary_diag), primary_remaining)) => {
             parent_diagnostics.merge_hedge_attempt(secondary_diag);
-            captured_pk_range_id =
-                captured_pk_range_id.or_else(|| pk_range_id_from_result(&secondary_result));
+            captured_pk_range_id = captured_pk_range_id
+                .or_else(|| pk_range_id_from_result(&secondary_result))
+                .or_else(|| session_target.get().cloned());
             let hub_only_read = ctx.operation.is_read_only()
                 && secondary_sent_hub_region_header.load(Ordering::Relaxed);
             if !leg_effects_applied {
@@ -5041,8 +5140,9 @@ async fn execute_hedged(
                         )));
                     };
                     parent_diagnostics.merge_hedge_attempt(primary_diag);
-                    captured_pk_range_id =
-                        captured_pk_range_id.or_else(|| pk_range_id_from_result(&primary_result));
+                    captured_pk_range_id = captured_pk_range_id
+                        .or_else(|| pk_range_id_from_result(&primary_result))
+                        .or_else(|| session_target.get().cloned());
                     if !leg_effects_applied {
                         apply_hedge_leg_effects(
                             ctx,

@@ -295,6 +295,9 @@ loads topology for this purpose. Attempts without a resolved physical
 range, such as non-partitioned requests or cold-cache logical-key requests, keep
 passthrough. If a response supplies a physical range, subsequent retries must
 scope the token or omit it, even if the topology cache is still cold.
+This includes transport-local throttle retries and hedge legs launched after
+another leg learns the range. Range identity is retained independently of
+session capture, without resetting retry budgets or loading topology.
 Segments for split ranges outside the target lineage are ignored only after
 validating the complete token. Valid caller progress without a segment for the
 target lineage sends no token. If the snapshot is missing, the target is unknown

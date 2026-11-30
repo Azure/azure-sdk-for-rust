@@ -12,7 +12,7 @@ use crate::{
     options::{
         AvailabilityStrategy, ConnectionPoolOptions, DriverOptions, HedgeThreshold,
         HedgingStrategy, OperationOptions, PartitionFailoverOptions, PartitionTopologyCacheMode,
-        PlanOptions, ReadConsistencyStrategy, Region,
+        PlanOptions, ReadConsistencyStrategy, Region, ThrottlingRetryOptions,
     },
     pipeline::transport::{
         cosmos_transport_client::{HttpRequest, HttpResponse, TransportClient, TransportError},
@@ -46,6 +46,9 @@ enum Scenario {
     Success,
     ExplicitSession,
     ExplicitSessionRetry,
+    ClassicSessionThrottle { resolve_range: bool },
+    ClassicSessionEarlyHedge,
+    MixedSessionEarlyHedge,
     TopologyUnavailable,
     EmptyTopology,
     ActivateBeforeRetry,
@@ -63,6 +66,8 @@ struct Observation {
     session: Option<String>,
     read_consistency_strategy: Option<u8>,
     consistency_level: Option<u8>,
+    classic_read_consistency_strategy: Option<String>,
+    range_requests_at_send: usize,
 }
 
 #[derive(Debug)]
@@ -178,7 +183,10 @@ impl TransportClient for ScenarioClient {
                         headers,
                         body: if split {
                             br#"{"PartitionKeyRanges":[{"id":"1","minInclusive":"","maxExclusive":"80","parents":["0"]},{"id":"2","minInclusive":"80","maxExclusive":"FF","parents":["0"]}],"_count":2}"#.to_vec()
-                        } else if self.scenario == Scenario::EmptyTopology {
+                        } else if matches!(
+                            self.scenario,
+                            Scenario::EmptyTopology | Scenario::MixedSessionEarlyHedge
+                        ) {
                             br#"{"PartitionKeyRanges":[],"_count":0}"#.to_vec()
                         } else if matches!(
                             self.scenario,
@@ -241,6 +249,11 @@ impl TransportClient for ScenarioClient {
             session,
             read_consistency_strategy: byte_token(RntbdRequestToken::ReadConsistencyStrategy),
             consistency_level: byte_token(RntbdRequestToken::ConsistencyLevel),
+            classic_read_consistency_strategy: request
+                .headers
+                .get_optional_str(&"x-ms-cosmos-read-consistency-strategy".into())
+                .map(str::to_owned),
+            range_requests_at_send: self.range_requests.load(Ordering::SeqCst),
         });
         let attempt = self.item_requests.fetch_add(1, Ordering::SeqCst);
         let activates = matches!(
@@ -259,7 +272,34 @@ impl TransportClient for ScenarioClient {
                 | Scenario::SplitOnConflict
                 | Scenario::SplitTopologyUnavailable
         );
-        let status = if split {
+        let status = if matches!(
+            self.scenario,
+            Scenario::ClassicSessionThrottle { .. }
+                | Scenario::ClassicSessionEarlyHedge
+                | Scenario::MixedSessionEarlyHedge
+        ) {
+            if attempt == 0
+                && self.scenario
+                    != (Scenario::ClassicSessionThrottle {
+                        resolve_range: false,
+                    })
+            {
+                headers.insert("x-ms-documentdb-partitionkeyrangeid", "0");
+            }
+            headers.insert("x-ms-retry-after-ms", "1");
+            if attempt == 0
+                && matches!(
+                    self.scenario,
+                    Scenario::ClassicSessionEarlyHedge | Scenario::MixedSessionEarlyHedge
+                )
+            {
+                503
+            } else if attempt < 2 {
+                429
+            } else {
+                200
+            }
+        } else if split {
             headers.insert("x-ms-documentdb-partitionkeyrangeid", "1");
             headers.insert("x-ms-session-token", "1:1#300#1=30");
             if attempt == 0 {
@@ -291,7 +331,11 @@ impl TransportClient for ScenarioClient {
         };
         let response_session = matches!(
             self.scenario,
-            Scenario::ExplicitSession | Scenario::ExplicitSessionRetry
+            Scenario::ExplicitSession
+                | Scenario::ExplicitSessionRetry
+                | Scenario::ClassicSessionThrottle { .. }
+                | Scenario::ClassicSessionEarlyHedge
+                | Scenario::MixedSessionEarlyHedge
         )
         .then(|| "0:1#900#1=90".to_owned());
         if let Some(token) = response_session.as_ref() {
@@ -307,6 +351,9 @@ impl TransportClient for ScenarioClient {
                 frame.activity_id,
                 body,
                 response_session,
+                headers
+                    .get_optional_str(&"x-ms-documentdb-partitionkeyrangeid".into())
+                    .map(str::to_owned),
             ))
         } else {
             Ok(HttpResponse {
@@ -323,6 +370,7 @@ fn thin_response(
     activity_id: Uuid,
     body: Vec<u8>,
     session_token: Option<String>,
+    partition_key_range_id: Option<String>,
 ) -> HttpResponse {
     let response = RntbdResponse {
         status: CosmosStatus::new(StatusCode::from(status)),
@@ -344,7 +392,7 @@ fn thin_response(
         quorum_acked_lsn: None,
         current_write_quorum: None,
         current_replica_set_size: None,
-        partition_key_range_id: None,
+        partition_key_range_id,
         xp_role: None,
         number_of_read_regions: None,
         item_lsn: None,
@@ -668,6 +716,160 @@ async fn classic_compound_and_gateway_v2_single_tokens_do_not_load_topology() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].thin);
     assert_eq!(requests[0].session.as_deref(), Some("0:1#10#1=9"));
+}
+
+#[tokio::test]
+async fn classic_compound_transport_retries_use_response_range_without_loading_topology() {
+    for (resolve_range, max_retry_count) in [(true, 0), (true, 1), (true, 2), (false, 2)] {
+        let (driver, client, read) = setup(
+            account_properties(1, false, false),
+            Scenario::ClassicSessionThrottle { resolve_range },
+        )
+        .await;
+        let read = read.with_session_token(COMPOSITE_TOKEN);
+        let mut request_options = options(false);
+        request_options.session_capturing_disabled = Some(true);
+        request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+        request_options.throttling_retry_options = Some(ThrottlingRetryOptions {
+            max_retry_count: Some(max_retry_count),
+            ..Default::default()
+        });
+        let result = driver
+            .execute_singleton_operation(read.clone(), request_options)
+            .await;
+        if max_retry_count == 2 {
+            assert_eq!(result.unwrap().status(), StatusCode::Ok);
+        } else {
+            assert_eq!(
+                result.unwrap_err().status().status_code(),
+                StatusCode::TooManyRequests
+            );
+        }
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), 0);
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), max_retry_count as usize + 1);
+        assert_eq!(requests[0].session.as_deref(), Some(COMPOSITE_TOKEN));
+        for request in &requests[1..] {
+            assert_eq!(
+                request.session.as_deref(),
+                (!resolve_range).then_some(COMPOSITE_TOKEN),
+                "{request:?}"
+            );
+        }
+        for request in requests.iter() {
+            assert!(!request.thin);
+            assert_eq!(request.host, "test-east.documents.azure.com");
+            assert_eq!(
+                request.classic_read_consistency_strategy.as_deref(),
+                Some("Session")
+            );
+        }
+        assert_eq!(
+            read.request_headers()
+                .session_token
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            COMPOSITE_TOKEN
+        );
+        assert_eq!(
+            driver
+                .session_manager
+                .resolve_session_token(&read, None, None)
+                .unwrap()
+                .as_str(),
+            COMPOSITE_TOKEN
+        );
+    }
+}
+
+#[tokio::test]
+async fn classic_compound_early_hedge_uses_response_range_without_loading_topology() {
+    assert_early_hedge_uses_response_range(false).await;
+}
+
+#[tokio::test]
+async fn mixed_compound_early_hedge_uses_response_range() {
+    assert_early_hedge_uses_response_range(true).await;
+}
+
+async fn assert_early_hedge_uses_response_range(primary_v2: bool) {
+    let (driver, client, read) = setup(
+        account_properties(2, primary_v2, false),
+        if primary_v2 {
+            Scenario::MixedSessionEarlyHedge
+        } else {
+            Scenario::ClassicSessionEarlyHedge
+        },
+    )
+    .await;
+    let read = read.with_session_token(COMPOSITE_TOKEN);
+    let mut request_options = options(true);
+    request_options.availability_strategy = Some(AvailabilityStrategy::Hedging(
+        HedgingStrategy::new(HedgeThreshold::new(Duration::from_secs(30)).unwrap()),
+    ));
+    request_options.session_capturing_disabled = Some(true);
+    request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+    request_options.throttling_retry_options = Some(ThrottlingRetryOptions {
+        max_retry_count: Some(1),
+        ..Default::default()
+    });
+    let response = driver
+        .execute_singleton_operation(read.clone(), request_options)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::Ok);
+    assert!(response.diagnostics_ref().hedge_diagnostics().is_some());
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].thin, primary_v2);
+    if primary_v2 {
+        assert_eq!(requests[0].host, "test-east-thin.documents.azure.com");
+        assert_eq!(requests[0].session, None);
+        assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
+        assert!(requests[0].range_requests_at_send > 0);
+    } else {
+        assert_eq!(requests[0].host, "test-east.documents.azure.com");
+        assert_eq!(requests[0].session.as_deref(), Some(COMPOSITE_TOKEN));
+        assert_eq!(requests[0].range_requests_at_send, 0);
+        assert_eq!(
+            requests[0].classic_read_consistency_strategy.as_deref(),
+            Some("Session")
+        );
+    }
+    for request in &requests[1..] {
+        assert_eq!(request.host, "test-west.documents.azure.com");
+        assert_eq!(request.session, None, "{request:?}");
+        assert!(!request.thin);
+        assert_eq!(
+            request.classic_read_consistency_strategy.as_deref(),
+            Some("Session")
+        );
+        assert_eq!(
+            request.range_requests_at_send,
+            requests[0].range_requests_at_send
+        );
+    }
+    assert_eq!(
+        client.range_requests.load(Ordering::SeqCst),
+        requests[0].range_requests_at_send
+    );
+    assert_eq!(
+        read.request_headers()
+            .session_token
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        COMPOSITE_TOKEN
+    );
+    assert_eq!(
+        driver
+            .session_manager
+            .resolve_session_token(&read, None, None)
+            .unwrap()
+            .as_str(),
+        COMPOSITE_TOKEN
+    );
 }
 
 #[tokio::test]

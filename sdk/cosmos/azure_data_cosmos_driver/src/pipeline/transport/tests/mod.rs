@@ -80,6 +80,7 @@ async fn run_pipeline(
             clock: context.clock.clone(),
         },
         diagnostics,
+        None,
     )
     .await
 }
