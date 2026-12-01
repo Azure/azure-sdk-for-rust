@@ -575,6 +575,15 @@ pub mod diagnostics {
         fn handle(&self, diagnostics: &DiagnosticsContext, cx: &Context<'_>);
     }
     #[doc(inline)]
+    #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+    #[non_exhaustive]
+    pub struct DataflowDiagnostics {
+    }
+    #[doc(inline)]
+    impl DataflowDiagnostics {
+        pub fn plan(&self) -> &QueryPlanDiagnostics;
+    }
+    #[doc(inline)]
     #[non_exhaustive]
     pub struct DiagnosticsContext {
     }
@@ -583,6 +592,7 @@ pub mod diagnostics {
         pub fn activity_id(&self) -> &ActivityId;
         pub fn clone_with_status(&self, status: CosmosStatus) -> Self;
         pub fn compaction(&self) -> Option<&CompactionInfo>;
+        pub fn dataflow(&self) -> Option<&DataflowDiagnostics>;
         pub fn duration(&self) -> Duration;
         pub fn effective_status(&self) -> Option<CosmosStatus>;
         pub fn fault_injection_enabled(&self) -> bool;
@@ -671,6 +681,15 @@ pub mod diagnostics {
     #[doc(inline)]
     impl Default for DiagnosticsThresholds {
         fn default() -> Self;
+    }
+    #[doc(inline)]
+    #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+    #[non_exhaustive]
+    pub struct QueryPlanDiagnostics {
+    }
+    #[doc(inline)]
+    impl QueryPlanDiagnostics {
+        pub fn source(&self) -> &'static str;
     }
     #[derive(Clone, Copy, Debug)]
     #[non_exhaustive]
