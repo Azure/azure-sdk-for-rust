@@ -870,6 +870,38 @@ impl DriverTestRunContext {
         &self.client.runtime
     }
 
+    /// Returns `true` when databases and containers are managed through ARM
+    /// (AAD mode) rather than through data-plane metadata operations.
+    pub fn uses_resource_manager(&self) -> bool {
+        self.client.resource_manager.is_some()
+    }
+
+    /// Executes an operation on the context's shared driver.
+    pub async fn execute_operation(
+        &self,
+        operation: CosmosOperation,
+        options: OperationOptions,
+    ) -> Result<Option<CosmosResponse>, Box<dyn Error>> {
+        Ok(self
+            .driver()
+            .await?
+            .execute_operation(operation, options)
+            .await?)
+    }
+
+    /// Executes a singleton operation on the context's shared driver.
+    pub async fn execute_singleton_operation(
+        &self,
+        operation: CosmosOperation,
+        options: OperationOptions,
+    ) -> Result<CosmosResponse, Box<dyn Error>> {
+        Ok(self
+            .driver()
+            .await?
+            .execute_singleton_operation(operation, options)
+            .await?)
+    }
+
     /// Generates a unique database name for this test run.
     pub fn unique_database_name(&self) -> String {
         format!("test-db-{}", self.run_id)
