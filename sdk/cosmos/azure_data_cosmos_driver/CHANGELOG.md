@@ -4,7 +4,7 @@
 
 ### Features Added
 
-- Added `FeedRange::bounds_for_partition` to compute EPK bounds for a complete key or MultiHash prefix and reject invalid key arity. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
+- Added `models::partition_key_bounds` to compute EPK bounds for a complete key or MultiHash prefix and reject invalid key arity. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Added the container-scoped `CosmosOperation::delete_by_partition_key` operation and in-memory emulator support. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 - Added UTC timestamps to operation, attempt, and event diagnostics, with `SystemTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
 - Added in-memory emulator service-style aggregate, GROUP BY, and canonical distinct-count plans and split-safe partition partials for account-free testing of the production query pipeline. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))

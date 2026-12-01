@@ -4,7 +4,8 @@
 //! Caller-constructible EPK bounds and completion-owned discovery results.
 
 use azure_data_cosmos_driver::models::{
-    effective_partition_key::EffectivePartitionKey, FeedRange as DriverFeedRange,
+    effective_partition_key::EffectivePartitionKey, partition_key_bounds,
+    FeedRange as DriverFeedRange,
 };
 
 use crate::{
@@ -198,10 +199,7 @@ pub extern "C" fn cosmos_feed_range_for_partition_key(
     ) else {
         return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
     };
-    let range = match DriverFeedRange::bounds_for_partition(
-        &pk.inner,
-        container.inner.partition_key_definition(),
-    ) {
+    let range = match partition_key_bounds(&pk.inner, container.inner.partition_key_definition()) {
         Ok(range) => range,
         Err(error) => return CosmosStatusCode::from_driver_error(&error),
     };

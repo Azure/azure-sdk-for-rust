@@ -163,22 +163,6 @@ impl FeedRange {
         })
     }
 
-    /// Computes explicit EPK bounds for a partition key without retaining its logical identity.
-    ///
-    /// A complete key yields a point; a MultiHash prefix covers all keys with that prefix.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the key is empty, exceeds the number of paths, or is a prefix
-    /// for a non-MultiHash definition.
-    pub fn bounds_for_partition(
-        partition_key: &PartitionKey,
-        definition: &PartitionKeyDefinition,
-    ) -> crate::error::Result<Self> {
-        let bounds = EffectivePartitionKey::compute_range(partition_key.values(), definition)?;
-        Self::new(bounds.start, bounds.end)
-    }
-
     /// Returns the logical partition key if this feed range represents a single logical partition or prefix.
     ///
     /// It is the caller's responsibility to determine whether the returned partition key represents a full logical partition (i.e. has values for all levels of the hierarchy)
@@ -298,6 +282,24 @@ impl FeedRange {
     }
 }
 
+/// Computes explicit EPK bounds for a partition key without retaining its logical identity.
+///
+/// A complete key yields a point; a MultiHash prefix covers all keys with that prefix.
+/// Unlike [`FeedRange::for_partition`], the result is an explicit range with no
+/// logical-partition semantics.
+///
+/// # Errors
+///
+/// Returns an error if the key is empty, exceeds the number of paths, or is a prefix
+/// for a non-MultiHash definition.
+pub fn partition_key_bounds(
+    partition_key: &PartitionKey,
+    definition: &PartitionKeyDefinition,
+) -> crate::error::Result<FeedRange> {
+    let bounds = EffectivePartitionKey::compute_range(partition_key.values(), definition)?;
+    FeedRange::new(bounds.start, bounds.end)
+}
+
 impl TryFrom<&PartitionKeyRange> for FeedRange {
     type Error = crate::error::CosmosError;
 
@@ -392,7 +394,7 @@ mod tests {
     fn partition_bounds_reject_non_multihash_prefix() {
         let definition = PartitionKeyDefinition::from(("/tenant", "/user"))
             .with_kind(crate::models::PartitionKeyKind::Hash);
-        let error = FeedRange::bounds_for_partition(&"tenant".into(), &definition).unwrap_err();
+        let error = partition_key_bounds(&"tenant".into(), &definition).unwrap_err();
         assert_eq!(
             error.status(),
             crate::error::status_codes::CLIENT_NON_MULTIHASH_PARTITION_KEY_ARITY_MISMATCH

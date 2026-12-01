@@ -1354,6 +1354,7 @@ pub mod in_memory_emulator {
 pub mod models {
     pub use azure_data_cosmos_driver::models::effective_partition_key::EffectivePartitionKey;
     pub fn is_database_rid(rid: &str) -> bool;
+    pub fn partition_key_bounds(partition_key: &crate::models::PartitionKey, definition: &crate::models::PartitionKeyDefinition) -> crate::error::Result<FeedRange>;
     #[derive(Clone, Debug)]
     #[non_exhaustive]
     pub struct AccountReference(/* private fields */);
@@ -1822,7 +1823,6 @@ pub mod models {
     #[derive(Clone, Debug, Eq, Hash, PartialEq)]
     pub struct FeedRange(/* private fields */);
     impl FeedRange {
-        pub fn bounds_for_partition(partition_key: &PartitionKey, definition: &PartitionKeyDefinition) -> crate::error::Result<Self>;
         pub fn for_partition(partition_key: PartitionKey, definition: &PartitionKeyDefinition) -> Self;
         pub fn full() -> Self;
         pub fn is_logical_partition(&self) -> bool;
