@@ -732,6 +732,7 @@ pub mod error {
         pub const AUTHENTICATION_TOKEN_ACQUISITION_FAILED: crate::error::CosmosStatus = _;
         pub const CLIENT_BAD_REQUEST: crate::error::CosmosStatus = _;
         pub const CLIENT_BUFFERED_QUERY_CONTINUATION_UNSUPPORTED: crate::error::CosmosStatus = _;
+        pub const CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED: crate::error::CosmosStatus = _;
         pub const CLIENT_BUFFERED_QUERY_REQUIRES_FINITE_WINDOW: crate::error::CosmosStatus = _;
         pub const CLIENT_BUILD_RESPONSE_INVOKED_ON_FAILURE: crate::error::CosmosStatus = _;
         pub const CLIENT_CHANGE_FEED_PIPELINE_UNEXPECTEDLY_DRAINED: crate::error::CosmosStatus = _;

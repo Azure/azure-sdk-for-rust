@@ -5,11 +5,12 @@
 ### Features Added
 
 - Added `models::partition_key_bounds` to compute EPK bounds for a complete key or MultiHash prefix and reject invalid key arity. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
+- Enforce `PlanOptions::max_buffered_query_window` as a runtime cap on unique groups retained by cross-partition `GROUP BY` (default 1000); exceeding it returns 400/20130 before partial results are emitted. ([#5684](https://github.com/Azure/azure-sdk-for-rust/pull/5684))
 - Added the container-scoped `CosmosOperation::delete_by_partition_key` operation and in-memory emulator support. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 - Added UTC timestamps to operation, attempt, and event diagnostics, with `SystemTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
 - Added local planning for `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and dotted-path `GROUP BY` over simple container roots and validated array JOINs without a Gateway query-plan request. ([#5664](https://github.com/Azure/azure-sdk-for-rust/pull/5664))
 - Added in-memory emulator service-style aggregate, GROUP BY, and canonical distinct-count plans and split-safe partition partials for account-free testing of the production query pipeline. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))
-- Added client-side merging of cross-partition aggregates, `GROUP BY`, and distinct counts from native or Gateway query plans, preserving live iteration and split recovery without introducing a retained-state memory cap. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
+- Added client-side merging of cross-partition aggregates, `GROUP BY`, and distinct counts from native or Gateway query plans, preserving live iteration and split recovery. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
 - Added server-side PATCH filter predicates to `PatchInstructions` through the standard `condition` request envelope, with explicit rejection when execution resolves to client-side read-modify-write. ([#5572](https://github.com/Azure/azure-sdk-for-rust/pull/5572))
 - Added `DiagnosticsContext::clone_with_status` to copy diagnostics with an updated operation status while preserving request history. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
 - Added non-resumable read-many plans with `ItemSelector`, `ItemScope`, and `ItemFilter` for key/id, partition, or feed-range selections, including hierarchical prefixes, parameterized selector filters, and bounded query batches. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))

@@ -4873,11 +4873,12 @@ impl CosmosDriver {
         if query_plan.query_info.as_ref().is_some_and(|info| {
             info.has_aggregates() || info.has_group_by() || info.d_count_info.is_some()
         }) {
-            let pipeline = planner::build_advanced_query_pipeline(
+            let pipeline = planner::build_advanced_query_pipeline_with_max_buffered_query_window(
                 &query_plan,
                 &mut topology,
                 &operation,
                 resume_state,
+                plan_options.max_buffered_query_window,
             )
             .await?;
             return planner::finalize_plan(pipeline, operation, is_fresh, plan_options);
