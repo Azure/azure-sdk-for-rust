@@ -10,8 +10,8 @@ use crate::{
         PageBlobClientListPageRangesOptions, PageBlobClientResizeOptions,
         PageBlobClientResizeResult, PageBlobClientSetSequenceNumberOptions,
         PageBlobClientSetSequenceNumberResult, PageBlobClientUploadPagesFromUrlOptions,
-        PageBlobClientUploadPagesFromUrlResult, PageBlobClientUploadPagesOptions,
-        PageBlobClientUploadPagesResult, PageList, SequenceNumberActionType,
+        PageBlobClientUploadPagesFromUrlResult, PageBlobClientUploadPagesInternalOptions,
+        PageBlobClientUploadPagesInternalResult, PageList, SequenceNumberActionType,
     },
     models::HttpRange,
 };
@@ -664,152 +664,6 @@ impl PageBlobClient {
         Ok(rsp.into())
     }
 
-    /// Writes a range of pages to the specified page blob.
-    ///
-    /// # Arguments
-    ///
-    /// * `body` - The body of the request.
-    /// * `content_length` - The length of the request.
-    /// * `range` - Specifies the range of the blob to operate on.
-    /// * `options` - Optional parameters for the request.
-    ///
-    /// ## Response Headers
-    ///
-    /// The returned [`Response`](azure_core::http::Response) implements the [`PageBlobClientUploadPagesResultHeaders`] trait, which provides
-    /// access to response headers. For example:
-    ///
-    /// ```no_run
-    /// use azure_core::{Result, http::{Response, NoFormat}};
-    /// use azure_storage_blob::models::{PageBlobClientUploadPagesResult, PageBlobClientUploadPagesResultHeaders};
-    /// async fn example() -> Result<()> {
-    ///     let response: Response<PageBlobClientUploadPagesResult, NoFormat> = unimplemented!();
-    ///     // Access response headers
-    ///     if let Some(content_md5) = response.content_md5()? {
-    ///         println!("content-md5: {:?}", content_md5);
-    ///     }
-    ///     if let Some(etag) = response.etag()? {
-    ///         println!("etag: {:?}", etag);
-    ///     }
-    ///     if let Some(last_modified) = response.last_modified()? {
-    ///         println!("last-modified: {:?}", last_modified);
-    ///     }
-    ///     Ok(())
-    /// }
-    /// ```
-    ///
-    /// ### Available headers
-    /// * [`content_md5`()](crate::generated::models::PageBlobClientUploadPagesResultHeaders::content_md5) - content-md5
-    /// * [`etag`()](crate::generated::models::PageBlobClientUploadPagesResultHeaders::etag) - etag
-    /// * [`last_modified`()](crate::generated::models::PageBlobClientUploadPagesResultHeaders::last_modified) - last-modified
-    /// * [`blob_sequence_number`()](crate::generated::models::PageBlobClientUploadPagesResultHeaders::blob_sequence_number) - x-ms-blob-sequence-number
-    /// * [`content_crc64`()](crate::generated::models::PageBlobClientUploadPagesResultHeaders::content_crc64) - x-ms-content-crc64
-    /// * [`encryption_key_sha256`()](crate::generated::models::PageBlobClientUploadPagesResultHeaders::encryption_key_sha256) - x-ms-encryption-key-sha256
-    /// * [`encryption_scope`()](crate::generated::models::PageBlobClientUploadPagesResultHeaders::encryption_scope) - x-ms-encryption-scope
-    /// * [`is_server_encrypted`()](crate::generated::models::PageBlobClientUploadPagesResultHeaders::is_server_encrypted) - x-ms-request-server-encrypted
-    ///
-    /// [`PageBlobClientUploadPagesResultHeaders`]: crate::generated::models::PageBlobClientUploadPagesResultHeaders
-    #[tracing::function("Storage.Blob.PageBlobClient.uploadPages")]
-    pub async fn upload_pages(
-        &self,
-        body: RequestContent<Bytes, NoFormat>,
-        content_length: u64,
-        range: HttpRange,
-        options: Option<PageBlobClientUploadPagesOptions<'_>>,
-    ) -> Result<Response<PageBlobClientUploadPagesResult, NoFormat>> {
-        let options = options.unwrap_or_default();
-        let ctx = options.method_options.context.to_borrowed();
-        let mut url = self.endpoint.clone();
-        let mut query_builder = url.query_builder();
-        query_builder.append_pair("comp", "page");
-        if let Some(timeout) = options.timeout {
-            query_builder.set_pair("timeout", timeout.to_string());
-        }
-        query_builder.build();
-        let mut request = Request::new(url, Method::Put);
-        request.insert_header("content-length", content_length.to_string());
-        if let Some(transactional_content_md5) = options.transactional_content_md5 {
-            request.insert_header("content-md5", base64::encode(transactional_content_md5));
-        }
-        request.insert_header("content-type", "application/octet-stream");
-        if let Some(if_match) = options.if_match.as_ref() {
-            request.insert_header("if-match", if_match.to_string());
-        }
-        if let Some(if_modified_since) = options.if_modified_since {
-            request.insert_header("if-modified-since", to_rfc7231(&if_modified_since));
-        }
-        if let Some(if_none_match) = options.if_none_match.as_ref() {
-            request.insert_header("if-none-match", if_none_match.to_string());
-        }
-        if let Some(if_unmodified_since) = options.if_unmodified_since {
-            request.insert_header("if-unmodified-since", to_rfc7231(&if_unmodified_since));
-        }
-        request.insert_header("range", range.to_string());
-        if let Some(transactional_content_crc64) = options.transactional_content_crc64 {
-            request.insert_header(
-                "x-ms-content-crc64",
-                base64::encode(transactional_content_crc64),
-            );
-        }
-        if let Some(encryption_algorithm) = options.encryption_algorithm.as_ref() {
-            request.insert_header(
-                "x-ms-encryption-algorithm",
-                encryption_algorithm.to_string(),
-            );
-        }
-        if let Some(encryption_key) = options.encryption_key.as_ref() {
-            request.insert_header("x-ms-encryption-key", encryption_key);
-        }
-        if let Some(encryption_key_sha256) = options.encryption_key_sha256.as_ref() {
-            request.insert_header("x-ms-encryption-key-sha256", encryption_key_sha256);
-        }
-        if let Some(encryption_scope) = options.encryption_scope.as_ref() {
-            request.insert_header("x-ms-encryption-scope", encryption_scope);
-        }
-        if let Some(if_sequence_number_equal_to) = options.if_sequence_number_equal_to {
-            request.insert_header(
-                "x-ms-if-sequence-number-eq",
-                if_sequence_number_equal_to.to_string(),
-            );
-        }
-        if let Some(if_sequence_number_less_than_or_equal_to) =
-            options.if_sequence_number_less_than_or_equal_to
-        {
-            request.insert_header(
-                "x-ms-if-sequence-number-le",
-                if_sequence_number_less_than_or_equal_to.to_string(),
-            );
-        }
-        if let Some(if_sequence_number_less_than) = options.if_sequence_number_less_than {
-            request.insert_header(
-                "x-ms-if-sequence-number-lt",
-                if_sequence_number_less_than.to_string(),
-            );
-        }
-        if let Some(if_tags) = options.if_tags.as_ref() {
-            request.insert_header("x-ms-if-tags", if_tags);
-        }
-        if let Some(lease_id) = options.lease_id.as_ref() {
-            request.insert_header("x-ms-lease-id", lease_id);
-        }
-        request.insert_header("x-ms-page-write", "update");
-        request.insert_header("x-ms-version", &self.version);
-        request.set_body(body);
-        let rsp = self
-            .pipeline
-            .send(
-                &ctx,
-                &mut request,
-                Some(PipelineSendOptions {
-                    check_success: CheckSuccessOptions {
-                        success_codes: &[201],
-                    },
-                    ..Default::default()
-                }),
-            )
-            .await?;
-        Ok(rsp.into())
-    }
-
     /// Writes a range of pages to the specified page blob where the contents are read from a URL.
     ///
     /// # Arguments
@@ -987,6 +841,161 @@ impl PageBlobClient {
         }
         request.insert_header("x-ms-source-range", source_range.to_string());
         request.insert_header("x-ms-version", &self.version);
+        let rsp = self
+            .pipeline
+            .send(
+                &ctx,
+                &mut request,
+                Some(PipelineSendOptions {
+                    check_success: CheckSuccessOptions {
+                        success_codes: &[201],
+                    },
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        Ok(rsp.into())
+    }
+
+    /// Writes a range of pages to the specified page blob.
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The body of the request.
+    /// * `content_length` - The length of the request.
+    /// * `range` - Specifies the range of the blob to operate on.
+    /// * `options` - Optional parameters for the request.
+    ///
+    /// ## Response Headers
+    ///
+    /// The returned [`Response`](azure_core::http::Response) implements the [`PageBlobClientUploadPagesInternalResultHeaders`] trait, which provides
+    /// access to response headers. For example:
+    ///
+    /// ```ignore
+    /// use azure_core::{Result, http::{Response, NoFormat}};
+    /// use azure_storage_blob::models::{PageBlobClientUploadPagesInternalResult, PageBlobClientUploadPagesInternalResultHeaders};
+    /// async fn example() -> Result<()> {
+    ///     let response: Response<PageBlobClientUploadPagesInternalResult, NoFormat> = unimplemented!();
+    ///     // Access response headers
+    ///     if let Some(content_md5) = response.content_md5()? {
+    ///         println!("content-md5: {:?}", content_md5);
+    ///     }
+    ///     if let Some(etag) = response.etag()? {
+    ///         println!("etag: {:?}", etag);
+    ///     }
+    ///     if let Some(last_modified) = response.last_modified()? {
+    ///         println!("last-modified: {:?}", last_modified);
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// ### Available headers
+    /// * [`content_md5`()](crate::generated::models::PageBlobClientUploadPagesInternalResultHeaders::content_md5) - content-md5
+    /// * [`etag`()](crate::generated::models::PageBlobClientUploadPagesInternalResultHeaders::etag) - etag
+    /// * [`last_modified`()](crate::generated::models::PageBlobClientUploadPagesInternalResultHeaders::last_modified) - last-modified
+    /// * [`blob_sequence_number`()](crate::generated::models::PageBlobClientUploadPagesInternalResultHeaders::blob_sequence_number) - x-ms-blob-sequence-number
+    /// * [`content_crc64`()](crate::generated::models::PageBlobClientUploadPagesInternalResultHeaders::content_crc64) - x-ms-content-crc64
+    /// * [`encryption_key_sha256`()](crate::generated::models::PageBlobClientUploadPagesInternalResultHeaders::encryption_key_sha256) - x-ms-encryption-key-sha256
+    /// * [`encryption_scope`()](crate::generated::models::PageBlobClientUploadPagesInternalResultHeaders::encryption_scope) - x-ms-encryption-scope
+    /// * [`is_server_encrypted`()](crate::generated::models::PageBlobClientUploadPagesInternalResultHeaders::is_server_encrypted) - x-ms-request-server-encrypted
+    ///
+    /// [`PageBlobClientUploadPagesInternalResultHeaders`]: crate::generated::models::PageBlobClientUploadPagesInternalResultHeaders
+    #[tracing::function("Storage.Blob.PageBlobClient.uploadPages")]
+    pub(crate) async fn upload_pages_internal(
+        &self,
+        body: RequestContent<Bytes, NoFormat>,
+        content_length: u64,
+        range: HttpRange,
+        options: Option<PageBlobClientUploadPagesInternalOptions<'_>>,
+    ) -> Result<Response<PageBlobClientUploadPagesInternalResult, NoFormat>> {
+        let options = options.unwrap_or_default();
+        let ctx = options.method_options.context.to_borrowed();
+        let mut url = self.endpoint.clone();
+        let mut query_builder = url.query_builder();
+        query_builder.append_pair("comp", "page");
+        if let Some(timeout) = options.timeout {
+            query_builder.set_pair("timeout", timeout.to_string());
+        }
+        query_builder.build();
+        let mut request = Request::new(url, Method::Put);
+        request.insert_header("content-length", content_length.to_string());
+        if let Some(transactional_content_md5) = options.transactional_content_md5 {
+            request.insert_header("content-md5", base64::encode(transactional_content_md5));
+        }
+        request.insert_header("content-type", "application/octet-stream");
+        if let Some(if_match) = options.if_match.as_ref() {
+            request.insert_header("if-match", if_match.to_string());
+        }
+        if let Some(if_modified_since) = options.if_modified_since {
+            request.insert_header("if-modified-since", to_rfc7231(&if_modified_since));
+        }
+        if let Some(if_none_match) = options.if_none_match.as_ref() {
+            request.insert_header("if-none-match", if_none_match.to_string());
+        }
+        if let Some(if_unmodified_since) = options.if_unmodified_since {
+            request.insert_header("if-unmodified-since", to_rfc7231(&if_unmodified_since));
+        }
+        request.insert_header("range", range.to_string());
+        if let Some(transactional_content_crc64) = options.transactional_content_crc64 {
+            request.insert_header(
+                "x-ms-content-crc64",
+                base64::encode(transactional_content_crc64),
+            );
+        }
+        if let Some(encryption_algorithm) = options.encryption_algorithm.as_ref() {
+            request.insert_header(
+                "x-ms-encryption-algorithm",
+                encryption_algorithm.to_string(),
+            );
+        }
+        if let Some(encryption_key) = options.encryption_key.as_ref() {
+            request.insert_header("x-ms-encryption-key", encryption_key);
+        }
+        if let Some(encryption_key_sha256) = options.encryption_key_sha256.as_ref() {
+            request.insert_header("x-ms-encryption-key-sha256", encryption_key_sha256);
+        }
+        if let Some(encryption_scope) = options.encryption_scope.as_ref() {
+            request.insert_header("x-ms-encryption-scope", encryption_scope);
+        }
+        if let Some(if_sequence_number_equal_to) = options.if_sequence_number_equal_to {
+            request.insert_header(
+                "x-ms-if-sequence-number-eq",
+                if_sequence_number_equal_to.to_string(),
+            );
+        }
+        if let Some(if_sequence_number_less_than_or_equal_to) =
+            options.if_sequence_number_less_than_or_equal_to
+        {
+            request.insert_header(
+                "x-ms-if-sequence-number-le",
+                if_sequence_number_less_than_or_equal_to.to_string(),
+            );
+        }
+        if let Some(if_sequence_number_less_than) = options.if_sequence_number_less_than {
+            request.insert_header(
+                "x-ms-if-sequence-number-lt",
+                if_sequence_number_less_than.to_string(),
+            );
+        }
+        if let Some(if_tags) = options.if_tags.as_ref() {
+            request.insert_header("x-ms-if-tags", if_tags);
+        }
+        if let Some(lease_id) = options.lease_id.as_ref() {
+            request.insert_header("x-ms-lease-id", lease_id);
+        }
+        request.insert_header("x-ms-page-write", "update");
+        if let Some(structured_body_type) = options.structured_body_type.as_ref() {
+            request.insert_header("x-ms-structured-body", structured_body_type);
+        }
+        if let Some(structured_content_length) = options.structured_content_length {
+            request.insert_header(
+                "x-ms-structured-content-length",
+                structured_content_length.to_string(),
+            );
+        }
+        request.insert_header("x-ms-version", &self.version);
+        request.set_body(body);
         let rsp = self
             .pipeline
             .send(
