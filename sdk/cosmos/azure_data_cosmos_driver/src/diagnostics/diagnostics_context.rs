@@ -1337,6 +1337,8 @@ struct DiagnosticsOutput<'a> {
     compaction: Option<&'a CompactionInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     topology_recovery: Option<&'a TopologyRecoveryHistory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataflow: Option<&'a DataflowDiagnostics>,
     #[serde(flatten)]
     payload: DiagnosticsPayload<'a>,
 }
@@ -1443,6 +1445,8 @@ struct TruncatedOutput<'a> {
     patch_tracking_id: Option<&'a PatchTrackingId>,
     total_duration_ms: u64,
     request_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataflow: Option<&'a DataflowDiagnostics>,
     truncated: bool,
     /// Present only when the per-attempt list was compacted under a retry storm.
     ///
@@ -2303,6 +2307,7 @@ impl DiagnosticsContextBuilder {
             hedge_diagnostics: self.hedge_diagnostics,
             compaction,
             topology_recovery: None,
+            dataflow: None,
             #[cfg(test)]
             test_system_usage: self.test_system_usage,
             cached_json_detailed: OnceLock::new(),
@@ -2474,11 +2479,44 @@ pub struct DiagnosticsContext {
 
     topology_recovery: Option<Arc<TopologyRecoveryHistory>>,
 
+    dataflow: Option<DataflowDiagnostics>,
+
     /// Cached JSON string for detailed verbosity.
     cached_json_detailed: OnceLock<String>,
 
     /// Cached JSON string for summary verbosity.
     cached_json_summary: OnceLock<String>,
+}
+
+/// Diagnostics for the dataflow pipeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct DataflowDiagnostics {
+    plan: QueryPlanDiagnostics,
+}
+
+impl DataflowDiagnostics {
+    /// Returns diagnostics for the query plan.
+    pub fn plan(&self) -> &QueryPlanDiagnostics {
+        &self.plan
+    }
+}
+
+/// Diagnostics for the query plan used by the dataflow pipeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct QueryPlanDiagnostics {
+    source: &'static str,
+}
+
+impl QueryPlanDiagnostics {
+    /// Returns `local`, `native`, or `remote` for the provider of the query plan.
+    ///
+    /// These identify the Rust planner, the native planning library, and the
+    /// gateway, respectively.
+    pub fn source(&self) -> &'static str {
+        self.source
+    }
 }
 
 /// The per-run rollup for an aggregate of sub-operations, plus its counters.
@@ -2525,6 +2563,24 @@ fn aggregate_run_rollup(sources: &[Arc<DiagnosticsContext>], cap: usize) -> Aggr
 }
 
 impl DiagnosticsContext {
+    /// Returns dataflow diagnostics when a query plan was resolved.
+    ///
+    /// Operations that bypass query planning return `None`. Aggregated
+    /// diagnostics retain the last available dataflow diagnostics.
+    pub fn dataflow(&self) -> Option<&DataflowDiagnostics> {
+        self.dataflow.as_ref()
+    }
+
+    pub(crate) fn clone_with_query_plan_source(&self, source: &'static str) -> Self {
+        let mut result = self.clone();
+        result.dataflow = Some(DataflowDiagnostics {
+            plan: QueryPlanDiagnostics { source },
+        });
+        result.cached_json_detailed = OnceLock::new();
+        result.cached_json_summary = OnceLock::new();
+        result
+    }
+
     /// **Internal escape hatch — do not call.**
     ///
     /// Synthesizes a placeholder [`DiagnosticsContext`] for legacy SDK code
@@ -2652,6 +2708,7 @@ impl DiagnosticsContext {
             test_system_usage: None,
             compaction: None,
             topology_recovery: None,
+            dataflow: None,
             cached_json_detailed: OnceLock::new(),
             cached_json_summary: OnceLock::new(),
         }
@@ -3000,6 +3057,7 @@ impl DiagnosticsContext {
                     ))
                 })
             },
+            dataflow: sources.iter().rev().find_map(|c| c.dataflow.clone()),
             #[cfg(test)]
             test_system_usage: last.test_system_usage.clone(),
             cached_json_detailed: OnceLock::new(),
@@ -3408,6 +3466,7 @@ impl DiagnosticsContext {
             test_system_usage: self.test_system_usage.clone(),
             compaction: self.compaction.clone(),
             topology_recovery: self.topology_recovery.clone(),
+            dataflow: self.dataflow.clone(),
             cached_json_detailed: OnceLock::new(),
             cached_json_summary: OnceLock::new(),
         }
@@ -3644,6 +3703,7 @@ impl DiagnosticsContext {
             machine_id: self.machine_id.as_ref().map(|s| s.as_str()),
             compaction: self.compaction.as_ref(),
             topology_recovery: self.topology_recovery.as_deref(),
+            dataflow: self.dataflow.as_ref(),
             payload: DiagnosticsPayload::Requests {
                 requests: &self.requests,
             },
@@ -3685,6 +3745,7 @@ impl DiagnosticsContext {
             machine_id: self.machine_id.as_ref().map(|s| s.as_str()),
             compaction: self.compaction.as_ref(),
             topology_recovery: self.topology_recovery.as_deref(),
+            dataflow: self.dataflow.as_ref(),
             payload: DiagnosticsPayload::Summary {
                 regions: region_summaries,
             },
@@ -3705,6 +3766,7 @@ impl DiagnosticsContext {
                 patch_tracking_id: self.patch_tracking_id.as_ref(),
                 total_duration_ms,
                 request_count: self.request_count(),
+                dataflow: self.dataflow.as_ref(),
                 truncated: true,
                 compaction: self.compaction.as_ref().map(CompactionSummary::from),
                 message:
@@ -3742,6 +3804,7 @@ impl Clone for DiagnosticsContext {
             hedge_diagnostics: self.hedge_diagnostics.clone(),
             compaction: self.compaction.clone(),
             topology_recovery: self.topology_recovery.clone(),
+            dataflow: self.dataflow.clone(),
             #[cfg(test)]
             test_system_usage: self.test_system_usage.clone(),
             // OnceLock does not implement Clone, so we propagate any cached
@@ -3793,6 +3856,7 @@ impl PartialEq for DiagnosticsContext {
             && self.hedge_diagnostics == other.hedge_diagnostics
             && self.compaction == other.compaction
             && self.topology_recovery == other.topology_recovery
+            && self.dataflow == other.dataflow
     }
 }
 
@@ -5011,6 +5075,31 @@ mod tests {
         // source.
         let aggregated = DiagnosticsContext::aggregate_sub_operations(&[]);
         assert!(aggregated.is_none());
+    }
+
+    #[test]
+    fn query_plan_source_survives_cloning_and_serialization() {
+        let context = make_context_with(ActivityId::new_uuid(), |_| {});
+        assert!(context.dataflow().is_none());
+        for source in ["local", "native", "remote"] {
+            // Populate the old caches before attaching the source.
+            let _ = context.to_json_string(Some(DiagnosticsVerbosity::Detailed));
+            let _ = context.to_json_string(Some(DiagnosticsVerbosity::Summary));
+            let with_source = context.clone_with_query_plan_source(source);
+            let copied = with_source.clone_with_status(CosmosStatus::new(StatusCode::Ok));
+            assert_eq!(copied.dataflow().unwrap().plan().source(), source);
+            for verbosity in [
+                DiagnosticsVerbosity::Detailed,
+                DiagnosticsVerbosity::Summary,
+            ] {
+                let json: serde_json::Value =
+                    serde_json::from_str(copied.to_json_string(Some(verbosity))).unwrap();
+                assert_eq!(json["dataflow"]["plan"]["source"], source);
+            }
+            let truncated: serde_json::Value =
+                serde_json::from_str(&copied.compute_json_summary(1)).unwrap();
+            assert_eq!(truncated["dataflow"]["plan"]["source"], source);
+        }
     }
 
     #[test]

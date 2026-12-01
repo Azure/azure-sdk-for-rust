@@ -26,10 +26,10 @@ mod request_diagnostics_builder;
 pub use compaction::{CompactedRun, CompactionInfo};
 pub(crate) use diagnostics_context::DiagnosticsContextBuilder;
 pub use diagnostics_context::{
-    DiagnosticsContext, ExecutionContext, FailedTransportShardDiagnostics, PipelineKind,
-    RequestDiagnostics, RequestEvent, RequestEventType, RequestHandle, RequestSentStatus,
-    RequestedRegion, ThresholdBreach, TransportHttpVersion, TransportKind, TransportSecurity,
-    TransportShardDiagnostics,
+    DataflowDiagnostics, DiagnosticsContext, ExecutionContext, FailedTransportShardDiagnostics,
+    PipelineKind, QueryPlanDiagnostics, RequestDiagnostics, RequestEvent, RequestEventType,
+    RequestHandle, RequestSentStatus, RequestedRegion, ThresholdBreach, TransportHttpVersion,
+    TransportKind, TransportSecurity, TransportShardDiagnostics,
 };
 pub use proxy_config::ProxyConfig;
 pub(crate) use request_diagnostics_builder::RequestDiagnosticsBuilder;

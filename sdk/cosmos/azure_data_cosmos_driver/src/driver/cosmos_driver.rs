@@ -3500,7 +3500,7 @@ impl CosmosDriver {
         container: Option<ContainerReference>,
         options: OperationOptions,
     ) -> crate::error::Result<Option<crate::models::CosmosResponse>> {
-        Box::pin(async move {
+        let result = Box::pin(async {
             if !self.initialized.load(Ordering::Acquire) {
                 let endpoint = AccountEndpoint::from(self.options.account());
                 return Err(crate::error::CosmosError::builder()
@@ -3610,7 +3610,26 @@ impl CosmosDriver {
             }
             Self::finalize_plan_response(plan, retry_result)
         })
-        .await
+        .await;
+        match (result, plan.query_plan_source) {
+            (Ok(Some(response)), Some(source)) => Ok(Some(response.with_query_plan_source(source))),
+            (Err(error), Some(source)) => Err(Self::error_with_query_plan_source(error, source)),
+            (result, _) => result,
+        }
+    }
+
+    fn error_with_query_plan_source(
+        error: crate::error::CosmosError,
+        source: &'static str,
+    ) -> crate::error::CosmosError {
+        if let Some(diagnostics) = error.diagnostics() {
+            let diagnostics = Arc::new(diagnostics.clone_with_query_plan_source(source));
+            crate::error::CosmosErrorBuilder::from_error(error)
+                .with_diagnostics(diagnostics)
+                .build()
+        } else {
+            error
+        }
     }
 
     fn finalize_plan_response(
@@ -4827,7 +4846,7 @@ impl CosmosDriver {
 
         // `Box::pin` keeps `plan_operation`'s future small. Inlined, it grows to
         // 17,288 bytes and trips `clippy::large_futures` at five caller sites.
-        let resolved = Box::pin(query_planning::resolve_query_plan(
+        let (resolved, source) = Box::pin(query_planning::resolve_query_plan(
             self,
             container,
             &operation,
@@ -4835,91 +4854,106 @@ impl CosmosDriver {
             plan_options,
         ))
         .await?;
-
-        // A contradictory PK filter means the query provably returns nothing.
-        // Build a DrainedLeaf plan directly without topology or backend I/O.
-        let query_plan = match resolved {
-            ResolvedQueryPlan::Empty => {
-                let pipeline = Pipeline::new(Box::new(DrainedLeaf));
-                return planner::finalize_plan(pipeline, operation, is_fresh, plan_options);
-            }
-            ResolvedQueryPlan::Plan(plan) => *plan,
+        let finalize_query_plan = |pipeline, operation| {
+            planner::finalize_plan(pipeline, operation, is_fresh, plan_options).map(|mut plan| {
+                plan.query_plan_source = Some(source);
+                plan
+            })
         };
 
-        planner::validate_buffered_query(&query_plan, plan_options.max_buffered_query_window)?;
+        Box::pin(async {
+            // A contradictory PK filter means the query provably returns nothing.
+            // Build a DrainedLeaf plan directly without topology or backend I/O.
+            let query_plan = match resolved {
+                ResolvedQueryPlan::Empty => {
+                    let pipeline = Pipeline::new(Box::new(DrainedLeaf));
+                    return finalize_query_plan(pipeline, operation);
+                }
+                ResolvedQueryPlan::Plan(plan) => *plan,
+            };
 
-        // Build the fan-out pipeline using the query plan.
-        let container_ref = container.clone();
-        let mut topology = CachedTopologyProvider::new(
-            cache,
-            container_ref,
-            self.pk_range_page_fetcher(options.clone(), operation.absolute_deadline()),
-        )
-        .with_absolute_deadline(operation.absolute_deadline());
+            planner::validate_buffered_query(&query_plan, plan_options.max_buffered_query_window)?;
 
-        if query_plan.hybrid_search_query_info.is_some() {
-            let pipeline = planner::build_hybrid_search(
-                &query_plan,
-                &mut topology,
-                &operation,
-                resume_state,
-                plan_options.full_text_score_scope,
-                plan_options.max_buffered_query_window,
+            // Build the fan-out pipeline using the query plan.
+            let container_ref = container.clone();
+            let mut topology = CachedTopologyProvider::new(
+                cache,
+                container_ref,
+                self.pk_range_page_fetcher(options.clone(), operation.absolute_deadline()),
             )
-            .await?;
-            return planner::finalize_plan(pipeline, operation, is_fresh, plan_options);
-        }
+            .with_absolute_deadline(operation.absolute_deadline());
 
-        if query_plan.query_info.as_ref().is_some_and(|info| {
-            info.has_aggregates() || info.has_group_by() || info.d_count_info.is_some()
-        }) {
-            let pipeline = planner::build_advanced_query_pipeline_with_max_buffered_query_window(
-                &query_plan,
-                &mut topology,
-                &operation,
-                resume_state,
-                plan_options.max_buffered_query_window,
-            )
-            .await?;
-            return planner::finalize_plan(pipeline, operation, is_fresh, plan_options);
-        }
-
-        // Route streaming ORDER BY queries to the k-way merge instead of
-        // the natural-order sequential drain.
-        if query_plan
-            .query_info
-            .as_ref()
-            .is_some_and(planner::is_streaming_order_by)
-        {
-            let pipeline = planner::build_streaming_ordered_merge(
-                &query_plan,
-                &mut topology,
-                &operation,
-                resume_state,
-            )
-            .await?;
-            return planner::finalize_plan(pipeline, operation, is_fresh, plan_options);
-        }
-
-        if query_plan
-            .query_info
-            .as_ref()
-            .is_some_and(planner::is_non_streaming_order_by)
-        {
-            let pipeline = planner::build_non_streaming_ordered_merge(
-                &query_plan,
-                &mut topology,
-                &operation,
-                resume_state,
-            )
-            .await?;
-            return planner::finalize_plan(pipeline, operation, is_fresh, plan_options);
-        }
-
-        let pipeline =
-            planner::build_sequential_drain(&query_plan, &mut topology, &operation, resume_state)
+            if query_plan.hybrid_search_query_info.is_some() {
+                let pipeline = planner::build_hybrid_search(
+                    &query_plan,
+                    &mut topology,
+                    &operation,
+                    resume_state,
+                    plan_options.full_text_score_scope,
+                    plan_options.max_buffered_query_window,
+                )
                 .await?;
-        planner::finalize_plan(pipeline, operation, is_fresh, plan_options)
+                return finalize_query_plan(pipeline, operation);
+            }
+
+            if query_plan.query_info.as_ref().is_some_and(|info| {
+                info.has_aggregates() || info.has_group_by() || info.d_count_info.is_some()
+            }) {
+                let pipeline =
+                    planner::build_advanced_query_pipeline_with_max_buffered_query_window(
+                        &query_plan,
+                        &mut topology,
+                        &operation,
+                        resume_state,
+                        plan_options.max_buffered_query_window,
+                    )
+                    .await?;
+                return finalize_query_plan(pipeline, operation);
+            }
+
+            // Route streaming ORDER BY queries to the k-way merge instead of
+            // the natural-order sequential drain.
+            if query_plan
+                .query_info
+                .as_ref()
+                .is_some_and(planner::is_streaming_order_by)
+            {
+                let pipeline = planner::build_streaming_ordered_merge(
+                    &query_plan,
+                    &mut topology,
+                    &operation,
+                    resume_state,
+                )
+                .await?;
+                return finalize_query_plan(pipeline, operation);
+            }
+
+            if query_plan
+                .query_info
+                .as_ref()
+                .is_some_and(planner::is_non_streaming_order_by)
+            {
+                let pipeline = planner::build_non_streaming_ordered_merge(
+                    &query_plan,
+                    &mut topology,
+                    &operation,
+                    resume_state,
+                )
+                .await?;
+                return finalize_query_plan(pipeline, operation);
+            }
+
+            let pipeline = planner::build_sequential_drain(
+                &query_plan,
+                &mut topology,
+                &operation,
+                resume_state,
+            )
+            .await?;
+            finalize_query_plan(pipeline, operation)
+        })
+        .await
+        .map_err(|error| Self::error_with_query_plan_source(error, source))
     }
 
     /// Returns all partition key ranges for a container, ordered by min EPK.
@@ -8896,6 +8930,20 @@ mod tests {
             Some(crate::error::status_codes::substatus::CLIENT_CONTINUATION_TOKEN_AFTER_TRANSCODE_FAILURE),
             "got: {err}",
         );
+    }
+
+    #[tokio::test]
+    async fn failed_query_page_keeps_plan_source_in_diagnostics() {
+        let driver = transcoding_test_driver().await;
+        let mut plan = transcoding_plan(&driver, &[&[crate::binary_json::PREAMBLE]]);
+        plan.query_plan_source = Some("local");
+
+        let error = driver
+            .execute_plan(&mut plan, None, OperationOptions::default())
+            .await
+            .unwrap_err();
+        let diagnostics = error.diagnostics().unwrap();
+        assert_eq!(diagnostics.dataflow().unwrap().plan().source(), "local");
     }
 
     #[tokio::test]

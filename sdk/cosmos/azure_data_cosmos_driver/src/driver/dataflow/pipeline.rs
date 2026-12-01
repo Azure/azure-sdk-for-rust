@@ -95,6 +95,7 @@ pub struct OperationPlan {
     pub(crate) is_resumed: bool,
     pub(crate) has_progressed: bool,
     pub(crate) container_recreation_recovery_attempted: bool,
+    pub(crate) query_plan_source: Option<&'static str>,
     /// Policy-derived deadline shared by planning and the first page only.
     ///
     /// Consumed by the first `execute_plan` call so later pages receive a fresh
@@ -125,6 +126,7 @@ impl OperationPlan {
             is_resumed,
             has_progressed: false,
             container_recreation_recovery_attempted: false,
+            query_plan_source: None,
             initial_execution_deadline: None,
             continuation_poisoned: false,
         }

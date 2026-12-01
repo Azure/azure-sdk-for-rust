@@ -156,6 +156,11 @@ impl CosmosResponse {
         self
     }
 
+    pub(crate) fn with_query_plan_source(mut self, source: &'static str) -> Self {
+        self.diagnostics = Arc::new(self.diagnostics.clone_with_query_plan_source(source));
+        self
+    }
+
     /// Suppresses the response payload while preserving status, headers,
     /// diagnostics, and routing metadata.
     pub(crate) fn without_body(mut self) -> Self {
