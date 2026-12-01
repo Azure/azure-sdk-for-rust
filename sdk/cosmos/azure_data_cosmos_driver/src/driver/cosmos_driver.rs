@@ -3411,7 +3411,7 @@ impl CosmosDriver {
                 request.idempotency_token,
             )
             .with_response_headers(&headers)
-            .with_diagnostics(diagnostics);
+            .with_diagnostics(Arc::clone(&diagnostics));
 
             // Capture progress and reject malformed tokens before a retry can
             // discard this response. Cache-disabled mode skips automatic capture.
@@ -3421,7 +3421,13 @@ impl CosmosDriver {
                         &response,
                         &request.operations,
                         is_session_consistency,
-                    )?;
+                    )
+                    .map_err(|error| {
+                        let diagnostics = Arc::new(diagnostics.clone_with_status(error.status()));
+                        crate::error::CosmosErrorBuilder::from_error(error)
+                            .with_diagnostics(diagnostics)
+                            .build()
+                    })?;
             }
 
             let retry_delay = distributed_transaction_outer_retry_delay_with_limits(
@@ -5437,7 +5443,8 @@ mod tests {
     }
 
     #[cfg(feature = "unstable_dtx")]
-    fn dtx_session_client(token: &str) -> Arc<DtxSessionClient> {
+    fn dtx_session_client(token: impl Into<serde_json::Value>) -> Arc<DtxSessionClient> {
+        let token = token.into();
         Arc::new(DtxSessionClient {
             responses: Mutex::new(VecDeque::from([
                 HttpResponse {
@@ -5530,6 +5537,72 @@ mod tests {
                 azure_core::http::StatusCode::InternalServerError
             );
             assert_eq!(client.requests.lock().unwrap().len(), 1, "{token:?}");
+            let diagnostics = error.diagnostics().expect("token error diagnostics");
+            assert_eq!(diagnostics.status(), Some(&error.status()));
+            assert_eq!(diagnostics.request_count(), 1);
+            assert_eq!(
+                u16::from(diagnostics.requests()[0].status().status_code()),
+                452
+            );
+        }
+    }
+
+    #[cfg(feature = "unstable_dtx")]
+    #[tokio::test]
+    async fn dtx_non_string_session_token_fails_before_retry() {
+        for token in [
+            serde_json::json!(123),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!(true),
+        ] {
+            let client = dtx_session_client(token.clone());
+            let (driver, request) = dtx_session_driver(Arc::clone(&client)).await;
+
+            let error = driver
+                .execute_distributed_transaction(request, OperationOptions::default())
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                error.status().status_code(),
+                azure_core::http::StatusCode::InternalServerError
+            );
+            assert_eq!(client.requests.lock().unwrap().len(), 1, "{token:?}");
+            let diagnostics = error.diagnostics().expect("token error diagnostics");
+            assert_eq!(diagnostics.status(), Some(&error.status()));
+            assert_eq!(diagnostics.request_count(), 1);
+            assert_eq!(
+                u16::from(diagnostics.requests()[0].status().status_code()),
+                452
+            );
+        }
+    }
+
+    #[cfg(feature = "unstable_dtx")]
+    #[tokio::test]
+    async fn dtx_optional_session_token_allows_retry() {
+        for omit_token in [false, true] {
+            let client = dtx_session_client(serde_json::Value::Null);
+            if omit_token {
+                let mut responses = client.responses.lock().unwrap();
+                let response = responses.front_mut().unwrap();
+                let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                body["operationResponses"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("sessionToken");
+                response.body = serde_json::to_vec(&body).unwrap();
+            }
+            let (driver, request) = dtx_session_driver(Arc::clone(&client)).await;
+
+            let response = driver
+                .execute_distributed_transaction(request, OperationOptions::default())
+                .await
+                .unwrap();
+
+            assert!(response.is_completed_status_code());
+            assert_eq!(client.requests.lock().unwrap().len(), 2);
         }
     }
 

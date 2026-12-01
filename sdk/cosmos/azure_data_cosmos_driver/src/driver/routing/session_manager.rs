@@ -213,6 +213,18 @@ impl SessionManager {
                 continue;
             }
             let Some(session_token) = result.session_token.as_ref() else {
+                if throw_on_malformed
+                    && result
+                        .raw_response
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("sessionToken"))
+                        .is_some_and(|(_, value)| !value.is_null() && !value.is_string())
+                {
+                    return Err(dtx_malformed_session_token_error(format!(
+                        "distributed transaction session token for operation {} must be a string",
+                        result.index
+                    )));
+                }
                 continue;
             };
             let token = session_token.as_str();
@@ -642,6 +654,60 @@ mod tests {
             error.status().status_code(),
             azure_core::http::StatusCode::InternalServerError
         );
+    }
+
+    #[cfg(feature = "unstable_dtx")]
+    #[test]
+    fn dtx_non_string_token_validation_respects_capture_policy() {
+        use crate::models::{
+            DistributedTransactionOperation, DistributedTransactionOperationKind,
+            DistributedTransactionResponse, DistributedTransactionTarget,
+        };
+
+        let mgr = SessionManager::new();
+        let operations = [DistributedTransactionOperation::new(
+            DistributedTransactionOperationKind::Create,
+            DistributedTransactionTarget::new(test_container(), PartitionKey::from("pk1"), "doc1"),
+        )];
+        for (status, sub_status, is_session_consistency, should_error) in [
+            (409, None, true, true),
+            (200, None, true, true),
+            (409, None, false, false),
+            (409, Some(1002), true, false),
+            (500, None, true, false),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "isRetriable": true,
+                "operationResponses": [{
+                    "index": 0,
+                    "statusCode": status,
+                    "subStatusCode": sub_status,
+                    "SeSsIoNtOkEn": 123,
+                }],
+            }))
+            .unwrap();
+            let response = DistributedTransactionResponse::from_body(
+                azure_core::http::StatusCode::from(452),
+                None,
+                &body,
+                operations.len(),
+                uuid::Uuid::nil(),
+            );
+            assert_eq!(response.operation_results.len(), 1);
+            assert_eq!(u16::from(response.operation_results[0].status_code), status);
+            assert!(response.operation_results[0].session_token.is_none());
+
+            assert_eq!(
+                mgr.merge_distributed_transaction_session_tokens(
+                    &response,
+                    &operations,
+                    is_session_consistency,
+                )
+                .is_err(),
+                should_error,
+                "status={status}, sub_status={sub_status:?}, session={is_session_consistency}"
+            );
+        }
     }
 
     #[cfg(feature = "unstable_dtx")]

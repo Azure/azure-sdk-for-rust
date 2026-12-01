@@ -498,7 +498,10 @@ in each session token. The merge:
 
 A malformed capture-eligible per-operation token is surfaced as an error under
 Session consistency regardless of the envelope status, so a retry cannot hide
-corrupt progress. Tokens merged before a failure remain cached.
+corrupt progress. Non-null token values must be strings; absent and null tokens
+are skipped. Validation errors retain the coordinator response diagnostics with
+the operation marked as failed and the wire request history unchanged. Tokens
+merged before a failure remain cached.
 Automatic capture is skipped when Session consistency or session capture is
 disabled. Tokens are captured from sub-operations with status below 400, or
 404/409/412 unless the sub-status is 1002; empty tokens are skipped, but nonempty
