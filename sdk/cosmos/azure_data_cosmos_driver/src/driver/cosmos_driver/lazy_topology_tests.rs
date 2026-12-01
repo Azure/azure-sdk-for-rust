@@ -3,6 +3,7 @@
 
 use super::CosmosDriver;
 use crate::{
+    diagnostics::{RequestDiagnostics, RequestEventType},
     driver::{cache::AccountProperties, CosmosDriverRuntimeBuilder},
     models::{
         AccountEndpoint, AccountReference, ContainerProperties, ContainerReference,
@@ -41,12 +42,27 @@ use uuid::Uuid;
 const COMPOSITE_TOKEN: &str = "0:1#100#1=10,1:1#200#1=20";
 const SCOPED_TOKEN: &str = "0:1#100#1=10";
 
+fn assert_session_token_fallback(request: &RequestDiagnostics, expected: Option<&str>) {
+    let details: Vec<_> = request
+        .events()
+        .iter()
+        .filter(|event| event.event_type() == &RequestEventType::CompoundSessionTokenFallback)
+        .map(|event| {
+            event
+                .details()
+                .expect("fallback must describe the consistency outcome")
+        })
+        .collect();
+    assert_eq!(details, expected.as_slice());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scenario {
     Success,
     ExplicitSession,
+    NoTargetProgress,
     ExplicitSessionRetry,
-    GatewaySessionThrottle { resolve_range: bool },
+    GatewaySessionThrottle { range_on_response: Option<usize> },
     GatewaySessionEarlyHedge,
     MixedSessionEarlyHedge,
     TopologyUnavailable,
@@ -188,6 +204,8 @@ impl TransportClient for ScenarioClient {
                             Scenario::EmptyTopology | Scenario::MixedSessionEarlyHedge
                         ) {
                             br#"{"PartitionKeyRanges":[],"_count":0}"#.to_vec()
+                        } else if self.scenario == Scenario::NoTargetProgress {
+                            br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"80"},{"id":"1","minInclusive":"80","maxExclusive":"C0"},{"id":"2","minInclusive":"C0","maxExclusive":"FF"}],"_count":3}"#.to_vec()
                         } else if matches!(
                             self.scenario,
                             Scenario::ExplicitSession
@@ -278,12 +296,11 @@ impl TransportClient for ScenarioClient {
                 | Scenario::GatewaySessionEarlyHedge
                 | Scenario::MixedSessionEarlyHedge
         ) {
-            if attempt == 0
-                && self.scenario
-                    != (Scenario::GatewaySessionThrottle {
-                        resolve_range: false,
-                    })
-            {
+            let range_on_response = match self.scenario {
+                Scenario::GatewaySessionThrottle { range_on_response } => range_on_response,
+                _ => Some(0),
+            };
+            if range_on_response == Some(attempt) {
                 headers.insert("x-ms-documentdb-partitionkeyrangeid", "0");
             }
             headers.insert("x-ms-retry-after-ms", "1");
@@ -720,10 +737,16 @@ async fn classic_compound_and_gateway_v2_single_tokens_do_not_load_topology() {
 
 #[tokio::test]
 async fn gateway_compound_transport_retries_use_response_range_without_loading_topology() {
-    for (resolve_range, max_retry_count) in [(true, 0), (true, 1), (true, 2), (false, 2)] {
+    for (range_on_response, max_retry_count) in [
+        (Some(0), 0),
+        (Some(0), 1),
+        (Some(0), 2),
+        (Some(1), 2),
+        (None, 2),
+    ] {
         let (driver, client, read) = setup(
             account_properties(1, false, false),
-            Scenario::GatewaySessionThrottle { resolve_range },
+            Scenario::GatewaySessionThrottle { range_on_response },
         )
         .await;
         let read = read.with_session_token(COMPOSITE_TOKEN);
@@ -737,26 +760,28 @@ async fn gateway_compound_transport_retries_use_response_range_without_loading_t
         let result = driver
             .execute_singleton_operation(read.clone(), request_options)
             .await;
-        if max_retry_count == 2 {
-            assert_eq!(result.unwrap().status(), StatusCode::Ok);
+        let diagnostics = if max_retry_count == 2 {
+            let response = result.unwrap();
+            assert_eq!(response.status(), StatusCode::Ok);
+            response.diagnostics()
         } else {
-            assert_eq!(
-                result.unwrap_err().status().status_code(),
-                StatusCode::TooManyRequests
-            );
-        }
+            let error = result.unwrap_err();
+            assert_eq!(error.status().status_code(), StatusCode::TooManyRequests);
+            error.diagnostics().unwrap()
+        };
+        let attempts = diagnostics.requests();
+        assert_eq!(attempts.len(), max_retry_count as usize + 1);
         assert_eq!(client.range_requests.load(Ordering::SeqCst), 0);
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), max_retry_count as usize + 1);
-        assert_eq!(requests[0].session.as_deref(), Some(COMPOSITE_TOKEN));
-        for request in &requests[1..] {
+        for (i, (attempt, request)) in attempts.iter().zip(requests.iter()).enumerate() {
+            let range_known = range_on_response.is_some_and(|response| response < i);
+            assert_session_token_fallback(attempt, range_known.then_some("consistency_unchanged"));
             assert_eq!(
                 request.session.as_deref(),
-                (!resolve_range).then_some(COMPOSITE_TOKEN),
+                (!range_known).then_some(COMPOSITE_TOKEN),
                 "{request:?}"
             );
-        }
-        for request in requests.iter() {
             assert!(!request.thin);
             assert_eq!(request.host, "test-east.documents.azure.com");
             assert_eq!(
@@ -934,10 +959,15 @@ async fn explicit_compound_token_that_cannot_be_scoped_uses_eventual_without_a_t
                 if hedging {
                     *client.response_gate.lock().unwrap() = Some(gate);
                 }
-                driver
+                let response = driver
                     .execute_singleton_operation(read.clone(), request_options)
                     .await
                     .unwrap();
+                let attempts = response.diagnostics_ref().requests();
+                assert!(!attempts.is_empty());
+                for attempt in attempts.iter() {
+                    assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
+                }
                 assert!(client.range_requests.load(Ordering::SeqCst) > 0);
                 let requests = client.requests.lock().unwrap();
                 assert_eq!(requests.len(), if hedging { 2 } else { 1 });
@@ -958,6 +988,40 @@ async fn explicit_compound_token_that_cannot_be_scoped_uses_eventual_without_a_t
                     );
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_caller_progress_for_target_is_a_fallback_only_on_gateway_v2() {
+    for v2 in [false, true] {
+        let (driver, client, read) =
+            setup(account_properties(1, v2, false), Scenario::NoTargetProgress).await;
+        driver
+            .resolve_all_partition_key_ranges(read.container().unwrap(), true)
+            .await
+            .unwrap();
+        let mut request_options = options(false);
+        request_options.session_capturing_disabled = Some(true);
+        request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+        let response = driver
+            .execute_singleton_operation(read.with_session_token("1:1#20,2:1#30"), request_options)
+            .await
+            .unwrap();
+        let attempts = response.diagnostics_ref().requests();
+        assert_eq!(attempts.len(), 1);
+        assert_session_token_fallback(&attempts[0], v2.then_some("session_downgraded_to_eventual"));
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].thin, v2);
+        assert_eq!(requests[0].session, None);
+        if v2 {
+            assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
+        } else {
+            assert_eq!(
+                requests[0].gateway_read_consistency_strategy.as_deref(),
+                Some("Session")
+            );
         }
     }
 }
@@ -1025,10 +1089,13 @@ async fn explicit_token_that_cannot_be_scoped_preserves_non_session_read_strateg
         let read = read.with_session_token("unknown:1#10#1=9,1:1#20#1=19");
         let mut request_options = options(false);
         request_options.read_consistency_strategy = Some(strategy);
-        driver
+        let response = driver
             .execute_singleton_operation(read, request_options)
             .await
             .unwrap();
+        let attempts = response.diagnostics_ref().requests();
+        assert_eq!(attempts.len(), 1);
+        assert_session_token_fallback(&attempts[0], Some("consistency_unchanged"));
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].thin);

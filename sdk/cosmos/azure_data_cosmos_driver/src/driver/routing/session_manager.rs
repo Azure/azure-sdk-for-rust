@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-use super::session_container::SessionContainer;
+use super::session_container::{ScopingError, SessionContainer};
 
 /// Determines whether a given resource type + operation type combination targets
 /// the master partition (metadata), meaning session tokens should NOT be
@@ -63,13 +63,13 @@ impl SessionManager {
 
     /// Scopes caller-owned progress using routing metadata, never cached session state.
     ///
-    /// Returns `None` when scoping is unsafe and `Some(None)` when the target lineage has no progress.
+    /// Returns `Ok(None)` when the target lineage has no progress, or an error when scoping is unsafe.
     pub(crate) fn try_scope_explicit_token(
         token: &SessionToken,
         pk_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
         ignore_retired_ranges: bool,
-    ) -> Option<Option<SessionToken>> {
+    ) -> Result<Option<SessionToken>, ScopingError> {
         SessionContainer::try_scope_explicit_token(
             token,
             pk_range_id,

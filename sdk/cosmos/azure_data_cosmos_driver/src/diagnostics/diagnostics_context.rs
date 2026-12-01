@@ -1027,6 +1027,10 @@ pub enum RequestEventType {
     /// Normal routing replaced an operation-specific preferred route.
     RoutingFallback,
 
+    /// The request omitted the caller's compound session token under a gateway fallback policy.
+    /// The event details indicate whether consistency was unchanged or downgraded to Eventual.
+    CompoundSessionTokenFallback,
+
     /// Request sent to transport - we're now waiting for the HTTP client.
     /// From here, reqwest handles DNS, connection, TLS, and sending internally.
     /// We cannot distinguish these phases with reqwest's current API.
@@ -1052,6 +1056,7 @@ impl RequestEventType {
     pub fn as_str(&self) -> &str {
         match self {
             Self::RoutingFallback => "routing_fallback",
+            Self::CompoundSessionTokenFallback => "compound_session_token_fallback",
             Self::TransportStart => "transport_start",
             Self::ResponseHeadersReceived => "response_headers_received",
             Self::TransportComplete => "transport_complete",

@@ -276,7 +276,7 @@ Gateway. If topology loads successfully but the target, lineage, or token
 progress cannot be safely scoped, the attempt omits the token and downgrades
 Session consistency to Eventual. An empty successful lookup takes the same path.
 This intentionally gives up the caller's read-your-writes guarantee for that
-attempt and emits a warning without logging the token. Non-session consistency
+attempt. Non-session consistency
 settings are preserved. Malformed tokens fail before topology is loaded.
 Single-range tokens and attempts already
 routed through Gateway do not trigger this lookup. The lookup is
@@ -292,9 +292,12 @@ Gateway sends only the caller progress for an attempt's physical partition key
 range, using cached topology only. A range learned from a response also applies
 to later retries and hedge legs. Without a resolved physical range, the token is
 sent unchanged. When the range is known but the token cannot be scoped safely,
-the attempt omits the token, keeps its consistency, and logs a
-`compound_session_token_scope_unresolved` warning without the token. Omitting
-the token loses read-your-writes for that attempt, including when a stale
+the attempt omits the token and keeps its consistency. Both gateways record
+`compound_session_token_fallback` in request diagnostics when they take the
+fallback. Gateway V2 also takes it when the token is valid but has no progress
+for the target; Gateway omits the token quietly in that case. Event details report `consistency_unchanged` or
+`session_downgraded_to_eventual`, never the token. Omitting the token loses
+read-your-writes for that attempt, including when a stale
 snapshot does not know a newer range. Query-plan requests never carry a session
 token.
 
@@ -369,8 +372,9 @@ and requests are *per region*. Three interactions follow:
 
 Cached session tokens are **never cleared** by routing decisions. Failover,
 hedging, and session retries all preserve the cache. The explicit compound-token
-fallback in §4 omits only the affected attempt's token and warns about its
-Eventual downgrade; it does not discard cached or caller-owned progress.
+fallback in §4 omits only the affected attempt's token and records
+`compound_session_token_fallback` in request diagnostics; it does not discard
+cached or caller-owned progress.
 
 Cross-region hedging resolves the token for each arm's range and transport, and a `1002`
 observed on either arm propagates into the surrounding retry state (see

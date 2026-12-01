@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use azure_core::http::headers::{AsHeaders, HeaderName, HeaderValue};
+use azure_core::http::headers::{AsHeaders, HeaderName, HeaderValue, Headers};
 use futures::future::{pending, select, Either, Future};
 use futures::FutureExt;
 
@@ -49,9 +49,12 @@ use crate::{
             DATA_PLANE_MAX_THROTTLE_WAIT, METADATA_MAX_PER_RETRY_DELAY,
             METADATA_MAX_THROTTLE_ATTEMPTS, METADATA_MAX_THROTTLE_WAIT,
         },
-        types::{TransportMode, TransportOutcome, TransportRequest, TransportResult},
+        types::{
+            SessionTokenFallback, TransportMode, TransportOutcome, TransportRequest,
+            TransportResult,
+        },
         AuthorizationContext, CosmosTransport, EndpointKey, TransportPipelineConfig,
-        TransportPipelineServices, TransportRequestObserver,
+        TransportPipelineServices,
     },
 };
 
@@ -193,41 +196,53 @@ enum AttemptSessionToken {
 }
 
 impl AttemptSessionToken {
-    fn apply(self, ctx: &mut TransportRequestContext<'_>, is_read_only: bool) {
+    fn apply(
+        self,
+        ctx: &mut TransportRequestContext<'_>,
+        is_read_only: bool,
+    ) -> Option<SessionTokenFallback> {
+        let (token, fallback) = self.resolve(
+            &mut ctx.effective_consistency,
+            &mut ctx.read_consistency_strategy,
+            is_read_only,
+        );
+        ctx.resolved_session_token = token;
+        fallback
+    }
+
+    fn resolve(
+        self,
+        consistency: &mut DefaultConsistencyLevel,
+        strategy: &mut ReadConsistencyStrategy,
+        is_read_only: bool,
+    ) -> (Option<SessionToken>, Option<SessionTokenFallback>) {
         match self {
-            Self::Resolved(token) => ctx.resolved_session_token = token,
-            Self::GatewayScopeUnresolved => {
-                ctx.resolved_session_token = None;
-                tracing::warn!(
-                    activity_id = %ctx.activity_id,
-                    reason = "compound_session_token_scope_unresolved",
-                    "explicit compound session token cannot be scoped to the target partition key range; omitting it"
-                );
-            }
-            Self::CannotScope => {
-                ctx.resolved_session_token = None;
-                if ctx
-                    .read_consistency_strategy
-                    .is_session_effective(ctx.effective_consistency)
-                {
-                    ctx.effective_consistency = DefaultConsistencyLevel::Eventual;
-                    ctx.read_consistency_strategy = if is_read_only {
-                        ReadConsistencyStrategy::Eventual
-                    } else {
-                        ReadConsistencyStrategy::Default
-                    };
-                    tracing::warn!(
-                        activity_id = %ctx.activity_id,
-                        "explicit session token cannot be safely scoped; sending without a session token at Eventual consistency"
-                    );
+            Self::Resolved(token) => (token, None),
+            Self::CannotScope if strategy.is_session_effective(*consistency) => {
+                *consistency = DefaultConsistencyLevel::Eventual;
+                *strategy = if is_read_only {
+                    ReadConsistencyStrategy::Eventual
                 } else {
-                    tracing::warn!(
-                        activity_id = %ctx.activity_id,
-                        "explicit session token cannot be safely scoped; omitting it without changing non-session consistency"
-                    );
-                }
+                    ReadConsistencyStrategy::Default
+                };
+                (
+                    None,
+                    Some(SessionTokenFallback::SessionDowngradedToEventual),
+                )
+            }
+            Self::CannotScope | Self::GatewayScopeUnresolved => {
+                (None, Some(SessionTokenFallback::ConsistencyUnchanged))
             }
         }
+    }
+}
+
+fn set_session_token_header(headers: &mut Headers, token: Option<&SessionToken>) {
+    let name = HeaderName::from_static(request_header_names::SESSION_TOKEN);
+    if let Some(token) = token {
+        headers.insert(name, HeaderValue::from(token.as_str().to_owned()));
+    } else {
+        headers.remove(name);
     }
 }
 
@@ -321,9 +336,9 @@ fn scope_explicit_compound_token(
         gateway,
     );
     match (scoped, gateway) {
-        (Some(scoped), true) => AttemptSessionToken::Resolved(scoped),
-        (None, true) => AttemptSessionToken::GatewayScopeUnresolved,
-        (Some(Some(scoped)), false) => AttemptSessionToken::Resolved(Some(scoped)),
+        (Ok(scoped), true) => AttemptSessionToken::Resolved(scoped),
+        (Err(_), true) => AttemptSessionToken::GatewayScopeUnresolved,
+        (Ok(Some(scoped)), false) => AttemptSessionToken::Resolved(Some(scoped)),
         (_, false) => AttemptSessionToken::CannotScope,
     }
 }
@@ -363,71 +378,57 @@ fn prepare_session_token_for_attempt(
     )
 }
 
-/// Re-scopes later Gateway sends after any response reveals the attempt's physical range.
-struct GatewaySessionTokenObserver<'a> {
+/// The first response range is shared across hedge legs; each Gateway leg scopes its own request once.
+pub(crate) struct SessionTokenRetryState<'a> {
+    pub(crate) response_range: &'a OnceLock<PartitionKeyRangeId>,
     operation: &'a CosmosOperation,
-    token: &'a SessionToken,
     overrides: &'a OperationOverrides,
-    context: TransportRequestContext<'a>,
-    target: &'a OnceLock<PartitionKeyRangeId>,
-    prepared_with_target: bool,
+    pending_token: Option<&'a SessionToken>,
 }
 
-impl<'a> GatewaySessionTokenObserver<'a> {
+impl<'a> SessionTokenRetryState<'a> {
     fn new(
         operation: &'a CosmosOperation,
         overrides: &'a OperationOverrides,
-        context: TransportRequestContext<'a>,
-        target: &'a OnceLock<PartitionKeyRangeId>,
-        prepared_with_target: bool,
+        prepared_range: Option<&PartitionKeyRangeId>,
+        response_range: &'a OnceLock<PartitionKeyRangeId>,
     ) -> Option<Self> {
+        if prepared_range.is_some() {
+            return None;
+        }
         let token = operation.request_headers().session_token.as_ref()?;
-        token.as_str().contains(',').then(|| Self {
+        token.as_str().contains(',').then_some(Self {
+            response_range,
             operation,
-            token,
             overrides,
-            context,
-            target,
-            prepared_with_target,
+            pending_token: Some(token),
         })
     }
-}
 
-impl TransportRequestObserver for GatewaySessionTokenObserver<'_> {
-    fn before_send(&mut self, request: &mut TransportRequest) {
-        // Gateway V2 attempts already scope against loaded topology and encode consistency changes.
-        if self.context.routing.transport_mode != TransportMode::Gateway {
+    pub(crate) fn scope_gateway_request(&mut self, request: &mut TransportRequest) {
+        if request.transport_mode != TransportMode::Gateway {
             return;
         }
-        let Some(target) = self.target.get().filter(|_| !self.prepared_with_target) else {
+        let Some(target) = self.response_range.get() else {
             return;
         };
-        scope_explicit_compound_token(
+        let Some(token) = self.pending_token.take() else {
+            return;
+        };
+        let (token, fallback) = scope_explicit_compound_token(
             self.operation,
-            self.token,
+            token,
             TransportMode::Gateway,
             Some(target),
             self.overrides,
         )
-        .apply(&mut self.context, self.operation.is_read_only());
-        let name = HeaderName::from_static(request_header_names::SESSION_TOKEN);
-        request.headers.remove(name.clone());
-        if let Some(token) = &self.context.resolved_session_token {
-            request
-                .headers
-                .insert(name, HeaderValue::from(token.as_str().to_owned()));
-        }
-        self.prepared_with_target = true;
-    }
-
-    fn on_response(&mut self, result: &TransportResult) {
-        if let Some(id) = result
-            .cosmos_headers()
-            .and_then(|headers| headers.partition_key_range_id.as_deref())
-        {
-            self.target
-                .get_or_init(|| PartitionKeyRangeId::from(id.to_owned()));
-        }
+        .resolve(
+            &mut request.effective_consistency,
+            &mut request.read_consistency_strategy,
+            self.operation.is_read_only(),
+        );
+        set_session_token_header(&mut request.headers, token.as_ref());
+        request.session_token_fallback = fallback;
     }
 }
 
@@ -1225,28 +1226,32 @@ pub(crate) async fn execute_operation_pipeline(
         // ── STAGE 3: Build transport request ───────────────────────────
         let execution_context = compute_execution_context(&retry_state);
 
-        let mut ctx = TransportRequestContext {
-            routing: &routing,
-            activity_id,
-            execution_context,
-            deadline,
-            effective_consistency: attempt_effective_consistency,
-            read_consistency_strategy: if operation.is_read_only() {
-                attempt_read_consistency_strategy
-            } else {
-                ReadConsistencyStrategy::Default
-            },
-            resolved_session_token: None,
-            throughput_control,
+        let mut transport_request = {
+            let mut ctx = TransportRequestContext {
+                routing: &routing,
+                activity_id,
+                execution_context,
+                deadline,
+                effective_consistency: attempt_effective_consistency,
+                read_consistency_strategy: if operation.is_read_only() {
+                    attempt_read_consistency_strategy
+                } else {
+                    ReadConsistencyStrategy::Default
+                },
+                resolved_session_token: None,
+                throughput_control,
+            };
+            let session_token_fallback =
+                attempt_session_token.apply(&mut ctx, operation.is_read_only());
+            build_transport_request_with_fault_injection(
+                operation,
+                &overrides,
+                custom_headers,
+                &ctx,
+                session_token_fallback,
+                fault_injection_enabled,
+            )?
         };
-        attempt_session_token.apply(&mut ctx, operation.is_read_only());
-        let mut transport_request = build_transport_request_with_fault_injection(
-            operation,
-            &overrides,
-            custom_headers,
-            &ctx,
-            fault_injection_enabled,
-        )?;
 
         // Spec 0010, Hub-region processing header, §3 / public spec §3.4:
         // Emit the `x-ms-cosmos-hub-region-processing-only: True` header
@@ -1283,13 +1288,6 @@ pub(crate) async fn execute_operation_pipeline(
             .clone()
             .map(OnceLock::from)
             .unwrap_or_default();
-        let mut session_observer = GatewaySessionTokenObserver::new(
-            operation,
-            &overrides,
-            ctx,
-            &session_target,
-            retry_state.partition_key_range_id.is_some(),
-        );
         let result = transport::execute(
             transport_request,
             &TransportPipelineConfig {
@@ -1313,9 +1311,12 @@ pub(crate) async fn execute_operation_pipeline(
                 clock: Default::default(),
             },
             &mut diagnostics,
-            session_observer
-                .as_mut()
-                .map(|observer| observer as &mut dyn TransportRequestObserver),
+            SessionTokenRetryState::new(
+                operation,
+                &overrides,
+                retry_state.partition_key_range_id.as_ref(),
+                &session_target,
+            ),
         )
         .await;
 
@@ -2644,7 +2645,14 @@ fn build_transport_request(
     custom_headers: Option<&std::collections::HashMap<HeaderName, HeaderValue>>,
     ctx: &TransportRequestContext<'_>,
 ) -> crate::error::Result<TransportRequest> {
-    build_transport_request_with_fault_injection(operation, overrides, custom_headers, ctx, false)
+    build_transport_request_with_fault_injection(
+        operation,
+        overrides,
+        custom_headers,
+        ctx,
+        None,
+        false,
+    )
 }
 
 fn build_transport_request_with_fault_injection(
@@ -2652,6 +2660,7 @@ fn build_transport_request_with_fault_injection(
     overrides: &OperationOverrides,
     custom_headers: Option<&std::collections::HashMap<HeaderName, HeaderValue>>,
     ctx: &TransportRequestContext<'_>,
+    session_token_fallback: Option<SessionTokenFallback>,
     fault_injection_enabled: bool,
 ) -> crate::error::Result<TransportRequest> {
     let paths = operation.compute_resource_paths();
@@ -2844,13 +2853,7 @@ fn build_transport_request_with_fault_injection(
     };
 
     // Resolution is authoritative, including when an explicit token is omitted.
-    headers.remove(HeaderName::from_static(request_header_names::SESSION_TOKEN));
-    if let Some(token) = &ctx.resolved_session_token {
-        headers.insert(
-            request_header_names::SESSION_TOKEN,
-            HeaderValue::from(token.as_str().to_owned()),
-        );
-    }
+    set_session_token_header(&mut headers, ctx.resolved_session_token.as_ref());
 
     // Add throughput control headers, if any layer (direct override or
     // resolved group) produced a value.
@@ -2885,6 +2888,7 @@ fn build_transport_request_with_fault_injection(
         auth_context,
         execution_context: ctx.execution_context,
         routing_fallback: ctx.routing.routing_fallback,
+        session_token_fallback,
         deadline: ctx.deadline.into(),
     })
 }
@@ -3862,16 +3866,10 @@ fn maybe_upgrade_to_hedge<'a>(
 ///
 /// Differences from the inline loop body:
 ///
-/// - **No per-state `hub_region_processing_only` latch.** Each hedge
-///   today runs a single transport attempt with no retry loop, so the
-///   per-state latch has nothing to drive. The cross-hedge shared
-///   latch is plumbed through `shared_hub_region_latch` instead — the
-///   secondary reads it on its first request so a 1002 latched by the
-///   main pipeline (before hedging upgraded) immediately gets the
-///   `x-ms-cosmos-hub-region-processing-only` header.
-/// - **No `partition_key_range_id` capture.** The PK range ID is already
-///   known to the surrounding `execute_operation_pipeline` (the
-///   triggering attempt populated it) and is read-only inside a hedge.
+/// - Hedge legs read `shared_hub_region_latch` before their first send.
+///   Their transport-local retries reuse that header.
+/// - Hedge legs share the first response range for explicit compound-token scoping.
+///   Only the winning response advances the automatic session cache.
 async fn perform_single_attempt(
     ctx: &AttemptContext<'_>,
     routing: &RoutingDecision,
@@ -3890,25 +3888,28 @@ async fn perform_single_attempt(
         ctx.session_token_resolution_active,
     );
 
-    let mut request_ctx = TransportRequestContext {
-        routing,
-        activity_id: ctx.activity_id,
-        execution_context,
-        deadline: ctx.deadline,
-        resolved_session_token: None,
-        throughput_control: ctx.throughput_control,
-        effective_consistency: ctx.effective_consistency,
-        read_consistency_strategy: ctx.read_consistency_strategy,
+    let mut transport_request = {
+        let mut request_ctx = TransportRequestContext {
+            routing,
+            activity_id: ctx.activity_id,
+            execution_context,
+            deadline: ctx.deadline,
+            resolved_session_token: None,
+            throughput_control: ctx.throughput_control,
+            effective_consistency: ctx.effective_consistency,
+            read_consistency_strategy: ctx.read_consistency_strategy,
+        };
+        let session_token_fallback =
+            attempt_session_token.apply(&mut request_ctx, ctx.operation.is_read_only());
+        build_transport_request_with_fault_injection(
+            ctx.operation,
+            ctx.overrides,
+            ctx.custom_headers,
+            &request_ctx,
+            session_token_fallback,
+            ctx.fault_injection_enabled,
+        )?
     };
-    attempt_session_token.apply(&mut request_ctx, ctx.operation.is_read_only());
-
-    let mut transport_request = build_transport_request_with_fault_injection(
-        ctx.operation,
-        ctx.overrides,
-        ctx.custom_headers,
-        &request_ctx,
-        ctx.fault_injection_enabled,
-    )?;
     // Hedging attempts have no per-state latch to consult — the only
     // signal is the cross-hedge shared latch.
     if should_emit_hub_region_header(false, shared_hub_region_latch) {
@@ -3950,13 +3951,6 @@ async fn perform_single_attempt(
         .copied()
         .unwrap_or(default_wait);
 
-    let mut session_observer = GatewaySessionTokenObserver::new(
-        ctx.operation,
-        ctx.overrides,
-        request_ctx,
-        session_target,
-        ctx.partition_key_range_id.is_some(),
-    );
     let result = transport::execute(
         transport_request,
         &TransportPipelineConfig {
@@ -3980,9 +3974,12 @@ async fn perform_single_attempt(
             clock: Default::default(),
         },
         diagnostics,
-        session_observer
-            .as_mut()
-            .map(|observer| observer as &mut dyn TransportRequestObserver),
+        SessionTokenRetryState::new(
+            ctx.operation,
+            ctx.overrides,
+            ctx.partition_key_range_id.as_ref(),
+            session_target,
+        ),
     )
     .await;
 
@@ -5550,16 +5547,9 @@ mod probe_cleanup_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
 
     use azure_core::http::headers::{HeaderName, HeaderValue};
-    use tracing_subscriber::{
-        layer::{Context, SubscriberExt},
-        Layer,
-    };
     use url::Url;
 
     #[cfg(feature = "fault_injection")]
@@ -6274,73 +6264,6 @@ mod tests {
     }
 
     #[test]
-    fn gateway_scope_failure_emits_stable_warning_reason() {
-        // Isolate tracing's global callsite cache from concurrently running tests.
-        if std::env::var_os("COSMOS_SESSION_SCOPE_LOG_TEST_CHILD").is_none() {
-            let test = concat!(
-                module_path!(),
-                "::gateway_scope_failure_emits_stable_warning_reason"
-            );
-            let test = test.split_once("::").unwrap().1;
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture", "--test-threads=1"])
-                .env("COSMOS_SESSION_SCOPE_LOG_TEST_CHILD", "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "isolated log test failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        let reasons = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(WarningReasons(Arc::clone(&reasons)));
-        let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()))
-            .with_session_token("0:1#10,child:1#30");
-        let manager = SessionManager::new();
-        tracing::subscriber::with_default(subscriber, || {
-            let map = test_session_topology(serde_json::json!([
-                {"id":"0","minInclusive":"","maxExclusive":"80"},
-                {"id":"1","minInclusive":"80","maxExclusive":"FF"}
-            ]));
-            for routing_map in [Some(map), None] {
-                let overrides = gateway_range_overrides("0", routing_map);
-                assert_eq!(
-                    gateway_attempt_session_header(&manager, &operation, &overrides, false),
-                    None
-                );
-            }
-        });
-        assert_eq!(
-            *reasons.lock().unwrap(),
-            vec!["compound_session_token_scope_unresolved".to_owned(); 2]
-        );
-    }
-
-    struct WarningReasons(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for WarningReasons {
-        fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
-            struct Reason(Option<String>);
-            impl tracing::field::Visit for Reason {
-                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                    if field.name() == "reason" {
-                        self.0 = Some(value.to_owned());
-                    }
-                }
-                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
-            }
-            if *event.metadata().level() == tracing::Level::WARN {
-                let mut reason = Reason(None);
-                event.record(&mut reason);
-                self.0.lock().unwrap().extend(reason.0);
-            }
-        }
-    }
-
-    #[test]
     fn gateway_keeps_quiet_omission_and_passthrough_without_range() {
         let manager = SessionManager::new();
         let map = test_session_topology(serde_json::json!([
@@ -6981,6 +6904,7 @@ mod tests {
             &OperationOverrides::default(),
             None,
             &ctx,
+            None,
             false,
         )
         .expect("request should build");
@@ -6995,6 +6919,7 @@ mod tests {
             &OperationOverrides::default(),
             None,
             &ctx,
+            None,
             true,
         )
         .expect("request should build");

@@ -10,6 +10,7 @@
 use crate::{
     clock::Clock,
     diagnostics::{DiagnosticsContextBuilder, PipelineKind, RequestSentStatus, TransportSecurity},
+    driver::pipeline::operation_pipeline::SessionTokenRetryState,
     models::Credential,
     pipeline::{
         transport::{
@@ -73,19 +74,13 @@ pub(crate) struct TransportPipelineServices<'a> {
     pub clock: Clock,
 }
 
-/// Carries operation-owned response state into subsequent sends without changing retry policy.
-pub(crate) trait TransportRequestObserver: Send {
-    fn before_send(&mut self, request: &mut TransportRequest);
-    fn on_response(&mut self, result: &TransportResult);
-}
-
 /// Prepares and dispatches a request, recovering failures only against the same target.
 pub(crate) async fn execute(
     mut request: TransportRequest,
     config: &TransportPipelineConfig<'_>,
     services: &TransportPipelineServices<'_>,
     diagnostics: &mut DiagnosticsContextBuilder,
-    mut observer: Option<&mut dyn TransportRequestObserver>,
+    mut session: Option<SessionTokenRetryState<'_>>,
 ) -> TransportResult {
     let mut progress = TransportRetryProgress::default();
     loop {
@@ -94,8 +89,8 @@ pub(crate) async fn execute(
             return TransportResult::deadline_exceeded(RequestSentStatus::NotSent);
         }
 
-        if let Some(observer) = observer.as_mut() {
-            observer.before_send(&mut request);
+        if let Some(state) = &mut session {
+            state.scope_gateway_request(&mut request);
         }
         let mut request_diagnostics =
             diagnostics::start_attempt(&request, config, services, &progress, diagnostics);
@@ -139,8 +134,13 @@ pub(crate) async fn execute(
             Err(error) => error.result(),
         };
         tracing::debug!(outcome = ?result.outcome, "transport request complete");
-        if let Some(observer) = observer.as_mut() {
-            observer.on_response(result);
+        if let (Some(state), Some(id)) = (
+            &session,
+            result
+                .cosmos_headers()
+                .and_then(|headers| headers.partition_key_range_id.as_ref()),
+        ) {
+            state.response_range.get_or_init(|| id.clone().into());
         }
 
         match outcome {

@@ -325,6 +325,7 @@ pub(super) fn test_request(deadline: Option<Instant>) -> TransportRequest {
         ),
         execution_context: ExecutionContext::Initial,
         routing_fallback: None,
+        session_token_fallback: None,
         deadline: deadline.into(),
     }
 }
@@ -431,6 +432,7 @@ fn gateway_v2_transport_request(transport_mode: TransportMode) -> TransportReque
         ),
         execution_context: ExecutionContext::Initial,
         routing_fallback: None,
+        session_token_fallback: None,
         deadline: None.into(),
     }
 }
