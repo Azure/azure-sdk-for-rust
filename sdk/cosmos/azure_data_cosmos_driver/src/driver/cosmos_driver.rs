@@ -3500,129 +3500,156 @@ impl CosmosDriver {
         container: Option<ContainerReference>,
         options: OperationOptions,
     ) -> crate::error::Result<Option<crate::models::CosmosResponse>> {
-        let result = Box::pin(async {
-            if !self.initialized.load(Ordering::Acquire) {
-                let endpoint = AccountEndpoint::from(self.options.account());
-                return Err(crate::error::CosmosError::builder()
-                    .with_status(crate::error::status_codes::CLIENT_DRIVER_NOT_INITIALIZED)
-                    .with_message(format!(
-                        "CosmosDriver for {endpoint} has not been initialized; call initialize() or \
-                         use CosmosDriverRuntime::create_driver() which initializes automatically"
-                    ))
-                    .build());
-            }
-            // A page that advanced the plan but never reached the caller makes
-            // the plan unusable, not merely unable to mint a token: the next
-            // page would be the one *after* the page that was lost. Refuse it
-            // here so the caller cannot silently step over the gap.
-            if plan.continuation_poisoned() {
-                return Err(OperationPlan::poisoned_error());
-            }
-            tracing::debug!("plan execution started");
-
-            let absolute_deadline = plan
-                .take_initial_execution_deadline()
-                .or_else(|| plan.operation.absolute_deadline())
-                .or_else(|| {
-                    self.operation_options_view(&options)
-                        .end_to_end_latency_policy()
-                        .map(|policy| Instant::now() + policy.timeout())
-                });
-            let recovery_allowed = !plan.is_resumed
-                && !plan.has_progressed
-                && !plan.container_recreation_recovery_attempted;
-            let (result, successful_requests, recovery_outcome) = self
-                .execute_plan_once(plan, container, &options, absolute_deadline)
-                .await;
-            if recovery_outcome != ContainerRecreationRecoveryOutcome::NotAttempted {
-                plan.container_recreation_recovery_attempted = true;
-            }
-            if successful_requests > 0 || matches!(&result, Ok(Some(_))) {
-                plan.has_progressed = true;
-            }
-
-            let Err(error) = result else {
-                return Self::finalize_plan_response(plan, result);
-            };
-            if !recovery_allowed
-                || successful_requests > 0
-                || !is_container_recreation_status(&error.status())
-            {
-                return Err(error);
-            }
-            plan.container_recreation_recovery_attempted = true;
-
-            let mut operation = plan.operation.as_ref().clone();
-            let recovered = match recovery_outcome {
-                ContainerRecreationRecoveryOutcome::NotAttempted => {
-                    container_recreation_recovery_eligible(&operation, &options)
-                        && self
-                            .try_recover_recreated_container(&mut operation, &options)
-                            .await?
+        Box::pin(async move {
+            let result = self.execute_plan_attempt(plan, container, options).await;
+            match (result, plan.query_plan_source) {
+                (Ok(Some(response)), Some(source)) => {
+                    Ok(Some(response.with_query_plan_source(source)))
                 }
-                ContainerRecreationRecoveryOutcome::PlanRebuildRequired => {
-                    self.canonicalize_operation_container(&mut operation).await?
+                (Err(error), Some(source)) => {
+                    Err(Self::error_with_query_plan_source(error, source, None))
                 }
-                ContainerRecreationRecoveryOutcome::Attempted => false,
-            };
-            if !recovered {
-                return Err(error);
+                (result, _) => result,
             }
-
-            let prior_diagnostics = error.diagnostics();
-            let replacement_container = operation.container().cloned();
-            let plan_options = plan.plan_options.clone();
-            let persistent_deadline = plan.operation.absolute_deadline();
-            let operation = operation.with_absolute_deadline(absolute_deadline);
-            *plan = self
-                .plan_operation_resolved(operation, &options, None, &plan_options, None)
-                .await?;
-            plan.reset_replan_deadlines(persistent_deadline);
-            plan.container_recreation_recovery_attempted = true;
-            let (retry_result, retry_successes, _) = self
-                .execute_plan_once(plan, replacement_container, &options, absolute_deadline)
-                .await;
-            let retry_result = match retry_result {
-                Ok(Some(response)) => Ok(Some(match prior_diagnostics {
-                    Some(prior) => response.with_aggregated_prior_diagnostics(&[prior]),
-                    None => response,
-                })),
-                Ok(None) => Ok(None),
-                Err(retry_error) => {
-                    let combined = match (prior_diagnostics, retry_error.diagnostics()) {
-                        (Some(prior), Some(current)) => {
-                            DiagnosticsContext::aggregate_sub_operations(&[prior, current])
-                                .map(Arc::new)
-                        }
-                        (Some(prior), None) => Some(prior),
-                        (None, Some(current)) => Some(current),
-                        (None, None) => None,
-                    };
-                    let mut builder = crate::error::CosmosErrorBuilder::from_error(retry_error);
-                    if let Some(diagnostics) = combined {
-                        builder = builder.with_diagnostics(diagnostics);
-                    }
-                    Err(builder.build())
-                }
-            };
-            if retry_successes > 0 || matches!(&retry_result, Ok(Some(_))) {
-                plan.has_progressed = true;
-            }
-            Self::finalize_plan_response(plan, retry_result)
         })
-        .await;
-        match (result, plan.query_plan_source) {
-            (Ok(Some(response)), Some(source)) => Ok(Some(response.with_query_plan_source(source))),
-            (Err(error), Some(source)) => Err(Self::error_with_query_plan_source(error, source)),
-            (result, _) => result,
+        .await
+    }
+
+    async fn execute_plan_attempt(
+        &self,
+        plan: &mut OperationPlan,
+        container: Option<ContainerReference>,
+        options: OperationOptions,
+    ) -> crate::error::Result<Option<crate::models::CosmosResponse>> {
+        if !self.initialized.load(Ordering::Acquire) {
+            let endpoint = AccountEndpoint::from(self.options.account());
+            return Err(crate::error::CosmosError::builder()
+                .with_status(crate::error::status_codes::CLIENT_DRIVER_NOT_INITIALIZED)
+                .with_message(format!(
+                    "CosmosDriver for {endpoint} has not been initialized; call initialize() or \
+                         use CosmosDriverRuntime::create_driver() which initializes automatically"
+                ))
+                .build());
         }
+        // A page that advanced the plan but never reached the caller makes
+        // the plan unusable, not merely unable to mint a token: the next
+        // page would be the one *after* the page that was lost. Refuse it
+        // here so the caller cannot silently step over the gap.
+        if plan.continuation_poisoned() {
+            return Err(OperationPlan::poisoned_error());
+        }
+        tracing::debug!("plan execution started");
+
+        let absolute_deadline = plan
+            .take_initial_execution_deadline()
+            .or_else(|| plan.operation.absolute_deadline())
+            .or_else(|| {
+                self.operation_options_view(&options)
+                    .end_to_end_latency_policy()
+                    .map(|policy| Instant::now() + policy.timeout())
+            });
+        let recovery_allowed = !plan.is_resumed
+            && !plan.has_progressed
+            && !plan.container_recreation_recovery_attempted;
+        let (result, successful_requests, recovery_outcome) = self
+            .execute_plan_once(plan, container, &options, absolute_deadline)
+            .await;
+        if recovery_outcome != ContainerRecreationRecoveryOutcome::NotAttempted {
+            plan.container_recreation_recovery_attempted = true;
+        }
+        if successful_requests > 0 || matches!(&result, Ok(Some(_))) {
+            plan.has_progressed = true;
+        }
+
+        let Err(error) = result else {
+            return Self::finalize_plan_response(plan, result);
+        };
+        if !recovery_allowed
+            || successful_requests > 0
+            || !is_container_recreation_status(&error.status())
+        {
+            return Err(error);
+        }
+        plan.container_recreation_recovery_attempted = true;
+
+        let mut operation = plan.operation.as_ref().clone();
+        let recovered = match recovery_outcome {
+            ContainerRecreationRecoveryOutcome::NotAttempted => {
+                container_recreation_recovery_eligible(&operation, &options)
+                    && self
+                        .try_recover_recreated_container(&mut operation, &options)
+                        .await?
+            }
+            ContainerRecreationRecoveryOutcome::PlanRebuildRequired => {
+                self.canonicalize_operation_container(&mut operation)
+                    .await?
+            }
+            ContainerRecreationRecoveryOutcome::Attempted => false,
+        };
+        if !recovered {
+            return Err(error);
+        }
+
+        let prior_diagnostics = error.diagnostics();
+        let replacement_container = operation.container().cloned();
+        let plan_options = plan.plan_options.clone();
+        let persistent_deadline = plan.operation.absolute_deadline();
+        let operation = operation.with_absolute_deadline(absolute_deadline);
+        *plan = self
+            .plan_operation_resolved(operation, &options, None, &plan_options, None)
+            .await?;
+        plan.reset_replan_deadlines(persistent_deadline);
+        plan.container_recreation_recovery_attempted = true;
+        let (retry_result, retry_successes, _) = self
+            .execute_plan_once(plan, replacement_container, &options, absolute_deadline)
+            .await;
+        let retry_result = match retry_result {
+            Ok(Some(response)) => Ok(Some(match prior_diagnostics {
+                Some(prior) => response.with_aggregated_prior_diagnostics(&[prior]),
+                None => response,
+            })),
+            Ok(None) => Ok(None),
+            Err(retry_error) => {
+                let combined = match (prior_diagnostics, retry_error.diagnostics()) {
+                    (Some(prior), Some(current)) => {
+                        DiagnosticsContext::aggregate_sub_operations(&[prior, current])
+                            .map(Arc::new)
+                    }
+                    (Some(prior), None) => Some(prior),
+                    (None, Some(current)) => Some(current),
+                    (None, None) => None,
+                };
+                let mut builder = crate::error::CosmosErrorBuilder::from_error(retry_error);
+                if let Some(diagnostics) = combined {
+                    builder = builder.with_diagnostics(diagnostics);
+                }
+                Err(builder.build())
+            }
+        };
+        if retry_successes > 0 || matches!(&retry_result, Ok(Some(_))) {
+            plan.has_progressed = true;
+        }
+        Self::finalize_plan_response(plan, retry_result)
     }
 
     fn error_with_query_plan_source(
         error: crate::error::CosmosError,
         source: &'static str,
+        fallback: Option<DiagnosticsContextBuilder>,
     ) -> crate::error::CosmosError {
-        if let Some(diagnostics) = error.diagnostics() {
+        let diagnostics = error.diagnostics().or_else(|| {
+            fallback.map(|mut builder| {
+                builder.set_operation_status(
+                    error.status().status_code(),
+                    error.status().sub_status(),
+                );
+                Arc::new(builder.complete())
+            })
+        });
+        if let Some(diagnostics) = diagnostics {
+            if diagnostics.dataflow().is_some() {
+                return error;
+            }
             let diagnostics = Arc::new(diagnostics.clone_with_query_plan_source(source));
             crate::error::CosmosErrorBuilder::from_error(error)
                 .with_diagnostics(diagnostics)
@@ -4846,6 +4873,10 @@ impl CosmosDriver {
 
         // `Box::pin` keeps `plan_operation`'s future small. Inlined, it grows to
         // 17,288 bytes and trips `clippy::large_futures` at five caller sites.
+        let planning_diagnostics = self.new_planning_diagnostics(
+            operation.resource_reference().account(),
+            operation.db_operation_name(),
+        );
         let (resolved, source) = Box::pin(query_planning::resolve_query_plan(
             self,
             container,
@@ -4953,7 +4984,9 @@ impl CosmosDriver {
             finalize_query_plan(pipeline, operation)
         })
         .await
-        .map_err(|error| Self::error_with_query_plan_source(error, source))
+        .map_err(|error| {
+            Self::error_with_query_plan_source(error, source, Some(planning_diagnostics))
+        })
     }
 
     /// Returns all partition key ranges for a container, ordered by min EPK.
@@ -8944,6 +8977,17 @@ mod tests {
             .unwrap_err();
         let diagnostics = error.diagnostics().unwrap();
         assert_eq!(diagnostics.dataflow().unwrap().plan().source(), "local");
+        let error = CosmosDriver::error_with_query_plan_source(error, "remote", None);
+        assert_eq!(
+            error
+                .diagnostics()
+                .unwrap()
+                .dataflow()
+                .unwrap()
+                .plan()
+                .source(),
+            "local"
+        );
     }
 
     #[tokio::test]

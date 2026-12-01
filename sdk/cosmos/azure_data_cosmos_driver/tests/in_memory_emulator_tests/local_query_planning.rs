@@ -119,6 +119,32 @@ async fn query_pages_report_plan_source() {
 }
 
 #[tokio::test]
+async fn rejected_plan_reports_source_in_error_diagnostics() {
+    let (_emulator, _recorder, driver) = setup().await;
+    let container = driver
+        .resolve_container("testdb", "testcoll", OperationOptions::default())
+        .await
+        .unwrap();
+    let error = match driver
+        .plan_operation(
+            query(&container, "SELECT * FROM c"),
+            &OperationOptions::default(),
+            None,
+            &PlanOptions::default()
+                .with_query_plan_mode(QueryPlanMode::GatewayOnly)
+                .with_max_fan_out(0),
+        )
+        .await
+    {
+        Ok(_) => panic!("the fan-out limit should reject the plan"),
+        Err(error) => error,
+    };
+    let diagnostics = error.diagnostics().unwrap();
+    assert_eq!(diagnostics.dataflow().unwrap().plan().source(), "remote");
+    assert_eq!(diagnostics.status().copied(), Some(error.status()));
+}
+
+#[tokio::test]
 async fn per_request_gateway_only_mode_bypasses_local_query_planning() {
     let (_emulator, recorder, driver) = setup().await;
     let container = driver
