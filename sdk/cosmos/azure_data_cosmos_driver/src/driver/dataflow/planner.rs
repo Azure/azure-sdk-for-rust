@@ -512,24 +512,6 @@ pub(crate) async fn build_hybrid_search(
     Ok(Pipeline::new(Box::new(node)))
 }
 
-/// Composes aggregate, grouped, and distinct-count execution above the merge source.
-#[cfg(test)]
-pub(crate) async fn build_advanced_query_pipeline(
-    query_plan: &QueryPlan,
-    topology_provider: &mut dyn TopologyProvider,
-    operation: &Arc<CosmosOperation>,
-    resume: Option<PipelineNodeState>,
-) -> crate::error::Result<Pipeline> {
-    build_advanced_query_pipeline_with_max_buffered_query_window(
-        query_plan,
-        topology_provider,
-        operation,
-        resume,
-        crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
-    )
-    .await
-}
-
 pub(crate) async fn build_advanced_query_pipeline_with_max_buffered_query_window(
     query_plan: &QueryPlan,
     topology_provider: &mut dyn TopologyProvider,
@@ -3541,8 +3523,14 @@ mod tests {
             );
             let mut topology =
                 MockTopologyProvider::new(vec![Ok(vec![rr("", "80", "0")?, rr("80", "FF", "1")?])]);
-            let mut pipeline =
-                build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
+            let mut pipeline = build_advanced_query_pipeline_with_max_buffered_query_window(
+                &plan,
+                &mut topology,
+                &operation,
+                None,
+                crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+            )
+            .await?;
             let mut executor = MockRequestExecutor::new(pages.into_iter().map(Ok).collect());
             let mut context = PipelineContext::new(&mut executor, Some(&mut topology));
             let page = pipeline
@@ -3587,23 +3575,29 @@ mod tests {
             ..plan_with_ranges(vec![qr("", "FF")])
         };
         let operation = Arc::new(cross_partition_query_operation());
-        let error =
-            build_advanced_query_pipeline(&plan, &mut NoopTopologyProvider, &operation, None)
-                .await
-                .unwrap_err();
+        let error = build_advanced_query_pipeline_with_max_buffered_query_window(
+            &plan,
+            &mut NoopTopologyProvider,
+            &operation,
+            None,
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error.status(),
             crate::error::status_codes::SERIALIZATION_RESPONSE_BODY_INVALID
         );
         plan.query_info.as_mut().unwrap().rewritten_query =
             Some("SELECT VALUE [{\"item\":COUNT(1)}] FROM c".into());
-        let error = build_advanced_query_pipeline(
+        let error = build_advanced_query_pipeline_with_max_buffered_query_window(
             &plan,
             &mut NoopTopologyProvider,
             &operation,
             Some(PipelineNodeState::Request {
                 server_continuation: Some("partial".into()),
             }),
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
         )
         .await
         .unwrap_err();
@@ -3630,11 +3624,12 @@ mod tests {
                     query_info: Some(info),
                     ..plan_with_ranges(vec![qr("", "FF")])
                 };
-                let error = build_advanced_query_pipeline(
+                let error = build_advanced_query_pipeline_with_max_buffered_query_window(
                     &plan,
                     &mut NoopTopologyProvider,
                     &Arc::new(cross_partition_query_operation()),
                     None,
+                    crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
                 )
                 .await
                 .unwrap_err();
@@ -3769,8 +3764,14 @@ mod tests {
                     rr("", "80", "0")?,
                     rr("80", "FF", "1")?,
                 ])]);
-                let mut pipeline =
-                    build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
+                let mut pipeline = build_advanced_query_pipeline_with_max_buffered_query_window(
+                    &plan,
+                    &mut topology,
+                    &operation,
+                    None,
+                    crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+                )
+                .await?;
                 let partial = |key, count| {
                     let cell = serde_json::json!({"item": count});
                     let payload = if select_value {
@@ -3835,17 +3836,25 @@ mod tests {
             ),
         );
         let mut topology = MockTopologyProvider::new(vec![Ok(vec![rr("", "FF", "0")?])]);
-        let fresh = build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
+        let fresh = build_advanced_query_pipeline_with_max_buffered_query_window(
+            &plan,
+            &mut topology,
+            &operation,
+            None,
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+        )
+        .await?;
         let snapshot = fresh.snapshot_state()?;
         assert!(matches!(snapshot, PipelineNodeState::Distinct { .. }));
         let changed_operation = Arc::new((*operation).clone().with_body(
             br#"{"query":"SELECT VALUE COUNT(1) FROM (SELECT DISTINCT VALUE c.other FROM c ORDER BY c.other) AS t"}"#.to_vec(),
         ));
-        let error = build_advanced_query_pipeline(
+        let error = build_advanced_query_pipeline_with_max_buffered_query_window(
             &plan,
             &mut NoopTopologyProvider,
             &changed_operation,
             Some(snapshot.clone()),
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
         )
         .await
         .unwrap_err();
@@ -3855,8 +3864,14 @@ mod tests {
         );
         assert!(error.to_string().contains("different query"));
         let mut topology = MockTopologyProvider::new(vec![Ok(vec![rr("", "FF", "0")?])]);
-        let mut resumed =
-            build_advanced_query_pipeline(&plan, &mut topology, &operation, Some(snapshot)).await?;
+        let mut resumed = build_advanced_query_pipeline_with_max_buffered_query_window(
+            &plan,
+            &mut topology,
+            &operation,
+            Some(snapshot),
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+        )
+        .await?;
         let mut executor = MockRequestExecutor::new(vec![Ok(response(
             br#"{"Documents":[{"_rid":"AQIDBAUGBwg0=","orderByItems":[{"item":"a"}],"payload":"a"},{"_rid":"AQIDBAUGBwg1=","orderByItems":[{"item":"a"}],"payload":"a"},{"_rid":"AQIDBAUGBwg2=","orderByItems":[{"item":"b"}],"payload":"b"}]}"#,
         ))]);
@@ -3872,11 +3887,12 @@ mod tests {
         );
         let completed = resumed.snapshot_state()?;
         assert_eq!(completed, PipelineNodeState::Drained);
-        let mut terminal = build_advanced_query_pipeline(
+        let mut terminal = build_advanced_query_pipeline_with_max_buffered_query_window(
             &plan,
             &mut NoopTopologyProvider,
             &operation,
             Some(completed),
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
         )
         .await?;
         assert!(terminal.next_page(&mut context).await?.is_none());
