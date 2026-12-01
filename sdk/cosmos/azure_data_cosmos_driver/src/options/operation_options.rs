@@ -100,14 +100,8 @@ pub struct OperationOptions {
     /// compound tokens. If topology loads but safe scoping is unavailable, the
     /// attempt omits the token and downgrades Session consistency to Eventual,
     /// without a read-your-writes guarantee. Topology-loading failures still return
-    /// errors. Scoping an explicit token does not read or update the session cache.
-    ///
-    /// Classic Gateway scopes compound tokens when the attempt has a physical
-    /// range, using only cached topology. If that topology is missing or scoping is
-    /// unsafe, it omits the token and logs a warning without changing consistency.
-    /// This loses the caller's read-your-writes guarantee for that attempt, even
-    /// when the token is valid but names a range unknown to the cache. Attempts
-    /// without a resolved physical range pass the caller token through unchanged.
+    /// errors. Classic Gateway retains token passthrough. Scoping an explicit
+    /// token does not read or update the session cache.
     pub session_capturing_disabled: Option<bool>,
 
     /// Maximum number of session-consistency retries on 404/1002 errors.

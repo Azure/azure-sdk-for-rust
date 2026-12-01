@@ -62,21 +62,20 @@ impl SessionManager {
     }
 
     /// Scopes caller-owned progress using routing metadata, never cached session state.
-    pub(crate) fn scope_explicit_token(
+    ///
+    /// Returns `None` when scoping is unsafe and `Some(None)` when the target lineage has no progress.
+    pub(crate) fn try_scope_explicit_token(
         token: &SessionToken,
         pk_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
-    ) -> Option<SessionToken> {
-        SessionContainer::scope_explicit_token(token, pk_range_id, topology)
-    }
-
-    /// Scopes caller-owned progress for classic Gateway, returning `Some(None)` when the target lineage has none.
-    pub(crate) fn try_scope_classic_explicit_token(
-        token: &SessionToken,
-        pk_range_id: Option<&str>,
-        topology: &ContainerRoutingMap,
+        ignore_retired_ranges: bool,
     ) -> Option<Option<SessionToken>> {
-        SessionContainer::try_scope_classic_explicit_token(token, pk_range_id, topology)
+        SessionContainer::try_scope_explicit_token(
+            token,
+            pk_range_id,
+            topology,
+            ignore_retired_ranges,
+        )
     }
 
     pub(crate) fn is_valid_explicit_token(token: &SessionToken) -> bool {

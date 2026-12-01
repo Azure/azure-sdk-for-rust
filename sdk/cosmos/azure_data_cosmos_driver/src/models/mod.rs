@@ -843,13 +843,11 @@ impl AsRef<str> for OperationType {
 /// consistency settings are preserved. Topology-loading failures and malformed
 /// compound tokens return errors.
 ///
-/// Classic Gateway scopes compound tokens to the resolved physical range using
-/// cached topology. Missing topology or unsafe scoping, including malformed
-/// tokens or unknown range IDs, omits the token and logs a warning without changing
-/// consistency. This loses the caller's read-your-writes guarantee for that attempt.
-/// Without a resolved physical range, classic Gateway sends the original token.
-/// These behaviors are independent of automatic session capture and do not modify
-/// this value.
+/// Gateway scopes compound tokens the same way using only cached topology. If it
+/// cannot scope safely, it omits the token and logs a warning without changing
+/// consistency, losing read-your-writes for that attempt. Without a resolved
+/// physical range, Gateway sends the original token. These behaviors are
+/// independent of automatic session capture.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);
 

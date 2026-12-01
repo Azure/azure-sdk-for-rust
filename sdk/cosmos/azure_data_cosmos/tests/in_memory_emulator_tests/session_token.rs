@@ -681,9 +681,9 @@ impl RequestObserver for QueryObserver {
     }
 }
 
-/// Classic Gateway queries send only the caller-token segment for each targeted physical range.
+/// Gateway queries send only the caller-token segment for each targeted physical range.
 #[tokio::test]
-async fn explicit_compound_token_is_scoped_per_classic_gateway_query_range() {
+async fn explicit_compound_token_is_scoped_per_gateway_query_range() {
     const TOKEN: &str = "0:0#0#0=0,1:0#0#0=0";
     let observer = Arc::new(QueryObserver::default());
     let config = VirtualAccountConfig::new(vec![VirtualRegion::new(

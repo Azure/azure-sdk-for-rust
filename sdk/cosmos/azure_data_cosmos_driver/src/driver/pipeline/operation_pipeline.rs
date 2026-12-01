@@ -188,7 +188,7 @@ fn resolve_session_token_for_attempt(
 enum AttemptSessionToken {
     Resolved(Option<SessionToken>),
     CannotScope,
-    /// Classic Gateway omits caller progress it cannot safely scope without changing consistency.
+    /// Gateway omits caller progress it cannot safely scope without changing consistency.
     GatewayScopeUnresolved,
 }
 
@@ -295,28 +295,36 @@ fn explicit_session_target_id(
     routing_map.range(id).map(|range| range.id.clone())
 }
 
-/// Scopes caller compound progress for a classic Gateway attempt with a known physical range.
-fn scope_classic_gateway_explicit_token(
+/// Scopes caller compound progress to an attempt's physical range for either gateway.
+///
+/// The transport mode selects only the unsafe-scope policy and Gateway's no-range passthrough.
+fn scope_explicit_compound_token(
     operation: &CosmosOperation,
     token: &SessionToken,
+    transport_mode: TransportMode,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
 ) -> AttemptSessionToken {
+    let gateway = transport_mode == TransportMode::Gateway;
     let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    if target.is_none()
+    if gateway
+        && target.is_none()
         && partition_key_range_id.is_none()
         && overrides.effective_partition_key_range_id().is_none()
     {
-        // Without a physical range, keep classic passthrough.
         return AttemptSessionToken::Resolved(Some(token.clone()));
     }
-    // A known range still needs topology to validate caller segments and parent progress.
-    let Some(routing_map) = overrides.session_token_routing_map.as_deref() else {
-        return AttemptSessionToken::GatewayScopeUnresolved;
-    };
-    match SessionManager::try_scope_classic_explicit_token(token, target.as_deref(), routing_map) {
-        Some(scoped) => AttemptSessionToken::Resolved(scoped),
-        None => AttemptSessionToken::GatewayScopeUnresolved,
+    let scoped = SessionManager::try_scope_explicit_token(
+        token,
+        target.as_deref(),
+        overrides.session_token_routing_map.as_deref(),
+        gateway,
+    );
+    match (scoped, gateway) {
+        (Some(scoped), true) => AttemptSessionToken::Resolved(scoped),
+        (None, true) => AttemptSessionToken::GatewayScopeUnresolved,
+        (Some(Some(scoped)), false) => AttemptSessionToken::Resolved(Some(scoped)),
+        (_, false) => AttemptSessionToken::CannotScope,
     }
 }
 
@@ -330,22 +338,13 @@ fn prepare_session_token_for_attempt(
 ) -> AttemptSessionToken {
     if let Some(token) = operation.request_headers().session_token.as_ref() {
         if token.as_str().contains(',') {
-            if transport_mode == TransportMode::Gateway {
-                return scope_classic_gateway_explicit_token(
-                    operation,
-                    token,
-                    partition_key_range_id,
-                    overrides,
-                );
-            }
-            if let Some(scoped) = SessionManager::scope_explicit_token(
+            return scope_explicit_compound_token(
+                operation,
                 token,
-                explicit_session_target_id(operation, partition_key_range_id, overrides).as_deref(),
-                overrides.session_token_routing_map.as_deref(),
-            ) {
-                return AttemptSessionToken::Resolved(Some(scoped));
-            }
-            return AttemptSessionToken::CannotScope;
+                transport_mode,
+                partition_key_range_id,
+                overrides,
+            );
         }
         return AttemptSessionToken::Resolved(Some(token.clone()));
     }
@@ -364,6 +363,7 @@ fn prepare_session_token_for_attempt(
     )
 }
 
+/// Re-scopes later Gateway sends after any response reveals the attempt's physical range.
 struct GatewaySessionTokenObserver<'a> {
     operation: &'a CosmosOperation,
     token: &'a SessionToken,
@@ -379,6 +379,7 @@ impl<'a> GatewaySessionTokenObserver<'a> {
         overrides: &'a OperationOverrides,
         context: TransportRequestContext<'a>,
         target: &'a OnceLock<PartitionKeyRangeId>,
+        prepared_with_target: bool,
     ) -> Option<Self> {
         let token = operation.request_headers().session_token.as_ref()?;
         token.as_str().contains(',').then(|| Self {
@@ -387,22 +388,24 @@ impl<'a> GatewaySessionTokenObserver<'a> {
             overrides,
             context,
             target,
-            prepared_with_target: target.get().is_some(),
+            prepared_with_target,
         })
     }
 }
 
 impl TransportRequestObserver for GatewaySessionTokenObserver<'_> {
     fn before_send(&mut self, request: &mut TransportRequest) {
+        // Gateway V2 attempts already scope against loaded topology and encode consistency changes.
         if self.context.routing.transport_mode != TransportMode::Gateway {
             return;
         }
         let Some(target) = self.target.get().filter(|_| !self.prepared_with_target) else {
             return;
         };
-        scope_classic_gateway_explicit_token(
+        scope_explicit_compound_token(
             self.operation,
             self.token,
+            TransportMode::Gateway,
             Some(target),
             self.overrides,
         )
@@ -1280,8 +1283,13 @@ pub(crate) async fn execute_operation_pipeline(
             .clone()
             .map(OnceLock::from)
             .unwrap_or_default();
-        let mut session_observer =
-            GatewaySessionTokenObserver::new(operation, &overrides, ctx, &session_target);
+        let mut session_observer = GatewaySessionTokenObserver::new(
+            operation,
+            &overrides,
+            ctx,
+            &session_target,
+            retry_state.partition_key_range_id.is_some(),
+        );
         let result = transport::execute(
             transport_request,
             &TransportPipelineConfig {
@@ -3877,11 +3885,7 @@ async fn perform_single_attempt(
         ctx.session_manager,
         ctx.operation,
         routing.transport_mode,
-        ctx.partition_key_range_id.as_ref().or_else(|| {
-            (routing.transport_mode == TransportMode::Gateway)
-                .then(|| session_target.get())
-                .flatten()
-        }),
+        ctx.partition_key_range_id.as_ref(),
         ctx.overrides,
         ctx.session_token_resolution_active,
     );
@@ -3946,8 +3950,13 @@ async fn perform_single_attempt(
         .copied()
         .unwrap_or(default_wait);
 
-    let mut session_observer =
-        GatewaySessionTokenObserver::new(ctx.operation, ctx.overrides, request_ctx, session_target);
+    let mut session_observer = GatewaySessionTokenObserver::new(
+        ctx.operation,
+        ctx.overrides,
+        request_ctx,
+        session_target,
+        ctx.partition_key_range_id.is_some(),
+    );
     let result = transport::execute(
         transport_request,
         &TransportPipelineConfig {
@@ -6009,7 +6018,7 @@ mod tests {
             AttemptSessionToken::Resolved(None)
         ));
         let range = PartitionKeyRangeId::from("1".to_owned());
-        let classic_overrides = OperationOverrides {
+        let gateway_overrides = OperationOverrides {
             session_token_routing_map: Some(test_session_topology(serde_json::json!([
                 {"id":"0","minInclusive":"","maxExclusive":"80"},
                 {"id":"1","minInclusive":"80","maxExclusive":"FF"}
@@ -6024,7 +6033,7 @@ mod tests {
                     None,
                     &OperationOverrides::default(),
                 ),
-                (TransportMode::Gateway, Some(&range), &classic_overrides),
+                (TransportMode::Gateway, Some(&range), &gateway_overrides),
             ] {
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
                     &manager, &operation, mode, range, overrides, false,
@@ -6036,8 +6045,8 @@ mod tests {
         }
     }
 
-    /// Prepares, applies, and builds one classic Gateway attempt, returning its session header.
-    fn classic_attempt_session_header(
+    /// Prepares, applies, and builds one Gateway attempt, returning its session header.
+    fn gateway_attempt_session_header(
         manager: &SessionManager,
         operation: &CosmosOperation,
         overrides: &OperationOverrides,
@@ -6045,7 +6054,7 @@ mod tests {
     ) -> Option<String> {
         let range = partition_key_range_id_from_overrides(overrides);
         let routing = test_routing();
-        let activity_id = ActivityId::from_string("classic-explicit-session".to_owned());
+        let activity_id = ActivityId::from_string("gateway-explicit-session".to_owned());
         let mut ctx = TransportRequestContext {
             routing: &routing,
             activity_id: &activity_id,
@@ -6065,7 +6074,7 @@ mod tests {
             automatic,
         )
         .apply(&mut ctx, operation.is_read_only());
-        // Classic Gateway never downgrades consistency for caller progress.
+        // Gateway never downgrades consistency for caller progress.
         assert_eq!(ctx.effective_consistency, DefaultConsistencyLevel::Session);
         assert_eq!(
             ctx.read_consistency_strategy,
@@ -6080,7 +6089,7 @@ mod tests {
             .map(str::to_owned)
     }
 
-    fn classic_range_overrides(
+    fn gateway_range_overrides(
         id: &str,
         routing_map: Option<Arc<ContainerRoutingMap>>,
     ) -> OperationOverrides {
@@ -6092,7 +6101,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_gateway_scopes_explicit_compound_tokens_per_fan_out_range() {
+    fn gateway_scopes_explicit_compound_tokens_per_fan_out_range() {
         let original = "0:1#10#1=9,1:1#20#2=19";
         let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()))
             .with_session_token(original);
@@ -6105,9 +6114,9 @@ mod tests {
         // Capture-disabled (false) and enabled (true) attempts scope the caller token alike.
         for automatic in [false, true] {
             for (id, expected) in [("0", "0:1#10#1=9"), ("1", "1:1#20#2=19")] {
-                let overrides = classic_range_overrides(id, Some(Arc::clone(&map)));
+                let overrides = gateway_range_overrides(id, Some(Arc::clone(&map)));
                 assert_eq!(
-                    classic_attempt_session_header(&manager, &operation, &overrides, automatic)
+                    gateway_attempt_session_header(&manager, &operation, &overrides, automatic)
                         .as_deref(),
                     Some(expected),
                     "range {id}, automatic={automatic}"
@@ -6126,7 +6135,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_gateway_rekeys_parent_progress_for_split_children() {
+    fn gateway_rekeys_parent_progress_for_split_children() {
         let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()))
             .with_session_token("0:1#10#1=9,3:1#15#2=12");
         let manager = SessionManager::new();
@@ -6136,15 +6145,15 @@ mod tests {
             {"id":"1","minInclusive":"80","maxExclusive":"FF"}
         ]));
         for (id, expected) in [("2", "2:1#10#1=9"), ("3", "3:1#15#1=9#2=12")] {
-            let overrides = classic_range_overrides(id, Some(Arc::clone(&map)));
+            let overrides = gateway_range_overrides(id, Some(Arc::clone(&map)));
             assert_eq!(
-                classic_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
+                gateway_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
                 Some(expected),
                 "range {id}"
             );
         }
         // Progress for a split range outside the target lineage cannot affect a sibling target.
-        let sibling = classic_range_overrides("1", Some(Arc::clone(&map)));
+        let sibling = gateway_range_overrides("1", Some(Arc::clone(&map)));
         let range = partition_key_range_id_from_overrides(&sibling);
         for (token, expected) in [
             ("0:1#10#1=9,1:1#20#2=19", Some("1:1#20#2=19")),
@@ -6163,11 +6172,26 @@ mod tests {
                 AttemptSessionToken::Resolved(_)
             ));
             assert_eq!(
-                classic_attempt_session_header(&manager, &operation, &sibling, false).as_deref(),
+                gateway_attempt_session_header(&manager, &operation, &sibling, false).as_deref(),
                 expected,
                 "{token}"
             );
         }
+        // Shared scoping still makes Gateway V2 reject split progress with unknown lineage.
+        let retired = operation
+            .clone()
+            .with_session_token("0:1#10#1=9,1:1#20#2=19");
+        assert!(matches!(
+            prepare_session_token_for_attempt(
+                &manager,
+                &retired,
+                TransportMode::GatewayV2,
+                range.as_ref(),
+                &sibling,
+                false,
+            ),
+            AttemptSessionToken::CannotScope
+        ));
         // Malformed progress for a split range is still rejected, even outside the target lineage.
         for token in [
             "0:future-format,1:1#20",
@@ -6193,7 +6217,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_gateway_omits_unsafe_explicit_compound_tokens() {
+    fn gateway_omits_unsafe_explicit_compound_tokens() {
         let manager = SessionManager::new();
         let map = test_session_topology(serde_json::json!([
             {"id":"0","minInclusive":"","maxExclusive":"80"},
@@ -6211,13 +6235,13 @@ mod tests {
         ] {
             cases.push((
                 query.clone().with_session_token(token),
-                classic_range_overrides("0", Some(Arc::clone(&map))),
+                gateway_range_overrides("0", Some(Arc::clone(&map))),
             ));
         }
         let valid = query.with_session_token("0:1#10,1:1#20");
         for overrides in [
-            classic_range_overrides("old", Some(Arc::clone(&map))),
-            classic_range_overrides("0", None),
+            gateway_range_overrides("old", Some(Arc::clone(&map))),
+            gateway_range_overrides("0", None),
             OperationOverrides {
                 logical_partition_key_target: true,
                 resolved_partition_key_range_id: Some("0".to_owned()),
@@ -6242,7 +6266,7 @@ mod tests {
                     AttemptSessionToken::GatewayScopeUnresolved
                 ));
                 assert_eq!(
-                    classic_attempt_session_header(&manager, operation, overrides, automatic),
+                    gateway_attempt_session_header(&manager, operation, overrides, automatic),
                     None
                 );
             }
@@ -6250,12 +6274,12 @@ mod tests {
     }
 
     #[test]
-    fn classic_gateway_scope_failure_emits_stable_warning_reason() {
+    fn gateway_scope_failure_emits_stable_warning_reason() {
         // Isolate tracing's global callsite cache from concurrently running tests.
         if std::env::var_os("COSMOS_SESSION_SCOPE_LOG_TEST_CHILD").is_none() {
             let test = concat!(
                 module_path!(),
-                "::classic_gateway_scope_failure_emits_stable_warning_reason"
+                "::gateway_scope_failure_emits_stable_warning_reason"
             );
             let test = test.split_once("::").unwrap().1;
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -6282,9 +6306,9 @@ mod tests {
                 {"id":"1","minInclusive":"80","maxExclusive":"FF"}
             ]));
             for routing_map in [Some(map), None] {
-                let overrides = classic_range_overrides("0", routing_map);
+                let overrides = gateway_range_overrides("0", routing_map);
                 assert_eq!(
-                    classic_attempt_session_header(&manager, &operation, &overrides, false),
+                    gateway_attempt_session_header(&manager, &operation, &overrides, false),
                     None
                 );
             }
@@ -6317,7 +6341,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_gateway_keeps_quiet_omission_and_passthrough_without_range() {
+    fn gateway_keeps_quiet_omission_and_passthrough_without_range() {
         let manager = SessionManager::new();
         let map = test_session_topology(serde_json::json!([
             {"id":"0","minInclusive":"","maxExclusive":"40"},
@@ -6327,7 +6351,7 @@ mod tests {
         let original = "1:1#20,2:1#30";
         let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()))
             .with_session_token(original);
-        let overrides = classic_range_overrides("0", Some(Arc::clone(&map)));
+        let overrides = gateway_range_overrides("0", Some(Arc::clone(&map)));
         let range = partition_key_range_id_from_overrides(&overrides);
         // Valid caller progress without a segment for the target lineage is omitted quietly.
         assert!(matches!(
@@ -6342,7 +6366,7 @@ mod tests {
             AttemptSessionToken::Resolved(None)
         ));
         assert_eq!(
-            classic_attempt_session_header(&manager, &operation, &overrides, false),
+            gateway_attempt_session_header(&manager, &operation, &overrides, false),
             None
         );
         // Without a physical range, the full caller token passes through as before.
@@ -6354,14 +6378,14 @@ mod tests {
             },
         ] {
             assert_eq!(
-                classic_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
+                gateway_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
                 Some(original)
             );
         }
     }
 
     #[test]
-    fn classic_gateway_omits_compound_token_after_retry_learns_range_without_topology() {
+    fn gateway_omits_compound_token_after_retry_learns_range_without_topology() {
         let original = "0:1#10,1:1#20";
         let operation = CosmosOperation::read_item(ItemReference::from_name(
             &test_container(),

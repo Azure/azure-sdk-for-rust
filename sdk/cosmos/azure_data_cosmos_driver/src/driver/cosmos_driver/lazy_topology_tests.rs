@@ -46,8 +46,8 @@ enum Scenario {
     Success,
     ExplicitSession,
     ExplicitSessionRetry,
-    ClassicSessionThrottle { resolve_range: bool },
-    ClassicSessionEarlyHedge,
+    GatewaySessionThrottle { resolve_range: bool },
+    GatewaySessionEarlyHedge,
     MixedSessionEarlyHedge,
     TopologyUnavailable,
     EmptyTopology,
@@ -66,7 +66,7 @@ struct Observation {
     session: Option<String>,
     read_consistency_strategy: Option<u8>,
     consistency_level: Option<u8>,
-    classic_read_consistency_strategy: Option<String>,
+    gateway_read_consistency_strategy: Option<String>,
     range_requests_at_send: usize,
 }
 
@@ -249,7 +249,7 @@ impl TransportClient for ScenarioClient {
             session,
             read_consistency_strategy: byte_token(RntbdRequestToken::ReadConsistencyStrategy),
             consistency_level: byte_token(RntbdRequestToken::ConsistencyLevel),
-            classic_read_consistency_strategy: request
+            gateway_read_consistency_strategy: request
                 .headers
                 .get_optional_str(&"x-ms-cosmos-read-consistency-strategy".into())
                 .map(str::to_owned),
@@ -274,13 +274,13 @@ impl TransportClient for ScenarioClient {
         );
         let status = if matches!(
             self.scenario,
-            Scenario::ClassicSessionThrottle { .. }
-                | Scenario::ClassicSessionEarlyHedge
+            Scenario::GatewaySessionThrottle { .. }
+                | Scenario::GatewaySessionEarlyHedge
                 | Scenario::MixedSessionEarlyHedge
         ) {
             if attempt == 0
                 && self.scenario
-                    != (Scenario::ClassicSessionThrottle {
+                    != (Scenario::GatewaySessionThrottle {
                         resolve_range: false,
                     })
             {
@@ -290,7 +290,7 @@ impl TransportClient for ScenarioClient {
             if attempt == 0
                 && matches!(
                     self.scenario,
-                    Scenario::ClassicSessionEarlyHedge | Scenario::MixedSessionEarlyHedge
+                    Scenario::GatewaySessionEarlyHedge | Scenario::MixedSessionEarlyHedge
                 )
             {
                 503
@@ -333,8 +333,8 @@ impl TransportClient for ScenarioClient {
             self.scenario,
             Scenario::ExplicitSession
                 | Scenario::ExplicitSessionRetry
-                | Scenario::ClassicSessionThrottle { .. }
-                | Scenario::ClassicSessionEarlyHedge
+                | Scenario::GatewaySessionThrottle { .. }
+                | Scenario::GatewaySessionEarlyHedge
                 | Scenario::MixedSessionEarlyHedge
         )
         .then(|| "0:1#900#1=90".to_owned());
@@ -719,11 +719,11 @@ async fn classic_compound_and_gateway_v2_single_tokens_do_not_load_topology() {
 }
 
 #[tokio::test]
-async fn classic_compound_transport_retries_use_response_range_without_loading_topology() {
+async fn gateway_compound_transport_retries_use_response_range_without_loading_topology() {
     for (resolve_range, max_retry_count) in [(true, 0), (true, 1), (true, 2), (false, 2)] {
         let (driver, client, read) = setup(
             account_properties(1, false, false),
-            Scenario::ClassicSessionThrottle { resolve_range },
+            Scenario::GatewaySessionThrottle { resolve_range },
         )
         .await;
         let read = read.with_session_token(COMPOSITE_TOKEN);
@@ -760,7 +760,7 @@ async fn classic_compound_transport_retries_use_response_range_without_loading_t
             assert!(!request.thin);
             assert_eq!(request.host, "test-east.documents.azure.com");
             assert_eq!(
-                request.classic_read_consistency_strategy.as_deref(),
+                request.gateway_read_consistency_strategy.as_deref(),
                 Some("Session")
             );
         }
@@ -784,7 +784,7 @@ async fn classic_compound_transport_retries_use_response_range_without_loading_t
 }
 
 #[tokio::test]
-async fn classic_compound_early_hedge_uses_response_range_without_loading_topology() {
+async fn gateway_compound_early_hedge_uses_response_range_without_loading_topology() {
     assert_early_hedge_uses_response_range(false).await;
 }
 
@@ -799,7 +799,7 @@ async fn assert_early_hedge_uses_response_range(primary_v2: bool) {
         if primary_v2 {
             Scenario::MixedSessionEarlyHedge
         } else {
-            Scenario::ClassicSessionEarlyHedge
+            Scenario::GatewaySessionEarlyHedge
         },
     )
     .await;
@@ -833,7 +833,7 @@ async fn assert_early_hedge_uses_response_range(primary_v2: bool) {
         assert_eq!(requests[0].session.as_deref(), Some(COMPOSITE_TOKEN));
         assert_eq!(requests[0].range_requests_at_send, 0);
         assert_eq!(
-            requests[0].classic_read_consistency_strategy.as_deref(),
+            requests[0].gateway_read_consistency_strategy.as_deref(),
             Some("Session")
         );
     }
@@ -842,7 +842,7 @@ async fn assert_early_hedge_uses_response_range(primary_v2: bool) {
         assert_eq!(request.session, None, "{request:?}");
         assert!(!request.thin);
         assert_eq!(
-            request.classic_read_consistency_strategy.as_deref(),
+            request.gateway_read_consistency_strategy.as_deref(),
             Some("Session")
         );
         assert_eq!(
@@ -1091,7 +1091,7 @@ async fn eventual_fallback_is_per_attempt_and_preserves_caller_and_cached_progre
     let requests = client.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(!requests[2].thin);
-    // Classic Gateway scopes against the cached topology; the unknown segment makes scoping unsafe.
+    // Gateway scopes against the cached topology; the unknown segment makes scoping unsafe.
     assert_eq!(requests[2].session, None);
 }
 

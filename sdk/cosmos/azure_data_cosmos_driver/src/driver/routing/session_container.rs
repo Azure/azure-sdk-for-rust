@@ -55,22 +55,24 @@ impl SessionContainer {
         }
     }
 
-    /// Scopes caller-owned progress without consulting or updating the session cache.
-    pub(crate) fn scope_explicit_token(
+    #[cfg(test)]
+    fn scope_explicit_token(
         token: &SessionToken,
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
     ) -> Option<SessionToken> {
-        Self::try_scope_explicit_token(token, partition_key_range_id, topology).flatten()
+        Self::try_scope_explicit_token(token, partition_key_range_id, topology, false).flatten()
     }
 
-    /// Like [`Self::scope_explicit_token`], but distinguishes unsafe scoping from absent progress.
+    /// Scopes caller-owned progress without consulting or updating the session cache.
     ///
     /// Returns `None` when scoping is unsafe and `Some(None)` when the target lineage has no progress.
+    /// `ignore_retired_ranges` skips valid segments for split ranges outside the target lineage.
     pub(crate) fn try_scope_explicit_token(
         token: &SessionToken,
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
+        ignore_retired_ranges: bool,
     ) -> Option<Option<SessionToken>> {
         let map = topology?;
         let range = map.range(partition_key_range_id?)?;
@@ -87,7 +89,11 @@ impl SessionContainer {
             let recognized = match map.range(id) {
                 Some(active) => active.status == PartitionKeyRangeStatus::Online,
                 // A gone ID without a known relationship to this target may be an older ancestor.
-                None => parents.iter().any(|parent| parent == id),
+                // Retired IDs are still validated below but never become sources for this target.
+                None => {
+                    parents.iter().any(|parent| parent == id)
+                        || (ignore_retired_ranges && map.is_gone(id))
+                }
             };
             if !recognized {
                 return None;
@@ -117,46 +123,6 @@ impl SessionContainer {
             kind = Some(current);
         }
         Some(Self::build_parent_token(&tokens, &range.id, &sources))
-    }
-
-    /// Classic Gateway variant of [`Self::try_scope_explicit_token`].
-    ///
-    /// Ignores well-formed segments for split ranges outside the target lineage, which cannot affect it.
-    pub(crate) fn try_scope_classic_explicit_token(
-        token: &SessionToken,
-        partition_key_range_id: Option<&str>,
-        topology: &ContainerRoutingMap,
-    ) -> Option<Option<SessionToken>> {
-        // Validate before filtering so malformed or duplicate retired-range progress still warns.
-        if !Self::is_valid_explicit_token(token) {
-            return None;
-        }
-        let range = topology.range(partition_key_range_id?)?;
-        if range.status != PartitionKeyRangeStatus::Online {
-            return None;
-        }
-        let parents = range.parents.as_deref().unwrap_or(&[]);
-        let segments: Vec<&str> = token.as_str().split(',').collect();
-        let relevant: Vec<&str> = segments
-            .iter()
-            .copied()
-            .filter(|segment| {
-                !segment.trim().split_once(':').is_some_and(|(id, _)| {
-                    topology.is_gone(id) && !parents.iter().any(|parent| parent == id)
-                })
-            })
-            .collect();
-        if relevant.len() == segments.len() {
-            return Self::try_scope_explicit_token(token, Some(&range.id), Some(topology));
-        }
-        if relevant.is_empty() {
-            return Some(None);
-        }
-        Self::try_scope_explicit_token(
-            &SessionToken::new(relevant.join(",")),
-            Some(&range.id),
-            Some(topology),
-        )
     }
 
     pub(crate) fn is_valid_explicit_token(token: &SessionToken) -> bool {

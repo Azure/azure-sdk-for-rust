@@ -405,7 +405,7 @@ async fn scenarios(account: AccountReference, database: &str) {
         .resolve_session_token(&operation, None, None)
         .expect("real response tokens must be cached");
     assert_eq!(range_ids(explicit.as_str()).len(), keys.len());
-    // With topology cached, classic Gateway scopes the explicit token to the target range.
+    // With topology cached, Gateway scopes the explicit token to the target range.
     let scoped = explicit
         .as_str()
         .split(',')
