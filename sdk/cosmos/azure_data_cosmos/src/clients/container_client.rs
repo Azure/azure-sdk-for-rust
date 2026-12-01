@@ -1092,8 +1092,8 @@ impl ContainerClient {
     /// returning results;
     /// `GROUP BY` can then return those results in multiple pages on the same live iterator.
     /// Distinct-count queries drain their deduplicated input and return one terminal count.
-    /// Group and distinct-count state grows with input cardinality and is not bounded by
-    /// [`QueryOptions::max_buffered_query_window`].
+    /// Cross-partition GROUP BY retains at most the configured number of unique groups;
+    /// distinct-count state is not bounded by this setting.
     ///
     /// # Examples
     ///

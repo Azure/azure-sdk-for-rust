@@ -24,8 +24,11 @@ and query-plan requests may precede this check. Non-streaming ORDER BY (includin
 buffered vector search) and unordered DISTINCT require a finite global TOP or
 LIMIT, with OFFSET plus effective take at most the per-query
 `max_buffered_query_window: u64` (default 1000). There is no opt-out, including
-when the configured maximum is `u64::MAX`. Ordering metadata does not exempt
-an unordered DISTINCT stage.
+when the configured maximum is `u64::MAX`. Cross-partition GROUP BY uses this
+same setting as a runtime cap on unique groups retained across all partitions
+and pages, failing before it adds a group beyond the cap. GROUP BY does not
+require TOP/LIMIT for this runtime cap. Ordering metadata does not exempt an
+unordered DISTINCT stage.
 
 Zero is a valid maximum and bound; TOP combined with LIMIT uses the smaller
 value. OFFSET still counts when take is zero. Checked addition rejects overflow
@@ -42,8 +45,9 @@ retain their existing behavior.
 Non-streaming execution uses a bounded top-k heap with a checked OFFSET + take
 window, then sorts retained candidates, applies OFFSET, and paginates the result.
 There is no unbounded execution representation. Admission is fixed when the plan is built.
-This is not a runtime memory budget or a guarantee that finite output bounds
-bound all memory: document sizes and page-level DISTINCT processing add retained work.
+This is not a byte-level memory budget or a limit on documents scanned. The
+GROUP BY limit caps group count, not the size of each group key or aggregate
+state.
 
 Raising the maximum does not enable unsupported query compositions. Cross-partition
 plans using client-side unordered DISTINCT or non-streaming ORDER BY stages

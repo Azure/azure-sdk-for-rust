@@ -222,11 +222,13 @@ initialize a fresh stage, but it never emits a partial-count continuation.
 Unordered DISTINCT state is never serialized or truncated to make a token.
 
 GROUP BY retains one entry per group and an unordered distinct count retains
-one identity per distinct value. They intentionally have no new runtime
-retained-state cap. `max_buffered_query_window` continues to gate standalone
-unordered DISTINCT and non-streaming ORDER BY; it is not a memory budget for
-these aggregate shapes. Finite TOP/LIMIT above GROUP BY does not bound the
-number of groups accumulated before emission.
+one identity per distinct value. Cross-partition GROUP BY uses
+`max_buffered_query_window` as a runtime cap on unique groups across all pages
+and partitions, failing before it retains a group beyond the configured
+maximum. TOP/LIMIT does not reduce the number of groups accumulated before
+emission. This cap limits group count, not bytes or documents scanned; distinct
+counts remain outside this cap. Standalone unordered DISTINCT and non-streaming
+ORDER BY continue to use the setting for finite-window admission.
 
 ### The Driver DOES
 
