@@ -4860,6 +4860,7 @@ impl CosmosDriver {
                 plan
             })
         };
+        let container_ref = container.clone();
 
         Box::pin(async {
             // A contradictory PK filter means the query provably returns nothing.
@@ -4875,7 +4876,6 @@ impl CosmosDriver {
             planner::validate_buffered_query(&query_plan, plan_options.max_buffered_query_window)?;
 
             // Build the fan-out pipeline using the query plan.
-            let container_ref = container.clone();
             let mut topology = CachedTopologyProvider::new(
                 cache,
                 container_ref,

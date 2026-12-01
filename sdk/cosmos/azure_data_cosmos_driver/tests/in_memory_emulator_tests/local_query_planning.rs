@@ -66,7 +66,7 @@ async fn query_pages_report_plan_source() {
         .unwrap();
     for id in ["one", "two", "three"] {
         let item = ItemReference::from_name(&container, PartitionKey::from("key"), id.to_owned());
-        driver
+        let response = driver
             .execute_singleton_operation(
                 CosmosOperation::create_item(item).with_body(
                     serde_json::to_vec(&serde_json::json!({"id": id, "pk": "key"})).unwrap(),
@@ -75,17 +75,14 @@ async fn query_pages_report_plan_source() {
             )
             .await
             .unwrap();
+        assert!(response.diagnostics().dataflow().is_none());
     }
 
     for (mode, expected) in [
         (QueryPlanMode::GatewayOnly, "remote"),
         (
             QueryPlanMode::LocalPreferred,
-            if cfg!(feature = "__internal_native_query_plan") {
-                "native"
-            } else {
-                "local"
-            },
+            if NATIVE_PLANNER { "native" } else { "local" },
         ),
     ] {
         let mut plan = driver
