@@ -5,6 +5,7 @@
 ### Features Added
 
 - Added `CosmosOperationKindDeleteByPartitionKey` through the existing operation submission and completion APIs. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
+- Added `cosmos_submit_singleton_operation_with_throughput_submit` and size/version-stamped `cosmos_throughput_options_t` for typed manual/autoscale database and container creation throughput with complete auto-upgrade policies, preserving inherited custom headers and native header precedence. ([#5663](https://github.com/Azure/azure-sdk-for-rust/pull/5663))
 
 ### Breaking Changes
 

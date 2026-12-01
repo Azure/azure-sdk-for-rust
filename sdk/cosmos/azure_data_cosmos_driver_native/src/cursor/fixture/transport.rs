@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 use async_trait::async_trait;
-use azure_core::http::headers::{HeaderName, Headers};
+use azure_core::http::{
+    headers::{HeaderName, Headers},
+    Method,
+};
 use azure_data_cosmos_driver::binary_json::{encode, markers, PREAMBLE};
 use azure_data_cosmos_driver::models::{FeedRange, PartitionKey, PartitionKeyDefinition};
 use azure_data_cosmos_driver::test::{
@@ -270,6 +273,27 @@ impl TransportClient for ScriptedTransport {
         let mut headers = Headers::new();
         let mut status = 200;
         let body = match request.url.path() {
+            path @ ("/dbs" | "/dbs/testdb/colls") if request.method == Method::Post => {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().expect("create body")).unwrap();
+                let expected = if path == "/dbs" {
+                    serde_json::json!({"id":"created"})
+                } else {
+                    serde_json::json!({
+                        "id":"created",
+                        "partitionKey":{"paths":["/pk"],"kind":"Hash","version":2}
+                    })
+                };
+                assert_eq!(body, expected);
+                status = 201;
+                serde_json::json!({
+                    "id":"created",
+                    "inherited":header(request, "x-test-inherited"),
+                    "throughput":header(request, "x-ms-offer-throughput"),
+                    "autoscale":header(request, "x-ms-cosmos-offer-autopilot-settings"),
+                    "ifMatch":header(request, "if-match")
+                })
+            }
             "/" => serde_json::json!({
                 "id":"cursor-fixture", "_rid":"cursor-fixture", "_self":"",
                 "writableLocations":[{"name":"East US","databaseAccountEndpoint":"https://eastus.emulator.local/"}],
