@@ -101,6 +101,7 @@ native_tls = ["reqwest", "reqwest/native-tls", "__tls"]
 fault_injection = []
 unstable_dtx = [] # Enables unstable Distributed Transaction APIs. Disabled by default and not production-ready.
 unstable_patch = [] # Enables unstable PATCH strategy configuration; core PATCH remains available without it.
+unstable_change_feed_processor = [] # Enables the Rust lease-store boundary, initialization, ownership, and Eager processing.
 # `__internal_in_memory_emulator` exposes the in-memory query evaluator
 # (`crate::query::eval`, `crate::query::value`) used by the in-memory Cosmos DB
 # emulator. The evaluator intentionally trades full Cosmos parity for emulator
@@ -137,6 +138,7 @@ features = [
   "tokio",
   "unstable_dtx",
   "unstable_patch",
+  "unstable_change_feed_processor",
 ]
 
 # Explicit [[test]] entries gate the feature-dependent integration test

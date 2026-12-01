@@ -1,0 +1,730 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/04-single-batch-eager-processing.md
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/05-shutdown-and-restart.md
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
+
+//! Demand-driven, one-page turns with Eager or Deferred checkpoints.
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use super::diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase};
+use futures::{
+    channel::mpsc,
+    future::{select, BoxFuture, Shared},
+    FutureExt, StreamExt,
+};
+use time::OffsetDateTime;
+
+use crate::{
+    change_feed::{
+        cancellation::RunCancellation,
+        initialization::WorkloadFeedMode,
+        ownership::{checkpoint, Acquisition, LeaseOwnershipRuntime},
+    },
+    models::{
+        ChangeFeedStartFrom, ContainerReference, ContinuationToken, CosmosOperation,
+        CosmosResponse, FeedRange, MaxItemCountHint, ResponseBody,
+    },
+    options::{OperationOptions, PlanOptions},
+    CosmosDriver, CosmosError, CosmosStatus, Result,
+};
+use azure_core::http::StatusCode;
+
+/// Configuration for one-page source polling; it does not alter lease-store settings.
+pub struct ChangeFeedProcessingOptions {
+    /// Initial position used only when no durable continuation is present.
+    pub start: ChangeFeedStartFrom,
+    /// Feed mode, matching the workload's persisted mode.
+    pub mode: WorkloadFeedMode,
+    /// Service item-count hint; a call still returns only one page.
+    pub max_item_count: MaxItemCountHint,
+    /// Per-lease delay after empty or failed turns.
+    pub idle_delay: Duration,
+}
+
+struct Ready {
+    acquisition: Arc<Acquisition>,
+    due: Instant,
+}
+struct SharedState {
+    ready: Mutex<VecDeque<Ready>>,
+    wake: mpsc::UnboundedSender<()>,
+    cancellation: Arc<RunCancellation>,
+}
+impl SharedState {
+    fn finish(&self, acquisition: Arc<Acquisition>, delay: Duration) {
+        let _ = self.cancellation.admit(|| {
+            if acquisition.active.load(Ordering::SeqCst)
+                && !acquisition.releasing.load(Ordering::SeqCst)
+                && !acquisition.suspended.load(Ordering::SeqCst)
+            {
+                let due = acquisition.clock.now() + delay;
+                self.ready
+                    .lock()
+                    .expect("processing ready queue")
+                    .push_back(Ready { acquisition, due });
+            }
+        });
+        let _ = self.wake.unbounded_send(());
+    }
+}
+
+struct Turn {
+    acquisition: Arc<Acquisition>,
+    shared: Arc<SharedState>,
+    delay: Duration,
+    finished: bool,
+}
+impl Turn {
+    fn suppress_requeue(&mut self) {
+        self.finished = true;
+    }
+    fn finish(&mut self, delay: Duration) {
+        if !self.finished {
+            self.finished = true;
+            self.shared.finish(self.acquisition.clone(), delay);
+        }
+    }
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.acquisition.diagnostic_event("cfp.phase_completed",DiagnosticPhase::Acknowledgment,
+                "Batch abandoned without accepting new progress; safe saved or acknowledged progress remains available for replay.");
+        }
+        self.finish(self.delay);
+    }
+}
+
+/// One raw page associated with exactly one originating acquisition and turn.
+///
+/// Applications receive typed changes, not this receipt. Dropping or abandoning
+/// an unacknowledged batch preserves saved progress and requeues safe ownership.
+pub struct ChangeFeedBatch {
+    response: CosmosResponse,
+    continuation: String,
+    empty: bool,
+    turn: Turn,
+}
+impl ChangeFeedBatch {
+    /// Borrows the raw page and its source diagnostics without stripping envelopes.
+    pub fn response(&self) -> &CosmosResponse {
+        &self.response
+    }
+    /// Returns whether this page contains no changes.
+    pub fn is_empty(&self) -> bool {
+        self.empty
+    }
+    /// Returns the originating acquisition's lease ID for diagnostics.
+    pub async fn lease_id(&self) -> String {
+        self.turn.acquisition.lease_id()
+    }
+    /// Accepts safe progress under the configured checkpoint policy.
+    ///
+    /// Eager waits for durable persistence. Deferred accepts progress in memory
+    /// and releases this payload; persistence failures are reported by processing
+    /// and shutdown. An ordinary successful stop flushes pending Deferred progress.
+    ///
+    /// # Errors
+    ///
+    /// Requires a processing timestamp for nonempty pages and none for empty
+    /// pages. Returns storage, ownership, or uncertain-write errors; only known
+    /// not-applied failures preserve eligibility for later replay.
+    pub async fn acknowledge(mut self, processed_at: Option<OffsetDateTime>) -> Result<()> {
+        let mut diagnostic = Phase::new(
+            self.turn.acquisition.cancellation.diagnostics(),
+            DiagnosticPhase::Acknowledgment,
+            Some(self.turn.acquisition.lease_id()),
+        );
+        if self.empty != processed_at.is_none() {
+            let result = Err(error(
+                StatusCode::BadRequest,
+                "batch processing timestamp does not match page emptiness",
+            ));
+            diagnostic.finish(&result,"Acknowledgment rejected because processing timestamp presence does not match the page. Progress was not accepted.",false);
+            return result;
+        }
+        let result = checkpoint(&self.turn.acquisition, &self.continuation, processed_at).await;
+        // Checkpoint failures belong to persistence, not to a second failure slot.
+        if result.is_err() {
+            if self.turn.acquisition.is_deferred() {
+                diagnostic.finish(&result,"Deferred acknowledgment was rejected because normal processing authority ended; this batch did not advance accepted progress.",false);
+            } else {
+                diagnostic.complete(&result);
+            }
+            return result;
+        }
+        diagnostic.finish(
+            &result,
+            "Acknowledgment failed; progress was not accepted.",
+            false,
+        );
+        self.turn.acquisition.diagnostic_event("cfp.progress_acknowledged",DiagnosticPhase::Acknowledgment,
+            if self.turn.acquisition.is_deferred() {"Safe progress accepted in memory under Deferred; this is not confirmation of persistence."}
+            else {"Safe progress acknowledged after confirmed Eager persistence."});
+        let delay = if self.empty {
+            self.turn.delay
+        } else {
+            Duration::ZERO
+        };
+        self.turn.finish(delay);
+        Ok(())
+    }
+    /// Discards this unsuccessful page without checkpoint I/O.
+    pub fn abandon(self) {
+        drop(self);
+    }
+}
+
+/// Driver-owned round-robin demand and turn tracking over retained acquisitions.
+pub struct ChangeFeedDriverProcessor {
+    source: Arc<CosmosDriver>,
+    container: ContainerReference,
+    options: ChangeFeedProcessingOptions,
+    ownership: Arc<LeaseOwnershipRuntime>,
+    shared: Arc<SharedState>,
+    wake: futures::lock::Mutex<mpsc::UnboundedReceiver<()>>,
+    demanding: AtomicBool,
+    processing_started: AtomicBool,
+    recoveries: Mutex<Vec<Shared<BoxFuture<'static, Result<()>>>>>,
+    #[cfg(feature = "__internal_mocking")]
+    before_read: Mutex<Option<ReadObserver>>,
+    #[cfg(feature = "__internal_mocking")]
+    after_read: Mutex<Option<PageObserver>>,
+}
+#[cfg(feature = "__internal_mocking")]
+type ReadObserver = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+#[cfg(feature = "__internal_mocking")]
+type PageObserver =
+    Arc<dyn Fn(&str, Option<&str>, &Result<(CosmosResponse, String)>) + Send + Sync>;
+struct Demand<'a>(&'a AtomicBool);
+impl Drop for Demand<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+impl ChangeFeedDriverProcessor {
+    /// Retains initialized ownership and the existing source driver without I/O.
+    pub fn new(
+        source: Arc<CosmosDriver>,
+        container: ContainerReference,
+        ownership: Arc<LeaseOwnershipRuntime>,
+        options: ChangeFeedProcessingOptions,
+    ) -> Result<Self> {
+        if !ownership.is_running()
+            || Instant::now().checked_add(options.idle_delay).is_none()
+            || time::Duration::try_from(options.idle_delay).is_err()
+            || matches!(options.start, ChangeFeedStartFrom::Beginning)
+            || (options.mode == WorkloadFeedMode::AllVersionsAndDeletes
+                && matches!(options.start, ChangeFeedStartFrom::PointInTime(_)))
+        {
+            return Err(error(
+                StatusCode::BadRequest,
+                "invalid processing ownership, idle delay, or start configuration",
+            ));
+        }
+        let (send, receive) = mpsc::unbounded();
+        let cancellation = ownership.cancellation();
+        let ready = ownership
+            .acquisitions()
+            .into_iter()
+            .map(|acquisition| Ready {
+                due: acquisition.clock.now(),
+                acquisition,
+            })
+            .collect();
+        Ok(Self {
+            source,
+            container,
+            options,
+            ownership,
+            shared: Arc::new(SharedState {
+                ready: Mutex::new(ready),
+                wake: send,
+                cancellation,
+            }),
+            wake: futures::lock::Mutex::new(receive),
+            demanding: AtomicBool::new(false),
+            processing_started: AtomicBool::new(false),
+            recoveries: Mutex::new(Vec::new()),
+            #[cfg(feature = "__internal_mocking")]
+            before_read: Mutex::new(None),
+            #[cfg(feature = "__internal_mocking")]
+            after_read: Mutex::new(None),
+        })
+    }
+
+    /// Selects Deferred persistence before beginning page processing.
+    ///
+    /// The checkpoint step compares UTC against confirmed persisted `processed_at`.
+    /// This interval is not a timer or a maximum durability-lag guarantee.
+    /// A null timestamp makes the next changed safe checkpoint eligible immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns status 400 for zero or unrepresentable intervals, or status 409
+    /// if a page demand has already started.
+    pub fn with_deferred_persistence(self, max_interval: Duration) -> Result<Self> {
+        if self.processing_started.load(Ordering::SeqCst) {
+            return Err(error(
+                StatusCode::Conflict,
+                "checkpoint policy cannot change after processing starts",
+            ));
+        }
+        if max_interval.is_zero()
+            || Instant::now().checked_add(max_interval).is_none()
+            || time::Duration::try_from(max_interval).is_err()
+        {
+            return Err(error(
+                StatusCode::BadRequest,
+                "invalid Deferred checkpoint interval",
+            ));
+        }
+        self.ownership.set_deferred(max_interval);
+        Ok(self)
+    }
+
+    /// Requests exactly one page from one eligible acquisition.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected lease's source/ownership error without secretly
+    /// reading another lease. A later call selects peers before safe failed turns.
+    /// Cancellation discards its local future and reservation without checkpoint writes.
+    pub async fn read_next_change_feed_batch(&self) -> Result<ChangeFeedBatch> {
+        self.shared
+            .cancellation
+            .admit(|| {
+                self.processing_started.store(true, Ordering::SeqCst);
+                self.demanding
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            })?
+            .map_err(|_| {
+                error(
+                    StatusCode::Conflict,
+                    "a next-batch demand is already outstanding",
+                )
+            })?;
+        let _demand = Demand(&self.demanding);
+        if self.options.idle_delay.is_zero() {
+            azure_core::async_runtime::get_async_runtime()
+                .yield_now()
+                .await;
+        }
+        let mut receiver = self
+            .shared
+            .cancellation
+            .wait(async { Ok(self.wake.lock().await) })
+            .await?;
+        let acquisition = loop {
+            if self.shared.cancellation.is_requested() {
+                return Err(error(
+                    StatusCode::Conflict,
+                    "change feed processing is stopped",
+                ));
+            }
+            let (selected, wait) = self.shared.cancellation.admit(|| {
+                let mut ready = self.shared.ready.lock().expect("processing ready queue");
+                let mut selected = None;
+                let mut wait = None;
+                for _ in 0..ready.len() {
+                    let item = ready.pop_front().expect("ready entry");
+                    if !item.acquisition.active.load(Ordering::SeqCst)
+                        || item.acquisition.releasing.load(Ordering::SeqCst)
+                        || item.acquisition.suspended.load(Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    let remaining = item
+                        .due
+                        .saturating_duration_since(item.acquisition.clock.now());
+                    if remaining.is_zero() {
+                        selected = Some(item.acquisition);
+                        break;
+                    }
+                    wait = Some(wait.map_or(remaining, |prior: Duration| prior.min(remaining)));
+                    ready.push_back(item);
+                }
+                (selected, wait)
+            })?;
+            if let Some(acquisition) = selected {
+                break acquisition;
+            }
+            // This is eligibility waiting, outside the source I/O timeout.
+            let timer = azure_core::sleep(
+                time::Duration::try_from(wait.unwrap_or(Duration::from_secs(1)))
+                    .expect("bounded idle delay"),
+            );
+            self.shared
+                .cancellation
+                .wait(async {
+                    let _ = select(Box::pin(receiver.next()), Box::pin(timer)).await;
+                    Ok(())
+                })
+                .await?;
+        };
+        drop(receiver);
+        let mut turn = Turn {
+            acquisition: acquisition.clone(),
+            shared: self.shared.clone(),
+            delay: self.options.idle_delay,
+            finished: false,
+        };
+        let mut diagnostic = Phase::new(
+            self.shared.cancellation.diagnostics(),
+            DiagnosticPhase::SourceRead,
+            Some(acquisition.lease_id()),
+        );
+        let mut topology = false;
+        let result = diagnostic.scope(async {
+        let (range, saved) = acquisition.read_progress()?;
+        let start = acquisition.initial_start.clone().unwrap_or_else(||self.options.start.clone());
+        acquisition.diagnostic_event("cfp.start_position_selected",DiagnosticPhase::SourceRead,
+            if saved.is_some() {
+                if acquisition.initial_start.is_some() {"Resuming acknowledged or persisted progress within an inherited child scope."}
+                else {"Resuming acknowledged progress, initialized from the saved checkpoint for this acquisition."}
+            } else {
+                match &start {
+                    ChangeFeedStartFrom::PointInTime(at) => {
+                        // The timestamp is an explicit customer start, not an opaque token.
+                        if let Some(reader)=self.shared.cancellation.diagnostics() {
+                            reader.event("cfp.start_position_selected",Some(DiagnosticPhase::SourceRead),Some(&acquisition.lease_id()),
+                                &format!("Starting from configured timestamp {at} because no saved continuation exists."));
+                        }
+                        "A configured timestamp was selected."
+                    }
+                    _ => "Starting from Now because this lease has no saved continuation; earlier changes may be excluded.",
+                }
+            });
+        let range = FeedRange::new(
+            range.min.as_str().try_into()?,
+            range.max.as_str().try_into()?,
+        )?;
+        let mut operation = match self.options.mode {
+            WorkloadFeedMode::LatestVersion => {
+                CosmosOperation::change_feed(self.container.clone(), Some(range))
+            }
+            WorkloadFeedMode::AllVersionsAndDeletes => {
+                CosmosOperation::change_feed_all_versions_and_deletes(
+                    self.container.clone(),
+                    Some(range),
+                )
+            }
+        }
+        .with_change_feed_start(
+            acquisition
+                .initial_start
+                .clone()
+                .unwrap_or_else(|| self.options.start.clone()),
+        )
+        .with_max_item_count(self.options.max_item_count);
+        operation.change_feed_processing = true;
+        for attempt in 0_u32..6 {
+            if self.shared.cancellation.is_requested()
+                || !acquisition.active.load(Ordering::SeqCst)
+                || acquisition.releasing.load(Ordering::SeqCst)
+                || acquisition.suspended.load(Ordering::SeqCst)
+            {
+                return Err(error(
+                    StatusCode::Conflict,
+                    "processing acquisition has ended",
+                ));
+            }
+            #[cfg(feature = "__internal_mocking")]
+            {
+                let observer = self.before_read.lock().expect("read observer").clone();
+                if let Some(observer) = observer {
+                    let id = acquisition.lease_id();
+                    self.shared
+                        .cancellation
+                        .wait(async {
+                            observer(id).await;
+                            Ok(())
+                        })
+                        .await?;
+                }
+            }
+            acquisition.read_progress()?;
+            let token = saved
+                .as_ref()
+                .map(|value| ContinuationToken::from_string(value.clone()));
+            let options = OperationOptions::default();
+            let result: Result<(CosmosResponse, String)> = self
+                .processing_wait(async {
+                    let mut plan = self
+                        .shared
+                        .cancellation
+                        .wait(self.source.plan_operation(
+                            operation.clone(),
+                            &options,
+                            token.as_ref(),
+                            &PlanOptions::default(),
+                        ))
+                        .await?;
+                    let response = self
+                        .shared
+                        .cancellation
+                        .wait(self.source.execute_plan(
+                            &mut plan,
+                            Some(self.container.clone()),
+                            options,
+                        ))
+                        .await?
+                        .ok_or_else(|| {
+                            error(
+                                StatusCode::InternalServerError,
+                                "change feed pipeline unexpectedly drained",
+                            )
+                        })?;
+                    let continuation = plan.to_continuation_token()?.as_str().to_owned();
+                    Ok((response, continuation))
+                })
+                .await;
+            #[cfg(feature = "__internal_mocking")]
+            {
+                let observer = self.after_read.lock().expect("page observer").clone();
+                if let Some(observer) = observer {
+                    let id = acquisition.lease_id();
+                    observer(&id, saved.as_deref(), &result);
+                }
+            }
+            match result {
+                Ok((response, continuation)) => {
+                    acquisition.read_progress()?;
+                    if !acquisition.active.load(Ordering::SeqCst)
+                        || acquisition.releasing.load(Ordering::SeqCst)
+                        || acquisition.suspended.load(Ordering::SeqCst)
+                        || self.shared.cancellation.is_requested()
+                    {
+                        return Err(error(
+                            StatusCode::Conflict,
+                            "response belongs to ended acquisition",
+                        ));
+                    }
+                    let empty = response.status().status_code() == StatusCode::NotModified
+                        || match response.body() {
+                            ResponseBody::NoPayload => true,
+                            ResponseBody::Items(items) => items.is_empty(),
+                            body => body
+                                .clone()
+                                .into_single::<serde_json::Value>()?
+                                .get("Documents")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(Vec::is_empty),
+                        };
+                    return Ok(ChangeFeedBatch {
+                        response,
+                        continuation,
+                        empty,
+                        turn,
+                    });
+                }
+                Err(error) => {
+                    if super::topology::is_topology_event(&error) {
+                        topology=true;
+                        acquisition.suspended.store(true, Ordering::SeqCst);
+                        let source = self.source.clone();
+                        let container = self.container.clone();
+                        let acquired = acquisition.clone();
+                        let start = acquisition
+                            .initial_start
+                            .clone()
+                            .unwrap_or_else(|| self.options.start.clone());
+                        let runtime = self.ownership.clone();
+                        let shared = self.shared.clone();
+                        let event = error.clone();
+                        let reported = event.clone();
+                        let (send, receive) = futures::channel::oneshot::channel();
+                        let task = azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
+                            acquired.diagnostic_event("cfp.topology_decision",DiagnosticPhase::TopologyRecovery,"Source topology changed. Parent polling is suspended until recovery confirms successor eligibility.");
+                            let result = async {
+                                super::topology::recover(&source, &container, &acquired, start).await?;
+                                if acquired.active.load(Ordering::SeqCst) && !acquired.suspended.load(Ordering::SeqCst) {
+                                    shared.finish(acquired.clone(), Duration::ZERO);
+                                } else {
+                                   let before = runtime.acquisitions();
+                                   let result = runtime.reconcile_handoffs().await;
+                                   for child in runtime.acquisitions() {
+                                       if !before.iter().any(|old| Arc::ptr_eq(old,&child)) {
+                                           shared.finish(child, Duration::ZERO);
+                                       }
+                                    }
+                                   result?;
+                                }
+                                Ok(())
+                            }.await;
+                            let _ = send.send(result);
+                        }));
+                        let completion = async move {
+                            task.await.map_err(|error| {
+                                super::topology::failure(format!("topology task failed: {error}"))
+                            })?;
+                            receive.await.map_err(|_| {
+                                super::topology::failure("topology task outcome unavailable")
+                            })?
+                        }
+                        .boxed()
+                        .shared();
+                        self.recoveries
+                            .lock()
+                            .expect("recovery tasks mutex")
+                            .push(completion.clone());
+                        let result = completion.await;
+                        turn.suppress_requeue();
+                        if let Err(recovery) = result {
+                            return Err(crate::CosmosErrorBuilder::from_error(recovery)
+                                .with_context(format!(
+                                    "topology recovery failed; original event: {reported}"
+                                ))
+                                .build());
+                        }
+                        return Err(reported);
+                    }
+                    let status = u16::from(error.status().status_code());
+                    let delay = error
+                        .response()
+                        .and_then(|response| response.headers().retry_after_ms)
+                        .filter(|delay| *delay > 0);
+                    if attempt == 5
+                        || !(status == 429 || (500..600).contains(&status))
+                        || delay.is_none()
+                    {
+                        let id = acquisition.lease_id();
+                        return Err(crate::CosmosErrorBuilder::from_error(error)
+                            .with_context(format!(
+                                "change feed source poll: lease={id}, workload={}, mode={:?}",
+                                acquisition.identity, self.options.mode
+                            ))
+                            .build());
+                    }
+                    acquisition.diagnostic_event("cfp.retry_scheduled",DiagnosticPhase::SourceRead,
+                        &format!("Source read will be retried in {} ms.",delay.expect("positive retry delay")));
+                    self.processing_wait(async {
+                        acquisition
+                            .clock
+                            .sleep(Duration::from_millis(delay.expect("positive retry delay")))
+                            .await;
+                        Ok(())
+                    })
+                    .await?;
+                }
+            }
+        }
+        unreachable!("bounded poll attempts")
+        }).await;
+        if topology {
+            diagnostic.complete(&result);
+        } else {
+            diagnostic.finish(&result,if acquisition.active.load(Ordering::SeqCst) {
+                "Source read failed; no callback or progress advancement occurred. Valid ownership retries on a later turn behind ready peers."
+            } else {
+                "Source reading stopped because the acquisition ended or expired. No callback or progress advancement occurred; this acquisition cannot resume processing."
+            },false);
+            if result.is_err() && !acquisition.active.load(Ordering::SeqCst) {
+                acquisition.diagnostic_event("cfp.ownership_changed",DiagnosticPhase::SourceRead,"Ownership ended or expired; source processing and stale release are suppressed.");
+            }
+        }
+        result
+    }
+
+    /// Prevents new turns and wakes pending eligibility waits.
+    pub fn stop_processing(&self) {
+        self.shared.cancellation.request();
+        let _ = self.shared.wake.unbounded_send(());
+    }
+    /// Reports processor-wide stop, not a lease-local failure.
+    pub fn is_processing_stopped(&self) -> bool {
+        self.shared.cancellation.is_requested()
+    }
+
+    async fn processing_wait<T>(
+        &self,
+        future: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.shared.cancellation.wait(future).await
+    }
+    /// Installs test instrumentation before each logical page-read invocation.
+    #[cfg(feature = "__internal_mocking")]
+    #[doc(hidden)]
+    pub fn set_before_read_observer(&self, observer: ReadObserver) {
+        *self.before_read.lock().expect("read observer") = Some(observer);
+    }
+    /// Observes test source outcomes and saved/candidate progress without modifying them.
+    #[cfg(feature = "__internal_mocking")]
+    #[doc(hidden)]
+    pub fn set_after_read_observer(&self, observer: PageObserver) {
+        *self.after_read.lock().expect("page observer") = Some(observer);
+    }
+    /// Settles and releases retained ownership after processing is stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ownership runtime's confirmed failure/cleanup outcomes.
+    pub async fn stop(&self) -> Result<()> {
+        self.stop_processing();
+        let recoveries = self
+            .recoveries
+            .lock()
+            .expect("recovery tasks mutex")
+            .clone();
+        let cleanup = self.ownership.stop();
+        let settle = async {
+            let mut failure = None;
+            for task in recoveries {
+                if let Err(error) = task.await {
+                    if !RunCancellation::is_canceled(&error) {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        };
+        let (settled, cleanup) = futures::join!(settle, cleanup);
+        let late_cleanup = self.ownership.stop().await;
+        settled.and(cleanup).and(late_cleanup)
+    }
+
+    /// Joins tracked recovery work without issuing new handoff mutations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an unconfirmed topology mutation or failed recovery stage.
+    pub async fn settle_recovery(&self) -> Result<()> {
+        let tasks = self
+            .recoveries
+            .lock()
+            .expect("recovery tasks mutex")
+            .clone();
+        let mut failure = None;
+        for task in tasks {
+            if let Err(error) = task.await {
+                if !RunCancellation::is_canceled(&error) {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+impl Drop for ChangeFeedDriverProcessor {
+    fn drop(&mut self) {
+        self.stop_processing();
+    }
+}
+fn error(status: StatusCode, message: &str) -> CosmosError {
+    CosmosError::builder()
+        .with_status(CosmosStatus::new(status))
+        .with_message(message.to_owned())
+        .build()
+}

@@ -2029,6 +2029,13 @@ impl CosmosDriver {
         &self.runtime
     }
 
+    /// Retains the exact runtime for constructing isolated test drivers.
+    #[cfg(feature = "__internal_mocking")]
+    #[doc(hidden)]
+    pub fn runtime_for_testing(&self) -> Arc<CosmosDriverRuntime> {
+        self.runtime.clone()
+    }
+
     /// Returns the driver options.
     pub fn options(&self) -> &DriverOptions {
         &self.options

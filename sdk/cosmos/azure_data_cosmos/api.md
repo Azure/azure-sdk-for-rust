@@ -17,6 +17,7 @@
 - `key_auth`
 - `native_tls`
 - `rustls`
+- `unstable_change_feed_processor`
 - `unstable_dtx`
 - `unstable_opentelemetry`
 - `unstable_patch`
@@ -341,6 +342,10 @@ pub mod clients {
         #[cfg(feature = "control_plane")]
         pub async fn query_databases<impl Into<Query>: Into<Query>>(&self, query: impl Into<Query>, options: Option<QueryDatabasesOptions>) -> crate::Result<QueryItemIterator<DatabaseProperties>>;
     }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl From<Arc<CosmosDriver>> for CosmosClient {
+        fn from(driver: std::sync::Arc<azure_data_cosmos_driver::CosmosDriver>) -> Self;
+    }
     #[derive(Default)]
     pub struct CosmosClientBuilder {
     }
@@ -495,6 +500,38 @@ pub mod diagnostics {
     #[cfg(feature = "unstable_opentelemetry")]
     pub use azure_data_cosmos::diagnostics::metrics::handler::CosmosMetricsHandler;
     pub use azure_data_cosmos::diagnostics::metrics::options::MetricsOptions;
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[derive(Clone)]
+    pub struct ChangeFeedProcessorDiagnostics(/* private fields */);
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl ChangeFeedProcessorDiagnostics {
+        pub fn snapshot(&self) -> Result<ChangeFeedProcessorDiagnosticsSnapshot>;
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl Debug for ChangeFeedProcessorDiagnostics {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct ChangeFeedProcessorDiagnosticsSnapshot {
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl ChangeFeedProcessorDiagnosticsSnapshot {
+        pub fn failures(&self) -> &[ChangeFeedProcessorFailure];
+        pub fn worker_name(&self) -> &str;
+        pub fn workload_name(&self) -> &str;
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct ChangeFeedProcessorFailure {
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl ChangeFeedProcessorFailure {
+        pub fn lease_token(&self) -> Option<&str>;
+        pub fn message(&self) -> &str;
+        pub fn observed_at(&self) -> OffsetDateTime;
+        pub fn phase(&self) -> ChangeFeedProcessorPhase;
+    }
     pub struct ClientLifetimeToken {
     }
     impl ClientLifetimeToken {
@@ -578,6 +615,8 @@ pub mod diagnostics {
     #[doc(inline)]
     impl DiagnosticsContext {
         pub fn activity_id(&self) -> &ActivityId;
+        #[cfg(feature = "unstable_change_feed_processor")]
+        pub fn change_feed_processor_diagnostics(&self) -> Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics>;
         pub fn clone_with_status(&self, status: CosmosStatus) -> Self;
         pub fn compaction(&self) -> Option<&CompactionInfo>;
         pub fn duration(&self) -> Duration;
@@ -712,6 +751,28 @@ pub mod diagnostics {
     }
     impl DiagnosticsHandler for TracingLogHandler {
         fn handle(&self, diagnostics: &DiagnosticsContext, cx: &Context<'_>);
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    #[non_exhaustive]
+    #[repr(u32)]
+    pub enum ChangeFeedProcessorPhase {
+        Initialization = 1,
+        Acquisition = 2,
+        Renewal = 3,
+        SourceRead = 4,
+        Deserialization = 5,
+        ApplicationCallback = 6,
+        Acknowledgment = 7,
+        Checkpoint = 8,
+        TopologyRecovery = 9,
+        Release = 10,
+        Shutdown = 11,
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl TryFrom<u32> for ChangeFeedProcessorPhase {
+        type Error = CosmosError;
+        fn try_from(value: u32) -> Result<Self>;
     }
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     #[non_exhaustive]
@@ -1149,6 +1210,47 @@ pub mod feed {
         type Item = Result<FeedPage<T>, CosmosError>;
         fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> task::Poll<Option<<Self as >::Item>>;
     }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub struct ChangeFeedProcessor<T, Fut> {
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl<T, Fut> ChangeFeedProcessor<T, Fut> where T: DeserializeOwned + Send + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static {
+        pub fn diagnostics(&self) -> Option<ChangeFeedProcessorDiagnostics>;
+        pub fn is_started(&self) -> bool;
+        pub async fn start(&self) -> crate::Result<()>;
+        pub async fn stop(&self) -> crate::Result<()>;
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl<T, Fut> Drop for ChangeFeedProcessor<T, Fut> {
+        fn drop(&mut self);
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub struct ChangeFeedProcessorBuilder<T, Fut> {
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl<T, Fut> ChangeFeedProcessorBuilder<T, Fut> where T: DeserializeOwned + Send + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static {
+        pub fn build(self) -> crate::Result<ChangeFeedProcessor<T, Fut>>;
+        pub fn new<impl Into<String>: Into<String>, impl Into<String>: Into<String>>(mode: ChangeFeedMode, monitored_container: ContainerClient, lease_container: ContainerClient, workload_name: impl Into<String>, worker_name: impl Into<String>, handler: ChangeFeedHandler<T, Fut>) -> Self;
+        pub fn new_with_lease_store<impl Into<String>: Into<String>, impl Into<String>: Into<String>>(mode: ChangeFeedMode, monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>, worker_name: impl Into<String>, handler: ChangeFeedHandler<T, Fut>) -> Self;
+        pub fn with_bootstrap_timeout(self, timeout: Duration) -> Self;
+        pub fn with_checkpoint_policy(self, policy: ChangeFeedCheckpointPolicy) -> Self;
+        pub fn with_feed_poll_delay(self, delay: Duration) -> Self;
+        pub fn with_lease_verification_enabled_on_restart(self, enabled: bool) -> Self;
+        pub fn with_max_item_count(self, hint: MaxItemCountHint) -> Self;
+        pub fn with_max_scale_count(self, maximum: u32) -> Self;
+        pub fn with_min_scale_count(self, minimum: u32) -> Self;
+        pub fn with_start_from_now(self) -> Self;
+        pub fn with_start_time(self, time: OffsetDateTime) -> Self;
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[derive(Clone, Debug)]
+    pub struct ChangeFeedProcessorContext {
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl ChangeFeedProcessorContext {
+        pub fn diagnostics(&self) -> &DiagnosticsContext;
+        pub fn lease_token(&self) -> &str;
+    }
     #[doc(inline)]
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct ContinuationToken(/* private fields */);
@@ -1311,6 +1413,8 @@ pub mod feed {
     impl From<ItemScope> for ItemSelector {
         fn from(selection: ItemScope) -> Self;
     }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub type ChangeFeedHandler<T, Fut> = fn(ChangeFeedProcessorContext, Vec<crate::models::ChangeFeedItem<T>>) -> Fut;
 }
 pub mod models {
     #[derive(Debug)]
@@ -3134,6 +3238,21 @@ pub mod options {
         Hedging(HedgingStrategy),
         Disabled,
     }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum ChangeFeedCheckpointPolicy {
+        Eager,
+        Deferred { max_interval: std::time::Duration },
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl ChangeFeedCheckpointPolicy {
+        pub fn deferred() -> Self;
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl Default for ChangeFeedCheckpointPolicy {
+        fn default() -> Self;
+    }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum ChangeFeedMode {
@@ -3206,6 +3325,12 @@ pub mod options {
         #[default]
         Global,
         Local,
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[non_exhaustive]
+    pub enum LeaseStoreOptions {
+        CosmosDb { lease_container: crate::ContainerClient },
+        DriverConfigured,
     }
     #[doc(inline)]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -371,6 +371,21 @@ fn evaluate_http_outcome(
     body: Vec<u8>,
     request_sent: RequestSentStatus,
 ) -> (OperationAction, Vec<LocationEffect>) {
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
+    #[cfg(feature = "unstable_change_feed_processor")]
+    if operation.change_feed_processing
+        && status.status_code() == azure_core::http::StatusCode::Gone
+        && status
+            .sub_status()
+            .is_some_and(|value| matches!(u16::from(value), 1002 | 1007 | 1008))
+    {
+        return (
+            OperationAction::Abort {
+                error: build_service_error(&status, &cosmos_headers, &body),
+            },
+            Vec::new(),
+        );
+    }
     if let Some(result) = try_handle_write_forbidden(operation, endpoint, retry_state, &status) {
         return result;
     }

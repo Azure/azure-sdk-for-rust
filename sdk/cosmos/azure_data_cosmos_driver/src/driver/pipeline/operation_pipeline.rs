@@ -1134,6 +1134,20 @@ pub(crate) async fn execute_operation_pipeline(
 
         apply_optional_request_headers(&mut transport_request, operation, options);
 
+        #[cfg(feature = "__internal_mocking")]
+        if operation.is_change_feed() {
+            tracing::debug!(target: "cosmos_cfp_timestamp",
+                activity_id = %activity_id.as_str(),
+                container_rid = ?operation.container().map(|container| container.rid()),
+                region = ?routing.endpoint.region(),
+                start = ?operation.change_feed_start(),
+                if_modified_since = ?transport_request.headers.get_optional_str(&HeaderName::from_static(request_header_names::IF_MODIFIED_SINCE)),
+                if_none_match = ?transport_request.headers.get_optional_str(&HeaderName::from_static(request_header_names::IF_NONE_MATCH)),
+                session = ?transport_request.headers.get_optional_str(&HeaderName::from_static(request_header_names::SESSION_TOKEN)),
+                range = ?overrides.partition_key_range_id,
+                "source transport request");
+        }
+
         tracing::trace!(
             method = ?transport_request.method,
             url = %transport_request.url,
@@ -1173,6 +1187,24 @@ pub(crate) async fn execute_operation_pipeline(
             &mut diagnostics,
         )
         .await;
+
+        #[cfg(feature = "__internal_mocking")]
+        if operation.is_change_feed() {
+            if let TransportOutcome::Success {
+                status,
+                cosmos_headers,
+                body,
+            } = &result.outcome
+            {
+                tracing::debug!(target: "cosmos_cfp_timestamp",
+                    activity_id = %activity_id.as_str(),
+                    container_rid = ?operation.container().map(|container| container.rid()),
+                    status = %status,
+                    etag = ?cosmos_headers.etag,
+                    body_bytes = body.len(),
+                    "source transport response before dataflow");
+            }
+        }
 
         // Fallback: capture the partition key range ID from response headers
         // only if pre-resolution (from the request's partition key / EPK range)
@@ -2729,7 +2761,16 @@ fn build_transport_request_with_fault_injection(
         auth_context,
         execution_context: ctx.execution_context,
         routing_fallback: ctx.routing.routing_fallback,
-        deadline: ctx.deadline.into(),
+        // CFP bounds each transport attempt, not planning or retry backoff.
+        deadline: if operation.change_feed_processing {
+            Some(ctx.deadline.map_or_else(
+                || Instant::now() + Duration::from_secs(6),
+                |deadline| deadline.min(Instant::now() + Duration::from_secs(6)),
+            ))
+        } else {
+            ctx.deadline
+        }
+        .into(),
     })
 }
 

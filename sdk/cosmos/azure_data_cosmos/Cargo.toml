@@ -114,6 +114,9 @@ unstable_patch = [
   "dep:uuid",
   "azure_data_cosmos_driver/unstable_patch",
 ] # Enables the unstable PATCH API with bounded duplicate suppression. Disabled by default.
+unstable_change_feed_processor = [
+  "azure_data_cosmos_driver/unstable_change_feed_processor",
+] # Enables configuration, initialization, ownership, and Eager processing. Deferred persistence is not implemented.
 __internal_in_memory_emulator = [
   "azure_data_cosmos_driver/__internal_in_memory_emulator",
   "key_auth",
@@ -132,6 +135,7 @@ features = [
   "native_tls",
   "unstable_dtx",
   "unstable_patch",
+  "unstable_change_feed_processor",
   "rustls",
 ]
 
@@ -178,6 +182,11 @@ required-features = ["key_auth", "control_plane", "fault_injection"]
 name = "in_memory_emulator"
 path = "tests/in_memory_emulator.rs"
 required-features = ["__internal_in_memory_emulator"]
+
+[[test]]
+name = "change_feed_lease_store"
+path = "tests/change_feed_lease_store.rs"
+required-features = ["unstable_change_feed_processor", "__internal_in_memory_emulator"]
 
 [[test]]
 name = "e2e_tests"

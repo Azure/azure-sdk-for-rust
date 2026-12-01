@@ -4,6 +4,15 @@
 
 ### Features Added
 
+- Added run-bound change feed processor failure snapshots through batch and processor diagnostics, with sanitized lifecycle logs and independent old-run readers.
+- Added Deferred typed change feed processing with persisted-time interval checks, ordinary shutdown flushing, and persisted-only split inheritance.
+- Added crash-safe CFP split handoff and restart reconciliation, preserving saved child progress and logical leases across physical merges.
+- Added run-scoped processor cancellation, tracked startup/shutdown settlement, shared stop outcomes, and restart from actual saved progress without saving checkpoints for incomplete callbacks.
+- Added Eager typed change feed callbacks, one-page driver polling, conditional durable checkpoints, and round-robin retry-later handling without reacquiring safely owned failed leases.
+- Added workload initialization through the selected lease store, including the built-in Cosmos provider, conditional bootstrap claims, compatible range coverage, and partial-initialization recovery.
+- Added ownership-only processor start/stop with conditional acquisition, independent 10-second lease renewal, 90-second expiration, and serialized release; no feed polling or handlers run.
+- Added `LeaseStoreOptions::{CosmosDb, DriverConfigured}` for change feed backend selection and feature-gated `CosmosClient::from(Arc<CosmosDriver>)` composition using the same configured driver.
+- Added change feed processor configuration behind `unstable_change_feed_processor`; feed processing remains unavailable.
 - Added SQL filter predicates to unstable PATCH instruction payloads for atomic conditional server-side PATCH execution. ([#5572](https://github.com/Azure/azure-sdk-for-rust/pull/5572))
 - Added `DiagnosticsContext::clone_with_status` to copy diagnostics with an updated operation status while preserving request history. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
 - Added paged `ContainerClient::read_many` with shared `ItemSelector`, `ItemScope`, and `ItemFilter` types for key/id, partition, or feed-range selections, optional selector filters, and result collection with aggregate diagnostics. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
@@ -11,10 +20,14 @@
 
 ### Breaking Changes
 
+- Lease records require `last_heartbeat_at` instead of `heartbeat_at`; legacy-only or mixed-field records are rejected without migration.
+- CFP accepts only Now or timestamp starts; beginning and customer-supplied continuation setters are removed without changing the pull-reader API.
+- Custom change feed stores now implement the driver-owned `ChangeFeedLeaseStore`; the SDK no longer exports duplicate storage types or accepts provider callbacks in its processor builder.
 - Consumed legacy single-request prefix checkpoints cannot safely resume across physical ranges and are rejected; start a new feed with an explicit start position. Older unpolled single-request checkpoints require the original start on resume. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 
 ### Bugs Fixed
 
+- Initialize tagged coordination records with empty `processed_at`, preserve saved fields, and reject overlap unless validated through an explicit split handoff.
 - Report query-page deserialization failures in operation-level diagnostics while preserving request statuses and charges. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
 - Restore checkpoint-owned change-feed starts, preserve round-robin progress across resumes, and correctly scope hierarchical-prefix feeds across overlapping partitions. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 - A checkpoint's saved start takes precedence over a newly supplied change-feed start. Omit the continuation token to start a new feed. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))

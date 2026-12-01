@@ -4,6 +4,14 @@
 
 ### Features Added
 
+- Added per-phase CFP failure readers, request-diagnostics associations, and occurrence-time logs without retaining request bodies, tokens, or exception graphs.
+- Added acquisition-owned Deferred progress, serialized checkpoint snapshots, and bounded shutdown draining while maintaining ownership.
+- Added CFP-visible topology recovery with immutable split journals, same-ID retirement fencing, crash reconciliation, and logical-range preservation after physical merges.
+- Added ordered run cancellation and tracked acknowledgment settlement, preserving conditional cleanup and safe replay when lifecycle or acknowledgment waits are dropped.
+- Added acquisition-bound one-page change feed batches with durable Eager acknowledgment, safe abandonment, per-I/O source timeouts, and bounded poll retries.
+- Added bounded workload initialization with versioned coordination records, conditional claim takeover/release, and split-parent coverage preservation, without feed polling or range ownership.
+- Added conditional lease ownership with per-acquisition serialization, independent heartbeat scheduling, bounded classified retries, and fail-closed release/ownership-loss handling.
+- Added driver-owned lease-store records, typed failure classification, direct provider configuration, and the built-in Cosmos provider behind `unstable_change_feed_processor`; feed processing remains unavailable.
 - Added server-side PATCH filter predicates to `PatchInstructions` through the standard `condition` request envelope, with explicit rejection when execution resolves to client-side read-modify-write. ([#5572](https://github.com/Azure/azure-sdk-for-rust/pull/5572))
 - Added `DiagnosticsContext::clone_with_status` to copy diagnostics with an updated operation status while preserving request history. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
 - Added non-resumable read-many plans with `ItemSelector`, `ItemScope`, and `ItemFilter` for key/id, partition, or feed-range selections, including hierarchical prefixes, parameterized selector filters, and bounded query batches. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
@@ -11,10 +19,16 @@
 
 ### Breaking Changes
 
+- Lease records require nullable `last_heartbeat_at` instead of `heartbeat_at`; releasing ownership preserves its historical heartbeat and saved progress.
+- Coordination records require a `record_type` tag and lease handoff links; previous `schema_version` records are rejected without migration.
 - Consumed legacy single-request prefix checkpoints cannot safely resume across physical ranges and are rejected; start a new feed with an explicit start position. Older unpolled single-request checkpoints require the original start on resume. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 
 ### Bugs Fixed
 
+- Match discovered intervals to adjacent, non-overlapping lease coverage in linear time after sorting, preserving parent leases while rejecting coexisting parent/child documents.
+- Cosmos lease storage uses the supplied client's consistency, regional routing, and write-mode behavior without lease-specific checks, prerequisites, or overrides; conditional writes and classified failures are preserved.
+- Retry classified initialization failures within the original deadline and reconcile uncertain lease/completion creates without adopting uncertain claim authority or overwriting progress.
+- Keep initialization claim checks inside bounded create slots instead of serializing lease admission, while stopping unissued writes after a create failure.
 - Gateway V2 now loads lazy partition topology on demand to scope explicit compound session tokens; topology-loading failures propagate, while unavailable safe scoping omits the token and downgrades Session consistency to Eventual for that attempt, without a read-your-writes guarantee. ([#5585](https://github.com/Azure/azure-sdk-for-rust/pull/5585))
 - Replace stale change-feed start headers, retain starts and polling positions in checkpoints, and preserve hierarchical-prefix leaf bounds on both gateway transports. Invalid keyed change feeds return errors instead of panicking during planning. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 - A checkpoint's saved start takes precedence over a newly supplied change-feed start. Omit the continuation token to start a new feed. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))

@@ -44,6 +44,33 @@ pub struct ContainerClient {
 }
 
 impl ContainerClient {
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn complete_cfp_read(
+        &self,
+        result: &crate::Result<azure_data_cosmos_driver::change_feed::processing::ChangeFeedBatch>,
+    ) {
+        let diagnostics = match result {
+            Ok(batch) => Some(batch.response().diagnostics()),
+            Err(error) => error.diagnostics(),
+        };
+        if let Some(diagnostics) = diagnostics {
+            self.context
+                .dispatch_diagnostics(&diagnostics, || self.operation_context("query_change_feed"));
+        }
+    }
+
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn change_feed_source(
+        &self,
+    ) -> (
+        std::sync::Arc<azure_data_cosmos_driver::CosmosDriver>,
+        ContainerReference,
+    ) {
+        (self.context.driver.clone(), self.container_ref.clone())
+    }
+
     /// Reads selected items, logical partitions, or feed ranges as unordered pages.
     ///
     /// Duplicate selections are removed. Missing or filtered-out items are
