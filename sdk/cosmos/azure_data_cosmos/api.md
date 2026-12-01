@@ -17,6 +17,7 @@
 - `key_auth`
 - `native_tls`
 - `rustls`
+- `unstable_delete_by_partition_key`
 - `unstable_dtx`
 - `unstable_opentelemetry`
 - `unstable_patch`
@@ -301,6 +302,8 @@ pub mod clients {
     pub struct ContainerClient {
     }
     impl ContainerClient {
+        #[cfg(feature = "unstable_delete_by_partition_key")]
+        pub async fn begin_delete_by_partition_key<impl Into<PartitionKey>: Into<PartitionKey>>(&self, partition_key: impl Into<PartitionKey>, options: Option<DeleteByPartitionKeyOptions>) -> crate::Result<DeleteByPartitionKeyResponse>;
         #[cfg(feature = "control_plane")]
         pub async fn begin_replace_throughput(&self, throughput: ThroughputProperties, options: Option<ThroughputOptions>) -> crate::Result<ThroughputPoller>;
         pub async fn create_item<T: Serialize, impl Into<PartitionKey>: Into<PartitionKey>>(&self, partition_key: impl Into<PartitionKey>, item_id: &str, item: T, options: Option<ItemWriteOptions>) -> crate::Result<ItemResponse>;
@@ -599,6 +602,7 @@ pub mod diagnostics {
         pub fn requests(&self) -> Arc<Vec<RequestDiagnostics>>;
         pub fn responded_regions(&self) -> Vec<&Region>;
         pub fn retained_request_count(&self) -> usize;
+        pub fn start_time(&self) -> SystemTime;
         pub fn status(&self) -> Option<&CosmosStatus>;
         pub fn threshold_breach_for(&self, thresholds: &DiagnosticsThresholds, operation_name: Option<&str>) -> Option<ThresholdBreach>;
         pub fn to_json_string(&self, verbosity: Option<DiagnosticsVerbosity>) -> &str;
@@ -1527,6 +1531,17 @@ pub mod models {
         pub id: Option<String>,
         #[serde(flatten)]
         pub system_properties: crate::models::SystemProperties,
+    }
+    #[cfg(feature = "unstable_delete_by_partition_key")]
+    #[derive(Debug)]
+    #[non_exhaustive]
+    pub struct DeleteByPartitionKeyResponse {
+    }
+    #[cfg(feature = "unstable_delete_by_partition_key")]
+    impl DeleteByPartitionKeyResponse {
+        pub fn diagnostics(&self) -> Arc<DiagnosticsContext>;
+        pub fn headers(&self) -> &ResponseHeaders;
+        pub fn status(&self) -> CosmosStatus;
     }
     #[doc(inline)]
     #[derive(Clone, Debug, Eq)]
@@ -2524,6 +2539,16 @@ pub mod options {
     }
     #[cfg(feature = "control_plane")]
     impl CreateDatabaseOptions {
+        pub fn with_operation_options(self, operation: OperationOptions) -> Self;
+    }
+    #[cfg(feature = "unstable_delete_by_partition_key")]
+    #[derive(Clone, Default)]
+    #[non_exhaustive]
+    pub struct DeleteByPartitionKeyOptions {
+        pub operation: azure_data_cosmos_driver::options::OperationOptions,
+    }
+    #[cfg(feature = "unstable_delete_by_partition_key")]
+    impl DeleteByPartitionKeyOptions {
         pub fn with_operation_options(self, operation: OperationOptions) -> Self;
     }
     #[cfg(feature = "control_plane")]

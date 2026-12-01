@@ -4,6 +4,12 @@
 
 ### Features Added
 
+- Enforce `PlanOptions::max_buffered_query_window` as a runtime cap on unique groups retained by cross-partition `GROUP BY` (default 1000); exceeding it returns 400/20130 before partial results are emitted. ([#5684](https://github.com/Azure/azure-sdk-for-rust/pull/5684))
+- Added the container-scoped `CosmosOperation::delete_by_partition_key` operation and in-memory emulator support. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
+- Added UTC timestamps to operation, attempt, and event diagnostics, with `SystemTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
+- Added local planning for `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and dotted-path `GROUP BY` over simple container roots and validated array JOINs without a Gateway query-plan request. ([#5664](https://github.com/Azure/azure-sdk-for-rust/pull/5664))
+- Added in-memory emulator service-style aggregate, GROUP BY, and canonical distinct-count plans and split-safe partition partials for account-free testing of the production query pipeline. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))
+- Added client-side merging of cross-partition aggregates, `GROUP BY`, and distinct counts from native or Gateway query plans, preserving live iteration and split recovery. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
 - Added server-side PATCH filter predicates to `PatchInstructions` through the standard `condition` request envelope, with explicit rejection when execution resolves to client-side read-modify-write. ([#5572](https://github.com/Azure/azure-sdk-for-rust/pull/5572))
 - Added `DiagnosticsContext::clone_with_status` to copy diagnostics with an updated operation status while preserving request history. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
 - Added non-resumable read-many plans with `ItemSelector`, `ItemScope`, and `ItemFilter` for key/id, partition, or feed-range selections, including hierarchical prefixes, parameterized selector filters, and bounded query batches. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
@@ -15,7 +21,13 @@
 
 ### Bugs Fixed
 
+- Keep shared partition-key-range fills running when an initiating caller times out or cancels, preserving pagination progress for other callers. Dropping the final external driver owner aborts pending fills, including overlapping fills for different containers. Token acquisition remains unbounded while the driver is owned. ([#5603](https://github.com/Azure/azure-sdk-for-rust/pull/5603))
+- Fall back to native/Gateway planning for derived-table and nested document sources, standalone array iterators, and source-less aggregates; prevent JOIN aliases from being mistaken for partition keys, reject unescaped keyword aliases, and use parsed clause boundaries for query rewrites. ([#5664](https://github.com/Azure/azure-sdk-for-rust/pull/5664))
 - Retain partition-key-range pages across 429 retries regardless of throttling caps, until success, a non-429 result, deadline, or cancellation; persistent throttling can wait indefinitely without a deadline or cancellation. ([#5595](https://github.com/Azure/azure-sdk-for-rust/pull/5595))
+- Preserve complete single-partition emulator aggregate, GROUP BY, and DISTINCT results across pages, and retain quoted aliases and floating-point literals in query rewrites. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))
+- Apply `DISTINCT` to completed `GROUP BY` projections before result windows, preserving identical partition-local aggregate contributions and deduplicating equal final projections. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
+- Preserve session tokens from query pages suppressed by `DISTINCT` or `OFFSET`, including terminal distinct-count results and empty-page flushes. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
+- Normalize native query-plan partition bounds using the container's partition key kind and version, preventing malformed EPK errors during cross-partition queries. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
 - Gateway V2 now loads lazy partition topology on demand to scope explicit compound session tokens; topology-loading failures propagate, while unavailable safe scoping omits the token and downgrades Session consistency to Eventual for that attempt, without a read-your-writes guarantee. ([#5585](https://github.com/Azure/azure-sdk-for-rust/pull/5585))
 - Replace stale change-feed start headers, retain starts and polling positions in checkpoints, and preserve hierarchical-prefix leaf bounds on both gateway transports. Invalid keyed change feeds return errors instead of panicking during planning. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 - A checkpoint's saved start takes precedence over a newly supplied change-feed start. Omit the continuation token to start a new feed. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))

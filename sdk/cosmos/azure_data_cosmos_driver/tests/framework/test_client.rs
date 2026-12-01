@@ -40,21 +40,18 @@ use super::resource_manager::{resource_manager_from_env, ResourceManager};
 /// Applies the runtime-level test defaults every framework-built
 /// [`CosmosDriverRuntime`] shares.
 ///
-/// Under `test_category = "emulator_vnext"` this defaults binary encoding off:
-/// the vnext emulator cannot decode a binary request body and rejects item
-/// writes with `400/1001 PartitionKeyMismatch` (#5240). Runtime is the lowest
-/// explicit layer, so a test that sets binary encoding at the driver or
-/// operation layer still wins.
-///
-/// `emulator_tests::driver_vnext_binary_encoding_canary` goes red when vnext
-/// starts accepting binary writes, which is the signal to delete this.
+/// The vNext matrix selects the encoding default; explicit higher-layer options still win.
 fn runtime_operation_options(options: OperationOptions) -> OperationOptions {
-    #[cfg(test_category = "emulator_vnext")]
+    #[cfg(any(
+        test_category = "emulator_vnext",
+        test_category = "emulator_vnext_gateway_v2"
+    ))]
     let options = {
         let mut options = options;
         if options.binary_encoding.is_none() {
             options.binary_encoding = Some(
-                azure_data_cosmos_driver::options::BinaryEncodingOptions::new().with_enabled(false),
+                azure_data_cosmos_driver::options::BinaryEncodingOptions::new()
+                    .with_enabled(cfg!(test_category = "emulator_vnext_binary")),
             );
         }
         options
@@ -69,6 +66,7 @@ pub fn is_regional_readiness_error(error: &CosmosError) -> bool {
         return true;
     }
     match status.status_code() {
+        StatusCode::Forbidden => status.sub_status() == Some(SubStatusCode::new(5302)),
         StatusCode::Unauthorized => error.to_string().contains(
             "The MAC signature found in the HTTP request is not the same as the computed signature",
         ),
@@ -382,6 +380,10 @@ pub fn resolve_test_env() -> Result<Option<TestEnv>, Box<dyn Error>> {
         let account = AccountReference::with_account_key(endpoint, key);
 
         let mut connection_pool_builder = ConnectionPoolOptions::builder();
+        #[cfg(test_category = "emulator_vnext")]
+        {
+            connection_pool_builder = connection_pool_builder.with_gateway_v2_disabled(true);
+        }
         if connection_string.eq_ignore_ascii_case(EMULATOR_CONNECTION_STRING) {
             connection_pool_builder = connection_pool_builder.with_server_certificate_validation(
                 ServerCertificateValidation::RequiredUnlessEmulator,
@@ -1827,6 +1829,28 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_millis(500));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn regional_readiness_waits_for_read_permission_propagation() {
+        let start = tokio::time::Instant::now();
+        let mut attempts = 0;
+        wait_for_region_readiness(&Region::EAST_US_2, || {
+            attempts += 1;
+            let result = if attempts == 1 {
+                Err(CosmosError::builder()
+                    .with_status(CosmosStatus::new(StatusCode::Forbidden).with_sub_status(5302))
+                    .with_message("items/read permission has not propagated")
+                    .build())
+            } else {
+                Ok(())
+            };
+            async move { result }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
+
     #[tokio::test]
     #[cfg(all(feature = "fault_injection", feature = "__internal_in_memory_emulator"))]
     async fn regional_readiness_session_lag_does_not_fall_back_to_hub() {
@@ -1946,6 +1970,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn regional_readiness_reports_missing_read_permission_after_deadline() {
+        let start = tokio::time::Instant::now();
+        let error = wait_for_region_readiness::<(), _, _>(&Region::EAST_US_2, || async {
+            Err(CosmosError::builder()
+                .with_status(CosmosStatus::new(StatusCode::Forbidden).with_sub_status(5302))
+                .with_message("items/read permission is missing")
+                .build())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        assert!(error
+            .to_string()
+            .contains("items/read permission is missing"));
+        assert!(error.to_string().contains("5302"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn regional_readiness_bounds_a_hung_request() {
         let start = tokio::time::Instant::now();
         let error =
@@ -1957,23 +1999,31 @@ mod tests {
     }
 
     #[test]
-    #[cfg(test_category = "emulator_vnext")]
-    fn vnext_disables_binary_encoding_by_default() {
+    #[cfg(any(
+        test_category = "emulator_vnext",
+        test_category = "emulator_vnext_gateway_v2"
+    ))]
+    fn vnext_encoding_default_preserves_explicit_overrides() {
+        let selected = cfg!(test_category = "emulator_vnext_binary");
         let defaulted = runtime_operation_options(OperationOptions::default());
-        assert!(!defaulted.binary_encoding.unwrap().enabled);
+        assert_eq!(defaulted.binary_encoding.unwrap().enabled, selected);
 
         let mut explicit = OperationOptions::default();
-        explicit.binary_encoding = Some(BinaryEncodingOptions::new().with_enabled(true));
-        assert!(
+        explicit.binary_encoding = Some(BinaryEncodingOptions::new().with_enabled(!selected));
+        assert_eq!(
             runtime_operation_options(explicit)
                 .binary_encoding
                 .unwrap()
-                .enabled
+                .enabled,
+            !selected
         );
     }
 
     #[test]
-    #[cfg(not(test_category = "emulator_vnext"))]
+    #[cfg(not(any(
+        test_category = "emulator_vnext",
+        test_category = "emulator_vnext_gateway_v2"
+    )))]
     fn binary_encoding_is_untouched_outside_vnext() {
         assert!(runtime_operation_options(OperationOptions::default())
             .binary_encoding

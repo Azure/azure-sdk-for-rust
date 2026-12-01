@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "azure_core"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -497,8 +497,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "typespec 1.2.0-beta.2",
- "typespec_client_core 1.2.0-beta.2",
+ "typespec 1.2.0-beta.3",
+ "typespec_client_core 1.2.0-beta.3",
  "ureq",
 ]
 
@@ -526,10 +526,10 @@ dependencies = [
 
 [[package]]
 name = "azure_core_amqp"
-version = "1.2.0-beta.3"
+version = "1.2.0-beta.4"
 dependencies = [
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "fe2o3-amqp 0.18.3",
  "fe2o3-amqp-cbs 0.18.0",
  "fe2o3-amqp-ext 0.18.0",
@@ -545,7 +545,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
- "typespec 1.2.0-beta.2",
+ "typespec 1.2.0-beta.3",
  "typespec_macros 1.0.0",
 ]
 
@@ -554,7 +554,7 @@ name = "azure_core_examples"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "base64",
  "futures",
  "serde",
@@ -587,12 +587,12 @@ dependencies = [
 
 [[package]]
 name = "azure_core_opentelemetry"
-version = "1.1.0-beta.2"
+version = "1.1.0-beta.3"
 dependencies = [
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_test 0.2.0",
  "azure_core_test_macros 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "opentelemetry",
  "opentelemetry_sdk",
  "tokio",
@@ -605,10 +605,10 @@ name = "azure_core_test"
 version = "0.2.0"
 dependencies = [
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_examples",
  "azure_core_test_macros 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "clap",
  "dotenvy",
  "flate2",
@@ -934,11 +934,11 @@ dependencies = [
 
 [[package]]
 name = "azure_identity"
-version = "1.1.0-beta.2"
+version = "1.1.0-beta.3"
 dependencies = [
  "async-lock",
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_examples",
  "azure_core_test 0.2.0",
  "clap",
@@ -966,11 +966,11 @@ dependencies = [
  "async-lock",
  "async-stream",
  "async-trait",
- "azure_core 1.2.0-beta.2",
- "azure_core_amqp 1.2.0-beta.3",
+ "azure_core 1.2.0-beta.3",
+ "azure_core_amqp 1.2.0-beta.4",
  "azure_core_opentelemetry",
  "azure_core_test 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "azure_messaging_eventhubs",
  "azure_messaging_eventhubs_checkpointstore_blob",
  "azure_storage_blob",
@@ -1000,10 +1000,10 @@ name = "azure_messaging_eventhubs_checkpointstore_blob"
 version = "0.11.0"
 dependencies = [
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_opentelemetry",
  "azure_core_test 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "azure_messaging_eventhubs",
  "azure_storage_blob",
  "futures",
@@ -1046,9 +1046,9 @@ name = "azure_resourcemanager_keyvault"
 version = "0.2.0"
 dependencies = [
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_test 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "azure_security_keyvault_test",
  "futures",
  "include-file",
@@ -1063,9 +1063,9 @@ version = "1.1.0-beta.4"
 dependencies = [
  "async-lock",
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_test 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "azure_security_keyvault_keys",
  "azure_security_keyvault_test",
  "futures",
@@ -1085,9 +1085,9 @@ version = "1.1.0-beta.3"
 dependencies = [
  "async-lock",
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_test 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "azure_security_keyvault_test",
  "criterion",
  "futures",
@@ -1108,9 +1108,9 @@ version = "1.1.0-beta.3"
 dependencies = [
  "async-lock",
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_test 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "azure_security_keyvault_test",
  "futures",
  "include-file",
@@ -1128,7 +1128,7 @@ name = "azure_security_keyvault_test"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "tokio",
 ]
 
@@ -1141,9 +1141,9 @@ dependencies = [
  "arrow-schema",
  "async-stream",
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_test 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "azure_storage_common",
  "azure_storage_sas",
  "bytes",
@@ -1168,7 +1168,7 @@ dependencies = [
 name = "azure_storage_common"
 version = "1.1.0-beta.2"
 dependencies = [
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "serde",
  "serde_json",
  "time",
@@ -1179,9 +1179,9 @@ name = "azure_storage_queue"
 version = "1.2.0-beta.1"
 dependencies = [
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_test 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "azure_storage_common",
  "azure_storage_sas",
  "futures",
@@ -1195,7 +1195,7 @@ dependencies = [
 name = "azure_storage_sas"
 version = "1.1.0-beta.2"
 dependencies = [
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_storage_common",
  "base64",
  "hmac",
@@ -1210,7 +1210,7 @@ name = "azure_storage_stress"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_test 0.2.0",
  "bytes",
  "clap",
@@ -1229,9 +1229,9 @@ name = "azure_storage_stress_blob"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "azure_core 1.2.0-beta.2",
+ "azure_core 1.2.0-beta.3",
  "azure_core_test 0.2.0",
- "azure_identity 1.1.0-beta.2",
+ "azure_identity 1.1.0-beta.3",
  "azure_storage_blob",
  "azure_storage_stress",
  "bytes",
@@ -1881,7 +1881,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2117,9 +2117,9 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2511,7 +2511,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tokio",
  "tower-service",
  "tracing",
@@ -3500,7 +3500,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror",
  "tokio",
  "tracing",
@@ -3539,9 +3539,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3861,15 +3861,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3927,7 +3927,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4416,7 +4416,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4524,9 +4524,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.53.1"
+version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed"
+checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "bytes",
  "libc",
@@ -4969,7 +4969,7 @@ dependencies = [
 
 [[package]]
 name = "typespec"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "base64",
  "bytes",
@@ -5008,7 +5008,7 @@ dependencies = [
 
 [[package]]
 name = "typespec_client_core"
-version = "1.2.0-beta.2"
+version = "1.2.0-beta.3"
 dependencies = [
  "async-trait",
  "base64",
@@ -5028,7 +5028,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "typespec 1.2.0-beta.2",
+ "typespec 1.2.0-beta.3",
  "typespec_macros 1.0.0",
  "url",
  "uuid",
@@ -5057,7 +5057,7 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "tokio",
- "typespec_client_core 1.2.0-beta.2",
+ "typespec_client_core 1.2.0-beta.3",
 ]
 
 [[package]]
@@ -5110,9 +5110,9 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -5355,7 +5355,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

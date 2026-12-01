@@ -11,7 +11,7 @@ use crate::options::{FullTextScoreScope, QueryPlanMode};
 /// rejected unless the caller raises [`PlanOptions::max_fan_out`].
 pub const DEFAULT_MAX_FAN_OUT: u32 = 100;
 
-/// Default maximum global OFFSET plus take for client-buffered queries.
+/// Default maximum for client-buffered query windows and retained GROUP BY groups.
 pub const DEFAULT_MAX_BUFFERED_QUERY_WINDOW: u64 = 1000;
 
 /// Options that shape how an operation is planned into a dataflow pipeline.
@@ -28,10 +28,15 @@ pub struct PlanOptions {
     /// Defaults to [`FullTextScoreScope::Global`].
     pub full_text_score_scope: FullTextScoreScope,
 
-    /// Maximum global OFFSET plus effective take for client-buffered queries.
+    /// Maximum global OFFSET plus effective take for window-gated buffered queries,
+    /// and maximum unique groups retained by cross-partition GROUP BY.
     ///
-    /// Requires a finite TOP or LIMIT; when both exist, the smaller is used.
+    /// Window-gated queries require a finite TOP or LIMIT; when both exist,
+    /// the smaller is used. GROUP BY does not require a query window.
     /// Defaults to [`DEFAULT_MAX_BUFFERED_QUERY_WINDOW`]. Zero is a valid limit.
+    ///
+    /// GROUP BY fails at runtime before retaining a group beyond this limit and does
+    /// not require TOP or LIMIT. This is not a byte-level memory budget.
     pub max_buffered_query_window: u64,
 
     /// Query-plan provider selection for this query.
@@ -76,7 +81,8 @@ impl PlanOptions {
         self
     }
 
-    /// Sets the maximum global OFFSET plus effective take for client-buffered queries.
+    /// Sets the maximum client-buffered query window and retained GROUP BY
+    /// group count.
     pub fn with_max_buffered_query_window(mut self, max_buffered_query_window: u64) -> Self {
         self.max_buffered_query_window = max_buffered_query_window;
         self
