@@ -35,14 +35,13 @@ use azure_core_amqp::{
     AmqpSenderApis, AmqpSession, AmqpSessionApis, AmqpSessionOptions, AmqpSource, AmqpSymbol,
     AmqpTransport,
 };
-use futures::{pin_mut, select_biased, FutureExt};
-#[cfg(test)]
+use futures::{channel::oneshot, future::Shared, pin_mut, select_biased, FutureExt};
 use std::sync::Mutex;
 use std::{
     collections::HashMap,
     future::Future,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock, Weak,
     },
 };
@@ -117,7 +116,7 @@ pub(crate) struct RecoverableConnection {
     // Logical receiver progress survives link, session, and connection recovery.
     // Handles sharing the cached receiver must serialize receives and advance
     // the same cursor, even when the physical receiver is replaced.
-    receiver_resume_positions: RwLock<HashMap<Url, Arc<AsyncMutex<Option<StartPosition>>>>>,
+    receiver_resume_positions: RwLock<HashMap<Url, Arc<ReceiverCell>>>,
     pub(super) authorizer: Arc<Authorizer>,
     // The service permits one `$cbs` link for each connection. Every
     // authorization attaches a link, uses it, and then drops it, so two
@@ -242,6 +241,44 @@ async fn or_init_cell<T>(
             };
             guard.insert(key.clone(), fresh.clone());
             fresh
+        }
+    }
+}
+
+/// Shared cursor and close gate for one logical receiver path.
+///
+/// A pending receive holds this cell by `Arc`, so closing one handle on the same
+/// path cannot abandon the in-flight receive's cursor in place. The gate is
+/// broadcast to every stream on the path: `close_receiver` drops the cell and
+/// fires the sender, which wakes every pending stream so it can terminate
+/// instead of recording deliveries in an orphaned cursor. The sender is taken
+/// once so the gate cannot be reused after close.
+pub(crate) struct ReceiverCell {
+    position: AsyncMutex<Option<StartPosition>>,
+    closed: AtomicBool,
+    pub(crate) closing: Shared<oneshot::Receiver<()>>,
+    close_sender: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl ReceiverCell {
+    pub(crate) async fn lock(&self) -> AsyncMutexGuard<'_, Option<StartPosition>> {
+        self.position.lock().await
+    }
+
+    pub(crate) fn try_lock(&self) -> Option<AsyncMutexGuard<'_, Option<StartPosition>>> {
+        self.position.try_lock()
+    }
+
+    /// Reports whether the path was closed while the caller had the cell.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Marks the cell closed and wakes every pending stream on the path.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(sender) = self.close_sender.lock().unwrap().take() {
+            let _ = sender.send(());
         }
     }
 }
@@ -577,19 +614,24 @@ impl RecoverableConnection {
         Ok(RecoverableSender::new(Arc::downgrade(self), path))
     }
 
-    /// Returns the shared cursor and receive lock for one logical receiver path.
-    pub(crate) async fn receiver_resume_position(
-        &self,
-        source_url: &Url,
-    ) -> Arc<AsyncMutex<Option<StartPosition>>> {
+    /// Returns the shared cursor, close gate, and receive lock for one logical receiver path.
+    pub(crate) async fn receiver_resume_position(&self, source_url: &Url) -> Arc<ReceiverCell> {
         if let Some(position) = self.receiver_resume_positions.read().await.get(source_url) {
             return position.clone();
         }
+        let (sender, receiver) = oneshot::channel();
         self.receiver_resume_positions
             .write()
             .await
             .entry(source_url.clone())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+            .or_insert_with(|| {
+                Arc::new(ReceiverCell {
+                    position: AsyncMutex::new(None),
+                    closed: AtomicBool::new(false),
+                    closing: receiver.shared(),
+                    close_sender: Mutex::new(Some(sender)),
+                })
+            })
             .clone()
     }
 
@@ -619,10 +661,16 @@ impl RecoverableConnection {
     pub(crate) async fn close_receiver(self: &Arc<Self>, source_url: &Url) -> Result<()> {
         // Explicit close ends the logical receiver lifetime. Recovery only clears
         // the physical receiver cache and must retain this cursor.
-        self.receiver_resume_positions
+        // Close the path's gate before the cell is dropped so any receive already
+        // in flight is woken and cannot keep advancing a cursor in an orphaned cell.
+        if let Some(cell) = self
+            .receiver_resume_positions
             .write()
             .await
-            .remove(source_url);
+            .remove(source_url)
+        {
+            cell.close();
+        }
         // Drop the map's write lock as soon as the cell is removed so the detach
         // (network I/O) doesn't hold it.
         let Some(GenerationalCell { cell, .. }) =

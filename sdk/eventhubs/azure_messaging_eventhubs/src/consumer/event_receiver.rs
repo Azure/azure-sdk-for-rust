@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 use crate::{
-    common::recoverable::RecoverableConnection,
+    common::recoverable::{ReceiverCell, RecoverableConnection},
     consumer::{StartLocation, StartPosition},
     error::{find_link_stolen, ErrorKind, EventHubsError, Result},
     models::ReceivedEventData,
@@ -253,19 +253,25 @@ impl EventReceiver {
         );
         Box::pin(try_stream! {
             loop {
+                let cell = self.connection.receiver_resume_position(&self.source_url).await;
                 let result = {
-                    let closing = self.closing.clone().fuse();
-                    let receive = self.receive_event().instrument(span.clone()).fuse();
-                    pin_mut!(closing, receive);
+                    let closing = cell.closing.clone().fuse();
+                    let self_closing = self.closing.clone().fuse();
+                    let receive = self
+                        .receive_event(cell.clone())
+                        .instrument(span.clone())
+                        .fuse();
+                    pin_mut!(closing, self_closing, receive);
                     select_biased! {
                         _ = closing => Err(EventHubsError::from(ErrorKind::ConsumerDisconnected(None))),
+                        _ = self_closing => Err(EventHubsError::from(ErrorKind::ConsumerDisconnected(None))),
                         message = receive => message,
                     }
                 };
                 // Drop the receive future before yielding an error from try_stream!.
                 let message = result?;
                 // A delivery can become ready while another task requests close.
-                if self.closed.load(Ordering::Acquire) {
+                if self.closed.load(Ordering::Acquire) || cell.is_closed() {
                     Err(EventHubsError::from(ErrorKind::ConsumerDisconnected(None)))?;
                 }
                 // SENSITIVE-DATA: `{:?}` on a ReceivedEventData dumps the
@@ -282,16 +288,12 @@ impl EventReceiver {
         })
     }
 
-    async fn receive_event(&self) -> Result<ReceivedEventData> {
+    async fn receive_event(&self, cell: Arc<ReceiverCell>) -> Result<ReceivedEventData> {
         // Serialize source selection, recovery, and cursor advancement across all
         // handles using this path. Release the guard before yielding errors too.
-        let shared_position = self
-            .connection
-            .receiver_resume_position(&self.source_url)
-            .await;
-        let mut resume_position = shared_position.lock().await;
+        let mut resume_position = cell.lock().await;
         // Check after acquiring the lock so a queued receive cannot reattach after close.
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || cell.is_closed() {
             debug!(
                 partition_id = %self.partition_id,
                 source_url = %self.source_url,
@@ -307,7 +309,7 @@ impl EventReceiver {
                 "receive",
                 SpanKind::Client,
                 1,
-                |parent| self.receive_event_with_parent(&mut resume_position, parent),
+                |parent| self.receive_event_with_parent(&mut resume_position, parent, &cell),
             )
             .await
     }
@@ -357,6 +359,7 @@ impl EventReceiver {
         &self,
         resume_position: &mut Option<StartPosition>,
         parent: Option<Arc<dyn Span>>,
+        cell: &ReceiverCell,
     ) -> Result<ReceivedEventData> {
         #[cfg(test)]
         {
@@ -382,6 +385,11 @@ impl EventReceiver {
             .receive_delivery_with_parent(parent)
             .await
             .map_err(|e| translate_receive_error(e, &self.partition_id, &self.source_url))?;
+        // The path closed while the message was in flight. Drop the delivery so
+        // no cursor is advanced in a cell that no longer exists.
+        if cell.is_closed() {
+            return Err(EventHubsError::from(ErrorKind::ConsumerDisconnected(None)));
+        }
         let message = ReceivedEventData::from(delivery.into_message());
         Self::update_resume_position(resume_position, &message);
         Ok(message)
@@ -499,17 +507,81 @@ pub(crate) fn receiver_with_delayed_close(
 mod tests {
     use super::{
         receiver_with_failing_attach, receiver_with_pending_receive, translate_attach_error,
-        translate_receive_error, AmqpError, AmqpErrorKind, ErrorKind, EventHubsError,
-        ReceivedEventData, Url,
+        translate_receive_error, AmqpError, AmqpErrorKind, AmqpReceiverOptions, AmqpSource,
+        ErrorKind, EventHubsError, EventReceiver, ReceivedEventData, Url,
     };
     use crate::common::diagnostics::tests::provider;
     use crate::common::recoverable::RecoverableConnection;
     use azure_core_amqp::{error::AmqpErrorCondition, AmqpDescribedError, AmqpMessage};
     use azure_core_test::credentials::MockCredential;
-    use futures::{poll, StreamExt};
+    use futures::{channel::oneshot, poll, StreamExt};
     use opentelemetry::trace::Status;
     use std::{sync::Arc, time::Duration as StdDuration};
     use tokio::net::TcpListener;
+
+    // Closing one handle on the same path must wake every stream on that path,
+    // including the one holding the cursor. Without the shared close gate, an
+    // in-flight receive keeps running on an orphaned cursor after another handle
+    // closes the path.
+    #[tokio::test]
+    async fn close_wakes_stream_on_another_handle_for_same_path() {
+        let source_url =
+            Url::parse("amqps://example.servicebus.windows.net/eh/Partitions/0").unwrap();
+        let connection = RecoverableConnection::new(
+            Url::parse("amqps://example.servicebus.windows.net").unwrap(),
+            None,
+            None,
+            Default::default(),
+            None,
+            Arc::new(MockCredential),
+            Default::default(),
+            None,
+        );
+        connection
+            .force_attach_error(AmqpError::with_message("offline"))
+            .unwrap();
+        let message_source = AmqpSource::builder()
+            .with_address(source_url.to_string())
+            .build();
+        let receiver = EventReceiver::new(
+            connection.clone(),
+            AmqpReceiverOptions::default(),
+            message_source.clone(),
+            source_url.clone(),
+            "0".to_string(),
+            None,
+        );
+        let other_handle = EventReceiver::new(
+            connection.clone(),
+            AmqpReceiverOptions::default(),
+            message_source,
+            source_url.clone(),
+            "0".to_string(),
+            None,
+        );
+        let (delivery, receive) = oneshot::channel();
+        *receiver.forced_receive.lock().unwrap() = Some(receive);
+        let mut stream = std::pin::pin!(receiver.stream_events());
+        assert!(
+            poll!(stream.next()).is_pending(),
+            "the receive must be pending before close"
+        );
+
+        let closing = other_handle.request_close();
+        let (result, _closing) = futures::join!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()),
+            closing
+        );
+        let result = result
+            .expect("close must wake a pending receive on another handle")
+            .unwrap()
+            .expect_err("the shared gate must end the stream");
+        assert!(matches!(result.kind, ErrorKind::ConsumerDisconnected(None)));
+        assert!(
+            delivery.is_canceled(),
+            "the pending receive must be canceled"
+        );
+    }
 
     #[tokio::test]
     async fn close_wakes_pending_receive_before_detach_is_polled() {

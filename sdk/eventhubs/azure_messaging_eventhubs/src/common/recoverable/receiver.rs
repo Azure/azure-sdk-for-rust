@@ -1089,7 +1089,6 @@ mod tests {
         ));
     }
 
-
     /// Failure scope used to exercise receiver recovery.
     #[derive(Clone, Copy)]
     enum LocalRecoveryKind {
