@@ -3541,14 +3541,8 @@ mod tests {
             );
             let mut topology =
                 MockTopologyProvider::new(vec![Ok(vec![rr("", "80", "0")?, rr("80", "FF", "1")?])]);
-            let mut pipeline = build_advanced_query_pipeline_with_max_buffered_query_window(
-                &plan,
-                &mut topology,
-                &operation,
-                None,
-                2,
-            )
-            .await?;
+            let mut pipeline =
+                build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
             let mut executor = MockRequestExecutor::new(pages.into_iter().map(Ok).collect());
             let mut context = PipelineContext::new(&mut executor, Some(&mut topology));
             let page = pipeline
@@ -3681,7 +3675,12 @@ mod tests {
     #[tokio::test]
     async fn group_by_pipeline_applies_top_after_combining_partition_partials(
     ) -> crate::error::Result<()> {
-        for distinct_type in [DistinctType::None, DistinctType::Unordered] {
+        for (distinct_type, group_limit) in [
+            (DistinctType::None, 1),
+            (DistinctType::None, 2),
+            (DistinctType::Unordered, 1),
+            (DistinctType::Unordered, 2),
+        ] {
             let plan = QueryPlan {
                 query_info: Some(QueryInfo {
                     distinct_type,
@@ -3702,14 +3701,28 @@ mod tests {
             let operation = Arc::new(cross_partition_query_operation());
             let mut topology =
                 MockTopologyProvider::new(vec![Ok(vec![rr("", "80", "0")?, rr("80", "FF", "1")?])]);
-            let mut pipeline =
-                build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
+            let mut pipeline = build_advanced_query_pipeline_with_max_buffered_query_window(
+                &plan,
+                &mut topology,
+                &operation,
+                None,
+                group_limit,
+            )
+            .await?;
             let mut executor = MockRequestExecutor::new(vec![
             Ok(response(br#"{"Documents":[{"groupByItems":[{"item":"a"}],"payload":{"kind":"a","total":{"item":1}}}]}"#)),
             Ok(response(br#"{"Documents":[{"groupByItems":[{"item":"a"}],"payload":{"kind":"a","total":{"item":1}}},{"groupByItems":[{"item":"b"}],"payload":{"kind":"b","total":{"item":4}}}]}"#)),
         ]);
             let mut context = PipelineContext::new(&mut executor, Some(&mut topology));
-            let page = pipeline.next_page(&mut context).await?.unwrap();
+            let first_page = pipeline.next_page(&mut context).await;
+            if group_limit == 1 {
+                assert_eq!(
+                    first_page.unwrap_err().status(),
+                    crate::error::status_codes::CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED
+                );
+                continue;
+            }
+            let page = first_page?.expect("grouped TOP 1 result");
             let PipelineBody::Items(items) = page.body() else {
                 panic!("expected reduced items");
             };
