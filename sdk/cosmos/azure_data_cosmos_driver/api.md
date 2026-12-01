@@ -367,6 +367,10 @@ pub mod diagnostics {
         pub status: crate::models::CosmosStatus,
         pub execution_context: super::diagnostics_context::ExecutionContext,
         pub count: usize,
+        #[serde(serialize_with = "serialize_utc")]
+        pub first_start_time_utc: std::time::SystemTime,
+        #[serde(serialize_with = "serialize_utc")]
+        pub last_start_time_utc: std::time::SystemTime,
         pub total_request_charge: crate::models::RequestCharge,
         pub min_duration_ms: u64,
         pub max_duration_ms: u64,
@@ -415,6 +419,7 @@ pub mod diagnostics {
         pub fn requests(&self) -> Arc<Vec<RequestDiagnostics>>;
         pub fn responded_regions(&self) -> Vec<&Region>;
         pub fn retained_request_count(&self) -> usize;
+        pub fn start_time(&self) -> SystemTime;
         pub fn status(&self) -> Option<&CosmosStatus>;
         pub fn threshold_breach_for(&self, thresholds: &DiagnosticsThresholds, operation_name: Option<&str>) -> Option<ThresholdBreach>;
         pub fn to_json_string(&self, verbosity: Option<DiagnosticsVerbosity>) -> &str;
@@ -495,6 +500,7 @@ pub mod diagnostics {
         pub fn request_sent(&self) -> RequestSentStatus;
         pub fn server_duration_ms(&self) -> Option<f64>;
         pub fn session_token(&self) -> Option<&str>;
+        pub fn start_time(&self) -> SystemTime;
         pub fn started_at(&self) -> Instant;
         pub fn status(&self) -> &CosmosStatus;
         pub fn timed_out(&self) -> bool;
@@ -513,6 +519,7 @@ pub mod diagnostics {
         pub fn event_type(&self) -> &RequestEventType;
         pub fn new(event_type: RequestEventType) -> Self;
         pub fn timestamp(&self) -> Instant;
+        pub fn timestamp_utc(&self) -> SystemTime;
         pub fn with_details<impl Into<String>: Into<String>>(self, details: impl Into<String>) -> Self;
         pub fn with_duration(event_type: RequestEventType, duration: Duration) -> Self;
     }
@@ -911,6 +918,7 @@ pub mod error {
         pub const AUTHENTICATION_TOKEN_ACQUISITION_FAILED: crate::error::CosmosStatus = _;
         pub const CLIENT_BAD_REQUEST: crate::error::CosmosStatus = _;
         pub const CLIENT_BUFFERED_QUERY_CONTINUATION_UNSUPPORTED: crate::error::CosmosStatus = _;
+        pub const CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED: crate::error::CosmosStatus = _;
         pub const CLIENT_BUFFERED_QUERY_REQUIRES_FINITE_WINDOW: crate::error::CosmosStatus = _;
         pub const CLIENT_BUILD_RESPONSE_INVOKED_ON_FAILURE: crate::error::CosmosStatus = _;
         pub const CLIENT_CHANGE_FEED_PIPELINE_UNEXPECTEDLY_DRAINED: crate::error::CosmosStatus = _;
@@ -1674,6 +1682,7 @@ pub mod models {
         pub fn create_database(account: AccountReference) -> Self;
         pub fn create_item(item: ItemReference) -> Self;
         pub fn db_operation_name(&self) -> Option<&'static str>;
+        pub fn delete_by_partition_key(container: ContainerReference, partition_key: PartitionKey) -> Self;
         pub fn delete_container(container: ContainerReference) -> Self;
         pub fn delete_database(database: DatabaseReference) -> Self;
         pub fn delete_item(item: ItemReference) -> Self;
@@ -2498,6 +2507,7 @@ pub mod models {
         CommitDistributedTransaction,
         #[cfg(feature = "unstable_dtx")]
         ReadDistributedTransaction,
+        DeleteByPartitionKey,
     }
     impl OperationType {
         pub fn as_str(self) -> &'static str;
