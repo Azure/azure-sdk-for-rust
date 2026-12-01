@@ -37,7 +37,7 @@ impl fmt::Debug for Credential {
 /// An existing account. It's never created or deleted by the run; only the
 /// databases and containers in it are.
 #[derive(Debug)]
-pub(super) struct RemoteAccount {
+pub(super) struct EndpointAccount {
     pub profile: ServiceProfile,
     pub regions: RegionMap,
     pub endpoint: String,
@@ -48,7 +48,7 @@ pub(super) struct RemoteAccount {
 }
 
 #[async_trait]
-impl BackendAccount for RemoteAccount {
+impl BackendAccount for EndpointAccount {
     fn profile(&self) -> ServiceProfile {
         self.profile
     }

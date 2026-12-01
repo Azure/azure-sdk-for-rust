@@ -4,7 +4,7 @@
 //! A running Azure Cosmos DB Emulator.
 
 use super::{
-    remote::{Credential, RemoteAccount},
+    remote::{Credential, EndpointAccount},
     Backend, BackendAccount,
 };
 use crate::{config::EmulatorConfig, Capability, RegionMap, ServiceProfile, SpecResult};
@@ -60,7 +60,7 @@ impl Backend for EmulatorBackend {
             return Err(format!("the emulator cannot provide {profile}").into());
         }
         let regions = RegionMap::new(profile, |_| Some(EMULATOR_REGION))?;
-        Ok(Arc::new(RemoteAccount {
+        Ok(Arc::new(EndpointAccount {
             profile,
             regions,
             endpoint: self.endpoint.clone(),

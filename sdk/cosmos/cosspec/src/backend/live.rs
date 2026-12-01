@@ -4,7 +4,7 @@
 //! Existing live Azure Cosmos DB accounts.
 
 use super::{
-    remote::{Credential, RemoteAccount},
+    remote::{Credential, EndpointAccount},
     Backend, BackendAccount,
 };
 use crate::{
@@ -79,7 +79,7 @@ impl Backend for LiveBackend {
             .ok_or_else(|| format!("no enabled [backends.live.profiles.{profile}] account"))?;
         let regions = RegionMap::new(profile, |alias| account.regions.get(&alias).cloned())
             .map_err(|e| format!("[backends.live.profiles.{profile}] regions: {e}"))?;
-        Ok(Arc::new(RemoteAccount {
+        Ok(Arc::new(EndpointAccount {
             profile,
             routing: RoutingStrategy::PreferredRegions(regions.preferred()),
             regions,

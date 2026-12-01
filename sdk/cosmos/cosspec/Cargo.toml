@@ -24,8 +24,8 @@ azure_data_cosmos_driver = { path = "../azure_data_cosmos_driver", features = [
 bytes.workspace = true
 cosspec_macros = { path = "../cosspec_macros" }
 futures.workspace = true
-libtest-mimic.workspace = true
-linkme.workspace = true
+libtest-mimic = "0.8"
+linkme = "0.3.37"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 toml.workspace = true
