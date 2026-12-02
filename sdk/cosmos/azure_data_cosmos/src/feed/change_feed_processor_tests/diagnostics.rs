@@ -6,8 +6,9 @@
 // cspell:ignore misassociated
 
 use super::{
-    body, entries, source_fault, test_error, until, Arc, ChangeFeedMode, CheckpointStore, Fixture,
-    Mutex, Ordering, Result,
+    body, entries,
+    processing::{handle, source_fault, until, CheckpointStore, Fixture},
+    test_error, Arc, ChangeFeedMode, Mutex, Result,
 };
 use crate::diagnostics::{
     ChangeFeedProcessorDiagnostics, ChangeFeedProcessorPhase as P, DiagnosticsContext,
@@ -15,7 +16,10 @@ use crate::diagnostics::{
 };
 use azure_core::http::Context;
 use futures::channel::oneshot;
-use std::{sync::atomic::AtomicU32, time::Duration};
+use std::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 
 #[derive(Clone)]
 pub(super) struct ObservedBatch {
@@ -129,7 +133,7 @@ async fn run_diagnostics_real_batches_keep_old_views_and_request_facts_without_a
                         && Some(entry.id.as_str()) != failure.lease_token()
                 })
                 .unwrap();
-            let peer_item = super::shutdown::deferred::in_lease(&fixture, &body(&peer), "peer");
+            let peer_item = super::deferred::in_lease(&fixture, &body(&peer), "peer");
             fixture
                 .source
                 .create_item(&peer_item.id, &peer_item.id, &peer_item, None)
@@ -336,7 +340,7 @@ async fn run_diagnostics_request_handlers_are_optional_non_destructive_and_share
         crate::options::LeaseStoreOptions::DriverConfigured,
         "second-workload",
         "second-worker",
-        super::handle,
+        handle,
     )
     .with_checkpoint_policy(crate::options::ChangeFeedCheckpointPolicy::Eager)
     .with_feed_poll_delay(Duration::from_millis(10))

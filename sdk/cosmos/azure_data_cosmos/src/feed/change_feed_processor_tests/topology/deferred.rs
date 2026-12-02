@@ -3,7 +3,7 @@
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
 
-use super::super::shutdown::deferred::{controlled, in_lease, process, write_and_read};
+use super::super::deferred::{controlled, in_lease, process, write_and_read};
 use super::{
     body, entries, fixture, split, until, Arc, ChangeFeedMode, Fixture, Ordering, Result, Stage,
 };
@@ -221,8 +221,8 @@ async fn deferred_split_settles_an_issued_checkpoint_before_journal_snapshotting
 
 async fn accepted(
     fixture: &Fixture,
-    processor: &super::super::Processor,
-    expected: &super::super::Order,
+    processor: &super::super::processing::Processor,
+    expected: &super::super::processing::Order,
 ) -> Result<()> {
     let seen = Arc::new(AtomicBool::new(false));
     let capture = seen.clone();

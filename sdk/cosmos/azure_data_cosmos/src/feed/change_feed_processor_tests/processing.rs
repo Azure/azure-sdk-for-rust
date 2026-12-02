@@ -28,13 +28,6 @@ use std::{
     time::Duration,
 };
 
-// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/05-shutdown-and-restart.md
-mod shutdown;
-mod timestamp;
-mod topology;
-// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
-mod diagnostics;
-
 #[tokio::test]
 async fn source_poll_has_six_invocations_with_full_delays_not_a_six_second_total_budget(
 ) -> Result<()> {
@@ -637,45 +630,45 @@ async fn stop_settles_issued_eager_checkpoint_before_conditional_release() -> Re
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct Order {
+pub(super) struct Order {
     #[serde(default)]
-    id: String,
+    pub(super) id: String,
     #[serde(default)]
-    pk: Option<String>,
+    pub(super) pk: Option<String>,
     #[serde(default)]
-    run: Option<String>,
+    pub(super) run: Option<String>,
     #[serde(default)]
-    revision: Option<u32>,
+    pub(super) revision: Option<u32>,
     #[serde(default)]
-    description: Option<String>,
+    pub(super) description: Option<String>,
 }
 #[derive(Clone)]
-struct Delivered {
-    current: Option<Order>,
-    previous: Option<Order>,
-    metadata: Option<ChangeFeedMetadata>,
-    lease: String,
-    completed_at: azure_core::time::OffsetDateTime,
+pub(super) struct Delivered {
+    pub(super) current: Option<Order>,
+    pub(super) previous: Option<Order>,
+    pub(super) metadata: Option<ChangeFeedMetadata>,
+    pub(super) lease: String,
+    pub(super) completed_at: azure_core::time::OffsetDateTime,
 }
 #[derive(Default)]
-struct Application {
-    callback_request: Mutex<Option<ContainerClient>>,
-    inspect_diagnostics: std::sync::atomic::AtomicBool,
-    diagnostics: Mutex<Vec<diagnostics::ObservedBatch>>,
-    delivered: Mutex<Vec<Delivered>>,
-    pause: Mutex<Option<oneshot::Receiver<()>>>,
-    entered: AtomicU32,
-    errors: AtomicU32,
-    panic_once: AtomicU32,
-    dropped_payloads: AtomicU32,
-    cancel_after_success: Mutex<
+pub(super) struct Application {
+    pub(super) callback_request: Mutex<Option<ContainerClient>>,
+    pub(super) inspect_diagnostics: std::sync::atomic::AtomicBool,
+    pub(super) diagnostics: Mutex<Vec<super::diagnostics::ObservedBatch>>,
+    pub(super) delivered: Mutex<Vec<Delivered>>,
+    pub(super) pause: Mutex<Option<oneshot::Receiver<()>>>,
+    pub(super) entered: AtomicU32,
+    pub(super) errors: AtomicU32,
+    pub(super) panic_once: AtomicU32,
+    pub(super) dropped_payloads: AtomicU32,
+    pub(super) cancel_after_success: Mutex<
         Option<Arc<azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor>>,
     >,
 }
 type Applications = Mutex<HashMap<String, Arc<Application>>>;
-static APPLICATIONS: OnceLock<Applications> = OnceLock::new();
+pub(super) static APPLICATIONS: OnceLock<Applications> = OnceLock::new();
 
-fn handle(
+pub(super) fn handle(
     context: ChangeFeedProcessorContext,
     items: Vec<ChangeFeedItem<Order>>,
 ) -> BoxFuture<'static, Result<()>> {
@@ -712,7 +705,7 @@ fn handle(
             app.diagnostics
                 .lock()
                 .unwrap()
-                .push(diagnostics::ObservedBatch {
+                .push(super::diagnostics::ObservedBatch {
                     reader,
                     snapshot,
                     request: Arc::new(diagnostics.clone()),
@@ -764,26 +757,26 @@ fn handle(
     }
     .boxed()
 }
-type Processor = ChangeFeedProcessor<Order>;
+pub(super) type Processor = ChangeFeedProcessor<Order>;
 
-struct Fixture {
-    setup: Setup,
-    source: ContainerClient,
-    store: Arc<dyn ChangeFeedLeaseStore>,
-    app: Arc<Application>,
-    run: String,
-    namespace: String,
-    source_driver: Arc<azure_data_cosmos_driver::CosmosDriver>,
+pub(super) struct Fixture {
+    pub(super) setup: Setup,
+    pub(super) source: ContainerClient,
+    pub(super) store: Arc<dyn ChangeFeedLeaseStore>,
+    pub(super) app: Arc<Application>,
+    pub(super) run: String,
+    pub(super) namespace: String,
+    pub(super) source_driver: Arc<azure_data_cosmos_driver::CosmosDriver>,
 }
 impl Fixture {
-    async fn new(
+    pub(super) async fn new(
         cosmos: bool,
         rules: Vec<Arc<crate::fault_injection::FaultInjectionRule>>,
     ) -> Result<Self> {
         Self::with_store(cosmos, rules, |store| store).await
     }
 
-    async fn with_store(
+    pub(super) async fn with_store(
         cosmos: bool,
         rules: Vec<Arc<crate::fault_injection::FaultInjectionRule>>,
         wrap: impl FnOnce(Arc<dyn ChangeFeedLeaseStore>) -> Arc<dyn ChangeFeedLeaseStore>,
@@ -791,7 +784,7 @@ impl Fixture {
         Self::with_store_and_handler(cosmos, rules, wrap, None).await
     }
 
-    async fn with_store_and_handler(
+    pub(super) async fn with_store_and_handler(
         cosmos: bool,
         rules: Vec<Arc<crate::fault_injection::FaultInjectionRule>>,
         wrap: impl FnOnce(Arc<dyn ChangeFeedLeaseStore>) -> Arc<dyn ChangeFeedLeaseStore>,
@@ -904,7 +897,7 @@ impl Fixture {
             source_driver,
         })
     }
-    fn order(&self, suffix: &str, revision: u32) -> Order {
+    pub(super) fn order(&self, suffix: &str, revision: u32) -> Order {
         let id = format!("{}-{suffix}", self.run);
         Order {
             id: id.clone(),
@@ -914,13 +907,17 @@ impl Fixture {
             description: Some(format!("order version {revision}")),
         }
     }
-    fn processor(&self, mode: ChangeFeedMode) -> Result<Processor> {
+    pub(super) fn processor(&self, mode: ChangeFeedMode) -> Result<Processor> {
         self.processor_with_delay(mode, Duration::from_millis(30))
     }
-    fn processor_with_delay(&self, mode: ChangeFeedMode, delay: Duration) -> Result<Processor> {
+    pub(super) fn processor_with_delay(
+        &self,
+        mode: ChangeFeedMode,
+        delay: Duration,
+    ) -> Result<Processor> {
         self.processor_with_policy(mode, delay, ChangeFeedCheckpointPolicy::Eager)
     }
-    fn processor_with_policy(
+    pub(super) fn processor_with_policy(
         &self,
         mode: ChangeFeedMode,
         delay: Duration,
@@ -941,19 +938,19 @@ impl Fixture {
     }
 }
 
-struct CheckpointStore {
-    inner: Arc<dyn ChangeFeedLeaseStore>,
-    hold: Mutex<Option<oneshot::Receiver<()>>>,
-    entered: AtomicU32,
-    fault_count: AtomicU32,
-    unknown: bool,
-    replacements: AtomicU32,
-    retryable: std::sync::atomic::AtomicBool,
-    attempts: Mutex<Vec<(String, String)>>,
-    acquisitions: Mutex<HashMap<String, u32>>,
+pub(super) struct CheckpointStore {
+    pub(super) inner: Arc<dyn ChangeFeedLeaseStore>,
+    pub(super) hold: Mutex<Option<oneshot::Receiver<()>>>,
+    pub(super) entered: AtomicU32,
+    pub(super) fault_count: AtomicU32,
+    pub(super) unknown: bool,
+    pub(super) replacements: AtomicU32,
+    pub(super) retryable: std::sync::atomic::AtomicBool,
+    pub(super) attempts: Mutex<Vec<(String, String)>>,
+    pub(super) acquisitions: Mutex<HashMap<String, u32>>,
 }
 impl CheckpointStore {
-    fn new(inner: Arc<dyn ChangeFeedLeaseStore>, unknown: bool) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<dyn ChangeFeedLeaseStore>, unknown: bool) -> Arc<Self> {
         Arc::new(Self {
             inner,
             hold: Mutex::new(None),
@@ -1155,7 +1152,10 @@ async fn sdk_callback_then_checkpoint_barrier_blocks_the_next_page_and_preserves
     Ok(())
 }
 
-fn source_fault(hits: u32, delay: u64) -> Arc<crate::fault_injection::FaultInjectionRule> {
+pub(super) fn source_fault(
+    hits: u32,
+    delay: u64,
+) -> Arc<crate::fault_injection::FaultInjectionRule> {
     use crate::fault_injection::{
         CustomResponseBuilder, FaultInjectionConditionBuilder, FaultInjectionResultBuilder,
         FaultInjectionRuleBuilder, FaultOperationType,
@@ -1400,7 +1400,7 @@ async fn exhausted_a_poll_moves_behind_b_and_resumes_saved_progress_without_reac
     Ok(())
 }
 impl Fixture {
-    async fn drive_not_modified_polls(
+    pub(super) async fn drive_not_modified_polls(
         driver: &azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor,
         polls: u32,
     ) -> Result<()> {
@@ -1435,7 +1435,7 @@ impl Fixture {
         result
     }
 
-    async fn prime_driver(
+    pub(super) async fn prime_driver(
         &self,
         driver: &azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor,
     ) -> Result<()> {
@@ -1450,7 +1450,7 @@ impl Fixture {
         self.ready().await
     }
 
-    async fn ready(&self) -> Result<()> {
+    pub(super) async fn ready(&self) -> Result<()> {
         let (_, source) = self.source.change_feed_source();
         let ranges = self
             .source_driver
@@ -1469,7 +1469,7 @@ impl Fixture {
         })
         .await
     }
-    async fn written_and_persisted(&self, expected: &[Order]) -> Result<()> {
+    pub(super) async fn written_and_persisted(&self, expected: &[Order]) -> Result<()> {
         let result = until(|| async {
             let delivered = self.app.delivered.lock().unwrap().clone();
             let received = expected.iter().all(|expected| {
@@ -1516,7 +1516,7 @@ impl Fixture {
         }
         result
     }
-    async fn cleanup(&self) -> Result<()> {
+    pub(super) async fn cleanup(&self) -> Result<()> {
         cleanup(self.store.as_ref(), &self.namespace).await?;
         APPLICATIONS
             .get()
@@ -1530,7 +1530,7 @@ impl Fixture {
         Ok(())
     }
 
-    async fn driver_processor(
+    pub(super) async fn driver_processor(
         &self,
         mode: ChangeFeedMode,
         idle_delay: Duration,
@@ -1575,7 +1575,7 @@ impl Fixture {
     }
 }
 
-async fn until<F, Fut>(mut condition: F) -> Result<()>
+pub(super) async fn until<F, Fut>(mut condition: F) -> Result<()>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool>>,

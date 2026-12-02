@@ -4,9 +4,11 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/05-shutdown-and-restart.md
 
 use super::{
-    body, entries, test_error, until, ChangeFeedLeaseStore, ChangeFeedMode, CosmosError, Fixture,
-    LeaseStoreEntry, LeaseStoreErrorClassification, LeaseStoreMutation, LeaseStorePage,
-    LeaseStoreRetryDisposition, LeaseStoreWriteOutcome, NonZeroU32, Result,
+    body, entries,
+    processing::{until, Fixture},
+    test_error, ChangeFeedLeaseStore, ChangeFeedMode, CosmosError, LeaseStoreEntry,
+    LeaseStoreErrorClassification, LeaseStoreMutation, LeaseStorePage, LeaseStoreRetryDisposition,
+    LeaseStoreWriteOutcome, NonZeroU32, Result,
 };
 use async_trait::async_trait;
 use azure_data_cosmos_driver::change_feed::{
@@ -478,10 +480,10 @@ async fn canceled_initializer_cleanup_is_admitted_even_when_its_deadline_equals_
 ) -> Result<()> {
     for cosmos in [false, true] {
         for mode in MODES {
-            let setup = super::super::Setup::new(cosmos).await?;
+            let setup = super::Setup::new(cosmos).await?;
             let store = BarrierStore::new(setup.provider().await?);
-            let context = super::super::context();
-            let mut options = super::super::options("initializer");
+            let context = super::context();
+            let mut options = super::options("initializer");
             options.bootstrap_timeout = std::time::Duration::from_secs(5);
             options.feed_mode = match mode {
                 ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
@@ -496,7 +498,7 @@ async fn canceled_initializer_cleanup_is_admitted_even_when_its_deadline_equals_
                 std::num::NonZeroUsize::new(1).unwrap(),
                 &cancellation,
             ));
-            super::super::drive_until(initialize.as_mut(), || {
+            super::drive_until(initialize.as_mut(), || {
                 store.observations.lock().unwrap().held == 1
             })
             .await?;
@@ -505,14 +507,14 @@ async fn canceled_initializer_cleanup_is_admitted_even_when_its_deadline_equals_
             assert!(initialize.await.is_err());
             assert!(store.read(context.namespace(), ".lock").await?.is_none());
             assert!(store.read(context.namespace(), ".info").await?.is_none());
-            super::super::cleanup(store.as_ref(), context.namespace()).await?;
+            super::cleanup(store.as_ref(), context.namespace()).await?;
         }
     }
     Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Phase {
+pub(super) enum Phase {
     Claim,
     InitialLease,
     Completion,
@@ -523,7 +525,7 @@ enum Phase {
     Release,
 }
 #[derive(Clone, Copy)]
-enum Outcome {
+pub(super) enum Outcome {
     Confirm,
     NotApplied,
     Unknown,
@@ -537,35 +539,40 @@ struct Barrier {
     wait: oneshot::Receiver<()>,
 }
 #[derive(Clone)]
-struct Call {
-    phase: Phase,
-    id: String,
-    version: String,
-    value: Value,
-    previous: Option<LeaseStoreEntry>,
+pub(super) struct Call {
+    pub(super) phase: Phase,
+    pub(super) id: String,
+    pub(super) version: String,
+    pub(super) value: Value,
+    pub(super) previous: Option<LeaseStoreEntry>,
 }
 #[derive(Default)]
-struct Observations {
-    calls: Vec<Call>,
-    held: usize,
-    held_call: Option<Call>,
-    active: HashMap<String, usize>,
-    peak: HashMap<String, usize>,
+pub(super) struct Observations {
+    pub(super) calls: Vec<Call>,
+    pub(super) held: usize,
+    pub(super) held_call: Option<Call>,
+    pub(super) active: HashMap<String, usize>,
+    pub(super) peak: HashMap<String, usize>,
 }
-struct BarrierStore {
-    inner: Arc<dyn ChangeFeedLeaseStore>,
+pub(super) struct BarrierStore {
+    pub(super) inner: Arc<dyn ChangeFeedLeaseStore>,
     barrier: Mutex<Option<Barrier>>,
-    observations: Arc<Mutex<Observations>>,
+    pub(super) observations: Arc<Mutex<Observations>>,
 }
 impl BarrierStore {
-    fn new(inner: Arc<dyn ChangeFeedLeaseStore>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<dyn ChangeFeedLeaseStore>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             barrier: Mutex::new(None),
             observations: Arc::default(),
         })
     }
-    fn hold(&self, phase: Phase, after_application: bool, outcome: Outcome) -> oneshot::Sender<()> {
+    pub(super) fn hold(
+        &self,
+        phase: Phase,
+        after_application: bool,
+        outcome: Outcome,
+    ) -> oneshot::Sender<()> {
         let (send, wait) = oneshot::channel();
         assert!(self
             .barrier
@@ -582,7 +589,7 @@ impl BarrierStore {
             .is_none());
         send
     }
-    fn count(&self, phase: Phase) -> usize {
+    pub(super) fn count(&self, phase: Phase) -> usize {
         self.observations
             .lock()
             .unwrap()
@@ -591,7 +598,7 @@ impl BarrierStore {
             .filter(|call| call.phase == phase)
             .count()
     }
-    fn hold_for(&self, phase: Phase, id: &str, outcome: Outcome) -> oneshot::Sender<()> {
+    pub(super) fn hold_for(&self, phase: Phase, id: &str, outcome: Outcome) -> oneshot::Sender<()> {
         let send = self.hold(phase, true, outcome);
         self.barrier.lock().unwrap().as_mut().unwrap().target = Some(id.to_owned());
         send
@@ -608,7 +615,7 @@ impl BarrierStore {
         send
     }
 
-    fn held_call(&self) -> Call {
+    pub(super) fn held_call(&self) -> Call {
         self.observations
             .lock()
             .unwrap()
@@ -617,7 +624,7 @@ impl BarrierStore {
             .unwrap()
             .clone()
     }
-    async fn held(&self) -> Result<()> {
+    pub(super) async fn held(&self) -> Result<()> {
         until(|| async { Ok(self.observations.lock().unwrap().held == 1) }).await
     }
     async fn mutation(
@@ -844,7 +851,7 @@ impl ChangeFeedLeaseStore for BarrierStore {
     }
 }
 
-async fn fixture(cosmos: bool) -> Result<(Fixture, Arc<BarrierStore>)> {
+pub(super) async fn fixture(cosmos: bool) -> Result<(Fixture, Arc<BarrierStore>)> {
     let capture = Arc::new(Mutex::new(None));
     let output = capture.clone();
     let fixture = Fixture::with_store(cosmos, Vec::new(), move |inner| {
@@ -856,13 +863,10 @@ async fn fixture(cosmos: bool) -> Result<(Fixture, Arc<BarrierStore>)> {
     let store = capture.lock().unwrap().take().unwrap();
     Ok((fixture, store))
 }
-const MODES: [ChangeFeedMode; 2] = [
+pub(super) const MODES: [ChangeFeedMode; 2] = [
     ChangeFeedMode::LatestVersion,
     ChangeFeedMode::AllVersionsAndDeletes,
 ];
-
-// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
-pub(super) mod deferred;
 
 #[tokio::test]
 async fn dropped_release_waits_share_confirmation_or_uncertainty_without_duplicate_cleanup(

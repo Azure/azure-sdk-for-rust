@@ -4,7 +4,7 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
-use super::{
+use super::super::{
     body, cleanup, driver, entries, options, ranges, test_error, InitializationTestContext,
     LeaseStoreErrorClassification, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome, NonZeroU32,
     NonZeroUsize, Result, Setup,
@@ -378,7 +378,7 @@ async fn unknown_lease_and_completion_create_reconcile_without_repeating_writes(
             ctx.run(&store, &options("worker"), NonZeroUsize::new(1).unwrap())
                 .await?;
             assert_eq!(store.calls.load(Ordering::SeqCst), 1);
-            super::assert_leases(
+            super::super::assert_leases(
                 &entries(inner.as_ref(), ctx.namespace()).await?,
                 ctx.namespace(),
             );

@@ -3,7 +3,7 @@
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
-use super::{
+use super::super::{
     assert_leases, body, cleanup, driver, entries, options, ranges, test_error,
     InitializationTestContext, NonZeroU32, NonZeroUsize, PartitionKeyRange, Result, Setup,
 };

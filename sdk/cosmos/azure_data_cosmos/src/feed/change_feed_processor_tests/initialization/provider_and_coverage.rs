@@ -3,12 +3,13 @@
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
-use super::{
-    body, cleanup, context, drive_until, driver, entries, handler, options, ranges, ChangeFeedMode,
-    ChangeFeedProcessorBuilder, ConsistencyLevel, CosmosError, InitializationTestContext,
-    LeaseStoreErrorClassification, Method, NonZeroU32, NonZeroUsize, OperationOptions,
-    PartitionKeyRange, Result, Setup, StatusCode, WriteMode,
+use super::super::{
+    assert_leases, body, cleanup, context, drive_until, driver, entries, options, ranges,
+    ChangeFeedMode, ChangeFeedProcessorBuilder, ConsistencyLevel, CosmosError,
+    InitializationTestContext, LeaseStoreErrorClassification, Method, NonZeroU32, NonZeroUsize,
+    OperationOptions, PartitionKeyRange, Result, Setup, StatusCode, WriteMode,
 };
+use super::handler;
 use crate::options::{ExcludedRegions, ReadConsistencyStrategy, Region};
 use async_trait::async_trait;
 use futures::{channel::oneshot, FutureExt};
@@ -259,7 +260,7 @@ async fn independent_lease_creates_reach_provider_before_either_completes() -> R
         assert_eq!(body(&lock)["expires_at"], "1970-01-01T00:10:00Z");
         release.send(()).unwrap();
         attempt.await?;
-        super::assert_leases(
+        assert_leases(
             &entries(inner.as_ref(), ctx.namespace()).await?,
             ctx.namespace(),
         );

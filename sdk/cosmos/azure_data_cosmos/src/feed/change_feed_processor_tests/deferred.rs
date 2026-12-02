@@ -3,11 +3,11 @@
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
 
-use super::super::{handle, Order};
 use super::{
-    body, entries, fixture, until, Arc, BarrierStore, ChangeFeedDriverProcessor, ChangeFeedMode,
-    ChangeFeedProcessingOptions, Fixture, NonZeroU32, Outcome, OwnershipTestClock, Phase, Result,
-    WorkloadFeedMode, MODES,
+    body, entries,
+    processing::{handle, until, Fixture, Order},
+    shutdown::{fixture, BarrierStore, Outcome, Phase, MODES},
+    test_error, Arc, ChangeFeedMode, NonZeroU32, Result,
 };
 use crate::{
     feed::ChangeFeedProcessorContext,
@@ -17,8 +17,12 @@ use crate::{
 use azure_core::time::OffsetDateTime;
 use azure_data_cosmos_driver::{
     change_feed::{
-        ownership::{test_support::settle_checkpoints, LeaseOwnershipRuntime},
-        processing::ChangeFeedBatch,
+        initialization::WorkloadFeedMode,
+        ownership::{
+            test_support::{settle_checkpoints, OwnershipTestClock},
+            LeaseOwnershipRuntime,
+        },
+        processing::{ChangeFeedBatch, ChangeFeedDriverProcessor, ChangeFeedProcessingOptions},
     },
     models::{FeedRange, PartitionKey},
 };
@@ -38,7 +42,7 @@ fn modes() -> Vec<ChangeFeedMode> {
     }
 }
 
-pub(in crate::feed::initialization_tests::processing) async fn controlled(
+pub(super) async fn controlled(
     fixture: &Fixture,
     mode: ChangeFeedMode,
     at: OffsetDateTime,
@@ -104,11 +108,7 @@ pub(in crate::feed::initialization_tests::processing) async fn controlled(
     Ok((processor, clock, ownership))
 }
 
-pub(in crate::feed::initialization_tests::processing) fn in_lease(
-    fixture: &Fixture,
-    lease: &Value,
-    suffix: &str,
-) -> Order {
+pub(super) fn in_lease(fixture: &Fixture, lease: &Value, suffix: &str) -> Order {
     let (_, source) = fixture.source.change_feed_source();
     let min = lease["feed_range"]["range"]["min"].as_str().unwrap();
     let max = lease["feed_range"]["range"]["max"].as_str().unwrap();
@@ -126,7 +126,7 @@ pub(in crate::feed::initialization_tests::processing) fn in_lease(
     panic!("no key in fixture lease")
 }
 
-pub(in crate::feed::initialization_tests::processing) async fn write_and_read(
+pub(super) async fn write_and_read(
     fixture: &Fixture,
     driver: &ChangeFeedDriverProcessor,
     expected: &Order,
@@ -137,10 +137,10 @@ pub(in crate::feed::initialization_tests::processing) async fn write_and_read(
         .await?;
     tokio::time::timeout(Duration::from_secs(20), driver.next_batch())
         .await
-        .map_err(|_| super::test_error("Deferred read deadline"))?
+        .map_err(|_| test_error("Deferred read deadline"))?
 }
 
-pub(in crate::feed::initialization_tests::processing) async fn process(
+pub(super) async fn process(
     batch: ChangeFeedBatch,
     mode: ChangeFeedMode,
     expected: &Order,

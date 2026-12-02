@@ -27,7 +27,7 @@ cargo test -p azure_data_cosmos --all-features --test change_feed_lease_store
 cargo test -p azure_data_cosmos_driver -p azure_data_cosmos_driver_native --all-features --lib -- change_feed diagnostics::processor
 ```
 
-Common narrower `--lib` selectors in `azure_data_cosmos`: `feed::change_feed_processor`, `feed::initialization_tests::ownership`, `feed::initialization_tests::processing`, `feed::initialization_tests::processing::shutdown`, `feed::initialization_tests::processing::topology`, and `deferred_`.
+Common narrower `--lib` selectors in `azure_data_cosmos`: `feed::change_feed_processor`, `feed::change_feed_processor_tests::initialization`, `feed::change_feed_processor_tests::ownership`, `feed::change_feed_processor_tests::processing`, `feed::change_feed_processor_tests::shutdown`, `feed::change_feed_processor_tests::deferred`, `feed::change_feed_processor_tests::topology`, and `feed::change_feed_processor_tests::diagnostics`.
 
 #### Live CFP tests (real Cosmos DB account)
 
@@ -39,7 +39,7 @@ The in-process emulator does not cover full All Versions and Deletes (AVAD) hist
 
    ```powershell
    $env:AZURE_COSMOS_CFP_LIVE = '1'
-   cargo test -p azure_data_cosmos --all-features --lib feed::initialization_tests -- --nocapture --test-threads=1
+   cargo test -p azure_data_cosmos --all-features --lib feed::change_feed_processor_tests -- --nocapture --test-threads=1
    ```
 
 4. **Ignored live split tests** (8 cases across Latest Version / AVAD, Eager / Deferred, and HashMap / Cosmos lease stores): each scales a dedicated source container above `initial_partitions * 10,000` RU/s. Select only the subset you intend to run (for example `cfp_service_split_latest_` or `cfp_service_split_deferred_avad_`):

@@ -3,8 +3,7 @@
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
 
-use super::super::super::CheckpointStore;
-use super::super::super::{Order, APPLICATIONS};
+use super::super::processing::{CheckpointStore, Order, APPLICATIONS};
 use super::{
     body, controlled, entries, fixture, in_lease, modes, process, saved, settle_checkpoints, until,
     write_and_read, Arc, Duration, Fixture, OffsetDateTime, Ordering, Outcome, Phase, Result,

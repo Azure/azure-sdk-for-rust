@@ -5,15 +5,16 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/05-shutdown-and-restart.md
 
 use super::{
-    body, cleanup, entries, handle, required_env, test_error, ChangeFeedCheckpointPolicy,
-    ChangeFeedLeaseStore, ChangeFeedMode, ChangeFeedProcessorBuilder, CosmosClient, Fixture, Order,
+    body, cleanup, entries,
+    processing::{handle, until, Fixture, Order},
+    required_env, test_error, ChangeFeedLeaseStore, ChangeFeedMode, ChangeFeedProcessorBuilder,
     Result,
 };
 use crate::{
     feed::ChangeFeedPageIterator,
     models::ChangeFeedItem,
-    options::{ChangeFeedStartFrom, LeaseStoreOptions},
-    FeedScope,
+    options::{ChangeFeedCheckpointPolicy, ChangeFeedStartFrom, LeaseStoreOptions},
+    CosmosClient, FeedScope,
 };
 use azure_data_cosmos_driver::change_feed::CosmosLeaseStore;
 use futures::StreamExt;
@@ -249,7 +250,7 @@ async fn timestamp_start_same_source_pull_control_and_cfp_compare_confirmed_hist
         .with_feed_poll_delay(Duration::from_millis(30))
         .build()?;
         processor.start().await?;
-        let result = super::until(|| async {
+        let result = until(|| async {
             let delivered = fixture.app.delivered.lock().unwrap().clone();
             let records = entries(store.as_ref(), &namespace).await?;
             Ok(delivered

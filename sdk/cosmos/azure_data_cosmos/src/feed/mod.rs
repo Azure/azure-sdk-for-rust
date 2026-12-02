@@ -47,7 +47,7 @@ mod change_feed_processor;
     feature = "unstable_change_feed_processor",
     feature = "__internal_in_memory_emulator"
 ))]
-mod initialization_tests;
+mod change_feed_processor_tests;
 mod iterator;
 mod page;
 mod query;
