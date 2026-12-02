@@ -738,51 +738,43 @@ impl ChangeFeedDriverProcessor {
     pub fn set_after_read_observer(&self, observer: PageObserver) {
         *self.after_read.lock().expect("page observer") = Some(observer);
     }
-    /// Settles and releases retained ownership after processing is stopped.
+    /// Settles topology recovery and releases retained ownership after stopping processing.
     ///
     /// # Errors
     ///
-    /// Returns the ownership runtime's confirmed failure/cleanup outcomes.
+    /// Returns ownership cleanup or topology recovery failures.
     pub async fn stop(&self) -> Result<()> {
         self.stop_processing();
-        let recoveries = self
-            .recoveries
-            .lock()
-            .expect("recovery tasks mutex")
-            .clone();
-        let cleanup = self.ownership.stop();
-        let settle = async {
-            let mut failure = None;
-            for task in recoveries {
+        let ((settled_leases, cleanup), recovery) =
+            futures::join!(self.ownership.stop_from(0), self.settle_recoveries());
+        // Release any child leases registered by split recovery after the initial ownership pass.
+        let (_, late_cleanup) = self.ownership.stop_from(settled_leases).await;
+        let cleanup = combine_stop_errors(
+            cleanup,
+            late_cleanup,
+            "late acquisition cleanup also failed",
+        );
+        combine_stop_errors(cleanup, recovery, "topology recovery also failed")
+    }
+
+    async fn settle_recoveries(&self) -> Result<()> {
+        let mut failure = None;
+        let mut settled_count = 0;
+        loop {
+            let tasks = {
+                let guard = self.recoveries.lock().expect("recovery tasks mutex");
+                if settled_count >= guard.len() {
+                    break;
+                }
+                let slice = guard[settled_count..].to_vec();
+                settled_count = guard.len();
+                slice
+            };
+            for task in tasks {
                 if let Err(error) = task.await {
                     if !RunCancellation::is_canceled(&error) {
                         failure.get_or_insert(error);
                     }
-                }
-            }
-            failure.map_or(Ok(()), Err)
-        };
-        let (settled, cleanup) = futures::join!(settle, cleanup);
-        let late_cleanup = self.ownership.stop().await;
-        settled.and(cleanup).and(late_cleanup)
-    }
-
-    /// Joins tracked recovery work without issuing new handoff mutations.
-    ///
-    /// # Errors
-    ///
-    /// Returns an unconfirmed topology mutation or failed recovery stage.
-    pub async fn settle_recovery(&self) -> Result<()> {
-        let tasks = self
-            .recoveries
-            .lock()
-            .expect("recovery tasks mutex")
-            .clone();
-        let mut failure = None;
-        for task in tasks {
-            if let Err(error) = task.await {
-                if !RunCancellation::is_canceled(&error) {
-                    failure.get_or_insert(error);
                 }
             }
         }
@@ -792,6 +784,14 @@ impl ChangeFeedDriverProcessor {
 impl Drop for ChangeFeedDriverProcessor {
     fn drop(&mut self) {
         self.stop_processing();
+    }
+}
+fn combine_stop_errors(primary: Result<()>, secondary: Result<()>, label: &str) -> Result<()> {
+    match (primary, secondary) {
+        (Ok(()), value) | (value, Ok(())) => value,
+        (Err(primary), Err(secondary)) => Err(crate::CosmosErrorBuilder::from_error(primary)
+            .with_context(format!("{label}: {secondary}"))
+            .build()),
     }
 }
 fn error(status: StatusCode, message: &str) -> CosmosError {

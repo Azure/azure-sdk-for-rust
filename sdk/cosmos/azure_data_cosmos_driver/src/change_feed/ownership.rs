@@ -1036,34 +1036,49 @@ impl LeaseOwnershipRuntime {
     /// Returns checkpoint, renewal, expiry, conditional-release, timeout, or unconfirmed
     /// cleanup failures. Repeated calls retain the same confirmed outcome.
     pub async fn stop(&self) -> Result<()> {
+        self.stop_from(0).await.1
+    }
+
+    pub(super) async fn stop_from(&self, mut settled_count: usize) -> (usize, Result<()>) {
         self.stopped.store(true, Ordering::SeqCst);
         self.cancellation.request();
-        let leases = self.leases.lock().expect("ownership leases mutex").clone();
-        for lease in &leases {
-            if !lease.acquisition.is_deferred() {
-                lease.acquisition.request_release();
-            }
-        }
-        let mut pending: FuturesUnordered<_> = leases
-            .iter()
-            .map(|lease| {
-                let completion = lease.completion.clone();
-                let id = lease.id.clone();
-                async move { (id, completion.await) }
-            })
-            .collect();
         let mut failure = None;
-        while let Some((id, result)) = pending.next().await {
-            if let Err(error) = result {
-                failure = Some(match failure {
-                    None => error,
-                    Some(primary) => CosmosErrorBuilder::from_error(primary)
-                        .with_context(format!("lease {id} also failed: {error}"))
-                        .build(),
-                });
+        loop {
+            let leases = {
+                let guard = self.leases.lock().expect("ownership leases mutex");
+                if settled_count >= guard.len() {
+                    break;
+                }
+                let slice = guard[settled_count..].to_vec();
+                settled_count = guard.len();
+                slice
+            };
+            for lease in &leases {
+                if !lease.acquisition.is_deferred() {
+                    lease.acquisition.request_release();
+                }
+            }
+            let mut pending: FuturesUnordered<_> = leases
+                .iter()
+                .map(|lease| {
+                    let completion = lease.completion.clone();
+                    let id = lease.id.clone();
+                    async move { (id, completion.await) }
+                })
+                .collect();
+            while let Some((id, result)) = pending.next().await {
+                if let Err(error) = result {
+                    failure = Some(match failure {
+                        None => error,
+                        Some(primary) => CosmosErrorBuilder::from_error(primary)
+                            .with_context(format!("lease {id} also failed: {error}"))
+                            .build(),
+                    });
+                }
             }
         }
-        failure.map_or(Ok(()), |error| Err(RunCancellation::unconfirmed(error)))
+        let outcome = failure.map_or(Ok(()), |error| Err(RunCancellation::unconfirmed(error)));
+        (settled_count, outcome)
     }
 
     /// Returns whether this ownership runtime has not been stopped.

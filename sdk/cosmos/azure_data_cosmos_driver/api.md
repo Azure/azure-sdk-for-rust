@@ -339,7 +339,6 @@ pub mod change_feed {
             pub fn is_processing_stopped(&self) -> bool;
             pub fn new(source: Arc<CosmosDriver>, container: ContainerReference, ownership: Arc<LeaseOwnershipRuntime>, options: ChangeFeedProcessingOptions) -> Result<Self>;
             pub async fn next_batch(&self) -> Result<ChangeFeedBatch>;
-            pub async fn settle_recovery(&self) -> Result<()>;
             pub async fn stop(&self) -> Result<()>;
             pub fn stop_processing(&self);
             pub fn with_deferred_persistence(self, max_interval: Duration) -> Result<Self>;

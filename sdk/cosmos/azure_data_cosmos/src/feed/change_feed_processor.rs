@@ -17,16 +17,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-use azure_core::{fmt::SafeDebug, http::StatusCode, time::OffsetDateTime};
-use azure_data_cosmos_driver::change_feed::processing::{
-    ChangeFeedDriverProcessor, ChangeFeedProcessingOptions,
+use azure_core::{
+    async_runtime::{get_async_runtime, SpawnedTask},
+    fmt::SafeDebug,
+    http::StatusCode,
+    time::OffsetDateTime,
 };
-use azure_data_cosmos_driver::change_feed::{
-    cancellation::RunCancellation,
-    diagnostics::{ChangeFeedProcessorDiagnostics, ChangeFeedProcessorPhase as DiagnosticPhase},
-    initialization::{WorkloadFeedMode, WorkloadInitializationOptions},
-    ownership::start_lease_ownership_with_cancellation,
-    ChangeFeedLeaseStore as DriverLeaseStore, CosmosLeaseStore,
+use azure_data_cosmos_driver::{
+    change_feed::{
+        cancellation::RunCancellation,
+        diagnostics::{
+            ChangeFeedProcessorDiagnostics, ChangeFeedProcessorPhase as DiagnosticPhase,
+        },
+        initialization::{WorkloadFeedMode, WorkloadInitializationOptions},
+        ownership::{start_lease_ownership_with_cancellation, LeaseOwnershipRuntime},
+        processing::{ChangeFeedDriverProcessor, ChangeFeedProcessingOptions},
+        ChangeFeedLeaseStore as DriverLeaseStore, CosmosLeaseStore,
+    },
+    models::ContainerReference,
+    CosmosDriver,
 };
 use futures::future::{select, Either};
 use futures::{
@@ -379,6 +388,9 @@ enum WorkerState {
     Stopped,
 }
 
+// Shared so concurrent or repeated `stop()` calls observe the same cleanup outcome.
+type ShutdownFuture = Shared<BoxFuture<'static, crate::Result<()>>>;
+
 /// Holds validated change feed processor configuration.
 ///
 /// [`start()`](Self::start) initializes storage and maintains lease ownership.
@@ -386,17 +398,63 @@ enum WorkerState {
 /// in memory until a checkpoint step is due or ordinary shutdown requires a flush.
 pub struct ChangeFeedProcessor<T> {
     configuration: WorkerConfig<T>,
-    worker: Mutex<Option<Arc<WorkerHandle>>>,
+    worker: Mutex<Option<(Arc<WorkerControl>, ShutdownFuture)>>,
 }
 
-struct WorkerHandle {
+/// Shared lifecycle state and cancellation handle for one `start()..stop()` execution.
+struct WorkerControl {
     cancellation: Arc<RunCancellation>,
-    state: Arc<Mutex<WorkerState>>,
-    shutdown: Shared<BoxFuture<'static, crate::Result<()>>>,
+    state: Mutex<WorkerState>,
     #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
-    processor: Arc<Mutex<Option<Arc<ChangeFeedDriverProcessor>>>>,
+    processor: Mutex<Option<Arc<ChangeFeedDriverProcessor>>>,
 }
-impl WorkerHandle {
+impl WorkerControl {
+    fn spawn<T>(
+        config: WorkerConfig<T>,
+    ) -> (
+        Arc<Self>,
+        ShutdownFuture,
+        oneshot::Receiver<crate::Result<()>>,
+    )
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let cancellation = Arc::new(RunCancellation::default());
+        cancellation.initialize_diagnostics(&config.workload_name, &config.worker_name);
+        let control = Arc::new(Self {
+            cancellation,
+            state: Mutex::new(WorkerState::Starting),
+            #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
+            processor: Mutex::new(None),
+        });
+        let (start_send, start_receive) = oneshot::channel();
+        let (stop_send, stop_receive) = oneshot::channel();
+        let task_control = control.clone();
+        let task = get_async_runtime().spawn(Box::pin(async move {
+            // Guarantees cancellation and `Stopped` even if the task unwinds on a panic.
+            let exit_guard = WorkerLifecycleGuard::mark_stopped_on_exit(task_control.clone());
+            let result = Box::pin(run_worker(config, task_control.clone(), start_send)).await;
+            task_control.report_stopped(&result);
+            // Publish `Stopped` before waking `stop()` waiters so an immediate restart never races.
+            drop(exit_guard);
+            let _ = stop_send.send(result);
+        }));
+        let shutdown = await_worker_shutdown(task, stop_receive).boxed().shared();
+        (control, shutdown, start_receive)
+    }
+
+    fn state(&self) -> WorkerState {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_running(&self) -> bool {
+        self.state() == WorkerState::Running && !self.cancellation.is_requested()
+    }
+
+    fn mark_running(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = WorkerState::Running;
+    }
+
     fn request_stop(&self) {
         self.cancellation.request();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -404,10 +462,73 @@ impl WorkerHandle {
             *state = WorkerState::Stopping;
         }
     }
+
+    fn mark_stopped(&self) {
+        self.cancellation.request();
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = WorkerState::Stopped;
+    }
+
+    fn report_stopped(&self, result: &crate::Result<()>) {
+        if let Some(reader) = self.cancellation.diagnostics() {
+            reader.report_stopped(result);
+        }
+    }
+
+    #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
+    fn publish_processor(&self, processor: Arc<ChangeFeedDriverProcessor>) {
+        *self.processor.lock().expect("processor publication mutex") = Some(processor);
+    }
 }
-impl Drop for WorkerHandle {
+
+async fn await_worker_shutdown(
+    task: SpawnedTask,
+    stop_receive: oneshot::Receiver<crate::Result<()>>,
+) -> crate::Result<()> {
+    task.await.map_err(|error| {
+        internal_error(format!(
+            "change feed processor worker task terminated unexpectedly: {error}"
+        ))
+    })?;
+    stop_receive.await.map_err(|_| {
+        internal_error("change feed processor worker exited without reporting a shutdown outcome")
+    })?
+}
+
+/// RAII guard that cancels startup if `start().await` is dropped, or marks the
+/// worker `Stopped` if the spawned worker task exits or panics.
+struct WorkerLifecycleGuard {
+    control: Arc<WorkerControl>,
+    mark_stopped: bool,
+    armed: bool,
+}
+impl WorkerLifecycleGuard {
+    fn cancel_on_drop(control: Arc<WorkerControl>) -> Self {
+        Self {
+            control,
+            mark_stopped: false,
+            armed: true,
+        }
+    }
+    fn mark_stopped_on_exit(control: Arc<WorkerControl>) -> Self {
+        Self {
+            control,
+            mark_stopped: true,
+            armed: true,
+        }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for WorkerLifecycleGuard {
     fn drop(&mut self) {
-        self.request_stop();
+        if self.armed {
+            if self.mark_stopped {
+                self.control.mark_stopped();
+            } else {
+                self.control.cancellation.request();
+            }
+        }
     }
 }
 
@@ -432,89 +553,39 @@ where
     /// # Errors
     ///
     /// Returns initialization, configuration, provider, or acquisition errors.
-    /// Concurrent lifecycle transitions return status 409 rather than overlap.
+    /// Concurrent lifecycle transitions return an error rather than overlapping.
     /// Dropping this wait requests cancellation. Tracked startup work settles and
     /// cleans up confirmed ownership; [`stop()`](Self::stop) observes its result.
     pub async fn start(&self) -> crate::Result<()> {
-        struct Defer<F: FnOnce()>(Option<F>);
-        impl<F: FnOnce()> Drop for Defer<F> {
-            fn drop(&mut self) {
-                if let Some(f) = self.0.take() {
-                    f();
-                }
-            }
-        }
-
-        let (cancellation, start_receive) = {
+        // Release the mutex before awaiting startup so `stop()` can observe this worker.
+        let (control, startup) = {
             let mut slot = self.worker.lock().expect("processor worker mutex");
-            if let Some(worker) = slot.as_ref() {
-                let state = *worker.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state == WorkerState::Running && !worker.cancellation.is_requested() {
+            if let Some((control, _)) = slot.as_ref() {
+                if control.is_running() {
                     return Ok(());
                 }
-                if state != WorkerState::Stopped {
-                    return Err(CosmosError::builder()
-                        .with_status(CosmosStatus::new(StatusCode::Conflict))
-                        .with_message("processor lifecycle transition is already in progress")
-                        .build());
+                match control.state() {
+                    WorkerState::Stopped => {}
+                    WorkerState::Starting => {
+                        return Err(internal_error("change feed processor is already starting"));
+                    }
+                    WorkerState::Stopping | WorkerState::Running => {
+                        return Err(internal_error(
+                            "change feed processor is stopping; wait for stop() to complete before starting again",
+                        ));
+                    }
                 }
             }
-            let config = self.configuration.clone();
-            let cancellation = Arc::new(RunCancellation::default());
-            cancellation.initialize_diagnostics(&config.workload_name, &config.worker_name);
-            let state = Arc::new(Mutex::new(WorkerState::Starting));
-            let processor = Arc::new(Mutex::new(None));
-            let (start_send, start_receive) = oneshot::channel();
-            let (stop_send, stop_receive) = oneshot::channel();
-            let task_cancel = cancellation.clone();
-            let task_state = state.clone();
-            let task_processor = processor.clone();
-            let task = azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
-                let exit_cancel = task_cancel.clone();
-                let exit_state = task_state.clone();
-                let _on_exit = Defer(Some(move || {
-                    exit_cancel.request();
-                    *exit_state.lock().unwrap_or_else(|e| e.into_inner()) = WorkerState::Stopped;
-                }));
-                let result = Box::pin(run_worker(
-                    config,
-                    task_cancel.clone(),
-                    task_state.clone(),
-                    task_processor,
-                    start_send,
-                ))
-                .await;
-                if let Some(reader) = task_cancel.diagnostics() {
-                    reader.report_stopped(&result);
-                }
-                *task_state.lock().unwrap_or_else(|e| e.into_inner()) = WorkerState::Stopped;
-                let _ = stop_send.send(result);
-            }));
-            let shutdown = async move {
-                task.await.map_err(|error| {
-                    invalid_configuration(format!("processor task failed: {error}"))
-                })?;
-                stop_receive.await.map_err(|_| {
-                    invalid_configuration("shutdown task ended without a recorded outcome")
-                })?
-            }
-            .boxed()
-            .shared();
-            let worker = Arc::new(WorkerHandle {
-                cancellation: cancellation.clone(),
-                state,
-                shutdown,
-                #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
-                processor,
-            });
-            *slot = Some(worker);
-            (cancellation, start_receive)
+            let (control, shutdown, startup) = WorkerControl::spawn(self.configuration.clone());
+            *slot = Some((control.clone(), shutdown));
+            (control, startup)
         };
-        let mut cancel_if_dropped = Defer(Some(move || cancellation.request()));
-        let result = start_receive
-            .await
-            .map_err(|_| invalid_configuration("startup task ended without a recorded outcome"))?;
-        cancel_if_dropped.0 = None;
+        // Cancel background initialization if the caller drops `start().await` early.
+        let mut startup_guard = WorkerLifecycleGuard::cancel_on_drop(control);
+        let result = startup.await.map_err(|_| {
+            internal_error("change feed processor worker exited unexpectedly during startup")
+        })?;
+        startup_guard.disarm();
         result
     }
 
@@ -533,12 +604,13 @@ where
     /// may remain. Concurrent and repeated stop calls observe the same recorded outcome.
     /// Dropping this wait leaves cleanup tracked; it does not confirm cleanup.
     pub async fn stop(&self) -> crate::Result<()> {
-        let worker = self.worker.lock().expect("processor worker mutex").clone();
-        let Some(worker) = worker else {
+        let Some((control, shutdown)) = self.worker.lock().expect("processor worker mutex").clone()
+        else {
             return Ok(());
         };
-        worker.request_stop();
-        worker.shutdown.clone().await
+        control.request_stop();
+        // No drop guard needed: dropping `stop().await` must leave background cleanup running.
+        shutdown.await
     }
 
     /// Returns a reader for the current or most recently stopped run.
@@ -551,7 +623,7 @@ where
             .lock()
             .expect("processor worker mutex")
             .as_ref()
-            .and_then(|worker| worker.cancellation.diagnostics())
+            .and_then(|(control, _)| control.cancellation.diagnostics())
     }
 
     /// Returns whether the ownership runtime has started and not been stopped.
@@ -562,10 +634,7 @@ where
             .lock()
             .expect("processor worker mutex")
             .as_ref()
-            .is_some_and(|worker| {
-                *worker.state.lock().unwrap_or_else(|e| e.into_inner()) == WorkerState::Running
-                    && !worker.cancellation.is_requested()
-            })
+            .is_some_and(|(control, _)| control.is_running())
     }
 
     #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
@@ -575,6 +644,7 @@ where
             .expect("processor worker mutex")
             .as_ref()
             .expect("worker started")
+            .0
             .processor
             .lock()
             .expect("processing test handle")
@@ -586,17 +656,15 @@ where
 
 impl<T> Drop for ChangeFeedProcessor<T> {
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.lock().expect("processor worker mutex").as_ref() {
-            worker.request_stop();
+        if let Some((control, _)) = self.worker.lock().expect("processor worker mutex").as_ref() {
+            control.request_stop();
         }
     }
 }
 
 async fn run_worker<T>(
     config: WorkerConfig<T>,
-    cancellation: Arc<RunCancellation>,
-    state: Arc<Mutex<WorkerState>>,
-    processor_slot: Arc<Mutex<Option<Arc<ChangeFeedDriverProcessor>>>>,
+    control: Arc<WorkerControl>,
     startup: oneshot::Sender<crate::Result<()>>,
 ) -> crate::Result<()>
 where
@@ -606,21 +674,64 @@ where
         ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
         ChangeFeedMode::AllVersionsAndDeletes => WorkloadFeedMode::AllVersionsAndDeletes,
     };
+
+    // 1. Validate the lease store and bootstrap/acquire lease ownership.
+    let (driver, container, ownership) =
+        match initialize_ownership(&config, mode, &control.cancellation).await {
+            Ok(initialized) => initialized,
+            Err(error) => {
+                let result = if RunCancellation::is_canceled(&error) {
+                    Ok(())
+                } else {
+                    Err(error.clone())
+                };
+                let _ = startup.send(Err(error));
+                return result;
+            }
+        };
+
+    // 2. Build the driver feed processor on top of the active ownership runtime.
+    let processor = match build_driver_processor(&config, mode, driver, container, &ownership) {
+        Ok(processor) => processor,
+        Err(error) => {
+            let _ = startup.send(Err(error.clone()));
+            let cleanup = ownership.stop().await;
+            return cleanup.and(Err(error));
+        }
+    };
+    #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
+    control.publish_processor(processor.clone());
+
+    // 3. Flip state to `Running` and unblock `start().await` (unless stop already raced in).
+    admit_startup(&control, startup);
+
+    // 4. Process batches until `stop()` cancels the run, then let the driver settle and release leases.
+    run_until_stopped(processor, config.handler, &control.cancellation).await
+}
+
+async fn initialize_ownership<T>(
+    config: &WorkerConfig<T>,
+    mode: WorkloadFeedMode,
+    cancellation: &Arc<RunCancellation>,
+) -> crate::Result<(
+    Arc<CosmosDriver>,
+    ContainerReference,
+    Arc<LeaseOwnershipRuntime>,
+)> {
     let mut options = WorkloadInitializationOptions {
-        workload_name: config.workload_name,
-        worker_name: config.worker_name,
+        workload_name: config.workload_name.clone(),
+        worker_name: config.worker_name.clone(),
         feed_mode: mode,
         bootstrap_timeout: config.bootstrap_timeout,
         verify_lease_coverage: config.lease_verification_enabled_on_restart,
     };
-    let initialize = Box::pin(cancellation.observe_lifecycle(
-        DiagnosticPhase::Initialization,
-        async {
+    Box::pin(
+        cancellation.observe_lifecycle(DiagnosticPhase::Initialization, async {
             cancellation.check()?;
             let deadline = Instant::now()
                 .checked_add(options.bootstrap_timeout)
                 .ok_or_else(|| invalid_configuration("bootstrap deadline overflow"))?;
-            let store: Arc<dyn DriverLeaseStore> = match config.lease_storage {
+            let store: Arc<dyn DriverLeaseStore> = match &config.lease_storage {
                 LeaseStorage::Container { store } => {
                     let timer = azure_core::sleep(
                         azure_core::time::Duration::try_from(options.bootstrap_timeout).map_err(
@@ -632,24 +743,27 @@ where
                     cancellation
                         .wait(async {
                             match select(Box::pin(store.validate()), Box::pin(timer)).await {
-                                Either::Left((result, _)) => result,
-                                Either::Right(_) => Err(CosmosError::builder()
-                                    .with_status(CosmosStatus::new(StatusCode::RequestTimeout))
-                                    .with_message("lease-store setup validation timed out")
-                                    .build()),
-                            }
+                            Either::Left((result, _)) => result,
+                            Either::Right(_) => Err(request_timeout(
+                                "timed out validating the lease container within bootstrap_timeout",
+                            )),
+                        }
                         })
                         .await?;
-                    store
+                    store.clone()
                 }
-                LeaseStorage::Custom { store } => store.ok_or_else(|| {
+                LeaseStorage::Custom { store } => store.clone().ok_or_else(|| {
                     invalid_configuration("missing validated driver lease-store binding")
                 })?,
             };
             options.bootstrap_timeout = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|duration| !duration.is_zero())
-                .ok_or_else(|| invalid_configuration("initialization budget expired"))?;
+                .ok_or_else(|| {
+                    request_timeout(
+                        "change feed processor initialization timed out within bootstrap_timeout",
+                    )
+                })?;
             let (driver, container) = config.monitored_container.change_feed_source();
             let ownership = Arc::new(
                 start_lease_ownership_with_cancellation(
@@ -661,57 +775,46 @@ where
                 )
                 .await?,
             );
-            Ok::<_, CosmosError>((driver, container, ownership))
-        },
-    ))
-    .await;
-    let (driver, container, ownership) = match initialize {
-        Ok(result) => result,
-        Err(error) => {
-            let result = if RunCancellation::is_canceled(&error) {
-                Ok(())
-            } else {
-                Err(error.clone())
-            };
-            let _ = startup.send(Err(error));
-            return result;
-        }
-    };
+            Ok((driver, container, ownership))
+        }),
+    )
+    .await
+}
+
+fn build_driver_processor<T>(
+    config: &WorkerConfig<T>,
+    mode: WorkloadFeedMode,
+    driver: Arc<CosmosDriver>,
+    container: ContainerReference,
+    ownership: &Arc<LeaseOwnershipRuntime>,
+) -> crate::Result<Arc<ChangeFeedDriverProcessor>> {
     let processing = ChangeFeedProcessingOptions {
-        start: config.start,
+        start: config.start.clone(),
         mode,
         max_item_count: config.max_item_count,
         idle_delay: config.feed_poll_delay,
     };
-    let processor = {
-        let configured =
-            ChangeFeedDriverProcessor::new(driver, container, ownership.clone(), processing)
-                .and_then(|processor| match config.checkpoint_policy {
-                    ChangeFeedCheckpointPolicy::Eager => Ok(processor),
-                    ChangeFeedCheckpointPolicy::Deferred { max_interval } => {
-                        processor.with_deferred_persistence(max_interval)
-                    }
-                })
-                .map(|processor| {
-                    match config.monitored_container.cfp_read_diagnostics_observer() {
-                        Some(observer) => processor.with_read_diagnostics_observer(observer),
-                        None => processor,
-                    }
-                });
-        match configured {
-            Ok(processor) => Some(Arc::new(processor)),
-            Err(error) => {
-                let _ = startup.send(Err(error.clone()));
-                let cleanup = ownership.stop().await;
-                return cleanup.and(Err(error));
-            }
-        }
-    };
-    *processor_slot.lock().expect("processor publication mutex") = processor.clone();
-    let recovery_processor = processor.clone();
+    let processor =
+        ChangeFeedDriverProcessor::new(driver, container, ownership.clone(), processing)
+            .and_then(|processor| match config.checkpoint_policy {
+                ChangeFeedCheckpointPolicy::Eager => Ok(processor),
+                ChangeFeedCheckpointPolicy::Deferred { max_interval } => {
+                    processor.with_deferred_persistence(max_interval)
+                }
+            })
+            .map(
+                |processor| match config.monitored_container.cfp_read_diagnostics_observer() {
+                    Some(observer) => processor.with_read_diagnostics_observer(observer),
+                    None => processor,
+                },
+            )?;
+    Ok(Arc::new(processor))
+}
+
+fn admit_startup(control: &WorkerControl, startup: oneshot::Sender<crate::Result<()>>) {
     let mut startup = Some(startup);
-    let admission = cancellation.admit(|| {
-        *state.lock().unwrap_or_else(|e| e.into_inner()) = WorkerState::Running;
+    let admission = control.cancellation.admit(|| {
+        control.mark_running();
         let _ = startup.take().expect("startup sender").send(Ok(()));
     });
     if let Err(error) = admission {
@@ -720,40 +823,23 @@ where
             .expect("unpublished startup sender")
             .send(Err(error));
     }
-    let process = async {
-        if let Some(processor) = processor {
-            process_batches(processor, config.handler, &cancellation).await;
-        } else {
-            cancellation.requested().await;
-        }
-    };
-    let result = match select(Box::pin(process), Box::pin(cancellation.requested())).await {
-        Either::Left(_) => ownership.stop().await,
+}
+
+async fn run_until_stopped<T>(
+    processor: Arc<ChangeFeedDriverProcessor>,
+    handler: BoxedChangeFeedHandler<T>,
+    cancellation: &RunCancellation,
+) -> crate::Result<()>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    let process = process_batches(processor.clone(), handler, cancellation);
+    match select(Box::pin(process), Box::pin(cancellation.requested())).await {
+        Either::Left(_) => processor.stop().await,
         Either::Right((_, processing)) => {
-            let (_, cleanup) = futures::future::join(processing, ownership.stop()).await;
+            let (_, cleanup) = futures::future::join(processing, processor.stop()).await;
             cleanup
         }
-    };
-    let recovery = match recovery_processor {
-        Some(processor) => processor.settle_recovery().await,
-        None => Ok(()),
-    };
-    let late_cleanup = ownership.stop().await;
-    let result = match (result, late_cleanup) {
-        (Ok(()), value) | (value, Ok(())) => value,
-        (Err(primary), Err(cleanup)) => Err(
-            azure_data_cosmos_driver::CosmosErrorBuilder::from_error(primary)
-                .with_context(format!("late acquisition cleanup also failed: {cleanup}"))
-                .build(),
-        ),
-    };
-    match (result, recovery) {
-        (Ok(()), value) | (value, Ok(())) => value,
-        (Err(primary), Err(recovery)) => Err(
-            azure_data_cosmos_driver::CosmosErrorBuilder::from_error(primary)
-                .with_context(format!("topology recovery also failed: {recovery}"))
-                .build(),
-        ),
     }
 }
 
@@ -841,7 +927,9 @@ async fn process_batches<T>(
                                 .copied()
                                 .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                                 .unwrap_or("non-string callback panic");
-                            Err(invalid_configuration(format!("callback panic: {message}")))
+                            Err(internal_error(format!(
+                                "change feed handler panicked: {message}"
+                            )))
                         })
                 }),
             )
@@ -885,6 +973,20 @@ fn validate_duration(duration: Duration, allow_zero: bool, name: &str) -> crate:
 fn invalid_configuration(message: impl Into<String>) -> CosmosError {
     CosmosError::builder()
         .with_status(CosmosStatus::new(StatusCode::BadRequest))
+        .with_message(message.into())
+        .build()
+}
+
+fn internal_error(message: impl Into<String>) -> CosmosError {
+    CosmosError::builder()
+        .with_status(CosmosStatus::new(StatusCode::InternalServerError))
+        .with_message(message.into())
+        .build()
+}
+
+fn request_timeout(message: impl Into<String>) -> CosmosError {
+    CosmosError::builder()
+        .with_status(CosmosStatus::new(StatusCode::RequestTimeout))
         .with_message(message.into())
         .build()
 }

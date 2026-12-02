@@ -455,14 +455,10 @@ async fn diagnostics_observer_panic_settles_run_and_permits_restart() -> Result<
         .await
         .expect("restart settles after panicked run");
     assert!(
-        !restarted
-            .as_ref()
-            .is_err_and(|e| e.status().status_code() == azure_core::http::StatusCode::Conflict),
-        "panicked run must settle to Stopped rather than returning 409: {restarted:?}"
+        restarted.is_ok(),
+        "panicked run must settle to Stopped and allow restart: {restarted:?}"
     );
-    if restarted.is_ok() {
-        processor.stop().await?;
-    }
+    processor.stop().await?;
     fixture.cleanup().await?;
     Ok(())
 }
