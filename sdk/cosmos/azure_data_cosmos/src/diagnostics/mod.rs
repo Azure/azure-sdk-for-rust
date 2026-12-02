@@ -41,7 +41,7 @@
 
 #[doc(inline)]
 pub use azure_data_cosmos_driver::diagnostics::{
-    DiagnosticsContext, ThresholdBreach, TransportKind,
+    DataflowDiagnostics, DiagnosticsContext, QueryPlanDiagnostics, ThresholdBreach, TransportKind,
 };
 #[doc(inline)]
 pub use azure_data_cosmos_driver::DiagnosticsThresholds;

@@ -3,16 +3,20 @@
 
 //! Production local-query-plan provider selection tests.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, num::NonZeroU32, sync::Arc};
 
 use azure_core::http::Url;
 use azure_data_cosmos_driver::{
+    diagnostics::DiagnosticsContext,
     driver::CosmosDriver,
     in_memory_emulator::{
         ConsistencyLevel, ContainerConfig, InMemoryEmulatorHttpClient, VirtualAccountConfig,
         VirtualRegion,
     },
-    models::{AccountReference, CosmosOperation, FeedRange, PartitionKeyDefinition, ResponseBody},
+    models::{
+        AccountReference, CosmosOperation, FeedRange, ItemReference, MaxItemCountHint,
+        PartitionKey, PartitionKeyDefinition, ResponseBody,
+    },
     options::{DriverOptions, OperationOptions, PlanOptions, QueryPlanMode},
 };
 
@@ -51,6 +55,93 @@ async fn setup() -> (
         .await
         .unwrap();
     (emulator, recorder, driver)
+}
+
+#[tokio::test]
+async fn query_pages_report_plan_source() {
+    let (_emulator, _recorder, driver) = setup().await;
+    let container = driver
+        .resolve_container("testdb", "testcoll", OperationOptions::default())
+        .await
+        .unwrap();
+    for id in ["one", "two", "three"] {
+        let item = ItemReference::from_name(&container, PartitionKey::from("key"), id.to_owned());
+        let response = driver
+            .execute_singleton_operation(
+                CosmosOperation::create_item(item).with_body(
+                    serde_json::to_vec(&serde_json::json!({"id": id, "pk": "key"})).unwrap(),
+                ),
+                OperationOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(response.diagnostics().dataflow().is_none());
+    }
+
+    for (mode, expected) in [
+        (QueryPlanMode::GatewayOnly, "remote"),
+        (
+            QueryPlanMode::LocalPreferred,
+            if NATIVE_PLANNER { "native" } else { "local" },
+        ),
+    ] {
+        let mut plan = driver
+            .plan_operation(
+                query(&container, "SELECT * FROM c")
+                    .with_max_item_count(MaxItemCountHint::Limit(NonZeroU32::new(1).unwrap())),
+                &OperationOptions::default(),
+                None,
+                &PlanOptions::default().with_query_plan_mode(mode),
+            )
+            .await
+            .unwrap();
+        let mut pages = Vec::new();
+        while let Some(response) = driver
+            .execute_plan(
+                &mut plan,
+                Some(container.clone()),
+                OperationOptions::default(),
+            )
+            .await
+            .unwrap()
+        {
+            let diagnostics = response.diagnostics();
+            assert_eq!(diagnostics.dataflow().unwrap().plan().source(), expected);
+            let json: serde_json::Value =
+                serde_json::from_str(diagnostics.to_json_string(None)).unwrap();
+            assert_eq!(json["dataflow"]["plan"]["source"], expected);
+            pages.push(diagnostics);
+        }
+        assert!(pages.len() >= 3);
+        let aggregate = DiagnosticsContext::aggregate_sub_operations(&pages).unwrap();
+        assert_eq!(aggregate.dataflow().unwrap().plan().source(), expected);
+    }
+}
+
+#[tokio::test]
+async fn rejected_plan_reports_source_in_error_diagnostics() {
+    let (_emulator, _recorder, driver) = setup().await;
+    let container = driver
+        .resolve_container("testdb", "testcoll", OperationOptions::default())
+        .await
+        .unwrap();
+    let error = match driver
+        .plan_operation(
+            query(&container, "SELECT * FROM c"),
+            &OperationOptions::default(),
+            None,
+            &PlanOptions::default()
+                .with_query_plan_mode(QueryPlanMode::GatewayOnly)
+                .with_max_fan_out(0),
+        )
+        .await
+    {
+        Ok(_) => panic!("the fan-out limit should reject the plan"),
+        Err(error) => error,
+    };
+    let diagnostics = error.diagnostics().unwrap();
+    assert_eq!(diagnostics.dataflow().unwrap().plan().source(), "remote");
+    assert_eq!(diagnostics.status().copied(), Some(error.status()));
 }
 
 #[tokio::test]

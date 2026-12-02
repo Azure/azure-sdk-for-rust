@@ -207,6 +207,13 @@ pub mod diagnostics {
         pub omitted_request_count: usize,
         pub runs: Vec<CompactedRun>,
     }
+    #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+    #[non_exhaustive]
+    pub struct DataflowDiagnostics {
+    }
+    impl DataflowDiagnostics {
+        pub fn plan(&self) -> &QueryPlanDiagnostics;
+    }
     #[non_exhaustive]
     pub struct DiagnosticsContext {
     }
@@ -214,6 +221,7 @@ pub mod diagnostics {
         pub fn activity_id(&self) -> &ActivityId;
         pub fn clone_with_status(&self, status: CosmosStatus) -> Self;
         pub fn compaction(&self) -> Option<&CompactionInfo>;
+        pub fn dataflow(&self) -> Option<&DataflowDiagnostics>;
         pub fn duration(&self) -> Duration;
         pub fn effective_status(&self) -> Option<CosmosStatus>;
         pub fn fault_injection_enabled(&self) -> bool;
@@ -290,6 +298,13 @@ pub mod diagnostics {
     }
     impl ProxyConfig {
         pub fn from_env(proxy_allowed: bool) -> Self;
+    }
+    #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+    #[non_exhaustive]
+    pub struct QueryPlanDiagnostics {
+    }
+    impl QueryPlanDiagnostics {
+        pub fn source(&self) -> &'static str;
     }
     #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
     #[non_exhaustive]

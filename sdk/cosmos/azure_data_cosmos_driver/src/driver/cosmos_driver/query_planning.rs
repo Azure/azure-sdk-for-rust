@@ -38,22 +38,22 @@ pub(super) async fn resolve_query_plan(
     operation: &CosmosOperation,
     options: &OperationOptions,
     plan_options: &PlanOptions,
-) -> crate::error::Result<ResolvedQueryPlan> {
+) -> crate::error::Result<(ResolvedQueryPlan, &'static str)> {
     let mode = plan_options.query_plan_mode;
     if mode != QueryPlanMode::GatewayOnly {
         if let Some(plan) =
             try_plan_query_using_native_planner(driver, container, operation, mode).await
         {
-            return Ok(ResolvedQueryPlan::Plan(Box::new(plan)));
+            return Ok((ResolvedQueryPlan::Plan(Box::new(plan)), "native"));
         }
         if let Some(resolution) = try_plan_query_using_local_planner(container, operation, mode) {
-            return Ok(resolution);
+            return Ok((resolution, "local"));
         }
     }
 
     let plan = Box::pin(gateway_query_plan(driver, container, operation, options)).await?;
     tracing::debug!(provider = "gateway", ?mode, "using Gateway query plan");
-    Ok(ResolvedQueryPlan::Plan(Box::new(plan)))
+    Ok((ResolvedQueryPlan::Plan(Box::new(plan)), "remote"))
 }
 
 #[cfg(feature = "__internal_native_query_plan")]
@@ -286,6 +286,6 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(matches!(resolved, ResolvedQueryPlan::Plan(_)));
+        assert!(matches!(resolved, (ResolvedQueryPlan::Plan(_), "local")));
     }
 }

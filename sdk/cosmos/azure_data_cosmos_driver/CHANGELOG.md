@@ -4,6 +4,7 @@
 
 ### Features Added
 
+- Added the query plan source to dataflow diagnostics. ([#5688](https://github.com/Azure/azure-sdk-for-rust/pull/5688))
 - Enforce `PlanOptions::max_buffered_query_window` as a runtime cap on unique groups retained by cross-partition `GROUP BY` (default 1000); exceeding it returns 400/20130 before partial results are emitted. ([#5684](https://github.com/Azure/azure-sdk-for-rust/pull/5684))
 - Added the container-scoped `CosmosOperation::delete_by_partition_key` operation and in-memory emulator support. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 - Added UTC timestamps to operation, attempt, and event diagnostics, with `SystemTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
