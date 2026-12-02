@@ -29,8 +29,12 @@ use time::OffsetDateTime;
 use crate::{
     change_feed::{
         cancellation::RunCancellation,
-        initialization::WorkloadFeedMode,
-        ownership::{checkpoint, Acquisition, LeaseOwnershipRuntime},
+        diagnostics::ChangeFeedProcessorDiagnostics,
+        initialization::{WorkloadFeedMode, WorkloadInitializationOptions},
+        ownership::{
+            checkpoint, start_lease_ownership_with_cancellation, Acquisition, LeaseOwnershipRuntime,
+        },
+        ChangeFeedLeaseStore, CosmosLeaseStore,
     },
     diagnostics::DiagnosticsContext,
     models::{
@@ -41,6 +45,23 @@ use crate::{
     CosmosDriver, CosmosError, CosmosStatus, Result,
 };
 use azure_core::http::StatusCode;
+use futures::future::Either;
+
+/// Lease storage target used by [`ChangeFeedDriverProcessor::configure`].
+pub enum ChangeFeedLeaseStoreTarget {
+    /// Cosmos DB lease container validated within `bootstrap_timeout` before initialization.
+    Cosmos(Arc<CosmosLeaseStore>),
+    /// Pre-configured custom lease-store implementation.
+    Custom(Arc<dyn ChangeFeedLeaseStore>),
+}
+
+/// Startup and processing configuration for [`ChangeFeedDriverProcessor::configure`].
+pub struct ChangeFeedDriverStartOptions {
+    /// Workload identity, feed mode, and bootstrap settings.
+    pub initialization: WorkloadInitializationOptions,
+    /// One-page source polling settings.
+    pub processing: ChangeFeedProcessingOptions,
+}
 
 /// Configuration for one-page source polling; it does not alter lease-store settings.
 pub struct ChangeFeedProcessingOptions {
@@ -113,17 +134,21 @@ impl Drop for Turn {
 /// Applications receive typed changes, not this receipt. Dropping or abandoning
 /// an unacknowledged batch preserves saved progress and requeues safe ownership.
 pub struct ChangeFeedBatch {
-    response: CosmosResponse,
+    response: Option<CosmosResponse>,
     continuation: String,
     turn: Turn,
 }
 impl ChangeFeedBatch {
-    /// Borrows the raw page and its source diagnostics without stripping envelopes.
-    pub fn response(&self) -> &CosmosResponse {
-        &self.response
+    /// Borrows the raw page and its source diagnostics if not yet taken.
+    pub fn response(&self) -> Option<&CosmosResponse> {
+        self.response.as_ref()
+    }
+    /// Takes ownership of the raw page without cloning so its payload can be freed before the callback runs.
+    pub fn take_response(&mut self) -> Option<CosmosResponse> {
+        self.response.take()
     }
     /// Returns the originating acquisition's lease ID for diagnostics.
-    pub async fn lease_id(&self) -> String {
+    pub fn lease_id(&self) -> String {
         self.turn.acquisition.lease_id()
     }
     /// Accepts safe progress under the configured checkpoint policy.
@@ -153,6 +178,38 @@ impl ChangeFeedBatch {
     /// Discards this unsuccessful page without checkpoint I/O.
     pub fn abandon(self) {
         drop(self);
+    }
+    /// Runs adapter deserialization under the run's `Deserialization` diagnostic phase.
+    pub async fn observe_deserialization<T>(
+        &self,
+        lease_id: &str,
+        future: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        match self.turn.acquisition.cancellation.diagnostics() {
+            Some(reader) => {
+                reader
+                    .observe_adapter(DiagnosticPhase::Deserialization, lease_id, future)
+                    .await
+            }
+            None => future.await,
+        }
+    }
+    /// Runs the application callback under `ApplicationCallback` diagnostics and run cancellation.
+    pub async fn observe_callback<T>(
+        &self,
+        lease_id: &str,
+        future: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let cancellation = &self.turn.acquisition.cancellation;
+        let cancellable = cancellation.wait(future);
+        match cancellation.diagnostics() {
+            Some(reader) => {
+                reader
+                    .observe_adapter(DiagnosticPhase::ApplicationCallback, lease_id, cancellable)
+                    .await
+            }
+            None => cancellable.await,
+        }
     }
 }
 
@@ -199,12 +256,19 @@ async fn acknowledge_turn(
 
 type ReadDiagnosticsObserver = Arc<dyn Fn(&DiagnosticsContext) + Send + Sync>;
 
+struct DriverStartup {
+    lease_store: ChangeFeedLeaseStoreTarget,
+    initialization: WorkloadInitializationOptions,
+}
+
 /// Driver-owned round-robin demand and turn tracking over retained acquisitions.
 pub struct ChangeFeedDriverProcessor {
     source: Arc<CosmosDriver>,
     container: ContainerReference,
     options: ChangeFeedProcessingOptions,
-    ownership: Arc<LeaseOwnershipRuntime>,
+    deferred_interval: Option<Duration>,
+    startup: Mutex<Option<DriverStartup>>,
+    ownership: Mutex<Option<Arc<LeaseOwnershipRuntime>>>,
     shared: Arc<SharedState>,
     wake: futures::lock::Mutex<mpsc::UnboundedReceiver<()>>,
     demanding: AtomicBool,
@@ -228,6 +292,65 @@ impl Drop for Demand<'_> {
     }
 }
 impl ChangeFeedDriverProcessor {
+    /// Configures a self-contained driver processor without issuing I/O.
+    ///
+    /// Call [`start()`](Self::start) to validate lease storage and start lease ownership.
+    /// [`diagnostics()`](Self::diagnostics), [`cancel()`](Self::cancel), and
+    /// [`stop()`](Self::stop) are valid immediately, including while startup is in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns status 400 for invalid polling, start-position, or bootstrap-timeout options.
+    pub fn configure(
+        source: Arc<CosmosDriver>,
+        container: ContainerReference,
+        lease_store: ChangeFeedLeaseStoreTarget,
+        options: ChangeFeedDriverStartOptions,
+    ) -> Result<Self> {
+        validate_processing_options(&options.processing)?;
+        let timeout = options.initialization.bootstrap_timeout;
+        if timeout.is_zero()
+            || Instant::now().checked_add(timeout).is_none()
+            || time::Duration::try_from(timeout).is_err()
+        {
+            return Err(error(
+                StatusCode::BadRequest,
+                "invalid bootstrap timeout configuration",
+            ));
+        }
+        let cancellation = Arc::new(RunCancellation::default());
+        cancellation.initialize_diagnostics(
+            &options.initialization.workload_name,
+            &options.initialization.worker_name,
+        );
+        let (send, receive) = mpsc::unbounded();
+        Ok(Self {
+            source,
+            container,
+            options: options.processing,
+            deferred_interval: None,
+            startup: Mutex::new(Some(DriverStartup {
+                lease_store,
+                initialization: options.initialization,
+            })),
+            ownership: Mutex::new(None),
+            shared: Arc::new(SharedState {
+                ready: Mutex::new(VecDeque::new()),
+                wake: send,
+                cancellation,
+            }),
+            wake: futures::lock::Mutex::new(receive),
+            demanding: AtomicBool::new(false),
+            processing_started: AtomicBool::new(false),
+            recoveries: Mutex::new(Vec::new()),
+            read_diagnostics: None,
+            #[cfg(feature = "__internal_mocking")]
+            before_read: Mutex::new(None),
+            #[cfg(feature = "__internal_mocking")]
+            after_read: Mutex::new(None),
+        })
+    }
+
     /// Retains initialized ownership and the existing source driver without I/O.
     pub fn new(
         source: Arc<CosmosDriver>,
@@ -235,18 +358,13 @@ impl ChangeFeedDriverProcessor {
         ownership: Arc<LeaseOwnershipRuntime>,
         options: ChangeFeedProcessingOptions,
     ) -> Result<Self> {
-        if !ownership.is_running()
-            || Instant::now().checked_add(options.idle_delay).is_none()
-            || time::Duration::try_from(options.idle_delay).is_err()
-            || matches!(options.start, ChangeFeedStartFrom::Beginning)
-            || (options.mode == WorkloadFeedMode::AllVersionsAndDeletes
-                && matches!(options.start, ChangeFeedStartFrom::PointInTime(_)))
-        {
+        if !ownership.is_running() {
             return Err(error(
                 StatusCode::BadRequest,
                 "invalid processing ownership, idle delay, or start configuration",
             ));
         }
+        validate_processing_options(&options)?;
         let (send, receive) = mpsc::unbounded();
         let cancellation = ownership.cancellation();
         let ready = ownership
@@ -261,7 +379,9 @@ impl ChangeFeedDriverProcessor {
             source,
             container,
             options,
-            ownership,
+            deferred_interval: None,
+            startup: Mutex::new(None),
+            ownership: Mutex::new(Some(ownership)),
             shared: Arc::new(SharedState {
                 ready: Mutex::new(ready),
                 wake: send,
@@ -277,6 +397,147 @@ impl ChangeFeedDriverProcessor {
             #[cfg(feature = "__internal_mocking")]
             after_read: Mutex::new(None),
         })
+    }
+
+    /// Validates lease storage, bootstraps workload leases, and starts lease ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns validation, timeout, initialization, acquisition, or cancellation errors.
+    pub async fn start(&self) -> Result<()> {
+        let Some(startup) = self.startup.lock().expect("driver startup mutex").take() else {
+            if self.ownership().is_some() {
+                return Ok(());
+            }
+            return Err(error(
+                StatusCode::InternalServerError,
+                "change feed driver processor cannot be started again",
+            ));
+        };
+        let cancellation = self.shared.cancellation.clone();
+        let mut options = startup.initialization;
+        let ownership = Box::pin(
+            cancellation.observe_lifecycle(DiagnosticPhase::Initialization, async {
+                cancellation.check()?;
+                let deadline = Instant::now()
+                    .checked_add(options.bootstrap_timeout)
+                    .ok_or_else(|| error(StatusCode::BadRequest, "bootstrap deadline overflow"))?;
+                let store: Arc<dyn ChangeFeedLeaseStore> = match startup.lease_store {
+                    ChangeFeedLeaseStoreTarget::Cosmos(store) => {
+                        let timer = azure_core::sleep(
+                            azure_core::time::Duration::try_from(options.bootstrap_timeout)
+                                .map_err(|err| {
+                                    error(
+                                        StatusCode::BadRequest,
+                                        &format!("invalid bootstrap timer: {err}"),
+                                    )
+                                })?,
+                        );
+                        cancellation
+                            .wait(async {
+                                match select(Box::pin(store.validate()), Box::pin(timer)).await {
+                                    Either::Left((result, _)) => result,
+                                    Either::Right(_) => Err(error(
+                                        StatusCode::RequestTimeout,
+                                        "timed out validating the lease container within bootstrap_timeout",
+                                    )),
+                                }
+                            })
+                            .await?;
+                        store
+                    }
+                    ChangeFeedLeaseStoreTarget::Custom(store) => store,
+                };
+                options.bootstrap_timeout = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|duration| !duration.is_zero())
+                    .ok_or_else(|| {
+                        error(
+                            StatusCode::RequestTimeout,
+                            "change feed processor initialization timed out within bootstrap_timeout",
+                        )
+                    })?;
+                let ownership = Arc::new(
+                    start_lease_ownership_with_cancellation(
+                        self.source.clone(),
+                        self.container.clone(),
+                        store,
+                        options,
+                        cancellation.clone(),
+                    )
+                    .await?,
+                );
+                Ok::<_, CosmosError>(ownership)
+            }),
+        )
+        .await?;
+        if let Some(max_interval) = self.deferred_interval {
+            ownership.set_deferred(max_interval);
+        }
+        let ready: Vec<Ready> = ownership
+            .acquisitions()
+            .into_iter()
+            .map(|acquisition| Ready {
+                due: acquisition.clock.now(),
+                acquisition,
+            })
+            .collect();
+        *self.ownership.lock().expect("driver ownership mutex") = Some(ownership);
+        self.shared
+            .ready
+            .lock()
+            .expect("processing ready queue")
+            .extend(ready);
+        let _ = self.shared.wake.unbounded_send(());
+        Ok(())
+    }
+
+    fn ownership(&self) -> Option<Arc<LeaseOwnershipRuntime>> {
+        self.ownership
+            .lock()
+            .expect("driver ownership mutex")
+            .clone()
+    }
+
+    /// Returns the diagnostics reader for this processor run, if initialized.
+    pub fn diagnostics(&self) -> Option<ChangeFeedProcessorDiagnostics> {
+        self.shared.cancellation.diagnostics()
+    }
+
+    /// Requests cancellation for this processor run (including in-flight startup or callbacks).
+    pub fn cancel(&self) {
+        self.shared.cancellation.request();
+    }
+
+    /// Returns whether cancellation has been requested for this processor run.
+    pub fn is_canceled(&self) -> bool {
+        self.shared.cancellation.is_requested()
+    }
+
+    /// Completes once cancellation is requested for this processor run.
+    pub async fn canceled(&self) {
+        self.shared.cancellation.requested().await;
+    }
+
+    /// Returns whether `error` represents cancellation of a run operation.
+    pub fn is_canceled_error(error: &CosmosError) -> bool {
+        RunCancellation::is_canceled(error)
+    }
+
+    /// Atomically runs `on_running` if cancellation has not yet been requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cancellation error if the run was canceled before admission.
+    pub fn admit_running(&self, on_running: impl FnOnce()) -> Result<()> {
+        self.shared.cancellation.admit(on_running)
+    }
+
+    /// Records the terminal shutdown outcome in this run's diagnostics.
+    pub fn report_stopped(&self, result: &Result<()>) {
+        if let Some(reader) = self.shared.cancellation.diagnostics() {
+            reader.report_stopped(result);
+        }
     }
 
     /// Registers a synchronous observer invoked when a source page read completes.
@@ -305,7 +566,7 @@ impl ChangeFeedDriverProcessor {
     ///
     /// Returns status 400 for zero or unrepresentable intervals, or status 409
     /// if a page demand has already started.
-    pub fn with_deferred_persistence(self, max_interval: Duration) -> Result<Self> {
+    pub fn with_deferred_persistence(mut self, max_interval: Duration) -> Result<Self> {
         if self.processing_started.load(Ordering::SeqCst) {
             return Err(error(
                 StatusCode::Conflict,
@@ -321,7 +582,10 @@ impl ChangeFeedDriverProcessor {
                 "invalid Deferred checkpoint interval",
             ));
         }
-        self.ownership.set_deferred(max_interval);
+        self.deferred_interval = Some(max_interval);
+        if let Some(ownership) = self.ownership() {
+            ownership.set_deferred(max_interval);
+        }
         Ok(self)
     }
 
@@ -570,7 +834,7 @@ impl ChangeFeedDriverProcessor {
                             });
                         }
                         return Ok(PollOutcome::Batch(Box::new(ChangeFeedBatch {
-                            response,
+                            response: Some(response),
                             continuation,
                             turn,
                         })));
@@ -587,7 +851,12 @@ impl ChangeFeedDriverProcessor {
                                 .initial_start
                                 .clone()
                                 .unwrap_or_else(|| self.options.start.clone());
-                            let runtime = self.ownership.clone();
+                            let Some(runtime) = self.ownership() else {
+                                return Err(self::error(
+                                    StatusCode::InternalServerError,
+                                    "change feed ownership runtime is not active",
+                                ));
+                            };
                             let shared = self.shared.clone();
                             let event = error.clone();
                             let reported = event.clone();
@@ -683,7 +952,9 @@ impl ChangeFeedDriverProcessor {
             }
             match result {
                 Ok(PollOutcome::Batch(batch)) => {
-                    self.notify_read_diagnostics(&batch.response().diagnostics());
+                    if let Some(response) = batch.response() {
+                        self.notify_read_diagnostics(&response.diagnostics());
+                    }
                     return Ok(*batch);
                 }
                 Ok(PollOutcome::NotModified {
@@ -745,10 +1016,13 @@ impl ChangeFeedDriverProcessor {
     /// Returns ownership cleanup or topology recovery failures.
     pub async fn stop(&self) -> Result<()> {
         self.stop_processing();
+        let Some(ownership) = self.ownership() else {
+            return self.settle_recoveries().await;
+        };
         let ((settled_leases, cleanup), recovery) =
-            futures::join!(self.ownership.stop_from(0), self.settle_recoveries());
+            futures::join!(ownership.stop_from(0), self.settle_recoveries());
         // Release any child leases registered by split recovery after the initial ownership pass.
-        let (_, late_cleanup) = self.ownership.stop_from(settled_leases).await;
+        let (_, late_cleanup) = ownership.stop_from(settled_leases).await;
         let cleanup = combine_stop_errors(
             cleanup,
             late_cleanup,
@@ -794,6 +1068,21 @@ fn combine_stop_errors(primary: Result<()>, secondary: Result<()>, label: &str) 
             .build()),
     }
 }
+fn validate_processing_options(options: &ChangeFeedProcessingOptions) -> Result<()> {
+    if Instant::now().checked_add(options.idle_delay).is_none()
+        || time::Duration::try_from(options.idle_delay).is_err()
+        || matches!(options.start, ChangeFeedStartFrom::Beginning)
+        || (options.mode == WorkloadFeedMode::AllVersionsAndDeletes
+            && matches!(options.start, ChangeFeedStartFrom::PointInTime(_)))
+    {
+        return Err(error(
+            StatusCode::BadRequest,
+            "invalid processing ownership, idle delay, or start configuration",
+        ));
+    }
+    Ok(())
+}
+
 fn error(status: StatusCode, message: &str) -> CosmosError {
     CosmosError::builder()
         .with_status(CosmosStatus::new(status))

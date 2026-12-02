@@ -331,7 +331,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                 let batch = driver.next_batch().await?;
                 let before_checkpoints = store.count(Phase::Checkpoint);
                 let original = entries(fixture.store.as_ref(), &fixture.namespace).await?;
-                let id = batch.lease_id().await;
+                let id = batch.lease_id();
                 let release = store.hold_for(
                     Phase::Renew,
                     &id,

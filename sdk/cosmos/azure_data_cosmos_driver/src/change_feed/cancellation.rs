@@ -19,7 +19,7 @@ use std::{
 use azure_core::http::StatusCode;
 use futures::{
     channel::oneshot,
-    future::{select, BoxFuture, Either, Shared},
+    future::{BoxFuture, Shared},
     FutureExt,
 };
 
@@ -236,20 +236,43 @@ impl RunCancellation {
         })
         .await
     }
-    /// Cancels a read, timer, or lock wait, with admission ordered before its first poll.
+    /// Cancels a read, timer, callback, or lock wait, checking cancellation before every poll.
+    ///
+    /// Unlike [`issued`](Self::issued), this does not hold the run-wide admission mutex while
+    /// polling `future`, and biases toward cancellation so a pending future is never polled
+    /// again after [`request`](Self::request) has been called.
     ///
     /// # Errors
     ///
     /// Returns cancellation if it wins the wait, or the operation's failure.
     pub async fn wait<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
         self.check()?;
-        match select(Box::pin(self.issued(future)), Box::pin(self.requested())).await {
-            Either::Left((result, _)) => {
-                self.check()?;
-                result
+        let mut future = Box::pin(future);
+        let mut requested = Box::pin(self.requested());
+        futures::future::poll_fn(|context| {
+            // Check cancellation first on every poll so a canceled wait never polls `future`
+            // again, and never hold `self.admission` while polling user or async code.
+            if self.is_requested() || requested.as_mut().poll(context).is_ready() {
+                return Poll::Ready(Err(Self::error()));
             }
-            Either::Right(_) => Err(Self::error()),
-        }
+            match future.as_mut().poll(context) {
+                Poll::Ready(result) => {
+                    if self.is_requested() {
+                        Poll::Ready(Err(Self::error()))
+                    } else {
+                        Poll::Ready(result)
+                    }
+                }
+                Poll::Pending => {
+                    if self.is_requested() || requested.as_mut().poll(context).is_ready() {
+                        Poll::Ready(Err(Self::error()))
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }
+        })
+        .await
     }
     /// Returns the explicit intentional-cancellation error.
     pub fn error() -> CosmosError {
@@ -319,5 +342,44 @@ mod tests {
         send.send(()).unwrap();
         issued.await.unwrap();
         assert!(cancel.requested().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn wait_does_not_repoll_pending_future_after_cancellation() {
+        let cancel = RunCancellation::default();
+        let (send, receive) = futures::channel::oneshot::channel();
+        let resumed_after_cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut wait = Box::pin(cancel.wait(async {
+            receive.await.unwrap();
+            resumed_after_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        // Request cancellation and simultaneously make the inner future ready.
+        cancel.request();
+        send.send(()).unwrap();
+        let outcome = wait.await;
+        assert!(RunCancellation::is_canceled(&outcome.unwrap_err()));
+        assert!(
+            !resumed_after_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "pending future must not be polled again after cancellation is requested"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_does_not_hold_admission_mutex_during_poll() {
+        let cancel = std::sync::Arc::new(RunCancellation::default());
+        let cancel_for_thread = cancel.clone();
+        let outcome = cancel
+            .wait(async move {
+                // Request cancellation from another OS thread while inside the first poll.
+                // This would deadlock if `wait()` held `self.admission` across `future.poll()`.
+                std::thread::spawn(move || cancel_for_thread.request())
+                    .join()
+                    .expect("cancellation thread completes without blocking on admission mutex");
+                Ok(())
+            })
+            .await;
+        assert!(RunCancellation::is_canceled(&outcome.unwrap_err()));
     }
 }

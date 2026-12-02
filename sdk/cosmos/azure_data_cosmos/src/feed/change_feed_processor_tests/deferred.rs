@@ -141,13 +141,14 @@ pub(super) async fn write_and_read(
 }
 
 pub(super) async fn process(
-    batch: ChangeFeedBatch,
+    mut batch: ChangeFeedBatch,
     mode: ChangeFeedMode,
     expected: &Order,
     at: OffsetDateTime,
 ) -> Result<()> {
-    let response =
-        crate::driver_bridge::driver_response_to_cosmos_response(batch.response().clone());
+    let response = crate::driver_bridge::driver_response_to_cosmos_response(
+        batch.take_response().expect("batch response"),
+    );
     let diagnostics = response.diagnostics();
     let changes = crate::feed::change_feed_iterator::deserialize_change_feed_items::<
         ChangeFeedItem<Order>,
@@ -175,7 +176,7 @@ pub(super) async fn process(
         assert_ne!(metadata.time_to_live_expired(), Some(true));
         assert!(changes[0].previous().is_none());
     }
-    let context = ChangeFeedProcessorContext::for_testing(batch.lease_id().await, diagnostics);
+    let context = ChangeFeedProcessorContext::for_testing(batch.lease_id(), diagnostics);
     handle(context, changes).await?;
     batch.acknowledge(Some(at)).await
 }

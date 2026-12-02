@@ -425,7 +425,8 @@ async fn diagnostics_observer_panic_settles_run_and_permits_restart() -> Result<
     impl DiagnosticsHandler for PanicOnce {
         fn handle(&self, diagnostics: &DiagnosticsContext, _: &Context<'_>) {
             if diagnostics.change_feed_processor_diagnostics().is_some() {
-                if let Some(signal) = self.0.lock().unwrap().take() {
+                let signal = self.0.lock().unwrap().take();
+                if let Some(signal) = signal {
                     let _ = signal.send(());
                     panic!("injected diagnostics observer panic");
                 }

@@ -508,7 +508,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
                 .await?;
         }
         let batch = driver.next_batch().await?;
-        let id = batch.lease_id().await;
+        let id = batch.lease_id();
         let before = fixture.store.read(&fixture.namespace, &id).await?.unwrap();
         store.fault_count.store(6, Ordering::SeqCst);
         store.retryable.store(true, Ordering::SeqCst);
@@ -1871,14 +1871,14 @@ async fn abandoned_batches_and_read_cancellation_requeue_once_without_checkpoint
                 drop(release);
                 let canceled = selected.lock().unwrap().clone().unwrap();
                 let next = driver.next_batch().await?;
-                assert_ne!(next.lease_id().await, canceled);
+                assert_ne!(next.lease_id(), canceled);
                 next.abandon();
                 assert_eq!(
                     entries(fixture.store.as_ref(), &fixture.namespace).await?,
                     before
                 );
                 let again = driver.next_batch().await?;
-                assert_eq!(again.lease_id().await, canceled);
+                assert_eq!(again.lease_id(), canceled);
                 drop(again);
                 assert_eq!(
                     entries(fixture.store.as_ref(), &fixture.namespace).await?,
@@ -1922,7 +1922,7 @@ async fn checkpoint_known_failure_replays_but_post_commit_unknown_ends_acquisiti
                         .await?;
                 }
                 let batch = driver.next_batch().await?;
-                let id = batch.lease_id().await;
+                let id = batch.lease_id();
                 let before = fixture.store.read(&fixture.namespace, &id).await?.unwrap();
                 store.fault_count.store(1, Ordering::SeqCst);
                 assert!(batch
@@ -1936,12 +1936,12 @@ async fn checkpoint_known_failure_replays_but_post_commit_unknown_ends_acquisiti
                     assert_eq!(before, after);
                 }
                 let b = driver.next_batch().await?;
-                assert_ne!(b.lease_id().await, id);
+                assert_ne!(b.lease_id(), id);
                 b.acknowledge(Some(azure_core::time::OffsetDateTime::now_utc()))
                     .await?;
                 if !unknown {
                     let replay = driver.next_batch().await?;
-                    assert_eq!(replay.lease_id().await, id);
+                    assert_eq!(replay.lease_id(), id);
                     replay
                         .acknowledge(Some(azure_core::time::OffsetDateTime::now_utc()))
                         .await?;

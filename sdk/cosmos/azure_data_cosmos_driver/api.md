@@ -330,15 +330,27 @@ pub mod change_feed {
         impl ChangeFeedBatch {
             pub fn abandon(self);
             pub async fn acknowledge(self, processed_at: Option<OffsetDateTime>) -> Result<()>;
-            pub async fn lease_id(&self) -> String;
-            pub fn response(&self) -> &CosmosResponse;
+            pub fn lease_id(&self) -> String;
+            pub async fn observe_callback<T, impl std::future::Future<Output = Result<T>>: std::future::Future<Output = Result<T>>>(&self, lease_id: &str, future: impl std::future::Future<Output = Result<T>>) -> Result<T>;
+            pub async fn observe_deserialization<T, impl std::future::Future<Output = Result<T>>: std::future::Future<Output = Result<T>>>(&self, lease_id: &str, future: impl std::future::Future<Output = Result<T>>) -> Result<T>;
+            pub fn response(&self) -> Option<&CosmosResponse>;
+            pub fn take_response(&mut self) -> Option<CosmosResponse>;
         }
         pub struct ChangeFeedDriverProcessor {
         }
         impl ChangeFeedDriverProcessor {
+            pub fn admit_running<impl FnOnce(): FnOnce()>(&self, on_running: impl FnOnce()) -> Result<()>;
+            pub fn cancel(&self);
+            pub async fn canceled(&self);
+            pub fn configure(source: Arc<CosmosDriver>, container: ContainerReference, lease_store: ChangeFeedLeaseStoreTarget, options: ChangeFeedDriverStartOptions) -> Result<Self>;
+            pub fn diagnostics(&self) -> Option<ChangeFeedProcessorDiagnostics>;
+            pub fn is_canceled(&self) -> bool;
+            pub fn is_canceled_error(error: &CosmosError) -> bool;
             pub fn is_processing_stopped(&self) -> bool;
             pub fn new(source: Arc<CosmosDriver>, container: ContainerReference, ownership: Arc<LeaseOwnershipRuntime>, options: ChangeFeedProcessingOptions) -> Result<Self>;
             pub async fn next_batch(&self) -> Result<ChangeFeedBatch>;
+            pub fn report_stopped(&self, result: &Result<()>);
+            pub async fn start(&self) -> Result<()>;
             pub async fn stop(&self) -> Result<()>;
             pub fn stop_processing(&self);
             pub fn with_deferred_persistence(self, max_interval: Duration) -> Result<Self>;
@@ -346,11 +358,19 @@ pub mod change_feed {
         impl Drop for ChangeFeedDriverProcessor {
             fn drop(&mut self);
         }
+        pub struct ChangeFeedDriverStartOptions {
+            pub initialization: crate::change_feed::initialization::WorkloadInitializationOptions,
+            pub processing: ChangeFeedProcessingOptions,
+        }
         pub struct ChangeFeedProcessingOptions {
             pub start: crate::models::ChangeFeedStartFrom,
             pub mode: crate::change_feed::initialization::WorkloadFeedMode,
             pub max_item_count: crate::models::MaxItemCountHint,
             pub idle_delay: std::time::Duration,
+        }
+        pub enum ChangeFeedLeaseStoreTarget {
+            Cosmos(std::sync::Arc<crate::change_feed::CosmosLeaseStore>),
+            Custom(std::sync::Arc<dyn ChangeFeedLeaseStore>),
         }
     }
 }

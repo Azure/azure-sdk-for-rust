@@ -399,19 +399,23 @@ async fn deferred_split_inherits_only_persisted_progress_and_obeys_the_link_canc
                 }
                 until(|| async {
                     let records = entries(store.inner.as_ref(), &fixture.namespace).await?;
+                    let retired = records
+                        .iter()
+                        .any(|entry| body(entry)["record_type"] == "retirement_fence");
                     Ok(
                         if boundary == Some((Stage::Journal, false))
                             || boundary == Some((Stage::Link, false))
                         {
-                            records.iter().any(|entry| {
-                                entry.id == parent.id
-                                    && body(entry)["pending_handoff_id"].is_null()
-                                    && body(entry)["owner"].is_string()
-                            })
+                            // On restart against an already-split source, parent starts unlinked
+                            // and may retire to children immediately on its first poll.
+                            retired
+                                || records.iter().any(|entry| {
+                                    entry.id == parent.id
+                                        && body(entry)["pending_handoff_id"].is_null()
+                                        && body(entry)["owner"].is_string()
+                                })
                         } else {
-                            records
-                                .iter()
-                                .any(|entry| body(entry)["record_type"] == "retirement_fence")
+                            retired
                         },
                     )
                 })
