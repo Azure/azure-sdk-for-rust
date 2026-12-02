@@ -422,6 +422,7 @@ pub mod diagnostics {
         ResponseHeadersReceived,
         TransportComplete,
         TransportFailed,
+        CompoundSessionTokenFallback,
     }
     impl RequestEventType {
         pub fn as_str(&self) -> &str;
@@ -1292,6 +1293,7 @@ pub mod in_memory_emulator {
         pub fn throttling_enabled(&self) -> bool;
         pub fn topology_snapshot(&self) -> TopologySnapshot;
         pub fn with_consistency(self, level: ConsistencyLevel) -> Self;
+        pub fn with_continuous_backup(self, enabled: bool) -> Self;
         pub fn with_cross_region_hedging_disabled(self, disabled: bool) -> Self;
         pub fn with_per_partition_failover(self, enabled: bool) -> Self;
         pub fn with_replication_config(self, config: ReplicationConfig) -> Self;
@@ -1355,6 +1357,7 @@ pub mod in_memory_emulator {
 pub mod models {
     pub use azure_data_cosmos_driver::models::effective_partition_key::EffectivePartitionKey;
     pub fn is_database_rid(rid: &str) -> bool;
+    pub fn partition_key_bounds(partition_key: &crate::models::PartitionKey, definition: &crate::models::PartitionKeyDefinition) -> crate::error::Result<FeedRange>;
     #[derive(Clone, Debug)]
     #[non_exhaustive]
     pub struct AccountReference(/* private fields */);

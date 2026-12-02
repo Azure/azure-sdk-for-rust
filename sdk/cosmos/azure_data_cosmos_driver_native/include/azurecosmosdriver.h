@@ -11,7 +11,7 @@
 
 // Specifies the version of azurecosmosdriver this header file was generated from.
 // This should match the version of libazurecosmosdriver you are linking against.
-#define AZURECOSMOSDRIVER_H_VERSION "0.3.0"
+#define AZURECOSMOSDRIVER_H_VERSION "0.4.0"
 
 // Packed-status helpers (see cosmos_status_code_t). Emitted as macros so
 // they keep the SCREAMING_SNAKE_CASE spelling shared with the
@@ -1036,11 +1036,6 @@ typedef struct cosmos_driver_t cosmos_driver_t;
 typedef struct cosmos_driver_options_t cosmos_driver_options_t;
 
 /**
- * The C ABI handle for a feed range (`cosmos_feed_range_t`).
- */
-typedef struct cosmos_feed_range_t cosmos_feed_range_t;
-
-/**
  * The C ABI handle for an in-flight (or just-completed) operation
  * (`cosmos_operation_handle_t`).
  *
@@ -1099,9 +1094,11 @@ typedef struct cosmos_runtime_t cosmos_runtime_t;
 typedef int32_t cosmos_status_code_t;
 
 /**
- * Borrowed counted UTF-8 input, copied before the FFI call returns.
+ * Borrowed counted UTF-8 text.
  *
  * `len` counts bytes, not characters, and must not exceed `isize::MAX`.
+ * Inputs are copied before the FFI call returns. Outputs remain valid for the
+ * lifetime documented by their containing result.
  * Nonempty data must occupy one readable allocation valid throughout the call.
  * NULL/0 means unset for optional fields; non-NULL/0 means explicitly empty.
  * Required fields reject NULL, except partition-key strings where NULL/0 is empty.
@@ -1228,6 +1225,46 @@ typedef struct cosmos_bytes_t {
    */
   uintptr_t len;
 } cosmos_bytes_t;
+
+/**
+ * Borrowed effective partition-key bounds (`cosmos_feed_range_t`).
+ *
+ * Callers may construct and copy this value. Bounds are counted, even-length
+ * hexadecimal text; the empty minimum is a non-NULL view with length zero.
+ * Equal bounds denote a point; otherwise the interval is `[min, max)`.
+ * Comparisons ignore hexadecimal case and trailing zero bytes.
+ *
+ * This value carries no logical partition-key identity. For logical targeting,
+ * supply the original partition key separately in the operation request.
+ */
+typedef struct cosmos_feed_range_t {
+  /**
+   * Inclusive minimum. Input bytes must remain readable until submit returns.
+   */
+  struct cosmos_string_view_t min_inclusive;
+  /**
+   * Exclusive maximum, or the same EPK as the minimum for a point.
+   */
+  struct cosmos_string_view_t max_exclusive;
+} cosmos_feed_range_t;
+
+/**
+ * Borrowed discovery result owned by its completion.
+ *
+ * The array and its bounds are read-only and valid until
+ * [`cosmos_completion_queue_free_completions`](crate::completion::cosmos_completion_queue_free_completions)
+ * frees that completion. Copy bound bytes before freeing; never free this list.
+ */
+typedef struct cosmos_feed_range_list_t {
+  /**
+   * Contiguous entries, or NULL when `count` is zero.
+   */
+  const struct cosmos_feed_range_t *ranges;
+  /**
+   * Number of entries addressable from `ranges`.
+   */
+  uintptr_t count;
+} cosmos_feed_range_list_t;
 
 /**
  * Payload half of the [`CosmosValue`] tagged union. Only the field selected
@@ -1696,6 +1733,8 @@ typedef struct cosmos_operation_options_t {
  * `400` / `CLIENT_FFI_NULL_ARGUMENT`).
  *
  * All pointers are borrowed for the duration of the submit call only.
+ * This unversioned record requires matching native 0.4.0 bindings. Hosts must
+ * verify the exact library version and artifact hash before passing range values.
  */
 typedef struct cosmos_operation_request_t {
   /**
@@ -1727,9 +1766,9 @@ typedef struct cosmos_operation_request_t {
    */
   struct cosmos_string_view_t resource_link;
   /**
-   * Partition key handle. Required for item-scope, `read_all_items`, `batch`,
-   * and `delete_by_partition_key` (unless the inline `partition_key_components`
-   * array is supplied instead); otherwise NULL.
+   * Partition key handle. Required for item operations, `read_all_items`, `batch`, and
+   * `delete_by_partition_key` unless `partition_key_components` is supplied instead.
+   * Optional for queries and change feeds to retain logical scope.
    */
   const struct cosmos_partition_key_t *partition_key;
   /**
@@ -1746,7 +1785,9 @@ typedef struct cosmos_operation_request_t {
    */
   uintptr_t partition_key_len;
   /**
-   * Feed range handle. Optional for `query_items`; otherwise NULL.
+   * Borrowed bounds for queries and change feeds, copied and validated before submit returns.
+   * NULL with no partition key targets the full range. Bounds and a partition key
+   * are mutually exclusive, even when they describe the same scope.
    */
   const struct cosmos_feed_range_t *feed_range;
   /**
@@ -1847,11 +1888,11 @@ typedef struct cosmos_cursor_request_t {
    */
   uint32_t struct_size_bytes;
   /**
-   * Must be 1.
+   * Must be 2. Version 1 used opaque feed-range handles and is rejected.
    */
   uint32_t abi_version;
   /**
-   * Frozen legacy common fields; `kind` must be zero for change feeds.
+   * Common fields with value-based feed ranges; `kind` must be zero for change feeds.
    */
   struct cosmos_operation_request_t operation;
   /**
@@ -2102,6 +2143,26 @@ typedef struct cosmos_driver_options_config_v2_t {
    */
   int8_t resource_name_validation_enabled;
 } cosmos_driver_options_config_v2_t;
+
+/**
+ * Computed bounds and their library-allocated backing buffer.
+ *
+ * `range` borrows from `storage`, which contains `min\0max\0` in uppercase
+ * hexadecimal. View lengths exclude terminators and preserve trailing zero bytes.
+ * Copy the bytes before freeing, or keep storage until the submit call returns.
+ * Free `storage` exactly once with [`cosmos_bytes_free`](crate::bytes::cosmos_bytes_free);
+ * do not free either bound separately. Copying this struct does not duplicate ownership.
+ */
+typedef struct cosmos_feed_range_owned_t {
+  /**
+   * Borrowed bounds; no logical partition-key identity is encoded.
+   */
+  struct cosmos_feed_range_t range;
+  /**
+   * Owns the bytes referenced by `range`.
+   */
+  struct cosmos_bytes_t storage;
+} cosmos_feed_range_owned_t;
 
 /**
  * One selected logical key, with an item id only for item selection.
@@ -2376,6 +2437,16 @@ void cosmos_account_ref_free(struct cosmos_account_ref_t *account);
  * undefined behavior.
  */
 void cosmos_bytes_free(struct cosmos_bytes_t bytes);
+
+/**
+ * Borrows a discovery list; returns NULL for NULL or non-discovery completions.
+ *
+ * The returned list, contiguous entries, and bound bytes are borrowed until
+ * [`cosmos_completion_queue_free_completions()`] frees this completion.
+ * Copy bound bytes before freeing; repeated calls return the same list.
+ * An empty result has a non-NULL list with NULL `ranges` and zero `count`.
+ */
+const struct cosmos_feed_range_list_t *cosmos_completion_feed_ranges(const struct cosmos_completion_t *completion);
 
 /**
  * Returns the effective PATCH tracking UUID carried by a completion.
@@ -2900,42 +2971,17 @@ struct cosmos_fault_injection_result_t cosmos_fault_injection_result_default(voi
 struct cosmos_fault_injection_rule_t cosmos_fault_injection_rule_default(void);
 
 /**
- * Constructs a feed range covering the entire EPK key space. Mirrors
- * [`azure_data_cosmos_driver::models::FeedRange::full`].
+ * Computes EPK bounds using the container's partition-key definition.
  *
- * # Returns
- *
- * A packed [`crate::error::CosmosStatusCode`] (`(http << 16) | sub_status`;
- * decode with `COSMOS_STATUS_HTTP` / `COSMOS_STATUS_SUB`):
- *
- * - `COSMOS_STATUS_SUCCESS` (`0`) with `*out_fr` populated.
- * - `400` / `CLIENT_FFI_NULL_ARGUMENT` when `out_fr` is NULL.
- */
-cosmos_status_code_t cosmos_feed_range_full(struct cosmos_feed_range_t **out_fr);
-
-/**
- * Constructs a feed range that targets a single logical partition
- * key. Mirrors `FeedRange::for_partition(pk, container.partition_key_definition())`.
- *
- * The partition-key definition is extracted from `container`, so
- * callers do not have to plumb it manually.
- *
- * # Returns
- *
- * A packed [`crate::error::CosmosStatusCode`] (`(http << 16) | sub_status`;
- * decode with `COSMOS_STATUS_HTTP` / `COSMOS_STATUS_SUB`):
- *
- * - `COSMOS_STATUS_SUCCESS` (`0`) with `*out_fr` populated.
- * - `400` / `CLIENT_FFI_NULL_ARGUMENT` when any pointer is NULL.
+ * `out` must be writable and must not own an unfreed buffer. Success transfers
+ * its `storage` to the caller; failure clears the output. NULL pointers fail.
+ * The key must match the container's path count or be a nonempty MultiHash prefix.
+ * Preserve the original partition key for logical query/change-feed targeting;
+ * the returned bounds alone do not retain that identity.
  */
 cosmos_status_code_t cosmos_feed_range_for_partition_key(const struct cosmos_container_ref_t *container,
                                                          const struct cosmos_partition_key_t *pk,
-                                                         struct cosmos_feed_range_t **out_fr);
-
-/**
- * Frees a feed-range handle. NULL is a no-op.
- */
-void cosmos_feed_range_free(struct cosmos_feed_range_t *fr);
+                                                         struct cosmos_feed_range_owned_t *out);
 
 /**
  * Returns an all-unset [`CosmosOperationOptions`] by value. The host
@@ -3153,6 +3199,19 @@ struct cosmos_runtime_options_t cosmos_runtime_options_default(void);
 cosmos_status_code_t cosmos_runtime_build(const struct cosmos_runtime_options_t *options,
                                           struct cosmos_runtime_t **out_runtime,
                                           struct cosmos_error_t **out_error);
+
+/**
+ * Discovers ranges using the driver's routing cache and an ordinary completion queue.
+ *
+ * `force_refresh` must be 0 or 1. Borrow the result with
+ * `cosmos_completion_feed_ranges`; unresolved topology fails with HTTP 503 and sub-status 20305.
+ */
+struct cosmos_operation_handle_t *cosmos_container_read_feed_ranges_submit(const struct cosmos_driver_t *driver,
+                                                                           const struct cosmos_container_ref_t *container,
+                                                                           uint8_t force_refresh,
+                                                                           struct cosmos_completion_queue_t *queue,
+                                                                           intptr_t user_data,
+                                                                           cosmos_status_code_t *out_pre_error);
 
 /**
  * Submits a feed-capable operation for asynchronous execution, binding to

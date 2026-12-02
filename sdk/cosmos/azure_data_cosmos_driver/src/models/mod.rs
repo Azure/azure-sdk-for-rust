@@ -75,7 +75,7 @@ pub use resource_id::is_database_rid;
 // internals.
 pub use crate::error::cosmos_status::{CosmosStatus, SubStatusCode};
 pub use effective_partition_key::EffectivePartitionKey;
-pub use feed_range::FeedRange;
+pub use feed_range::{partition_key_bounds, FeedRange};
 pub use partition_key::{PartitionKey, PartitionKeyValue};
 pub(crate) use patch::MAX_SERVER_SIDE_PATCH_OPERATIONS;
 pub use patch::{
@@ -842,19 +842,10 @@ impl AsRef<str> for OperationType {
     }
 }
 
-/// A session token for maintaining session consistency.
+/// Tracks partition progress to support read-your-writes consistency within a session.
 ///
-/// Session tokens track the logical sequence number of operations, enabling
-/// read-your-writes consistency within a session.
-///
-/// Explicit tokens take precedence over cached state. Gateway V2 may send a
-/// topology-scoped copy of a compound token without modifying this value, loading
-/// partition topology on demand. If topology loads but safe scoping is unavailable,
-/// Gateway V2 omits the token and downgrades Session consistency to Eventual for
-/// that attempt. This fallback does not guarantee read-your-writes. Non-session
-/// consistency settings are preserved. Topology-loading failures and malformed
-/// compound tokens return errors. Attempts already using classic Gateway send the
-/// original token. This behavior is independent of automatic session capture.
+/// A token supplied by the caller takes precedence over cached progress. If a
+/// request omits the token, it cannot guarantee read-your-writes for that request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);
 
