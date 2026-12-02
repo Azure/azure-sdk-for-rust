@@ -1,12 +1,6 @@
 # Release History
 
-## 1.1.0 (Unreleased)
-
-### Features Added
-
-### Breaking Changes
-
-### Bugs Fixed
+## 1.1.0 (2026-12-02)
 
 ### Other Changes
 
