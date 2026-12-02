@@ -22,6 +22,7 @@
 
 ### Bugs Fixed
 
+- The in-memory emulator now reports container `backupPolicy` for accounts configured with continuous backup. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Scoped queries no longer fail with `500/20302` when every partition-key predicate range falls outside the requested EPK bounds. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Keep shared partition-key-range fills running when an initiating caller times out or cancels, preserving pagination progress for other callers. Dropping the final external driver owner aborts pending fills, including overlapping fills for different containers. Token acquisition remains unbounded while the driver is owned. ([#5603](https://github.com/Azure/azure-sdk-for-rust/pull/5603))
 - `FeedRange::is_subset_of` and `FeedRange::overlaps` now treat equal-bound ranges, including complete logical-partition ranges, as single EPK points under half-open `[min, max)` containment. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))

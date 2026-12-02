@@ -2126,7 +2126,7 @@ async fn handle_create_container(
         container_config,
         properties,
     );
-    let response_body = container_to_json(&meta);
+    let response_body = container_to_json(&meta, store.config());
     let token = store.advance_master_partition_lsn(region_name);
     if parsed.content_response_on_write {
         success_response(StatusCode::Created, &response_body, 1.0, &token, start)
@@ -2168,7 +2168,7 @@ fn handle_read_container(
 
     match region_ref.get_container(db_id, coll_id) {
         Some(snapshot) => {
-            let body = container_to_json(&snapshot.metadata);
+            let body = container_to_json(&snapshot.metadata, store.config());
             success_response(StatusCode::Ok, &body, 1.0, "", start)
                 .with_etag(&snapshot.metadata.etag)
                 .build()
@@ -2264,7 +2264,7 @@ async fn handle_replace_container(
     let token = store.advance_master_partition_lsn(region_name);
     success_response(
         StatusCode::Ok,
-        &container_to_json(&updated),
+        &container_to_json(&updated, store.config()),
         1.0,
         &token,
         start,
@@ -3307,7 +3307,7 @@ fn handle_read_feed_containers(
     let containers: Vec<_> = region_ref
         .list_containers(db_id)
         .iter()
-        .map(container_to_json)
+        .map(|meta| container_to_json(meta, store.config()))
         .collect();
     success_feed_response(
         "DocumentCollections",
@@ -3347,7 +3347,7 @@ fn handle_query_containers(
     let containers: Vec<_> = region_ref
         .list_containers(db_id)
         .iter()
-        .map(container_to_json)
+        .map(|meta| container_to_json(meta, store.config()))
         .collect();
     execute_query_feed(
         "DocumentCollections",
