@@ -135,12 +135,9 @@ pub(in crate::feed::initialization_tests::processing) async fn write_and_read(
         .source
         .create_item(&expected.id, &expected.id, expected, None)
         .await?;
-    tokio::time::timeout(
-        Duration::from_secs(20),
-        driver.read_next_change_feed_batch(),
-    )
-    .await
-    .map_err(|_| super::test_error("Deferred read deadline"))?
+    tokio::time::timeout(Duration::from_secs(20), driver.next_batch())
+        .await
+        .map_err(|_| super::test_error("Deferred read deadline"))?
 }
 
 pub(in crate::feed::initialization_tests::processing) async fn process(

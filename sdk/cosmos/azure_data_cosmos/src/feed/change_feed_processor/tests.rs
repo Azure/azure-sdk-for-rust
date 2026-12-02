@@ -28,7 +28,7 @@ use std::{
     },
 };
 
-type Builder = ChangeFeedProcessorBuilder<serde_json::Value, Ready<crate::Result<()>>>;
+type Builder = ChangeFeedProcessorBuilder<serde_json::Value>;
 
 static HANDLER_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -315,5 +315,31 @@ async fn build_and_unavailable_stop_do_not_issue_requests_or_invoke_handler() ->
     }
     assert_eq!(HANDLER_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.requests.0.load(Ordering::SeqCst), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepts_capturing_closure_and_erases_future_type() -> crate::Result<()> {
+    let fixture = Fixture::new().await?;
+    let captured = Arc::new(AtomicUsize::new(0));
+    let counter = captured.clone();
+    let processor: super::ChangeFeedProcessor<serde_json::Value> = ChangeFeedProcessorBuilder::new(
+        ChangeFeedMode::LatestVersion,
+        fixture.source.clone(),
+        fixture.leases.clone(),
+        "orders",
+        "worker-closure",
+        move |_context: ChangeFeedProcessorContext,
+              changes: Vec<ChangeFeedItem<serde_json::Value>>| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(changes.len(), Ordering::SeqCst);
+                Ok(())
+            }
+        },
+    )
+    .build()?;
+    assert!(!processor.is_started());
+    assert_eq!(captured.load(Ordering::SeqCst), 0);
     Ok(())
 }

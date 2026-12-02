@@ -1215,27 +1215,27 @@ pub mod feed {
         fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> task::Poll<Option<<Self as >::Item>>;
     }
     #[cfg(feature = "unstable_change_feed_processor")]
-    pub struct ChangeFeedProcessor<T, Fut> {
+    pub struct ChangeFeedProcessor<T> {
     }
     #[cfg(feature = "unstable_change_feed_processor")]
-    impl<T, Fut> ChangeFeedProcessor<T, Fut> where T: DeserializeOwned + Send + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static {
+    impl<T> ChangeFeedProcessor<T> where T: DeserializeOwned + Send + 'static {
         pub fn diagnostics(&self) -> Option<ChangeFeedProcessorDiagnostics>;
         pub fn is_started(&self) -> bool;
         pub async fn start(&self) -> crate::Result<()>;
         pub async fn stop(&self) -> crate::Result<()>;
     }
     #[cfg(feature = "unstable_change_feed_processor")]
-    impl<T, Fut> Drop for ChangeFeedProcessor<T, Fut> {
+    impl<T> Drop for ChangeFeedProcessor<T> {
         fn drop(&mut self);
     }
     #[cfg(feature = "unstable_change_feed_processor")]
-    pub struct ChangeFeedProcessorBuilder<T, Fut> {
+    pub struct ChangeFeedProcessorBuilder<T> {
     }
     #[cfg(feature = "unstable_change_feed_processor")]
-    impl<T, Fut> ChangeFeedProcessorBuilder<T, Fut> where T: DeserializeOwned + Send + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static {
-        pub fn build(self) -> crate::Result<ChangeFeedProcessor<T, Fut>>;
-        pub fn new<impl Into<String>: Into<String>, impl Into<String>: Into<String>>(mode: ChangeFeedMode, monitored_container: ContainerClient, lease_container: ContainerClient, workload_name: impl Into<String>, worker_name: impl Into<String>, handler: ChangeFeedHandler<T, Fut>) -> Self;
-        pub fn new_with_lease_store<impl Into<String>: Into<String>, impl Into<String>: Into<String>>(mode: ChangeFeedMode, monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>, worker_name: impl Into<String>, handler: ChangeFeedHandler<T, Fut>) -> Self;
+    impl<T> ChangeFeedProcessorBuilder<T> where T: DeserializeOwned + Send + 'static {
+        pub fn build(self) -> crate::Result<ChangeFeedProcessor<T>>;
+        pub fn new<F, Fut, impl Into<String>: Into<String>, impl Into<String>: Into<String>>(mode: ChangeFeedMode, monitored_container: ContainerClient, lease_container: ContainerClient, workload_name: impl Into<String>, worker_name: impl Into<String>, handler: F) -> Self where F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static;
+        pub fn new_with_lease_store<F, Fut, impl Into<String>: Into<String>, impl Into<String>: Into<String>>(mode: ChangeFeedMode, monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>, worker_name: impl Into<String>, handler: F) -> Self where F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static;
         pub fn with_bootstrap_timeout(self, timeout: Duration) -> Self;
         pub fn with_checkpoint_policy(self, policy: ChangeFeedCheckpointPolicy) -> Self;
         pub fn with_feed_poll_delay(self, delay: Duration) -> Self;
@@ -1417,8 +1417,6 @@ pub mod feed {
     impl From<ItemScope> for ItemSelector {
         fn from(selection: ItemScope) -> Self;
     }
-    #[cfg(feature = "unstable_change_feed_processor")]
-    pub type ChangeFeedHandler<T, Fut> = fn(ChangeFeedProcessorContext, Vec<crate::models::ChangeFeedItem<T>>) -> Fut;
 }
 pub mod models {
     #[derive(Debug)]

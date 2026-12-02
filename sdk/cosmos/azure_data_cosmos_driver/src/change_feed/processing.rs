@@ -339,7 +339,7 @@ impl ChangeFeedDriverProcessor {
     /// Returns the selected lease's source/ownership error without secretly
     /// reading another lease. A later call selects peers before safe failed turns.
     /// Cancellation discards its local future and reservation without checkpoint writes.
-    pub async fn read_next_change_feed_batch(&self) -> Result<ChangeFeedBatch> {
+    pub async fn next_batch(&self) -> Result<ChangeFeedBatch> {
         enum PollOutcome {
             Batch(Box<ChangeFeedBatch>),
             NotModified {

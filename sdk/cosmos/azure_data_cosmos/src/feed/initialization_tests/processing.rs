@@ -61,7 +61,7 @@ async fn source_poll_has_six_invocations_with_full_delays_not_a_six_second_total
         }));
         rule.enable();
         let started = std::time::Instant::now();
-        let result = driver.read_next_change_feed_batch().await;
+        let result = driver.next_batch().await;
         rule.disable();
         let result: Result<()> = async {
             let batch = result?;
@@ -116,7 +116,7 @@ async fn source_io_times_out_at_six_seconds_without_ending_safe_ownership() -> R
         let before = entries(fixture.store.as_ref(), &fixture.namespace).await?;
         rule.enable();
         let started = std::time::Instant::now();
-        let result = driver.read_next_change_feed_batch().await;
+        let result = driver.next_batch().await;
         rule.disable();
         let validation: Result<()> = async {
             let error = result.err().expect("late source must time out");
@@ -514,7 +514,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
                 .create_item(&order.id, &order.id, &order, None)
                 .await?;
         }
-        let batch = driver.read_next_change_feed_batch().await?;
+        let batch = driver.next_batch().await?;
         let id = batch.lease_id().await;
         let before = fixture.store.read(&fixture.namespace, &id).await?.unwrap();
         store.fault_count.store(6, Ordering::SeqCst);
@@ -764,7 +764,7 @@ fn handle(
     }
     .boxed()
 }
-type Processor = ChangeFeedProcessor<Order, BoxFuture<'static, Result<()>>>;
+type Processor = ChangeFeedProcessor<Order>;
 
 struct Fixture {
     setup: Setup,
@@ -1421,19 +1421,16 @@ impl Fixture {
             }
             .boxed()
         }));
-        let result =
-            match futures::future::select(Box::pin(driver.read_next_change_feed_batch()), done_rx)
-                .await
-            {
-                futures::future::Either::Right((Ok(()), _)) => Ok(()),
-                futures::future::Either::Right((Err(_), _)) => {
-                    Err(test_error("poll barrier closed unexpectedly"))
-                }
-                futures::future::Either::Left((Err(error), _)) => Err(error),
-                futures::future::Either::Left((Ok(_), _)) => {
-                    Err(test_error("unexpected 200 OK batch during 304 poll loop"))
-                }
-            };
+        let result = match futures::future::select(Box::pin(driver.next_batch()), done_rx).await {
+            futures::future::Either::Right((Ok(()), _)) => Ok(()),
+            futures::future::Either::Right((Err(_), _)) => {
+                Err(test_error("poll barrier closed unexpectedly"))
+            }
+            futures::future::Either::Left((Err(error), _)) => Err(error),
+            futures::future::Either::Left((Ok(_), _)) => {
+                Err(test_error("unexpected 200 OK batch during 304 poll loop"))
+            }
+        };
         driver.set_before_read_observer(Arc::new(|_| async {}.boxed()));
         result
     }
@@ -1676,6 +1673,43 @@ async fn sdk_eager_two_wave_ingestion_reads_back_written_documents() -> Result<(
 }
 
 #[tokio::test]
+async fn capturing_closure_handler_receives_typed_batches_without_globals() -> Result<()> {
+    let fixture = Fixture::new(false, Vec::new()).await?;
+    let delivered = Arc::new(Mutex::new(Vec::<Order>::new()));
+    let sink = delivered.clone();
+    let processor: ChangeFeedProcessor<Order> = ChangeFeedProcessorBuilder::new_with_lease_store(
+        ChangeFeedMode::LatestVersion,
+        fixture.source.clone(),
+        crate::options::LeaseStoreOptions::DriverConfigured,
+        &fixture.run,
+        "worker",
+        move |_context: ChangeFeedProcessorContext, changes: Vec<ChangeFeedItem<Order>>| {
+            let sink = sink.clone();
+            async move {
+                sink.lock()
+                    .unwrap()
+                    .extend(changes.iter().filter_map(|item| item.current().cloned()));
+                Ok(())
+            }
+        },
+    )
+    .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+    .with_feed_poll_delay(Duration::from_millis(20))
+    .build()?;
+    processor.start().await?;
+    fixture.ready().await?;
+    let order = fixture.order("captured", 1);
+    fixture
+        .source
+        .create_item(&order.id, &order.id, &order, None)
+        .await?;
+    until(|| async { Ok(delivered.lock().unwrap().contains(&order)) }).await?;
+    processor.stop().await?;
+    fixture.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn sdk_callback_errors_and_panics_replay_without_advancing_failed_progress() -> Result<()> {
     for cosmos in [false, true] {
         for panic in [false, true] {
@@ -1824,7 +1858,7 @@ async fn abandoned_batches_and_read_cancellation_requeue_once_without_checkpoint
                     }
                     .boxed()
                 }));
-                let mut read = Box::pin(driver.read_next_change_feed_batch());
+                let mut read = Box::pin(driver.next_batch());
                 futures::future::poll_fn(|cx| match read.as_mut().poll(cx) {
                     std::task::Poll::Pending if seen.load(Ordering::SeqCst) > 0 => {
                         std::task::Poll::Ready(())
@@ -1836,14 +1870,14 @@ async fn abandoned_batches_and_read_cancellation_requeue_once_without_checkpoint
                 drop(read);
                 drop(release);
                 let canceled = selected.lock().unwrap().clone().unwrap();
-                let next = driver.read_next_change_feed_batch().await?;
+                let next = driver.next_batch().await?;
                 assert_ne!(next.lease_id().await, canceled);
                 next.abandon();
                 assert_eq!(
                     entries(fixture.store.as_ref(), &fixture.namespace).await?,
                     before
                 );
-                let again = driver.read_next_change_feed_batch().await?;
+                let again = driver.next_batch().await?;
                 assert_eq!(again.lease_id().await, canceled);
                 drop(again);
                 assert_eq!(
@@ -1887,7 +1921,7 @@ async fn checkpoint_known_failure_replays_but_post_commit_unknown_ends_acquisiti
                         .create_item(&order.id, &order.id, order, None)
                         .await?;
                 }
-                let batch = driver.read_next_change_feed_batch().await?;
+                let batch = driver.next_batch().await?;
                 let id = batch.lease_id().await;
                 let before = fixture.store.read(&fixture.namespace, &id).await?.unwrap();
                 store.fault_count.store(1, Ordering::SeqCst);
@@ -1901,12 +1935,12 @@ async fn checkpoint_known_failure_replays_but_post_commit_unknown_ends_acquisiti
                 } else {
                     assert_eq!(before, after);
                 }
-                let b = driver.read_next_change_feed_batch().await?;
+                let b = driver.next_batch().await?;
                 assert_ne!(b.lease_id().await, id);
                 b.acknowledge(Some(azure_core::time::OffsetDateTime::now_utc()))
                     .await?;
                 if !unknown {
-                    let replay = driver.read_next_change_feed_batch().await?;
+                    let replay = driver.next_batch().await?;
                     assert_eq!(replay.lease_id().await, id);
                     replay
                         .acknowledge(Some(azure_core::time::OffsetDateTime::now_utc()))

@@ -18,7 +18,7 @@ pub use change_feed_iterator::ChangeFeedPageIterator;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01-public-api-and-configuration.md
 #[cfg(feature = "unstable_change_feed_processor")]
 pub use change_feed_processor::{
-    ChangeFeedHandler, ChangeFeedProcessor, ChangeFeedProcessorBuilder, ChangeFeedProcessorContext,
+    ChangeFeedProcessor, ChangeFeedProcessorBuilder, ChangeFeedProcessorContext,
 };
 pub use iterator::{QueryItemIterator, QueryPageIterator};
 pub use page::FeedPage;

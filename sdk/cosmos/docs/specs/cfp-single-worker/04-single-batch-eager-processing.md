@@ -40,7 +40,7 @@ may replay work. Exactly-once application effects are not promised.
 ## 2. One SDK request, one page
 
 The SDK retains the driver processor and keeps one batch request outstanding.
-The illustrative call is `driver_processor.read_next_change_feed_batch().await`.
+The illustrative call is `driver_processor.next_batch().await`.
 After handling or abandoning its result, the SDK requests another batch.
 Lease-local errors are reported without terminating that loop.
 

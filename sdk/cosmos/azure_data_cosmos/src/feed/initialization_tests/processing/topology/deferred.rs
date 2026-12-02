@@ -60,7 +60,7 @@ async fn deferred_canceling_a_not_applied_link_retry_wait_still_flushes_the_pare
             let polling = driver.clone();
             let reading = tokio::spawn(async move {
                 loop {
-                    match polling.read_next_change_feed_batch().await {
+                    match polling.next_batch().await {
                         Ok(batch) => {
                             if let Err(error) = batch.acknowledge(None).await {
                                 return Err::<(), _>(error);

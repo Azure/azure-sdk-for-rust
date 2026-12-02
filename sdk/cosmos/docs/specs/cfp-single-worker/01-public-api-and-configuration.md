@@ -1,12 +1,12 @@
 # Single-worker CFP - Public API and configuration
 
 > **Spec status:** Draft
-> **Revision:** 8
+> **Revision:** 9
 > **Implementation:** Reconciliation required
 > **Last verified revision:** None
 > **Evidence:** Related implementation session `32129303-be82-408f-9770-5ca8f2da909c`, `files/revised-full-tests.log`; its 2026-11-24 local results predate the revised CFP start-option contract and do not verify this revision.
 > **Date:** 2026-11-19
-> **Updated:** 2026-12-01
+> **Updated:** 2026-12-02
 > **Author:** Not specified
 > **Scope:** `azure_data_cosmos` public API and local configuration validation
 
@@ -29,9 +29,8 @@ questions below.
 
 | Proposed type | Contract |
 | --- | --- |
-| `ChangeFeedProcessorBuilder<T, Fut>` | The builder requires a source, lease-store selection, workload and worker names, a feed mode, and a handler. Standard construction takes source and lease containers. |
-| `ChangeFeedProcessor<T, Fut>` | The processor exposes `start().await`, `stop().await`, and `is_started()`. Its configuration and lifecycle representation remain private. |
-| `ChangeFeedHandler<T, Fut>` | The handler receives `ChangeFeedProcessorContext` and `Vec<ChangeFeedItem<T>>`, and returns a future resolving to the SDK's `Result<()>`. |
+| `ChangeFeedProcessorBuilder<T>` | The builder requires a source, lease-store selection, workload and worker names, a feed mode, and an async handler (`F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static`, `Fut: Future<Output = Result<()>> + Send + 'static`). Standard construction takes source and lease containers. The handler and its future are type-erased internally so `F` and `Fut` do not appear on the builder or processor types. |
+| `ChangeFeedProcessor<T>` | The processor exposes `start().await`, `stop().await`, and `is_started()`. Its configuration, boxed handler, and lifecycle representation remain private. |
 | `ChangeFeedProcessorContext` | The context exposes the lease token and read diagnostics without granting ownership or checkpoint authority. |
 | `ChangeFeedCheckpointPolicy` | The policy is `Eager` or `Deferred { max_interval }`. The default is Deferred with a five-minute interval. |
 
@@ -48,7 +47,7 @@ questions below.
 | Idle read delay | The default is five seconds. Zero disables the delay, and unrepresentable durations are rejected. |
 | Bootstrap timeout | The default is 120 seconds. The value must be positive and representable. |
 | Restart lease verification | The default is false. Exposing this setting does not imply that runtime verification is implemented. |
-| Handler | A handler is required and must satisfy the owned-deserialization and asynchronous execution bounds. |
+| Handler | A handler is required and accepts any `Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static` returning `Fut: Future<Output = Result<()>> + Send + 'static` (supporting both capturing closures and `async fn` items), with `T: DeserializeOwned + Send + 'static`. |
 
 When both initial-position setters are called, the last call wins. Once saved
 progress exists, its continuation takes precedence over either initial setting.
@@ -89,12 +88,11 @@ tasks or cancellation machinery to simulate that cleanup.
 
 ## 4. Decisions required before API approval
 
-Three decisions remain before the affected public APIs can be finalized:
+Two decisions remain before the affected public APIs can be finalized (the
+earlier handler-capture decision is resolved above: builders accept
+`F: Fn(...) -> Fut + Send + Sync + 'static` and type-erase the handler and its
+future internally so `ChangeFeedProcessor<T>` carries no `Fut` generic):
 
-- The handler proposal currently uses a function pointer and therefore excludes
-  capturing closures. Before finalizing the handler and builder signatures,
-  decide whether captures are supported and, if so, define their ownership and
-  execution bounds. Examples that depend on captures must wait for that decision.
 - The context's diagnostics accessor also remains undecided. Its contract must
   specify borrowed or owned access and explain whether diagnostics can survive
   callback return. Do not promise retention or fabricate diagnostics to satisfy
@@ -114,7 +112,8 @@ Independent local validation may proceed when explicitly authorized.
 The acceptance checks cover these observable outcomes:
 
 - Valid construction with either backend performs no I/O, launches no tasks,
-  and invokes no handler.
+  and invokes no handler. Both capturing closures and `async fn` items construct
+  a `ChangeFeedProcessor<T>` with no `Fut` generic parameter.
 - Invalid names, incompatible modes and starts, and invalid timing fail locally
   without overflow or panic. Zero idle delay remains valid.
 - Both orders of the Now and timestamp setters demonstrate last-call precedence.

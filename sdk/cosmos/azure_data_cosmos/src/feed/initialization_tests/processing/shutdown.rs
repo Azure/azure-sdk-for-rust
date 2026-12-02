@@ -101,7 +101,7 @@ async fn cancellation_before_dispatch_and_after_success_never_checkpoints_the_tu
                         entered
                     );
                     for _ in 0..3 {
-                        assert!(driver.read_next_change_feed_batch().await.is_err());
+                        assert!(driver.next_batch().await.is_err());
                     }
                     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
                 }
@@ -145,7 +145,7 @@ async fn empty_checkpoint_cancellation_preserves_processing_time_and_issued_outc
                     !matches!(outcome, Outcome::NotApplied),
                     outcome,
                 );
-                let mut reading = Box::pin(driver.read_next_change_feed_batch());
+                let mut reading = Box::pin(driver.next_batch());
                 assert!(futures::poll!(reading.as_mut()).is_pending());
                 futures::future::select(reading.as_mut(), Box::pin(store.held())).await;
                 let id = store.held_call().id;
@@ -186,7 +186,7 @@ async fn dropping_an_issued_acknowledgment_keeps_settlement_tracked_without_roll
                 .source
                 .create_item(&order.id, &order.id, &order, None)
                 .await?;
-            let batch = driver.read_next_change_feed_batch().await?;
+            let batch = driver.next_batch().await?;
             let release = store.hold(Phase::Checkpoint, true, Outcome::Confirm);
             let mut acknowledgment =
                 Box::pin(batch.acknowledge(Some(azure_core::time::OffsetDateTime::now_utc())));
@@ -326,7 +326,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                     .source
                     .create_item(&order.id, &order.id, &order, None)
                     .await?;
-                let batch = driver.read_next_change_feed_batch().await?;
+                let batch = driver.next_batch().await?;
                 let before_checkpoints = store.count(Phase::Checkpoint);
                 let original = entries(fixture.store.as_ref(), &fixture.namespace).await?;
                 let id = batch.lease_id().await;
@@ -1467,7 +1467,7 @@ async fn restart_without_saved_progress_establishes_fresh_now_but_invalid_tokens
             let invalid = fixture
                 .driver_processor(mode, std::time::Duration::ZERO)
                 .await?;
-            assert!(invalid.read_next_change_feed_batch().await.is_err());
+            assert!(invalid.next_batch().await.is_err());
             invalid.stop().await?;
             fixture.cleanup().await?;
         }

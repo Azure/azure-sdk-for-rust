@@ -52,17 +52,20 @@ use crate::{
 
 const DEFAULT_MAX_ITEM_COUNT: NonZeroU32 = NonZeroU32::new(100).unwrap();
 
-/// Handles a typed batch of changes asynchronously.
-///
-/// `Fut` must resolve to [`crate::Result<()>`]. Return success only after required
-/// application effects finish, and tolerate replay. This function pointer does
-/// not accept capturing closures. With Eager selected, the SDK invokes and awaits
-/// it before the driver's conditional durable checkpoint.
-pub type ChangeFeedHandler<T, Fut> = fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut;
+/// Type-erased async change feed batch handler stored by the builder and processor.
+type BoxedChangeFeedHandler<T> = Arc<
+    dyn Fn(
+            ChangeFeedProcessorContext,
+            Vec<ChangeFeedItem<T>>,
+        ) -> BoxFuture<'static, crate::Result<()>>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// Identifies a delivered batch and its source-read diagnostics.
 ///
-/// Contexts are supplied to [`ChangeFeedHandler`], not constructed by applications.
+/// Contexts are supplied to the processor's change handler, not constructed by applications.
 /// Clone or retain the context to keep its diagnostics alive after the handler
 /// returns. [`diagnostics()`](Self::diagnostics) borrows from that owned context.
 #[derive(Clone, SafeDebug)]
@@ -123,7 +126,7 @@ enum LeaseStorage {
 ///
 /// ```
 /// use azure_data_cosmos::{
-///     feed::{ChangeFeedProcessorBuilder, ChangeFeedProcessorContext},
+///     feed::{ChangeFeedProcessor, ChangeFeedProcessorBuilder, ChangeFeedProcessorContext},
 ///     models::ChangeFeedItem,
 ///     options::{ChangeFeedCheckpointPolicy, ChangeFeedMode},
 ///     ContainerClient,
@@ -135,28 +138,27 @@ enum LeaseStorage {
 ///     id: String,
 /// }
 ///
-/// async fn handle_orders(
-///     context: ChangeFeedProcessorContext,
-///     changes: Vec<ChangeFeedItem<Order>>,
-/// ) -> azure_data_cosmos::Result<()> {
-///     for change in changes {
-///         if let Some(order) = change.current() {
-///             println!("{}: {}", context.lease_token(), order.id);
-///         }
-///     }
-///     Ok(())
-/// }
-///
 /// async fn configure(source: ContainerClient, leases: ContainerClient)
 ///     -> azure_data_cosmos::Result<()>
 /// {
-///     let processor = ChangeFeedProcessorBuilder::new(
+///     let label = std::sync::Arc::new(String::from("orders"));
+///     let processor: ChangeFeedProcessor<Order> = ChangeFeedProcessorBuilder::new(
 ///         ChangeFeedMode::LatestVersion,
 ///         source,
 ///         leases,
 ///         "orders",
 ///         "worker-01",
-///         handle_orders,
+///         move |context: ChangeFeedProcessorContext, changes: Vec<ChangeFeedItem<Order>>| {
+///             let label = label.clone();
+///             async move {
+///                 for change in changes {
+///                     if let Some(order) = change.current() {
+///                         println!("[{label}] {}: {}", context.lease_token(), order.id);
+///                     }
+///                 }
+///                 Ok(())
+///             }
+///         },
 ///     )
 ///     .with_start_from_now()
 ///     .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
@@ -169,10 +171,10 @@ enum LeaseStorage {
 ///     Ok(())
 /// }
 /// ```
-pub struct ChangeFeedProcessorBuilder<T, Fut> {
+pub struct ChangeFeedProcessorBuilder<T> {
     _monitored_container: ContainerClient,
     _lease_storage: LeaseStorage,
-    _handler: ChangeFeedHandler<T, Fut>,
+    _handler: BoxedChangeFeedHandler<T>,
     mode: ChangeFeedMode,
     workload_name: String,
     worker_name: String,
@@ -186,10 +188,9 @@ pub struct ChangeFeedProcessorBuilder<T, Fut> {
     _lease_verification_enabled_on_restart: bool,
 }
 
-impl<T, Fut> ChangeFeedProcessorBuilder<T, Fut>
+impl<T> ChangeFeedProcessorBuilder<T>
 where
     T: DeserializeOwned + Send + 'static,
-    Fut: Future<Output = crate::Result<()>> + Send + 'static,
 {
     /// Creates configuration with required containers, identities, mode, and handler.
     ///
@@ -197,17 +198,25 @@ where
     /// `/id` partitioning, default TTL `-1`, and read/write permissions. Construction
     /// performs no I/O and does not verify these service-side requirements.
     ///
+    /// The handler accepts any `Fn` returning a `Future<Output = Result<()>>`
+    /// (including capturing closures and `async fn` items). Return success only
+    /// after required application effects finish, and tolerate replay.
+    ///
     /// Workload and worker names must not be blank. Cooperating workers share a
     /// workload name; each running worker needs a distinct worker name.
     /// Validation occurs in [`build()`](Self::build).
-    pub fn new(
+    pub fn new<F, Fut>(
         mode: ChangeFeedMode,
         monitored_container: ContainerClient,
         lease_container: ContainerClient,
         workload_name: impl Into<String>,
         worker_name: impl Into<String>,
-        handler: ChangeFeedHandler<T, Fut>,
-    ) -> Self {
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = crate::Result<()>> + Send + 'static,
+    {
         Self::new_with_lease_store(
             mode,
             monitored_container,
@@ -229,14 +238,18 @@ where
     /// The store is retained for the processor's lifetime and shared references
     /// remain valid when another processor is dropped. Injection does not call
     /// the provider. [`ChangeFeedProcessor::start()`] performs initialization.
-    pub fn new_with_lease_store(
+    pub fn new_with_lease_store<F, Fut>(
         mode: ChangeFeedMode,
         monitored_container: ContainerClient,
         lease_store: LeaseStoreOptions,
         workload_name: impl Into<String>,
         worker_name: impl Into<String>,
-        handler: ChangeFeedHandler<T, Fut>,
-    ) -> Self {
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = crate::Result<()>> + Send + 'static,
+    {
         let storage = match lease_store {
             LeaseStoreOptions::CosmosDb { lease_container } => {
                 let (driver, container) = lease_container.change_feed_source();
@@ -246,6 +259,8 @@ where
             }
             LeaseStoreOptions::DriverConfigured => LeaseStorage::Custom { store: None },
         };
+        let handler: BoxedChangeFeedHandler<T> =
+            Arc::new(move |context, items| handler(context, items).boxed());
         Self::with_storage(
             mode,
             monitored_container,
@@ -262,7 +277,7 @@ where
         lease_storage: LeaseStorage,
         workload_name: String,
         worker_name: String,
-        handler: ChangeFeedHandler<T, Fut>,
+        handler: BoxedChangeFeedHandler<T>,
     ) -> Self {
         Self {
             _monitored_container: monitored_container,
@@ -366,7 +381,7 @@ where
     /// intervals, durations outside the platform's monotonic-clock range, or
     /// a nonzero maximum lease count below the minimum.
     /// Selecting `DriverConfigured` without a configured source-driver provider fails.
-    pub fn build(mut self) -> crate::Result<ChangeFeedProcessor<T, Fut>> {
+    pub fn build(mut self) -> crate::Result<ChangeFeedProcessor<T>> {
         if let LeaseStorage::Custom { store } = &mut self._lease_storage {
             let (driver, _) = self._monitored_container.change_feed_source();
             *store = Some(driver.options().change_feed_lease_store().cloned()
@@ -406,8 +421,8 @@ where
 /// [`start()`](Self::start) initializes storage and maintains lease ownership.
 /// Both checkpoint policies process typed batches. Deferred coalesces safe progress
 /// in memory until a checkpoint step is due or ordinary shutdown requires a flush.
-pub struct ChangeFeedProcessor<T, Fut> {
-    _configuration: ChangeFeedProcessorBuilder<T, Fut>,
+pub struct ChangeFeedProcessor<T> {
+    _configuration: ChangeFeedProcessorBuilder<T>,
     run: Mutex<Option<Arc<WorkerRun>>>,
 }
 
@@ -447,10 +462,9 @@ struct RunConfiguration {
     checkpoint_policy: ChangeFeedCheckpointPolicy,
 }
 
-impl<T, Fut> ChangeFeedProcessor<T, Fut>
+impl<T> ChangeFeedProcessor<T>
 where
     T: DeserializeOwned + Send + 'static,
-    Fut: Future<Output = crate::Result<()>> + Send + 'static,
 {
     /// Initializes workload storage, maintains ownership, and processes typed batches.
     ///
@@ -510,7 +524,7 @@ where
                 },
                 checkpoint_policy: configuration.checkpoint_policy,
             };
-            let handler = self._configuration._handler;
+            let handler = self._configuration._handler.clone();
             let cancellation = Arc::new(RunCancellation::default());
             cancellation.initialize_diagnostics(
                 &self._configuration.workload_name,
@@ -646,7 +660,7 @@ where
     }
 }
 
-impl<T, Fut> Drop for ChangeFeedProcessor<T, Fut> {
+impl<T> Drop for ChangeFeedProcessor<T> {
     fn drop(&mut self) {
         if let Some(run) = self.run.lock().expect("processor run mutex").as_ref() {
             run.cancellation.request();
@@ -655,9 +669,9 @@ impl<T, Fut> Drop for ChangeFeedProcessor<T, Fut> {
     }
 }
 
-async fn run_worker<T, Fut>(
+async fn run_worker<T>(
     configuration: RunConfiguration,
-    handler: ChangeFeedHandler<T, Fut>,
+    handler: BoxedChangeFeedHandler<T>,
     cancellation: Arc<RunCancellation>,
     started: Arc<AtomicBool>,
     processor_slot: Arc<Mutex<Option<Arc<ChangeFeedDriverProcessor>>>>,
@@ -665,7 +679,6 @@ async fn run_worker<T, Fut>(
 ) -> crate::Result<()>
 where
     T: DeserializeOwned + Send + 'static,
-    Fut: Future<Output = crate::Result<()>> + Send + 'static,
 {
     let mut options = configuration.options;
     let initialize = Box::pin(cancellation.observe_lifecycle(
@@ -810,13 +823,12 @@ where
     }
 }
 
-async fn process_batches<T, Fut>(
+async fn process_batches<T>(
     run: Arc<ChangeFeedDriverProcessor>,
-    handler: ChangeFeedHandler<T, Fut>,
+    handler: BoxedChangeFeedHandler<T>,
     cancellation: &RunCancellation,
 ) where
     T: DeserializeOwned + Send + 'static,
-    Fut: Future<Output = crate::Result<()>> + Send + 'static,
 {
     loop {
         azure_core::async_runtime::get_async_runtime()
@@ -825,7 +837,7 @@ async fn process_batches<T, Fut>(
         if cancellation.is_requested() {
             break;
         }
-        let read = run.read_next_change_feed_batch().await;
+        let read = run.next_batch().await;
         let batch = match read {
             Ok(batch) => batch,
             Err(error) => {
