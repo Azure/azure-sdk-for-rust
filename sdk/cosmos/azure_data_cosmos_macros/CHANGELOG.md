@@ -1,6 +1,6 @@
 # Release History
 
-## 1.1.0-beta.3 (Unreleased)
+## 1.1.0 (Unreleased)
 
 ### Features Added
 
@@ -9,6 +9,8 @@
 ### Bugs Fixed
 
 ### Other Changes
+
+- Aligned the crate version with the Cosmos DB driver and client; no public API changes.
 
 ## 1.1.0-beta.2 (2026-11-03)
 

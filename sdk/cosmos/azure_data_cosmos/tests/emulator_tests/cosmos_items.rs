@@ -30,6 +30,7 @@ use azure_data_cosmos_driver::{
 use framework::get_effective_hub_endpoint;
 use framework::TestRunContext;
 use framework::{TestClient, TestOptions};
+#[cfg(feature = "unstable_delete_by_partition_key")]
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
