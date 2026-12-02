@@ -2115,6 +2115,15 @@ impl CosmosDriver {
         ))
     }
 
+    /// Returns the continuous backup flag from cached account discovery, without fetching it again.
+    #[cfg(feature = "__internal_in_memory_emulator")]
+    #[doc(hidden)]
+    pub async fn cached_continuous_backup_enabled_for_testing(&self) -> Option<bool> {
+        let endpoint = AccountEndpoint::from(self.options.account());
+        let props = self.runtime.account_metadata_cache().get(&endpoint).await?;
+        Some(props.continuous_backup_enabled)
+    }
+
     /// Returns the runtime.
     pub fn runtime(&self) -> &CosmosDriverRuntime {
         &self.runtime

@@ -75,7 +75,7 @@ pub use resource_id::is_database_rid;
 // internals.
 pub use crate::error::cosmos_status::{CosmosStatus, SubStatusCode};
 pub use effective_partition_key::EffectivePartitionKey;
-pub use feed_range::FeedRange;
+pub use feed_range::{partition_key_bounds, FeedRange};
 pub use partition_key::{PartitionKey, PartitionKeyValue};
 pub(crate) use patch::MAX_SERVER_SIDE_PATCH_OPERATIONS;
 pub use patch::{
