@@ -1027,10 +1027,6 @@ pub enum RequestEventType {
     /// Normal routing replaced an operation-specific preferred route.
     RoutingFallback,
 
-    /// The request omitted the caller's compound session token under a gateway fallback policy.
-    /// The event details indicate whether consistency was unchanged or downgraded to Eventual.
-    CompoundSessionTokenFallback,
-
     /// Request sent to transport - we're now waiting for the HTTP client.
     /// From here, reqwest handles DNS, connection, TLS, and sending internally.
     /// We cannot distinguish these phases with reqwest's current API.
@@ -1049,6 +1045,10 @@ pub enum RequestEventType {
     /// The `details` field contains the error message.
     /// Use error analysis to determine if the request was likely sent.
     TransportFailed,
+
+    /// The request omitted the caller's compound session token under a gateway fallback policy.
+    /// The event details indicate whether consistency was unchanged or downgraded to Eventual.
+    CompoundSessionTokenFallback,
 }
 
 impl RequestEventType {

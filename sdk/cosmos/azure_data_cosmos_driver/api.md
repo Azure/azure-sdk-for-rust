@@ -418,11 +418,11 @@ pub mod diagnostics {
     #[serde(rename_all = "snake_case")]
     pub enum RequestEventType {
         RoutingFallback,
-        CompoundSessionTokenFallback,
         TransportStart,
         ResponseHeadersReceived,
         TransportComplete,
         TransportFailed,
+        CompoundSessionTokenFallback,
     }
     impl RequestEventType {
         pub fn as_str(&self) -> &str;
