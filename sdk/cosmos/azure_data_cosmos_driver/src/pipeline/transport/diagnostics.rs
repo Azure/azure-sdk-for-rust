@@ -41,6 +41,12 @@ pub(super) fn start_attempt<'a>(
             Some(reason.as_str().to_owned()),
         );
     }
+    if let Some(fallback) = request.session_token_fallback {
+        diagnostics.record_event(
+            RequestEventType::CompoundSessionTokenFallback,
+            Some(fallback.as_str().to_owned()),
+        );
+    }
     for failed in progress.failed_shards.iter().cloned() {
         diagnostics.add_failed_transport_shard(failed);
     }

@@ -1045,6 +1045,10 @@ pub enum RequestEventType {
     /// The `details` field contains the error message.
     /// Use error analysis to determine if the request was likely sent.
     TransportFailed,
+
+    /// The request omitted the caller's compound session token under a gateway fallback policy.
+    /// The event details indicate whether consistency was unchanged or downgraded to Eventual.
+    CompoundSessionTokenFallback,
 }
 
 impl RequestEventType {
@@ -1052,6 +1056,7 @@ impl RequestEventType {
     pub fn as_str(&self) -> &str {
         match self {
             Self::RoutingFallback => "routing_fallback",
+            Self::CompoundSessionTokenFallback => "compound_session_token_fallback",
             Self::TransportStart => "transport_start",
             Self::ResponseHeadersReceived => "response_headers_received",
             Self::TransportComplete => "transport_complete",

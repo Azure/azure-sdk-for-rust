@@ -422,6 +422,7 @@ pub mod diagnostics {
         ResponseHeadersReceived,
         TransportComplete,
         TransportFailed,
+        CompoundSessionTokenFallback,
     }
     impl RequestEventType {
         pub fn as_str(&self) -> &str;
