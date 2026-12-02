@@ -21,6 +21,13 @@ async fn begin_delete_by_partition_key() -> Result<(), Box<dyn Error>> {
         !std::env::var(TEST_MODE_ENV_VAR).is_ok_and(|mode| mode.eq_ignore_ascii_case("skipped")),
         "explicitly selected live tests cannot use AZURE_COSMOS_TEST_MODE=skipped"
     );
+    const FLAG: &str = "AZURE_COSMOS_ACCOUNT_PARTITION_KEY_DELETE";
+    if std::env::var(FLAG).as_deref() != Ok("true") {
+        eprintln!(
+            "SKIP begin_delete_by_partition_key: set {FLAG}=true for an enabled live account"
+        );
+        return Ok(());
+    }
     TestClient::run_with_unique_db(
         async |run_context, database| {
             let container = run_context

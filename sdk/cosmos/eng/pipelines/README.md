@@ -132,6 +132,18 @@ without changing the existing suites. Ordinary emulator, vnext, in-memory,
 and codec-fuzz jobs do not use that resolver and do not enable the live gate.
 Legacy ARM/AAD jobs retain their existing categories.
 
+### Partition-key delete tests
+
+The live `begin_delete_by_partition_key` test checks the connection string,
+target, and test mode as usual, then skips unless
+`AZURE_COSMOS_ACCOUNT_PARTITION_KEY_DELETE` is exactly `true`. Set it only
+after the service enables partition-key delete on the account; the advertised
+`DeleteAllItemsByPartitionKey` capability alone is not sufficient.
+
+The emulator-category version runs against emulators without the flag. It
+skips on live accounts even if they opt in, leaving live coverage to the
+dedicated test.
+
 ## vNext emulator conformance
 
 `Cosmos_vnext_emulator` is a blocking, Build-only Linux matrix:

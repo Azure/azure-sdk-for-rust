@@ -388,6 +388,10 @@ pub async fn item_crud() -> Result<(), Box<dyn Error>> {
 )]
 #[cfg(feature = "unstable_delete_by_partition_key")]
 async fn begin_delete_by_partition_key() -> Result<(), Box<dyn Error>> {
+    if !framework::targets_emulator() {
+        eprintln!("SKIP begin_delete_by_partition_key: live accounts use the dedicated live test");
+        return Ok(());
+    }
     TestClient::run_with_shared_db(
         async |run_context, _db_client| {
             let container = create_container(run_context).await?;
