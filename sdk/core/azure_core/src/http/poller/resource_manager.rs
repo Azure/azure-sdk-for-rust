@@ -101,8 +101,8 @@ pub enum FinalStateVia<M: StatusMonitor> {
     Location,
     /// Uses the original request URL for `azure-asyncoperation` POST, PUT, and PATCH operations.
     ///
-    /// With `operation-location`, this selector always fetches the original URL, taking precedence
-    /// over `resourceLocation` and `location`.
+    /// With `operation-location`, this selector fetches the original URL unless the terminal
+    /// response is HTTP 204. It takes precedence over `resourceLocation` and `location`.
     OriginalUrl,
     /// Extracts a result from the terminal `operation-location` response.
     ///
