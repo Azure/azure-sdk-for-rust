@@ -418,3 +418,51 @@ async fn run_diagnostics_failed_initialization_and_empty_polls_remain_independen
     fixture.cleanup().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn diagnostics_observer_panic_settles_run_and_permits_restart() -> Result<()> {
+    struct PanicOnce(Mutex<Option<oneshot::Sender<()>>>);
+    impl DiagnosticsHandler for PanicOnce {
+        fn handle(&self, diagnostics: &DiagnosticsContext, _: &Context<'_>) {
+            if diagnostics.change_feed_processor_diagnostics().is_some() {
+                if let Some(signal) = self.0.lock().unwrap().take() {
+                    let _ = signal.send(());
+                    panic!("injected diagnostics observer panic");
+                }
+            }
+        }
+    }
+    let (signal, observed) = oneshot::channel();
+    let fixture = Fixture::with_store_and_handler(
+        false,
+        Vec::new(),
+        |store| store,
+        Some(Arc::new(PanicOnce(Mutex::new(Some(signal))))),
+    )
+    .await?;
+    let processor = fixture.processor(ChangeFeedMode::LatestVersion)?;
+    processor.start().await?;
+    tokio::time::timeout(Duration::from_secs(10), observed)
+        .await
+        .expect("observer invoked")
+        .expect("observer signal");
+    let stopped = tokio::time::timeout(Duration::from_secs(10), processor.stop())
+        .await
+        .expect("stop settles after panic");
+    assert!(stopped.is_err(), "panicking observer must surface on stop");
+    assert!(!processor.is_started());
+    let restarted = tokio::time::timeout(Duration::from_secs(10), processor.start())
+        .await
+        .expect("restart settles after panicked run");
+    assert!(
+        !restarted
+            .as_ref()
+            .is_err_and(|e| e.status().status_code() == azure_core::http::StatusCode::Conflict),
+        "panicked run must settle to Stopped rather than returning 409: {restarted:?}"
+    );
+    if restarted.is_ok() {
+        processor.stop().await?;
+    }
+    fixture.cleanup().await?;
+    Ok(())
+}

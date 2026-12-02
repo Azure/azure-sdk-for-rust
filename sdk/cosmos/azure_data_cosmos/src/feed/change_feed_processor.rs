@@ -13,10 +13,7 @@
 use std::{
     future::Future,
     num::NonZeroU32,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -174,18 +171,7 @@ enum LeaseStorage {
 /// }
 /// ```
 pub struct ChangeFeedProcessorBuilder<T> {
-    monitored_container: ContainerClient,
-    lease_storage: LeaseStorage,
-    handler: BoxedChangeFeedHandler<T>,
-    mode: ChangeFeedMode,
-    workload_name: String,
-    worker_name: String,
-    start: ChangeFeedStartFrom,
-    checkpoint_policy: ChangeFeedCheckpointPolicy,
-    max_item_count: MaxItemCountHint,
-    feed_poll_delay: Duration,
-    bootstrap_timeout: Duration,
-    lease_verification_enabled_on_restart: bool,
+    config: WorkerConfig<T>,
 }
 
 impl<T> ChangeFeedProcessorBuilder<T>
@@ -233,37 +219,21 @@ where
         };
         let handler: BoxedChangeFeedHandler<T> =
             Arc::new(move |context, items| handler(context, items).boxed());
-        Self::with_storage(
-            mode,
-            monitored_container,
-            storage,
-            workload_name.into(),
-            worker_name.into(),
-            handler,
-        )
-    }
-
-    fn with_storage(
-        mode: ChangeFeedMode,
-        monitored_container: ContainerClient,
-        lease_storage: LeaseStorage,
-        workload_name: String,
-        worker_name: String,
-        handler: BoxedChangeFeedHandler<T>,
-    ) -> Self {
         Self {
-            monitored_container,
-            lease_storage,
-            handler,
-            mode,
-            workload_name,
-            worker_name,
-            start: ChangeFeedStartFrom::Now,
-            checkpoint_policy: ChangeFeedCheckpointPolicy::default(),
-            max_item_count: MaxItemCountHint::Limit(DEFAULT_MAX_ITEM_COUNT),
-            feed_poll_delay: Duration::from_secs(5),
-            bootstrap_timeout: Duration::from_secs(120),
-            lease_verification_enabled_on_restart: false,
+            config: WorkerConfig {
+                monitored_container,
+                lease_storage: storage,
+                handler,
+                mode,
+                workload_name: workload_name.into(),
+                worker_name: worker_name.into(),
+                start: ChangeFeedStartFrom::Now,
+                checkpoint_policy: ChangeFeedCheckpointPolicy::default(),
+                max_item_count: MaxItemCountHint::Limit(DEFAULT_MAX_ITEM_COUNT),
+                feed_poll_delay: Duration::from_secs(5),
+                bootstrap_timeout: Duration::from_secs(120),
+                lease_verification_enabled_on_restart: false,
+            },
         }
     }
 
@@ -271,7 +241,7 @@ where
     ///
     /// Replaces any previously selected timestamp.
     pub fn with_start_from_now(mut self) -> Self {
-        self.start = ChangeFeedStartFrom::Now;
+        self.config.start = ChangeFeedStartFrom::Now;
         self
     }
 
@@ -279,13 +249,13 @@ where
     ///
     /// Replaces any previously selected initial position.
     pub fn with_start_time(mut self, time: OffsetDateTime) -> Self {
-        self.start = ChangeFeedStartFrom::PointInTime(time);
+        self.config.start = ChangeFeedStartFrom::PointInTime(time);
         self
     }
 
     /// Sets checkpoint persistence policy; defaults to five-minute deferred persistence.
     pub fn with_checkpoint_policy(mut self, policy: ChangeFeedCheckpointPolicy) -> Self {
-        self.checkpoint_policy = policy;
+        self.config.checkpoint_policy = policy;
         self
     }
 
@@ -293,7 +263,7 @@ where
     ///
     /// This is not a hard batch-size or memory limit.
     pub fn with_max_item_count(mut self, hint: MaxItemCountHint) -> Self {
-        self.max_item_count = hint;
+        self.config.max_item_count = hint;
         self
     }
 
@@ -302,7 +272,7 @@ where
     /// Zero disables the delay. Nonempty reads would not incur this delay.
     /// The duration must fit in the platform's monotonic clock.
     pub fn with_feed_poll_delay(mut self, delay: Duration) -> Self {
-        self.feed_poll_delay = delay;
+        self.config.feed_poll_delay = delay;
         self
     }
 
@@ -310,7 +280,7 @@ where
     ///
     /// Must be positive and fit in the platform's monotonic clock.
     pub fn with_bootstrap_timeout(mut self, timeout: Duration) -> Self {
-        self.bootstrap_timeout = timeout;
+        self.config.bootstrap_timeout = timeout;
         self
     }
 
@@ -319,7 +289,7 @@ where
     /// Missing coverage must not be restored without a safe resume position.
     /// Verification fails if missing coverage cannot be recovered safely.
     pub fn with_lease_verification_enabled_on_restart(mut self, enabled: bool) -> Self {
-        self.lease_verification_enabled_on_restart = enabled;
+        self.config.lease_verification_enabled_on_restart = enabled;
         self
     }
 
@@ -335,16 +305,16 @@ where
     /// intervals, or durations outside the platform's monotonic-clock range.
     /// Selecting `DriverConfigured` without a configured source-driver provider fails.
     pub fn build(mut self) -> crate::Result<ChangeFeedProcessor<T>> {
-        if let LeaseStorage::Custom { store } = &mut self.lease_storage {
-            let (driver, _) = self.monitored_container.change_feed_source();
+        if let LeaseStorage::Custom { store } = &mut self.config.lease_storage {
+            let (driver, _) = self.config.monitored_container.change_feed_source();
             *store = Some(driver.options().change_feed_lease_store().cloned()
                 .ok_or_else(|| invalid_configuration("DriverConfigured requires a lease store in the source driver's configuration"))?);
         }
-        validate_name(&self.workload_name, "workload_name")?;
-        validate_name(&self.worker_name, "worker_name")?;
-        match &self.start {
+        validate_name(&self.config.workload_name, "workload_name")?;
+        validate_name(&self.config.worker_name, "worker_name")?;
+        match &self.config.start {
             ChangeFeedStartFrom::PointInTime(_)
-                if self.mode == ChangeFeedMode::AllVersionsAndDeletes =>
+                if self.config.mode == ChangeFeedMode::AllVersionsAndDeletes =>
             {
                 return Err(invalid_configuration(
                     "AllVersionsAndDeletes supports only starting from now",
@@ -352,16 +322,61 @@ where
             }
             _ => {}
         }
-        if let ChangeFeedCheckpointPolicy::Deferred { max_interval } = self.checkpoint_policy {
+        if let ChangeFeedCheckpointPolicy::Deferred { max_interval } = self.config.checkpoint_policy
+        {
             validate_duration(max_interval, false, "checkpoint max_interval")?;
         }
-        validate_duration(self.bootstrap_timeout, false, "bootstrap_timeout")?;
-        validate_duration(self.feed_poll_delay, true, "feed_poll_delay")?;
+        validate_duration(self.config.bootstrap_timeout, false, "bootstrap_timeout")?;
+        validate_duration(self.config.feed_poll_delay, true, "feed_poll_delay")?;
         Ok(ChangeFeedProcessor {
-            configuration: self,
-            run: Mutex::new(None),
+            configuration: self.config,
+            worker: Mutex::new(None),
         })
     }
+}
+
+/// Validated, immutable configuration retained by [`ChangeFeedProcessor`] and
+/// cloned into each spawned worker run.
+struct WorkerConfig<T> {
+    monitored_container: ContainerClient,
+    lease_storage: LeaseStorage,
+    handler: BoxedChangeFeedHandler<T>,
+    mode: ChangeFeedMode,
+    workload_name: String,
+    worker_name: String,
+    start: ChangeFeedStartFrom,
+    checkpoint_policy: ChangeFeedCheckpointPolicy,
+    max_item_count: MaxItemCountHint,
+    feed_poll_delay: Duration,
+    bootstrap_timeout: Duration,
+    lease_verification_enabled_on_restart: bool,
+}
+
+impl<T> Clone for WorkerConfig<T> {
+    fn clone(&self) -> Self {
+        Self {
+            monitored_container: self.monitored_container.clone(),
+            lease_storage: self.lease_storage.clone(),
+            handler: self.handler.clone(),
+            mode: self.mode,
+            workload_name: self.workload_name.clone(),
+            worker_name: self.worker_name.clone(),
+            start: self.start.clone(),
+            checkpoint_policy: self.checkpoint_policy,
+            max_item_count: self.max_item_count,
+            feed_poll_delay: self.feed_poll_delay,
+            bootstrap_timeout: self.bootstrap_timeout,
+            lease_verification_enabled_on_restart: self.lease_verification_enabled_on_restart,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerState {
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
 }
 
 /// Holds validated change feed processor configuration.
@@ -370,44 +385,30 @@ where
 /// Both checkpoint policies process typed batches. Deferred coalesces safe progress
 /// in memory until a checkpoint step is due or ordinary shutdown requires a flush.
 pub struct ChangeFeedProcessor<T> {
-    configuration: ChangeFeedProcessorBuilder<T>,
-    run: Mutex<Option<Arc<WorkerRun>>>,
+    configuration: WorkerConfig<T>,
+    worker: Mutex<Option<Arc<WorkerHandle>>>,
 }
 
-struct WorkerRun {
+struct WorkerHandle {
     cancellation: Arc<RunCancellation>,
-    started: Arc<AtomicBool>,
-    settled: Arc<AtomicBool>,
-    startup: Shared<BoxFuture<'static, crate::Result<()>>>,
+    state: Arc<Mutex<WorkerState>>,
     shutdown: Shared<BoxFuture<'static, crate::Result<()>>>,
     #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
     processor: Arc<Mutex<Option<Arc<ChangeFeedDriverProcessor>>>>,
 }
-impl Drop for WorkerRun {
-    fn drop(&mut self) {
+impl WorkerHandle {
+    fn request_stop(&self) {
         self.cancellation.request();
-        self.started.store(false, Ordering::SeqCst);
-    }
-}
-
-struct StartWait {
-    cancellation: Arc<RunCancellation>,
-    completed: bool,
-}
-impl Drop for StartWait {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.cancellation.request();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state != WorkerState::Stopped {
+            *state = WorkerState::Stopping;
         }
     }
 }
-
-struct RunConfiguration {
-    source: ContainerClient,
-    storage: LeaseStorage,
-    options: WorkloadInitializationOptions,
-    processing: ChangeFeedProcessingOptions,
-    checkpoint_policy: ChangeFeedCheckpointPolicy,
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.request_stop();
+    }
 }
 
 impl<T> ChangeFeedProcessor<T>
@@ -435,64 +436,50 @@ where
     /// Dropping this wait requests cancellation. Tracked startup work settles and
     /// cleans up confirmed ownership; [`stop()`](Self::stop) observes its result.
     pub async fn start(&self) -> crate::Result<()> {
-        let startup = {
-            let mut slot = self.run.lock().expect("processor run mutex");
-            if let Some(run) = slot.as_ref() {
-                if run.started.load(Ordering::SeqCst) && !run.cancellation.is_requested() {
+        struct Defer<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for Defer<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+
+        let (cancellation, start_receive) = {
+            let mut slot = self.worker.lock().expect("processor worker mutex");
+            if let Some(worker) = slot.as_ref() {
+                let state = *worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state == WorkerState::Running && !worker.cancellation.is_requested() {
                     return Ok(());
                 }
-                if !run.settled.load(Ordering::SeqCst) {
+                if state != WorkerState::Stopped {
                     return Err(CosmosError::builder()
                         .with_status(CosmosStatus::new(StatusCode::Conflict))
                         .with_message("processor lifecycle transition is already in progress")
                         .build());
                 }
             }
-            let configuration = &self.configuration;
-            let mode = match configuration.mode {
-                ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
-                ChangeFeedMode::AllVersionsAndDeletes => WorkloadFeedMode::AllVersionsAndDeletes,
-            };
-            let options = WorkloadInitializationOptions {
-                workload_name: configuration.workload_name.clone(),
-                worker_name: configuration.worker_name.clone(),
-                feed_mode: mode,
-                bootstrap_timeout: configuration.bootstrap_timeout,
-                verify_lease_coverage: configuration.lease_verification_enabled_on_restart,
-            };
-            let configuration = RunConfiguration {
-                source: configuration.monitored_container.clone(),
-                storage: configuration.lease_storage.clone(),
-                options,
-                processing: ChangeFeedProcessingOptions {
-                    start: configuration.start.clone(),
-                    mode,
-                    max_item_count: configuration.max_item_count,
-                    idle_delay: configuration.feed_poll_delay,
-                },
-                checkpoint_policy: configuration.checkpoint_policy,
-            };
-            let handler = self.configuration.handler.clone();
+            let config = self.configuration.clone();
             let cancellation = Arc::new(RunCancellation::default());
-            cancellation.initialize_diagnostics(
-                &self.configuration.workload_name,
-                &self.configuration.worker_name,
-            );
-            let started = Arc::new(AtomicBool::new(false));
-            let settled = Arc::new(AtomicBool::new(false));
+            cancellation.initialize_diagnostics(&config.workload_name, &config.worker_name);
+            let state = Arc::new(Mutex::new(WorkerState::Starting));
             let processor = Arc::new(Mutex::new(None));
             let (start_send, start_receive) = oneshot::channel();
             let (stop_send, stop_receive) = oneshot::channel();
             let task_cancel = cancellation.clone();
-            let task_started = started.clone();
-            let task_settled = settled.clone();
+            let task_state = state.clone();
             let task_processor = processor.clone();
             let task = azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
+                let exit_cancel = task_cancel.clone();
+                let exit_state = task_state.clone();
+                let _on_exit = Defer(Some(move || {
+                    exit_cancel.request();
+                    *exit_state.lock().unwrap_or_else(|e| e.into_inner()) = WorkerState::Stopped;
+                }));
                 let result = Box::pin(run_worker(
-                    configuration,
-                    handler,
+                    config,
                     task_cancel.clone(),
-                    task_started.clone(),
+                    task_state.clone(),
                     task_processor,
                     start_send,
                 ))
@@ -500,17 +487,9 @@ where
                 if let Some(reader) = task_cancel.diagnostics() {
                     reader.report_stopped(&result);
                 }
-                task_started.store(false, Ordering::SeqCst);
-                task_settled.store(true, Ordering::SeqCst);
+                *task_state.lock().unwrap_or_else(|e| e.into_inner()) = WorkerState::Stopped;
                 let _ = stop_send.send(result);
             }));
-            let startup = async move {
-                start_receive.await.map_err(|_| {
-                    invalid_configuration("startup task ended without a recorded outcome")
-                })?
-            }
-            .boxed()
-            .shared();
             let shutdown = async move {
                 task.await.map_err(|error| {
                     invalid_configuration(format!("processor task failed: {error}"))
@@ -521,24 +500,21 @@ where
             }
             .boxed()
             .shared();
-            let run = Arc::new(WorkerRun {
-                cancellation,
-                started,
-                settled,
-                startup,
+            let worker = Arc::new(WorkerHandle {
+                cancellation: cancellation.clone(),
+                state,
                 shutdown,
                 #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
                 processor,
             });
-            *slot = Some(run.clone());
-            run
+            *slot = Some(worker);
+            (cancellation, start_receive)
         };
-        let mut wait = StartWait {
-            cancellation: startup.cancellation.clone(),
-            completed: false,
-        };
-        let result = startup.startup.clone().await;
-        wait.completed = true;
+        let mut cancel_if_dropped = Defer(Some(move || cancellation.request()));
+        let result = start_receive
+            .await
+            .map_err(|_| invalid_configuration("startup task ended without a recorded outcome"))?;
+        cancel_if_dropped.0 = None;
         result
     }
 
@@ -557,13 +533,12 @@ where
     /// may remain. Concurrent and repeated stop calls observe the same recorded outcome.
     /// Dropping this wait leaves cleanup tracked; it does not confirm cleanup.
     pub async fn stop(&self) -> crate::Result<()> {
-        let run = self.run.lock().expect("processor run mutex").clone();
-        let Some(run) = run else {
+        let worker = self.worker.lock().expect("processor worker mutex").clone();
+        let Some(worker) = worker else {
             return Ok(());
         };
-        run.cancellation.request();
-        run.started.store(false, Ordering::SeqCst);
-        run.shutdown.clone().await
+        worker.request_stop();
+        worker.shutdown.clone().await
     }
 
     /// Returns a reader for the current or most recently stopped run.
@@ -572,33 +547,34 @@ where
     /// inspectable. A new start creates fresh state; previously retained readers
     /// continue to observe their original run without retaining its tasks.
     pub fn diagnostics(&self) -> Option<ChangeFeedProcessorDiagnostics> {
-        self.run
+        self.worker
             .lock()
-            .expect("processor run mutex")
+            .expect("processor worker mutex")
             .as_ref()
-            .and_then(|run| run.cancellation.diagnostics())
+            .and_then(|worker| worker.cancellation.diagnostics())
     }
 
     /// Returns whether the ownership runtime has started and not been stopped.
     ///
     /// This does not assert lease validity, service health, or feed processing.
     pub fn is_started(&self) -> bool {
-        self.run
+        self.worker
             .lock()
-            .expect("processor run mutex")
+            .expect("processor worker mutex")
             .as_ref()
-            .is_some_and(|run| {
-                run.started.load(Ordering::SeqCst) && !run.cancellation.is_requested()
+            .is_some_and(|worker| {
+                *worker.state.lock().unwrap_or_else(|e| e.into_inner()) == WorkerState::Running
+                    && !worker.cancellation.is_requested()
             })
     }
 
     #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
     pub(crate) fn processing_for_testing(&self) -> Arc<ChangeFeedDriverProcessor> {
-        self.run
+        self.worker
             .lock()
-            .expect("processor run mutex")
+            .expect("processor worker mutex")
             .as_ref()
-            .expect("run started")
+            .expect("worker started")
             .processor
             .lock()
             .expect("processing test handle")
@@ -610,25 +586,33 @@ where
 
 impl<T> Drop for ChangeFeedProcessor<T> {
     fn drop(&mut self) {
-        if let Some(run) = self.run.lock().expect("processor run mutex").as_ref() {
-            run.cancellation.request();
-            run.started.store(false, Ordering::SeqCst);
+        if let Some(worker) = self.worker.lock().expect("processor worker mutex").as_ref() {
+            worker.request_stop();
         }
     }
 }
 
 async fn run_worker<T>(
-    configuration: RunConfiguration,
-    handler: BoxedChangeFeedHandler<T>,
+    config: WorkerConfig<T>,
     cancellation: Arc<RunCancellation>,
-    started: Arc<AtomicBool>,
+    state: Arc<Mutex<WorkerState>>,
     processor_slot: Arc<Mutex<Option<Arc<ChangeFeedDriverProcessor>>>>,
     startup: oneshot::Sender<crate::Result<()>>,
 ) -> crate::Result<()>
 where
     T: DeserializeOwned + Send + 'static,
 {
-    let mut options = configuration.options;
+    let mode = match config.mode {
+        ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
+        ChangeFeedMode::AllVersionsAndDeletes => WorkloadFeedMode::AllVersionsAndDeletes,
+    };
+    let mut options = WorkloadInitializationOptions {
+        workload_name: config.workload_name,
+        worker_name: config.worker_name,
+        feed_mode: mode,
+        bootstrap_timeout: config.bootstrap_timeout,
+        verify_lease_coverage: config.lease_verification_enabled_on_restart,
+    };
     let initialize = Box::pin(cancellation.observe_lifecycle(
         DiagnosticPhase::Initialization,
         async {
@@ -636,7 +620,7 @@ where
             let deadline = Instant::now()
                 .checked_add(options.bootstrap_timeout)
                 .ok_or_else(|| invalid_configuration("bootstrap deadline overflow"))?;
-            let store: Arc<dyn DriverLeaseStore> = match configuration.storage {
+            let store: Arc<dyn DriverLeaseStore> = match config.lease_storage {
                 LeaseStorage::Container { store } => {
                     let timer = azure_core::sleep(
                         azure_core::time::Duration::try_from(options.bootstrap_timeout).map_err(
@@ -666,7 +650,7 @@ where
                 .checked_duration_since(Instant::now())
                 .filter(|duration| !duration.is_zero())
                 .ok_or_else(|| invalid_configuration("initialization budget expired"))?;
-            let (driver, container) = configuration.source.change_feed_source();
+            let (driver, container) = config.monitored_container.change_feed_source();
             let ownership = Arc::new(
                 start_lease_ownership_with_cancellation(
                     driver.clone(),
@@ -693,25 +677,27 @@ where
             return result;
         }
     };
+    let processing = ChangeFeedProcessingOptions {
+        start: config.start,
+        mode,
+        max_item_count: config.max_item_count,
+        idle_delay: config.feed_poll_delay,
+    };
     let processor = {
-        let configured = ChangeFeedDriverProcessor::new(
-            driver,
-            container,
-            ownership.clone(),
-            configuration.processing,
-        )
-        .and_then(|processor| match configuration.checkpoint_policy {
-            ChangeFeedCheckpointPolicy::Eager => Ok(processor),
-            ChangeFeedCheckpointPolicy::Deferred { max_interval } => {
-                processor.with_deferred_persistence(max_interval)
-            }
-        })
-        .map(
-            |processor| match configuration.source.cfp_read_diagnostics_observer() {
-                Some(observer) => processor.with_read_diagnostics_observer(observer),
-                None => processor,
-            },
-        );
+        let configured =
+            ChangeFeedDriverProcessor::new(driver, container, ownership.clone(), processing)
+                .and_then(|processor| match config.checkpoint_policy {
+                    ChangeFeedCheckpointPolicy::Eager => Ok(processor),
+                    ChangeFeedCheckpointPolicy::Deferred { max_interval } => {
+                        processor.with_deferred_persistence(max_interval)
+                    }
+                })
+                .map(|processor| {
+                    match config.monitored_container.cfp_read_diagnostics_observer() {
+                        Some(observer) => processor.with_read_diagnostics_observer(observer),
+                        None => processor,
+                    }
+                });
         match configured {
             Ok(processor) => Some(Arc::new(processor)),
             Err(error) => {
@@ -725,7 +711,7 @@ where
     let recovery_processor = processor.clone();
     let mut startup = Some(startup);
     let admission = cancellation.admit(|| {
-        started.store(true, Ordering::SeqCst);
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = WorkerState::Running;
         let _ = startup.take().expect("startup sender").send(Ok(()));
     });
     if let Err(error) = admission {
@@ -736,7 +722,7 @@ where
     }
     let process = async {
         if let Some(processor) = processor {
-            process_batches(processor, handler, &cancellation).await;
+            process_batches(processor, config.handler, &cancellation).await;
         } else {
             cancellation.requested().await;
         }
