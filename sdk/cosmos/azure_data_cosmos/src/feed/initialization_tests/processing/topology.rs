@@ -971,18 +971,7 @@ async fn seed_linked_handoff(
     children: u32,
 ) -> Result<(Value, LeaseStoreEntry)> {
     let driver = fixture.driver_processor(mode, Duration::ZERO).await?;
-    let leases = entries(store.inner.as_ref(), &fixture.namespace).await?;
-    for _ in 0..leases
-        .iter()
-        .filter(|entry| entry.id.starts_with("lease."))
-        .count()
-    {
-        driver
-            .read_next_change_feed_batch()
-            .await?
-            .acknowledge(None)
-            .await?;
-    }
+    fixture.prime_driver(&driver).await?;
     driver.stop().await?;
     let before = entries(store.inner.as_ref(), &fixture.namespace).await?;
     let parent = before

@@ -48,18 +48,7 @@ pub(in crate::feed::initialization_tests::processing) async fn controlled(
     Arc<LeaseOwnershipRuntime>,
 )> {
     let first = fixture.driver_processor(mode, Duration::ZERO).await?;
-    let leases = entries(fixture.store.as_ref(), &fixture.namespace)
-        .await?
-        .iter()
-        .filter(|entry| entry.id.starts_with("lease."))
-        .count();
-    for _ in 0..leases {
-        first
-            .read_next_change_feed_batch()
-            .await?
-            .acknowledge(None)
-            .await?;
-    }
+    fixture.prime_driver(&first).await?;
     first.stop().await?;
     let clock = OwnershipTestClock::new(at);
     let mode = match mode {
@@ -118,15 +107,10 @@ pub(in crate::feed::initialization_tests::processing) async fn write_and_read(
         .source
         .create_item(&expected.id, &expected.id, expected, None)
         .await?;
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let batch = driver.read_next_change_feed_batch().await?;
-            if !batch.is_empty() {
-                return Ok(batch);
-            }
-            batch.acknowledge(None).await?;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        driver.read_next_change_feed_batch(),
+    )
     .await
     .map_err(|_| super::test_error("Deferred read deadline"))?
 }
@@ -416,12 +400,24 @@ async fn deferred_checkpoint_gate_uses_null_utc_boundaries_empty_pages_and_chang
             .driver_processor(ChangeFeedMode::LatestVersion, Duration::ZERO)
             .await?
             .with_deferred_persistence(INTERVAL)?;
-        let batch = null.read_next_change_feed_batch().await?;
-        let null_id = batch.lease_id().await;
-        assert!(batch.is_empty());
-        batch.acknowledge(None).await?;
-        until(|| async { Ok(saved(&fixture, &null_id).await?["continuation_token"].is_string()) })
-            .await?;
+        Fixture::drive_not_modified_polls(&null, 1).await?;
+        until(|| async {
+            Ok(entries(fixture.store.as_ref(), &fixture.namespace)
+                .await?
+                .iter()
+                .any(|entry| {
+                    entry.id.starts_with("lease.") && body(entry)["continuation_token"].is_string()
+                }))
+        })
+        .await?;
+        let null_id = entries(fixture.store.as_ref(), &fixture.namespace)
+            .await?
+            .into_iter()
+            .find(|entry| {
+                entry.id.starts_with("lease.") && body(entry)["continuation_token"].is_string()
+            })
+            .unwrap()
+            .id;
         null.stop().await?;
         let empty = saved(&fixture, &null_id).await?;
         assert!(empty["continuation_token"].is_string());
@@ -470,12 +466,8 @@ async fn deferred_checkpoint_gate_uses_null_utc_boundaries_empty_pages_and_chang
             );
         }
         clock.adjust_utc(time::Duration::seconds(1));
-        for _ in 0..4 {
-            let batch = driver.read_next_change_feed_batch().await?;
-            assert!(batch.is_empty());
-            batch.acknowledge(None).await?;
-            settle_checkpoints(&runtime).await?;
-        }
+        Fixture::drive_not_modified_polls(&driver, 4).await?;
+        settle_checkpoints(&runtime).await?;
         assert_eq!(
             checkpoints(&store, &lease.id),
             initial_count + 1,
@@ -483,12 +475,8 @@ async fn deferred_checkpoint_gate_uses_null_utc_boundaries_empty_pages_and_chang
         );
         let count = checkpoints(&store, &lease.id);
         clock.adjust_utc(time::Duration::seconds(1));
-        for _ in 0..4 {
-            let batch = driver.read_next_change_feed_batch().await?;
-            assert!(batch.is_empty());
-            batch.acknowledge(None).await?;
-            settle_checkpoints(&runtime).await?;
-        }
+        Fixture::drive_not_modified_polls(&driver, 4).await?;
+        settle_checkpoints(&runtime).await?;
         assert_eq!(
             checkpoints(&store, &lease.id),
             count,

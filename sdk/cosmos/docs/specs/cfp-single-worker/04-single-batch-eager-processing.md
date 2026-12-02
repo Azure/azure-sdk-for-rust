@@ -1,12 +1,12 @@
 # Single-worker CFP - Change feed batch processing (Eager)
 
 > **Spec status:** Draft
-> **Revision:** 17
+> **Revision:** 18
 > **Implementation:** Reconciliation required
 > **Last verified revision:** None
 > **Evidence:** 2026-11-26 uncommitted revision-15 reconciliation, session `32129303-be82-408f-9770-5ca8f2da909c`: `files/04r15-validation-report.txt`, `files/04r15-validation-summary.json`, `files/04r15-tested-files.json`, `files/04r15-full-tests.log`, `files/04r15-analyzer.log`. AVAD-enabled live source: history passed with both lease providers; TTL failed with both at unchanged 90-second observation (1 passed, 1 failed, 0 ignored). Persisted TTL/logical expiration and continuing empty source polls are recorded; source tombstone delivery remains unresolved. Local suites: 4,898 passed, 482 ignored. Historical revision-14 evidence retained: `files/04r14-validation-report.txt`, `files/04r14-validation-summary.json`, `files/04r14-tested-files.json`, `files/04r14-stable-full-tests.log`, `files/04r14-stable-analyzer.log` (four-account live 34 passed, 2 failed, 8 ignored); `files/avad-validation-report.txt`, `files/avad-history-ttl-tests.log`, `files/avad-tested-files.json`, `files/avad-analyzer.log` (0 passed, 2 failed under R14 array expectation and TTL deadline). Retained-image/live multi-physical and other required gaps remain; revision 15 is not verified.
 > **Date:** 2026-11-25
-> **Updated:** 2026-12-01
+> **Updated:** 2026-12-02
 
 ## 1. Processing a batch
 
@@ -27,11 +27,14 @@ Eager acknowledgment completes only after the continuation and the callback's
 UTC completion time, `processed_at`, are persisted together. No later page may
 advance past unsuccessful processing.
 
-An empty page is still a successful source response. It invokes no callback
-and may advance the continuation without advancing `processed_at`. A heartbeat
-advances neither field. Application effects and checkpoint writes are not
-transactional, so recovery may replay work. Exactly-once application effects
-are not promised.
+An empty page (either `304 Not Modified` or a `200 OK` response containing zero
+documents) is still a successful source response. It invokes no callback and may
+advance the continuation without advancing `processed_at`. The driver handles
+`304 Not Modified` internally without returning a batch to the SDK; `200 OK`
+responses bubble up unparsed to the SDK, which gracefully handles an empty
+decoded list. A heartbeat advances neither field. Application effects and
+checkpoint writes are not transactional, so recovery may replay work.
+Exactly-once application effects are not promised.
 
 ## 2. One SDK request, one page
 
@@ -47,11 +50,17 @@ When an acquisition is eligible, the driver reserves its read and captures its
 scope and saved progress. It releases the mutation lock before source planning
 and I/O.
 
-The source pipeline reads exactly one page. It does not drain an iterator,
-prefetch, combine pages to satisfy an item-count hint, or suppress empty pages.
-The lease provider does not fetch source data. Before delivery, the driver
-revalidates the originating acquisition and returns the page, diagnostics, and
-candidate continuation once.
+The source pipeline reads one page per turn without prefetching or combining
+pages to satisfy an item-count hint. The lease provider does not fetch source
+data. Before accepting or delivering a response, the driver revalidates the
+originating acquisition and notifies any registered read-diagnostics observer.
+For HTTP `304 Not Modified`, the driver does not return a `ChangeFeedBatch` to
+the SDK: under Eager it conditionally persists the continuation without
+advancing `processed_at` when the continuation changed (skipping no-op writes
+when unchanged); under Deferred it accepts the turn through the deferred
+persistence gate. It then requeues that lease after `idle_delay` and continues
+selecting eligible leases. For HTTP `200 OK`, the driver returns the raw page,
+diagnostics, and candidate continuation once without parsing the JSON body.
 
 That lease remains unavailable until the batch and checkpoint obligations are
 resolved. A candidate continuation is not durable progress. Canceling demand
@@ -99,8 +108,10 @@ Cancellation or invalid authority prevents the next attempt.
 The sixth failure is returned without another call or final retry wait. Missing
 or zero Retry-After, other errors, and surfaced timeouts are also returned without
 a CFP retry. Topology errors instead enter the recovery path described in
-`06-topology-changes.md`. A successful page, including an empty or 304 response,
-is returned once rather than retried in search of items.
+`06-topology-changes.md`. A successful response ends poll retries: `200 OK` is
+returned once, while `304 Not Modified` completes the lease's turn internally
+and requeues it after `idle_delay` rather than retrying that lease in search of
+items.
 
 Count six logical source invocations, not six network requests. Lower-level
 request retries and lease-store retries have independent budgets. Provider
@@ -110,24 +121,25 @@ poll, not an unlimited retry loop in this one.
 
 ## 3. Handling the response and saving progress
 
-The driver-owned batch owns one raw page, diagnostics,
+The driver-owned batch owns one raw `200 OK` page, diagnostics,
 candidate continuation, and origin acquisition. SDK or shim code consumes it.
 Applications never manage receipts or supply continuation tokens.
 `ChangeFeedBatch` and the method names below illustrate an internal interface.
-Ownership, timestamp validation, and completion semantics are required.
+Ownership and completion semantics are required.
 
-The SDK borrows the raw response and diagnostics through `response()` and can
-identify an empty page through `is_empty()`. For a nonempty page, it deserializes
-`Vec<ChangeFeedItem<T>>` without losing `current()`, `previous()`, or `metadata()`,
-then invokes and awaits the handler. Neither decoding nor the callback holds
-a lease mutation lock.
+The SDK borrows the raw response and diagnostics through `response()` and
+deserializes `Vec<ChangeFeedItem<T>>` once without losing `current()`,
+`previous()`, or `metadata()`. If a `200 OK` page deserializes to zero items,
+the SDK skips invoking the application handler and acknowledges the batch with
+`processed_at = None`. For a nonempty page, it invokes and awaits the handler.
+Neither decoding nor the callback holds a lease mutation lock.
 
 After the entire callback succeeds, the SDK acknowledges the batch with its
-UTC completion time. An empty page is acknowledged without invoking the handler
-and without a processing timestamp. The illustrative operation
+UTC completion time. The illustrative operation
 `acknowledge(self, processed_at: Option<OffsetDateTime>).await` consumes the batch
-and waits for durability. It requires Some for nonempty processing and None for
-an empty page. A mismatch fails before provider I/O.
+and waits for durability under Eager (or accepts progress under Deferred): `Some`
+advances continuation and `processed_at`, while `None` (used for empty `200 OK`
+pages) advances only a changed continuation without modifying `processed_at`.
 
 Decode errors, callback errors, and unwind panics cause reporting and abandonment,
 not checkpoint persistence. Panic handling covers both callback invocation and
@@ -258,9 +270,14 @@ object-or-array acceptance. LatestVersion does not inherit AVAD requirements.
 Reuse the ingestion fixture and the barriers used by initialization and ownership
 tests. Add the following focused cases:
 
-- Return a short first page and, separately, an empty first page. In both modes
-  and for fresh and resumed reads, a later page requires another call. Metadata
-  requests and retries must not be mistaken for page advancement.
+- Verify `304 Not Modified` stays inside the driver without returning a batch:
+  initial `Now` establishes a durable continuation without advancing
+  `processed_at` in one source poll per lease, subsequent unchanged `304`s skip
+  no-op Eager writes, and read diagnostics observers still observe `304` polls.
+  Separately verify a `200 OK` response with zero documents bubbles up to the
+  SDK, invokes no handler, updates continuation via `acknowledge(None)` while
+  preserving `processed_at`, and that invalid `200 OK` JSON fails in the SDK's
+  `Deserialization` phase rather than `SourceRead`.
 - Hold a source attempt for six seconds and reject its late response. With
   lower-level retries disabled, require the timeout to reach the SDK. Also accept
   a response before the deadline. Several valid attempts may exceed six seconds
@@ -277,7 +294,7 @@ tests. Add the following focused cases:
 - Fail decoding and callbacks, retry known-not-applied writes, lose ownership,
   inject conflicts, and lose a response after application. Verify no unsafe
   checkpoint or stale overwrite. A checkpoint retry retains its timestamp and
-  does not invoke the handler again. Invalid timestamp presence fails before I/O.
+  does not invoke the handler again.
 - Keep linked parents and blocked children ineligible through retries and
   disposal. Children begin only through fresh acquisitions after confirmed
   retirement under `06-topology-changes.md`.

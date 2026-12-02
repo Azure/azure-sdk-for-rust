@@ -45,6 +45,14 @@ async fn source_poll_has_six_invocations_with_full_delays_not_a_six_second_total
         let rule = source_fault(5, 1400);
         let fixture = Fixture::new(false, vec![rule.clone()]).await?;
         let driver = fixture.driver_processor(mode, Duration::ZERO).await?;
+        fixture.prime_driver(&driver).await?;
+        for index in 0..20 {
+            let order = fixture.order(&format!("six-{index}"), 1);
+            fixture
+                .source
+                .create_item(&order.id, &order.id, &order, None)
+                .await?;
+        }
         let calls = Arc::new(AtomicU32::new(0));
         let count = calls.clone();
         driver.set_before_read_observer(Arc::new(move |_| {
@@ -57,14 +65,12 @@ async fn source_poll_has_six_invocations_with_full_delays_not_a_six_second_total
         rule.disable();
         let result: Result<()> = async {
             let batch = result?;
-            assert!(
-                batch.is_empty(),
-                "successful empty response must return once"
-            );
             assert_eq!(rule.hit_count(), 5);
             assert_eq!(calls.load(Ordering::SeqCst), 6);
             assert!(started.elapsed() >= Duration::from_secs(7));
-            batch.acknowledge(None).await?;
+            batch
+                .acknowledge(Some(azure_core::time::OffsetDateTime::now_utc()))
+                .await?;
             Ok(())
         }
         .await;
@@ -125,8 +131,7 @@ async fn source_io_times_out_at_six_seconds_without_ending_safe_ownership() -> R
                 }
             }
             assert_eq!(rule.hit_count(), 1);
-            let next = driver.read_next_change_feed_batch().await?;
-            next.acknowledge(None).await?;
+            fixture.prime_driver(&driver).await?;
             Ok(())
         }
         .await;
@@ -139,59 +144,118 @@ async fn source_io_times_out_at_six_seconds_without_ending_safe_ownership() -> R
 }
 
 #[tokio::test]
-async fn inconsistent_acknowledgment_timestamps_do_not_call_the_provider() -> Result<()> {
-    for cosmos in [false, true] {
-        let fixture = Fixture::new(cosmos, Vec::new()).await?;
-        let driver = fixture
-            .driver_processor(ChangeFeedMode::LatestVersion, Duration::ZERO)
-            .await?;
-        let before = entries(fixture.store.as_ref(), &fixture.namespace).await?;
-        let batch = driver.read_next_change_feed_batch().await?;
-        assert!(batch.is_empty());
-        assert!(batch
-            .acknowledge(Some(azure_core::time::OffsetDateTime::now_utc()))
-            .await
-            .is_err());
+async fn empty_200_page_bubbles_to_sdk_without_handler_and_invalid_json_fails_deserialization(
+) -> Result<()> {
+    use crate::fault_injection::{
+        CustomResponseBuilder, FaultInjectionConditionBuilder, FaultInjectionResultBuilder,
+        FaultInjectionRuleBuilder, FaultOperationType,
+    };
+    let empty_200 = Arc::new(
+        FaultInjectionRuleBuilder::new(
+            "empty-200".to_owned(),
+            FaultInjectionResultBuilder::new()
+                .with_custom_response(
+                    CustomResponseBuilder::new(azure_core::http::StatusCode::Ok)
+                        .with_header("etag", "\"empty-200-etag\"")
+                        .with_body(br#"{"_rid":"test","Documents":[],"_count":0}"#.to_vec())
+                        .build(),
+                )
+                .build(),
+        )
+        .with_condition(
+            FaultInjectionConditionBuilder::new()
+                .with_operation_type(FaultOperationType::ChangeFeedItem)
+                .build(),
+        )
+        .with_hit_limit(1)
+        .build(),
+    );
+    empty_200.disable();
+    let fixture = Fixture::new(false, vec![empty_200.clone()]).await?;
+    let processor = fixture.processor(ChangeFeedMode::LatestVersion)?;
+    processor.start().await?;
+    fixture.ready().await?;
+    let before = entries(fixture.store.as_ref(), &fixture.namespace).await?;
+    empty_200.enable();
+    until(|| async {
+        let current = entries(fixture.store.as_ref(), &fixture.namespace).await?;
+        Ok(empty_200.hit_count() == 1
+            && current.iter().any(|entry| {
+                entry.id.starts_with("lease.")
+                    && before
+                        .iter()
+                        .find(|prior| prior.id == entry.id)
+                        .is_some_and(|prior| {
+                            body(entry)["continuation_token"] != body(prior)["continuation_token"]
+                        })
+            }))
+    })
+    .await?;
+    empty_200.disable();
+    assert_eq!(
+        fixture.app.entered.load(Ordering::SeqCst),
+        0,
+        "empty 200 OK must not invoke the application handler"
+    );
+    let after = entries(fixture.store.as_ref(), &fixture.namespace).await?;
+    for entry in after.iter().filter(|entry| entry.id.starts_with("lease.")) {
+        let prior = before.iter().find(|prior| prior.id == entry.id).unwrap();
         assert_eq!(
-            entries(fixture.store.as_ref(), &fixture.namespace).await?,
-            before
+            body(entry)["processed_at"],
+            body(prior)["processed_at"],
+            "empty 200 OK must preserve processed_at"
         );
-        let count = before
-            .iter()
-            .filter(|entry| entry.id.starts_with("lease."))
-            .count();
-        for _ in 0..count {
-            driver
-                .read_next_change_feed_batch()
-                .await?
-                .acknowledge(None)
-                .await?;
-        }
-        let order = fixture.order("timestamp", 1);
-        fixture
-            .source
-            .create_item(&order.id, &order.id, &order, None)
-            .await?;
-        let mut found = None;
-        for _ in 0..count {
-            let batch = driver.read_next_change_feed_batch().await?;
-            if batch.is_empty() {
-                batch.acknowledge(None).await?;
-            } else {
-                found = Some(batch);
-                break;
-            }
-        }
-        let batch = found.expect("ingested source page");
-        let before = entries(fixture.store.as_ref(), &fixture.namespace).await?;
-        assert!(batch.acknowledge(None).await.is_err());
-        assert_eq!(
-            entries(fixture.store.as_ref(), &fixture.namespace).await?,
-            before
-        );
-        driver.stop().await?;
-        fixture.cleanup().await?;
     }
+    processor.stop().await?;
+    fixture.cleanup().await?;
+
+    let invalid_json = Arc::new(
+        FaultInjectionRuleBuilder::new(
+            "invalid-200-json".to_owned(),
+            FaultInjectionResultBuilder::new()
+                .with_custom_response(
+                    CustomResponseBuilder::new(azure_core::http::StatusCode::Ok)
+                        .with_header("etag", "\"bad-json-etag\"")
+                        .with_body(b"not-valid-json".to_vec())
+                        .build(),
+                )
+                .build(),
+        )
+        .with_condition(
+            FaultInjectionConditionBuilder::new()
+                .with_operation_type(FaultOperationType::ChangeFeedItem)
+                .build(),
+        )
+        .with_hit_limit(1)
+        .build(),
+    );
+    invalid_json.disable();
+    let fixture = Fixture::new(false, vec![invalid_json.clone()]).await?;
+    let processor = fixture.processor(ChangeFeedMode::LatestVersion)?;
+    processor.start().await?;
+    fixture.ready().await?;
+    let reader = processor.diagnostics().unwrap();
+    invalid_json.enable();
+    until(|| async {
+        Ok(reader
+            .snapshot()?
+            .failures()
+            .iter()
+            .any(|f| f.phase() == crate::diagnostics::ChangeFeedProcessorPhase::Deserialization))
+    })
+    .await?;
+    invalid_json.disable();
+    let snapshot = reader.snapshot()?;
+    assert!(
+        snapshot
+            .failures()
+            .iter()
+            .all(|f| f.phase() != crate::diagnostics::ChangeFeedProcessorPhase::SourceRead),
+        "driver must not parse 200 OK JSON or fail in SourceRead"
+    );
+    assert_eq!(fixture.app.entered.load(Ordering::SeqCst), 0);
+    processor.stop().await?;
+    fixture.cleanup().await?;
     Ok(())
 }
 
@@ -434,18 +498,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
                 ),
             },
         )?;
-        let count = entries(fixture.store.as_ref(), &fixture.namespace)
-            .await?
-            .iter()
-            .filter(|entry| entry.id.starts_with("lease."))
-            .count();
-        for _ in 0..count {
-            driver
-                .read_next_change_feed_batch()
-                .await?
-                .acknowledge(None)
-                .await?;
-        }
+        fixture.prime_driver(&driver).await?;
         for index in 0..20 {
             let order = fixture.order(&index.to_string(), 1);
             fixture
@@ -454,7 +507,6 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
                 .await?;
         }
         let batch = driver.read_next_change_feed_batch().await?;
-        assert!(!batch.is_empty());
         let id = batch.lease_id().await;
         let before = fixture.store.read(&fixture.namespace, &id).await?.unwrap();
         store.fault_count.store(6, Ordering::SeqCst);
@@ -495,13 +547,35 @@ async fn first_and_resumed_empty_pages_issue_only_one_source_page_in_both_modes(
         for cosmos in [false, true] {
             let fixture = Fixture::new(cosmos, Vec::new()).await?;
             let driver = fixture.driver_processor(mode, Duration::ZERO).await?;
-            for _ in 0..3 {
-                let before = fixture.setup.observer.polls.load(Ordering::SeqCst);
-                let batch = driver.read_next_change_feed_batch().await?;
-                assert!(batch.is_empty());
-                assert_eq!(fixture.setup.observer.polls.load(Ordering::SeqCst),before+1,"initial/resumed read must return the first empty page without priming/prefetch");
-                batch.acknowledge(None).await?;
+            let leases = entries(fixture.store.as_ref(), &fixture.namespace)
+                .await?
+                .iter()
+                .filter(|entry| entry.id.starts_with("lease."))
+                .count();
+            let before_polls = fixture.setup.observer.polls.load(Ordering::SeqCst);
+            fixture.prime_driver(&driver).await?;
+            assert_eq!(
+                fixture.setup.observer.polls.load(Ordering::SeqCst),
+                before_polls + leases,
+                "initial Now 304 must issue one source poll per lease without priming/prefetch or bubbling up"
+            );
+            let after_initial = entries(fixture.store.as_ref(), &fixture.namespace).await?;
+            for entry in after_initial.iter().filter(|e| e.id.starts_with("lease.")) {
+                assert!(body(entry)["continuation_token"].is_string());
+                assert!(body(entry)["processed_at"].is_null());
             }
+            let before_resumed = fixture.setup.observer.polls.load(Ordering::SeqCst);
+            Fixture::drive_not_modified_polls(&driver, leases as u32).await?;
+            assert_eq!(
+                fixture.setup.observer.polls.load(Ordering::SeqCst),
+                before_resumed + leases,
+                "resumed 304 must issue one source poll per lease"
+            );
+            let after_resumed = entries(fixture.store.as_ref(), &fixture.namespace).await?;
+            assert_eq!(
+                after_resumed, after_initial,
+                "unchanged Eager 304 must skip no-op lease writes"
+            );
             driver.stop().await?;
             fixture.cleanup().await?;
         }
@@ -1314,6 +1388,59 @@ async fn exhausted_a_poll_moves_behind_b_and_resumes_saved_progress_without_reac
     Ok(())
 }
 impl Fixture {
+    async fn drive_not_modified_polls(
+        driver: &azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor,
+        polls: u32,
+    ) -> Result<()> {
+        let seen = Arc::new(AtomicU32::new(0));
+        let counter = seen.clone();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let done = Arc::new(Mutex::new(Some(done_tx)));
+        driver.set_before_read_observer(Arc::new(move |_| {
+            let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let done = done.clone();
+            async move {
+                if count > polls {
+                    if let Some(tx) = done.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    futures::future::pending::<()>().await;
+                }
+            }
+            .boxed()
+        }));
+        let result =
+            match futures::future::select(Box::pin(driver.read_next_change_feed_batch()), done_rx)
+                .await
+            {
+                futures::future::Either::Right((Ok(()), _)) => Ok(()),
+                futures::future::Either::Right((Err(_), _)) => {
+                    Err(test_error("poll barrier closed unexpectedly"))
+                }
+                futures::future::Either::Left((Err(error), _)) => Err(error),
+                futures::future::Either::Left((Ok(_), _)) => {
+                    Err(test_error("unexpected 200 OK batch during 304 poll loop"))
+                }
+            };
+        driver.set_before_read_observer(Arc::new(|_| async {}.boxed()));
+        result
+    }
+
+    async fn prime_driver(
+        &self,
+        driver: &azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor,
+    ) -> Result<()> {
+        let (_, source) = self.source.change_feed_source();
+        let leases = self
+            .source_driver
+            .resolve_all_partition_key_ranges(&source, true)
+            .await?
+            .unwrap()
+            .len();
+        Self::drive_not_modified_polls(driver, leases as u32).await?;
+        self.ready().await
+    }
+
     async fn ready(&self) -> Result<()> {
         let (_, source) = self.source.change_feed_source();
         let ranges = self
@@ -1657,16 +1784,12 @@ async fn abandoned_batches_and_read_cancellation_requeue_once_without_checkpoint
             let fixture = Fixture::new(cosmos, Vec::new()).await?;
             let driver = fixture.driver_processor(mode, Duration::ZERO).await?;
             let result: Result<()> = async {
-                let leases: Vec<_> = entries(fixture.store.as_ref(), &fixture.namespace)
-                    .await?
-                    .into_iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
-                    .collect();
-                for _ in &leases {
-                    driver
-                        .read_next_change_feed_batch()
-                        .await?
-                        .acknowledge(None)
+                fixture.prime_driver(&driver).await?;
+                for index in 0..20 {
+                    let order = fixture.order(&format!("abandon-{index}"), 1);
+                    fixture
+                        .source
+                        .create_item(&order.id, &order.id, &order, None)
                         .await?;
                 }
                 let before = entries(fixture.store.as_ref(), &fixture.namespace).await?;
@@ -1744,18 +1867,7 @@ async fn checkpoint_known_failure_replays_but_post_commit_unknown_ends_acquisiti
                 .driver_processor(ChangeFeedMode::LatestVersion, Duration::ZERO)
                 .await?;
             let result: Result<()> = async {
-                let count = entries(fixture.store.as_ref(), &fixture.namespace)
-                    .await?
-                    .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
-                    .count();
-                for _ in 0..count {
-                    driver
-                        .read_next_change_feed_batch()
-                        .await?
-                        .acknowledge(None)
-                        .await?;
-                }
+                fixture.prime_driver(&driver).await?;
                 let orders: Vec<_> = (0..20).map(|i| fixture.order(&i.to_string(), 1)).collect();
                 for order in &orders {
                     fixture
@@ -1764,7 +1876,6 @@ async fn checkpoint_known_failure_replays_but_post_commit_unknown_ends_acquisiti
                         .await?;
                 }
                 let batch = driver.read_next_change_feed_batch().await?;
-                assert!(!batch.is_empty());
                 let id = batch.lease_id().await;
                 let before = fixture.store.read(&fixture.namespace, &id).await?.unwrap();
                 store.fault_count.store(1, Ordering::SeqCst);

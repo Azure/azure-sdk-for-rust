@@ -1415,6 +1415,16 @@ async fn checkpoint_inner(
                 ));
             }
             let deadline = deadline.min(acquisition.deadline(&state, OPERATION_TIMEOUT)?);
+            if processed_at.is_none()
+                && state.lease.continuation_token.as_deref() == Some(continuation)
+            {
+                acquisition.diagnostic_event(
+                    "cfp.checkpoint_decided",
+                    DiagnosticPhase::Checkpoint,
+                    "Checkpoint skipped because empty-page continuation has not changed.",
+                );
+                return Ok(());
+            }
             let mut lease = state.lease.clone();
             lease.continuation_token = Some(continuation.to_owned());
             if let Some(processed_at) = processed_at {

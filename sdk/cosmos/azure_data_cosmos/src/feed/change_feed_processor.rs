@@ -744,7 +744,13 @@ where
             ChangeFeedCheckpointPolicy::Deferred { max_interval } => {
                 processor.with_deferred_persistence(max_interval)
             }
-        });
+        })
+        .map(
+            |processor| match configuration.source.cfp_read_diagnostics_observer() {
+                Some(observer) => processor.with_read_diagnostics_observer(observer),
+                None => processor,
+            },
+        );
         match configured {
             Ok(processor) => Some(Arc::new(processor)),
             Err(error) => {
@@ -769,7 +775,7 @@ where
     }
     let process = async {
         if let Some(processor) = processor {
-            process_batches(processor, handler, &configuration.source, &cancellation).await;
+            process_batches(processor, handler, &cancellation).await;
         } else {
             cancellation.requested().await;
         }
@@ -807,7 +813,6 @@ where
 async fn process_batches<T, Fut>(
     run: Arc<ChangeFeedDriverProcessor>,
     handler: ChangeFeedHandler<T, Fut>,
-    source: &ContainerClient,
     cancellation: &RunCancellation,
 ) where
     T: DeserializeOwned + Send + 'static,
@@ -821,7 +826,6 @@ async fn process_batches<T, Fut>(
             break;
         }
         let read = run.read_next_change_feed_batch().await;
-        source.complete_cfp_read(&read);
         let batch = match read {
             Ok(batch) => batch,
             Err(error) => {
@@ -842,12 +846,6 @@ async fn process_batches<T, Fut>(
             Ok(lease) => lease,
             Err(_) => break,
         };
-        if batch.is_empty() {
-            if let Err(error) = batch.acknowledge(None).await {
-                let _ = error;
-            }
-            continue;
-        }
         let response =
             crate::driver_bridge::driver_response_to_cosmos_response(batch.response().clone());
         let diagnostics = response.diagnostics();
@@ -873,6 +871,12 @@ async fn process_batches<T, Fut>(
                 continue;
             }
         };
+        if items.is_empty() {
+            if let Err(error) = batch.acknowledge(None).await {
+                let _ = error;
+            }
+            continue;
+        }
         let context = ChangeFeedProcessorContext {
             lease_token: lease.clone(),
             diagnostics,

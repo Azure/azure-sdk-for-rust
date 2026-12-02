@@ -330,7 +330,6 @@ pub mod change_feed {
         impl ChangeFeedBatch {
             pub fn abandon(self);
             pub async fn acknowledge(self, processed_at: Option<OffsetDateTime>) -> Result<()>;
-            pub fn is_empty(&self) -> bool;
             pub async fn lease_id(&self) -> String;
             pub fn response(&self) -> &CosmosResponse;
         }

@@ -140,22 +140,19 @@ async fn empty_checkpoint_cancellation_preserves_processing_time_and_issued_outc
                 let driver = fixture
                     .driver_processor(mode, std::time::Duration::ZERO)
                     .await?;
-                let batch = driver.read_next_change_feed_batch().await?;
-                assert!(batch.is_empty());
                 let release = store.hold(
                     Phase::EmptyCheckpoint,
                     !matches!(outcome, Outcome::NotApplied),
                     outcome,
                 );
-                let mut acknowledgment = Box::pin(batch.acknowledge(None));
-                assert!(futures::poll!(acknowledgment.as_mut()).is_pending());
-                store.held().await?;
+                let mut reading = Box::pin(driver.read_next_change_feed_batch());
+                assert!(futures::poll!(reading.as_mut()).is_pending());
+                futures::future::select(reading.as_mut(), Box::pin(store.held())).await;
                 let id = store.held_call().id;
                 let mut stopped = Box::pin(driver.stop());
                 assert!(futures::poll!(stopped.as_mut()).is_pending());
                 release.send(()).unwrap();
-                let acknowledged = acknowledgment.await;
-                assert_eq!(acknowledged.is_ok(), matches!(outcome, Outcome::Confirm));
+                assert!(reading.await.is_err());
                 assert_eq!(stopped.await.is_err(), matches!(outcome, Outcome::Unknown));
                 let saved = fixture.store.read(&fixture.namespace, &id).await?.unwrap();
                 assert!(body(&saved)["processed_at"].is_null());
@@ -180,34 +177,13 @@ async fn dropping_an_issued_acknowledgment_keeps_settlement_tracked_without_roll
             let driver = fixture
                 .driver_processor(mode, std::time::Duration::ZERO)
                 .await?;
-            let leases = entries(fixture.store.as_ref(), &fixture.namespace)
-                .await?
-                .iter()
-                .filter(|entry| entry.id.starts_with("lease."))
-                .count();
-            for _ in 0..leases {
-                driver
-                    .read_next_change_feed_batch()
-                    .await?
-                    .acknowledge(None)
-                    .await?;
-            }
+            fixture.prime_driver(&driver).await?;
             let order = fixture.order("ack-drop", 1);
             fixture
                 .source
                 .create_item(&order.id, &order.id, &order, None)
                 .await?;
-            let mut batch = None;
-            for _ in 0..leases {
-                let next = driver.read_next_change_feed_batch().await?;
-                if next.is_empty() {
-                    next.acknowledge(None).await?;
-                } else {
-                    batch = Some(next);
-                    break;
-                }
-            }
-            let batch = batch.expect("written page");
+            let batch = driver.read_next_change_feed_batch().await?;
             let release = store.hold(Phase::Checkpoint, true, Outcome::Confirm);
             let mut acknowledgment =
                 Box::pin(batch.acknowledge(Some(azure_core::time::OffsetDateTime::now_utc())));
@@ -309,13 +285,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                     .iter()
                     .filter(|entry| entry.id.starts_with("lease."))
                     .count();
-                for _ in 0..leases {
-                    first
-                        .read_next_change_feed_batch()
-                        .await?
-                        .acknowledge(None)
-                        .await?;
-                }
+                fixture.prime_driver(&first).await?;
                 first.stop().await?;
                 let clock = OwnershipTestClock::new(azure_core::time::OffsetDateTime::now_utc());
                 let feed_mode = match mode {
@@ -353,17 +323,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                     .source
                     .create_item(&order.id, &order.id, &order, None)
                     .await?;
-                let mut batch = None;
-                for _ in 0..leases {
-                    let next = driver.read_next_change_feed_batch().await?;
-                    if next.is_empty() {
-                        next.acknowledge(None).await?;
-                    } else {
-                        batch = Some(next);
-                        break;
-                    }
-                }
-                let batch = batch.expect("written nonempty page");
+                let batch = driver.read_next_change_feed_batch().await?;
                 let original = entries(fixture.store.as_ref(), &fixture.namespace).await?;
                 let id = batch.lease_id().await;
                 let release = store.hold_for(
@@ -1446,11 +1406,8 @@ async fn restart_without_saved_progress_establishes_fresh_now_but_invalid_tokens
             let driver = fixture
                 .driver_processor(mode, std::time::Duration::ZERO)
                 .await?;
-            // Obtain an initial position, but abandon it before checkpoint invocation.
-            let initial = driver.read_next_change_feed_batch().await?;
-            assert!(initial.is_empty());
+            // Stop before any initial Now checkpoint is persisted.
             driver.stop_processing();
-            drop(initial);
             driver.stop().await?;
             for entry in entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
@@ -1467,19 +1424,8 @@ async fn restart_without_saved_progress_establishes_fresh_now_but_invalid_tokens
             let next_run = fixture
                 .driver_processor(mode, std::time::Duration::ZERO)
                 .await?;
-            let leases = entries(fixture.store.as_ref(), &fixture.namespace)
-                .await?
-                .iter()
-                .filter(|entry| entry.id.starts_with("lease."))
-                .count();
-            for _ in 0..leases {
-                let page = next_run.read_next_change_feed_batch().await?;
-                assert!(
-                    page.is_empty(),
-                    "fresh Now must not reconstruct abandoned position"
-                );
-                page.acknowledge(None).await?;
-            }
+            // Fresh Now must establish continuations via 304 without delivering `old`.
+            fixture.prime_driver(&next_run).await?;
             next_run.stop().await?;
             let between = fixture.order("between-saved-runs", 1);
             fixture
