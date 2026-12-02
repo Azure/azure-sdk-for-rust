@@ -265,10 +265,6 @@ impl ReceiverCell {
         self.position.lock().await
     }
 
-    pub(crate) fn try_lock(&self) -> Option<AsyncMutexGuard<'_, Option<StartPosition>>> {
-        self.position.try_lock()
-    }
-
     /// Reports whether the path was closed while the caller had the cell.
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -2121,11 +2117,11 @@ mod tests {
             inclusive: false,
         });
         assert!(
-            second.try_lock().is_none(),
+            second.position.try_lock().is_none(),
             "one path must serialize receives"
         );
         assert!(
-            other.try_lock().is_some(),
+            other.position.try_lock().is_some(),
             "other partitions must remain independent"
         );
         drop(position);
