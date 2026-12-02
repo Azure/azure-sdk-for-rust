@@ -134,15 +134,22 @@ Legacy ARM/AAD jobs retain their existing categories.
 
 ### Partition-key delete tests
 
-The live `begin_delete_by_partition_key` test checks the connection string,
-target, and test mode as usual, then skips unless
-`AZURE_COSMOS_ACCOUNT_PARTITION_KEY_DELETE` is exactly `true`. Set it only
-after the service enables partition-key delete on the account; the advertised
-`DeleteAllItemsByPartitionKey` capability alone is not sufficient.
+Both `begin_delete_by_partition_key` tests skip non-emulator targets when
+`AZURE_COSMOS_AUTH_MODE=aad`: the fresh accounts provisioned for AAD tests
+do not enable partition-key delete. The emulator-category test still runs
+against emulators with either auth mode, without an opt-in or readiness wait.
+It skips all live targets, even if they opt in.
 
-The emulator-category version runs against emulators without the flag. It
-skips on live accounts even if they opt in, leaving live coverage to the
-dedicated test.
+On fixed key-auth accounts, the dedicated live test checks the connection
+string, target, and test mode, then skips unless
+`AZURE_COSMOS_ACCOUNT_PARTITION_KEY_DELETE` is exactly `true`. Set it only
+after the service enables partition-key delete; the advertised
+`DeleteAllItemsByPartitionKey` capability alone is not sufficient.
+Even on an enabled account, a new container may not be ready. The
+test waits until the container is five minutes old, then retries only the
+specific feature-disabled HTTP 400 on that same container, at 30-second
+intervals. If it is still not ready at age 12 minutes, the test fails. A
+timed-out request is not replayed because it might already have succeeded.
 
 ## vNext emulator conformance
 

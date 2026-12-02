@@ -628,6 +628,8 @@ pub struct TestOptions {
     /// If `None`, uses [`DEFAULT_TEST_TIMEOUT`], or 180 seconds for live AAD
     /// tests whose resource lifecycle uses an external control plane.
     pub timeout: Option<Duration>,
+    /// Return a terminal 429 instead of replaying the test body with a new fixture.
+    pub disable_throttle_replay: bool,
     /// When `true`, builds the underlying [`CosmosClient`]s with a
     /// [`CosmosRuntime`] configured for
     /// [`ServerCertificateValidation::RequiredUnlessEmulator`], so that
@@ -793,6 +795,14 @@ impl AuthMode {
             },
         }
     }
+}
+
+pub(crate) fn partition_delete_skip_reason(
+    auth: AuthMode,
+    targets_emulator: bool,
+) -> Option<&'static str> {
+    (auth == AuthMode::Aad && !targets_emulator)
+        .then_some("fresh per-run AAD accounts do not have partition-key delete enabled")
 }
 
 const DEFAULT_EMULATOR_DATABASE_NAME: &str = "emulator-test-db";
@@ -1240,7 +1250,7 @@ impl TestClient {
                         let is_429 = e.to_string().contains("TooManyRequests")
                             || e.to_string().contains("Too Many Requests");
 
-                        if is_429 {
+                        if is_429 && !options.disable_throttle_replay {
                             println!(
                                 "Test got 429 (Too Many Requests). Retrying after {:?}...",
                                 backoff
@@ -2611,12 +2621,12 @@ mod tests {
     use super::{
         aad_token_invalid_issuer, combine_test_and_cleanup_results, data_plane_probe_should_retry,
         effective_binary_encoding, from_resource_throughput, item_not_found,
-        rbac_name_based_data_not_ready, read_replication_pending, resolve_test_timeout,
-        retry_container_readiness, retry_fault_client_initialization, retry_setup_dns,
-        satellite_probe_should_retry, setup_dns_failure, to_management_container_resource,
-        transient_satellite_readiness_error, AuthMode, BinaryEncodingOptions, ResourceThroughput,
-        DEFAULT_RESOURCE_TEST_TIMEOUT, DEFAULT_TEST_TIMEOUT, FAULT_CLIENT_INITIALIZATION_TIMEOUT,
-        SETUP_DNS_TIMEOUT,
+        partition_delete_skip_reason, rbac_name_based_data_not_ready, read_replication_pending,
+        resolve_test_timeout, retry_container_readiness, retry_fault_client_initialization,
+        retry_setup_dns, satellite_probe_should_retry, setup_dns_failure,
+        to_management_container_resource, transient_satellite_readiness_error, AuthMode,
+        BinaryEncodingOptions, ResourceThroughput, DEFAULT_RESOURCE_TEST_TIMEOUT,
+        DEFAULT_TEST_TIMEOUT, FAULT_CLIENT_INITIALIZATION_TIMEOUT, SETUP_DNS_TIMEOUT,
     };
     use azure_core::http::StatusCode;
     use azure_data_cosmos::{
@@ -2645,6 +2655,18 @@ mod tests {
         let configured = Duration::from_secs(42);
         assert_eq!(resolve_test_timeout(Some(configured), false), configured);
         assert_eq!(resolve_test_timeout(Some(configured), true), configured);
+    }
+
+    #[test]
+    fn partition_delete_skips_only_aad_live_targets() {
+        assert!(partition_delete_skip_reason(AuthMode::Aad, false).is_some());
+        for (auth, emulator) in [
+            (AuthMode::Aad, true),
+            (AuthMode::Key, false),
+            (AuthMode::Key, true),
+        ] {
+            assert_eq!(partition_delete_skip_reason(auth, emulator), None);
+        }
     }
 
     #[test]
