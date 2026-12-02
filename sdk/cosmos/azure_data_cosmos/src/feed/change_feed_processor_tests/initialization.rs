@@ -419,7 +419,9 @@ async fn sdk_start_bootstraps_then_runs_ownership_without_feed_processing() -> R
             Backend::Cosmos(leases) => ChangeFeedProcessorBuilder::new(
                 ChangeFeedMode::LatestVersion,
                 setup.source.clone(),
-                leases.clone(),
+                LeaseStoreOptions::CosmosDb {
+                    lease_container: leases.clone(),
+                },
                 workload.clone(),
                 "worker",
                 handler,
@@ -451,7 +453,7 @@ async fn sdk_start_bootstraps_then_runs_ownership_without_feed_processing() -> R
                     .database_client("cfp-init")
                     .container_client("source", None)
                     .await?;
-                ChangeFeedProcessorBuilder::new_with_lease_store(
+                ChangeFeedProcessorBuilder::new(
                     ChangeFeedMode::LatestVersion,
                     source,
                     LeaseStoreOptions::DriverConfigured,

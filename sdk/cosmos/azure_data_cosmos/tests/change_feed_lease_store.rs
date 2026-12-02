@@ -122,7 +122,7 @@ async fn external_store_builds_without_a_lease_container_and_is_shared_until_rel
     });
     let source = source_fixture::source(Some(store.clone())).await?;
     let weak = Arc::downgrade(&store);
-    let first = ChangeFeedProcessorBuilder::new_with_lease_store(
+    let first = ChangeFeedProcessorBuilder::new(
         ChangeFeedMode::LatestVersion,
         source.clone(),
         LeaseStoreOptions::DriverConfigured,
@@ -131,7 +131,7 @@ async fn external_store_builds_without_a_lease_container_and_is_shared_until_rel
         handle_changes,
     )
     .build()?;
-    let second = ChangeFeedProcessorBuilder::new_with_lease_store(
+    let second = ChangeFeedProcessorBuilder::new(
         ChangeFeedMode::LatestVersion,
         source,
         LeaseStoreOptions::DriverConfigured,
@@ -155,7 +155,7 @@ async fn external_store_builds_without_a_lease_container_and_is_shared_until_rel
 #[tokio::test]
 async fn driver_configured_without_provider_fails_locally() -> Result<()> {
     let source = source_fixture::source(None).await?;
-    let error = ChangeFeedProcessorBuilder::new_with_lease_store(
+    let error = ChangeFeedProcessorBuilder::new(
         ChangeFeedMode::LatestVersion,
         source,
         LeaseStoreOptions::DriverConfigured,
@@ -179,7 +179,7 @@ async fn selected_binding_is_retained_and_never_falls_back_after_provider_failur
         },
     });
     let source = source_fixture::source(Some(store.clone())).await?;
-    let configured = ChangeFeedProcessorBuilder::new_with_lease_store(
+    let configured = ChangeFeedProcessorBuilder::new(
         ChangeFeedMode::LatestVersion,
         source.clone(),
         LeaseStoreOptions::DriverConfigured,
@@ -202,7 +202,7 @@ async fn selected_binding_is_retained_and_never_falls_back_after_provider_failur
     );
     assert_eq!(store.client.calls.load(Ordering::SeqCst), 1);
 
-    let cosmos = ChangeFeedProcessorBuilder::new_with_lease_store(
+    let cosmos = ChangeFeedProcessorBuilder::new(
         ChangeFeedMode::LatestVersion,
         source.clone(),
         LeaseStoreOptions::CosmosDb {

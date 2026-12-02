@@ -923,7 +923,7 @@ impl Fixture {
         delay: Duration,
         policy: ChangeFeedCheckpointPolicy,
     ) -> Result<Processor> {
-        let mut builder = ChangeFeedProcessorBuilder::new_with_lease_store(
+        let mut builder = ChangeFeedProcessorBuilder::new(
             mode,
             self.source.clone(),
             crate::options::LeaseStoreOptions::DriverConfigured,
@@ -1677,7 +1677,7 @@ async fn capturing_closure_handler_receives_typed_batches_without_globals() -> R
     let fixture = Fixture::new(false, Vec::new()).await?;
     let delivered = Arc::new(Mutex::new(Vec::<Order>::new()));
     let sink = delivered.clone();
-    let processor: ChangeFeedProcessor<Order> = ChangeFeedProcessorBuilder::new_with_lease_store(
+    let processor: ChangeFeedProcessor<Order> = ChangeFeedProcessorBuilder::new(
         ChangeFeedMode::LatestVersion,
         fixture.source.clone(),
         crate::options::LeaseStoreOptions::DriverConfigured,
@@ -1789,7 +1789,7 @@ async fn sdk_timestamp_start_delivers_only_eligible_written_items() -> Result<()
             eprintln!("Timestamp fixture evidence: cosmos_lease_store={cosmos}, boundary={boundary}, boundary_epoch={}, local_now={}, id={}, service_ts={}, body={written}",
                 boundary.unix_timestamp(), azure_core::time::OffsetDateTime::now_utc(), order.id, written["_ts"]);
         }
-        let processor = ChangeFeedProcessorBuilder::new_with_lease_store(
+        let processor = ChangeFeedProcessorBuilder::new(
             ChangeFeedMode::LatestVersion,
             fixture.source.clone(),
             crate::options::LeaseStoreOptions::DriverConfigured,

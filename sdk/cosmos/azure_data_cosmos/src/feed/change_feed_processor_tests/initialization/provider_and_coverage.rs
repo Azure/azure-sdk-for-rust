@@ -629,7 +629,7 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
                 },
                 super::Backend::Map(_) => crate::options::LeaseStoreOptions::DriverConfigured,
             };
-            let builder = ChangeFeedProcessorBuilder::new_with_lease_store(
+            let builder = ChangeFeedProcessorBuilder::new(
                 ChangeFeedMode::LatestVersion,
                 source.clone(),
                 selection,

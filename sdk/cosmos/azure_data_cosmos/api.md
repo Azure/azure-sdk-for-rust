@@ -1234,8 +1234,7 @@ pub mod feed {
     #[cfg(feature = "unstable_change_feed_processor")]
     impl<T> ChangeFeedProcessorBuilder<T> where T: DeserializeOwned + Send + 'static {
         pub fn build(self) -> crate::Result<ChangeFeedProcessor<T>>;
-        pub fn new<F, Fut, impl Into<String>: Into<String>, impl Into<String>: Into<String>>(mode: ChangeFeedMode, monitored_container: ContainerClient, lease_container: ContainerClient, workload_name: impl Into<String>, worker_name: impl Into<String>, handler: F) -> Self where F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static;
-        pub fn new_with_lease_store<F, Fut, impl Into<String>: Into<String>, impl Into<String>: Into<String>>(mode: ChangeFeedMode, monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>, worker_name: impl Into<String>, handler: F) -> Self where F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static;
+        pub fn new<F, Fut, impl Into<String>: Into<String>, impl Into<String>: Into<String>>(mode: ChangeFeedMode, monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>, worker_name: impl Into<String>, handler: F) -> Self where F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static, Fut: Future<Output = crate::Result<()>> + Send + 'static;
         pub fn with_bootstrap_timeout(self, timeout: Duration) -> Self;
         pub fn with_checkpoint_policy(self, policy: ChangeFeedCheckpointPolicy) -> Self;
         pub fn with_feed_poll_delay(self, delay: Duration) -> Self;

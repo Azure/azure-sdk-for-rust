@@ -237,7 +237,7 @@ async fn timestamp_start_same_source_pull_control_and_cfp_compare_confirmed_hist
             LeaseStoreOptions::DriverConfigured
         };
         fixture.app.delivered.lock().unwrap().clear();
-        let processor = ChangeFeedProcessorBuilder::new_with_lease_store(
+        let processor = ChangeFeedProcessorBuilder::new(
             ChangeFeedMode::LatestVersion,
             fixture.source.clone(),
             storage,

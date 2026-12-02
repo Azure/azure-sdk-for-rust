@@ -1,7 +1,7 @@
 # Single-worker CFP - Public API and configuration
 
 > **Spec status:** Draft
-> **Revision:** 10
+> **Revision:** 11
 > **Implementation:** Reconciliation required
 > **Last verified revision:** None
 > **Evidence:** Related implementation session `32129303-be82-408f-9770-5ca8f2da909c`, `files/revised-full-tests.log`; its 2026-11-24 local results predate the revised CFP start-option contract and do not verify this revision.
@@ -29,7 +29,7 @@ questions below.
 
 | Proposed type | Contract |
 | --- | --- |
-| `ChangeFeedProcessorBuilder<T>` | The builder requires a source, lease-store selection, workload and worker names, a feed mode, and an async handler (`F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static`, `Fut: Future<Output = Result<()>> + Send + 'static`). Standard construction takes source and lease containers. The handler and its future are type-erased internally so `F` and `Fut` do not appear on the builder or processor types. |
+| `ChangeFeedProcessorBuilder<T>` | The builder requires a source container, a `LeaseStoreOptions` selection, workload and worker names, a feed mode, and an async handler (`F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static`, `Fut: Future<Output = Result<()>> + Send + 'static`). The single `new(...)` constructor takes `LeaseStoreOptions` directly so the lease backing store is always explicit and abstracted. The handler and its future are type-erased internally so `F` and `Fut` do not appear on the builder or processor types. |
 | `ChangeFeedProcessor<T>` | The processor exposes `start().await`, `stop().await`, and `is_started()`. Its configuration, boxed handler, and lifecycle representation remain private. |
 | `ChangeFeedProcessorContext` | The context exposes the lease token and read diagnostics without granting ownership or checkpoint authority. |
 | `ChangeFeedCheckpointPolicy` | The policy is `Eager` or `Deferred { max_interval }`. The default is Deferred with a five-minute interval. |

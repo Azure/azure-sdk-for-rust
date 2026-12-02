@@ -52,7 +52,7 @@ async fn deferred_completed_payloads_are_disposed_while_persistence_is_pending()
             })
             .await?;
             let store = capture.lock().unwrap().take().unwrap();
-            let processor = ChangeFeedProcessorBuilder::new_with_lease_store(
+            let processor = ChangeFeedProcessorBuilder::new(
                 mode,
                 fixture.source.clone(),
                 LeaseStoreOptions::DriverConfigured,

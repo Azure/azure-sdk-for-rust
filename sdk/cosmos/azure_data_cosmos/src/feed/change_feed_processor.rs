@@ -128,7 +128,7 @@ enum LeaseStorage {
 /// use azure_data_cosmos::{
 ///     feed::{ChangeFeedProcessor, ChangeFeedProcessorBuilder, ChangeFeedProcessorContext},
 ///     models::ChangeFeedItem,
-///     options::{ChangeFeedCheckpointPolicy, ChangeFeedMode},
+///     options::{ChangeFeedCheckpointPolicy, ChangeFeedMode, LeaseStoreOptions},
 ///     ContainerClient,
 /// };
 /// use serde::Deserialize;
@@ -145,7 +145,9 @@ enum LeaseStorage {
 ///     let processor: ChangeFeedProcessor<Order> = ChangeFeedProcessorBuilder::new(
 ///         ChangeFeedMode::LatestVersion,
 ///         source,
-///         leases,
+///         LeaseStoreOptions::CosmosDb {
+///             lease_container: leases,
+///         },
 ///         "orders",
 ///         "worker-01",
 ///         move |context: ChangeFeedProcessorContext, changes: Vec<ChangeFeedItem<Order>>| {
@@ -172,29 +174,32 @@ enum LeaseStorage {
 /// }
 /// ```
 pub struct ChangeFeedProcessorBuilder<T> {
-    _monitored_container: ContainerClient,
-    _lease_storage: LeaseStorage,
-    _handler: BoxedChangeFeedHandler<T>,
+    monitored_container: ContainerClient,
+    lease_storage: LeaseStorage,
+    handler: BoxedChangeFeedHandler<T>,
     mode: ChangeFeedMode,
     workload_name: String,
     worker_name: String,
     start: ChangeFeedStartFrom,
     checkpoint_policy: ChangeFeedCheckpointPolicy,
-    _max_item_count: MaxItemCountHint,
+    max_item_count: MaxItemCountHint,
     feed_poll_delay: Duration,
     bootstrap_timeout: Duration,
-    _lease_verification_enabled_on_restart: bool,
+    lease_verification_enabled_on_restart: bool,
 }
 
 impl<T> ChangeFeedProcessorBuilder<T>
 where
     T: DeserializeOwned + Send + 'static,
 {
-    /// Creates configuration with required containers, identities, mode, and handler.
+    /// Creates configuration with the source container, lease-store selection,
+    /// identities, mode, and handler.
     ///
-    /// Containers may use different clients and credentials. Lease storage requires
-    /// `/id` partitioning, default TTL `-1`, and read/write permissions. Construction
-    /// performs no I/O and does not verify these service-side requirements.
+    /// [`LeaseStoreOptions::CosmosDb`] uses the supplied Cosmos container (which
+    /// may use a different client and credentials, and requires `/id`
+    /// partitioning, default TTL `-1`, and read/write permissions).
+    /// [`LeaseStoreOptions::DriverConfigured`] requires a provider supplied in
+    /// the source driver's setup, with no Cosmos lease container or fallback.
     ///
     /// The handler accepts any `Fn` returning a `Future<Output = Result<()>>`
     /// (including capturing closures and `async fn` items). Return success only
@@ -202,41 +207,10 @@ where
     ///
     /// Workload and worker names must not be blank. Cooperating workers share a
     /// workload name; each running worker needs a distinct worker name.
-    /// Validation occurs in [`build()`](Self::build).
+    /// Construction and [`build()`](Self::build) perform local configuration
+    /// only without calling the provider, authenticating, or performing I/O.
+    /// [`ChangeFeedProcessor::start()`] performs initialization.
     pub fn new<F, Fut>(
-        mode: ChangeFeedMode,
-        monitored_container: ContainerClient,
-        lease_container: ContainerClient,
-        workload_name: impl Into<String>,
-        worker_name: impl Into<String>,
-        handler: F,
-    ) -> Self
-    where
-        F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = crate::Result<()>> + Send + 'static,
-    {
-        Self::new_with_lease_store(
-            mode,
-            monitored_container,
-            LeaseStoreOptions::CosmosDb { lease_container },
-            workload_name,
-            worker_name,
-            handler,
-        )
-    }
-
-    /// Creates configuration selecting the built-in or driver-configured store.
-    ///
-    /// [`LeaseStoreOptions::DriverConfigured`] requires a provider supplied in the
-    /// source driver's setup, not a trait object or callback in this builder.
-    /// No Cosmos lease container is required on that path and no fallback is used.
-    /// Construction and [`build()`](Self::build) perform local configuration only;
-    /// they do not call the provider, authenticate, or perform storage I/O.
-    ///
-    /// The store is retained for the processor's lifetime and shared references
-    /// remain valid when another processor is dropped. Injection does not call
-    /// the provider. [`ChangeFeedProcessor::start()`] performs initialization.
-    pub fn new_with_lease_store<F, Fut>(
         mode: ChangeFeedMode,
         monitored_container: ContainerClient,
         lease_store: LeaseStoreOptions,
@@ -278,18 +252,18 @@ where
         handler: BoxedChangeFeedHandler<T>,
     ) -> Self {
         Self {
-            _monitored_container: monitored_container,
-            _lease_storage: lease_storage,
-            _handler: handler,
+            monitored_container,
+            lease_storage,
+            handler,
             mode,
             workload_name,
             worker_name,
             start: ChangeFeedStartFrom::Now,
             checkpoint_policy: ChangeFeedCheckpointPolicy::default(),
-            _max_item_count: MaxItemCountHint::Limit(DEFAULT_MAX_ITEM_COUNT),
+            max_item_count: MaxItemCountHint::Limit(DEFAULT_MAX_ITEM_COUNT),
             feed_poll_delay: Duration::from_secs(5),
             bootstrap_timeout: Duration::from_secs(120),
-            _lease_verification_enabled_on_restart: false,
+            lease_verification_enabled_on_restart: false,
         }
     }
 
@@ -319,7 +293,7 @@ where
     ///
     /// This is not a hard batch-size or memory limit.
     pub fn with_max_item_count(mut self, hint: MaxItemCountHint) -> Self {
-        self._max_item_count = hint;
+        self.max_item_count = hint;
         self
     }
 
@@ -345,7 +319,7 @@ where
     /// Missing coverage must not be restored without a safe resume position.
     /// Verification fails if missing coverage cannot be recovered safely.
     pub fn with_lease_verification_enabled_on_restart(mut self, enabled: bool) -> Self {
-        self._lease_verification_enabled_on_restart = enabled;
+        self.lease_verification_enabled_on_restart = enabled;
         self
     }
 
@@ -361,8 +335,8 @@ where
     /// intervals, or durations outside the platform's monotonic-clock range.
     /// Selecting `DriverConfigured` without a configured source-driver provider fails.
     pub fn build(mut self) -> crate::Result<ChangeFeedProcessor<T>> {
-        if let LeaseStorage::Custom { store } = &mut self._lease_storage {
-            let (driver, _) = self._monitored_container.change_feed_source();
+        if let LeaseStorage::Custom { store } = &mut self.lease_storage {
+            let (driver, _) = self.monitored_container.change_feed_source();
             *store = Some(driver.options().change_feed_lease_store().cloned()
                 .ok_or_else(|| invalid_configuration("DriverConfigured requires a lease store in the source driver's configuration"))?);
         }
@@ -384,7 +358,7 @@ where
         validate_duration(self.bootstrap_timeout, false, "bootstrap_timeout")?;
         validate_duration(self.feed_poll_delay, true, "feed_poll_delay")?;
         Ok(ChangeFeedProcessor {
-            _configuration: self,
+            configuration: self,
             run: Mutex::new(None),
         })
     }
@@ -396,7 +370,7 @@ where
 /// Both checkpoint policies process typed batches. Deferred coalesces safe progress
 /// in memory until a checkpoint step is due or ordinary shutdown requires a flush.
 pub struct ChangeFeedProcessor<T> {
-    _configuration: ChangeFeedProcessorBuilder<T>,
+    configuration: ChangeFeedProcessorBuilder<T>,
     run: Mutex<Option<Arc<WorkerRun>>>,
 }
 
@@ -474,7 +448,7 @@ where
                         .build());
                 }
             }
-            let configuration = &self._configuration;
+            let configuration = &self.configuration;
             let mode = match configuration.mode {
                 ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
                 ChangeFeedMode::AllVersionsAndDeletes => WorkloadFeedMode::AllVersionsAndDeletes,
@@ -484,25 +458,25 @@ where
                 worker_name: configuration.worker_name.clone(),
                 feed_mode: mode,
                 bootstrap_timeout: configuration.bootstrap_timeout,
-                verify_lease_coverage: configuration._lease_verification_enabled_on_restart,
+                verify_lease_coverage: configuration.lease_verification_enabled_on_restart,
             };
             let configuration = RunConfiguration {
-                source: configuration._monitored_container.clone(),
-                storage: configuration._lease_storage.clone(),
+                source: configuration.monitored_container.clone(),
+                storage: configuration.lease_storage.clone(),
                 options,
                 processing: ChangeFeedProcessingOptions {
                     start: configuration.start.clone(),
                     mode,
-                    max_item_count: configuration._max_item_count,
+                    max_item_count: configuration.max_item_count,
                     idle_delay: configuration.feed_poll_delay,
                 },
                 checkpoint_policy: configuration.checkpoint_policy,
             };
-            let handler = self._configuration._handler.clone();
+            let handler = self.configuration.handler.clone();
             let cancellation = Arc::new(RunCancellation::default());
             cancellation.initialize_diagnostics(
-                &self._configuration.workload_name,
-                &self._configuration.worker_name,
+                &self.configuration.workload_name,
+                &self.configuration.worker_name,
             );
             let started = Arc::new(AtomicBool::new(false));
             let settled = Arc::new(AtomicBool::new(false));

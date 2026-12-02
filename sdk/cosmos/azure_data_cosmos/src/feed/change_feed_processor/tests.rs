@@ -6,7 +6,7 @@
 
 use super::{
     ChangeFeedCheckpointPolicy, ChangeFeedItem, ChangeFeedMode, ChangeFeedProcessorBuilder,
-    ChangeFeedProcessorContext, ChangeFeedStartFrom, Duration, MaxItemCountHint,
+    ChangeFeedProcessorContext, ChangeFeedStartFrom, Duration, LeaseStoreOptions, MaxItemCountHint,
 };
 use crate::{
     options::Region, AccountReference, ContainerClient, CosmosClientBuilder, CosmosRuntimeBuilder,
@@ -102,7 +102,9 @@ impl Fixture {
         ChangeFeedProcessorBuilder::new(
             mode,
             self.source.clone(),
-            self.leases.clone(),
+            LeaseStoreOptions::CosmosDb {
+                lease_container: self.leases.clone(),
+            },
             workload,
             worker,
             handler,
@@ -144,8 +146,8 @@ async fn rejects_blank_identities_without_normalizing_valid_names() -> crate::Re
     let processor = fixture
         .builder(ChangeFeedMode::LatestVersion, " orders ", " worker ")
         .build()?;
-    assert_eq!(processor._configuration.workload_name, " orders ");
-    assert_eq!(processor._configuration.worker_name, " worker ");
+    assert_eq!(processor.configuration.workload_name, " orders ");
+    assert_eq!(processor.configuration.worker_name, " worker ");
     Ok(())
 }
 
@@ -176,7 +178,7 @@ async fn validates_effective_start_after_last_setter() -> crate::Result<()> {
         .with_start_time(time)
         .build()?;
     assert!(matches!(
-        processor._configuration.start,
+        processor.configuration.start,
         ChangeFeedStartFrom::PointInTime(value) if value == time
     ));
     Ok(())
@@ -247,13 +249,15 @@ async fn build_and_unavailable_stop_do_not_issue_requests_or_invoke_handler() ->
     let processor = ChangeFeedProcessorBuilder::new(
         ChangeFeedMode::LatestVersion,
         fixture.source.clone(),
-        fixture.leases.clone(),
+        LeaseStoreOptions::CosmosDb {
+            lease_container: fixture.leases.clone(),
+        },
         "orders",
         "worker-01",
         handle_orders,
     )
     .build()?;
-    let configuration = &processor._configuration;
+    let configuration = &processor.configuration;
     assert!(matches!(configuration.start, ChangeFeedStartFrom::Now));
     assert_eq!(
         configuration.checkpoint_policy,
@@ -262,12 +266,12 @@ async fn build_and_unavailable_stop_do_not_issue_requests_or_invoke_handler() ->
         }
     );
     assert_eq!(
-        configuration._max_item_count,
+        configuration.max_item_count,
         MaxItemCountHint::Limit(std::num::NonZeroU32::new(100).unwrap())
     );
     assert_eq!(configuration.feed_poll_delay, Duration::from_secs(5));
     assert_eq!(configuration.bootstrap_timeout, Duration::from_secs(120));
-    assert!(!configuration._lease_verification_enabled_on_restart);
+    assert!(!configuration.lease_verification_enabled_on_restart);
 
     let configured = fixture
         .latest()
@@ -275,13 +279,13 @@ async fn build_and_unavailable_stop_do_not_issue_requests_or_invoke_handler() ->
         .with_lease_verification_enabled_on_restart(true)
         .build()?;
     assert_eq!(
-        configured._configuration._max_item_count,
+        configured.configuration.max_item_count,
         MaxItemCountHint::ServerDecides
     );
     assert!(
         configured
-            ._configuration
-            ._lease_verification_enabled_on_restart
+            .configuration
+            .lease_verification_enabled_on_restart
     );
     assert!(!processor.is_started());
     for result in [processor.stop().await, processor.stop().await] {
@@ -301,7 +305,9 @@ async fn accepts_capturing_closure_and_erases_future_type() -> crate::Result<()>
     let processor: super::ChangeFeedProcessor<serde_json::Value> = ChangeFeedProcessorBuilder::new(
         ChangeFeedMode::LatestVersion,
         fixture.source.clone(),
-        fixture.leases.clone(),
+        LeaseStoreOptions::CosmosDb {
+            lease_container: fixture.leases.clone(),
+        },
         "orders",
         "worker-closure",
         move |_context: ChangeFeedProcessorContext,

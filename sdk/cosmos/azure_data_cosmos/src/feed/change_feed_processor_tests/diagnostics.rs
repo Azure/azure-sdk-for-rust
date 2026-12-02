@@ -334,7 +334,7 @@ async fn run_diagnostics_request_handlers_are_optional_non_destructive_and_share
     );
     a.stop().await?;
     // Same source/client, distinct workload/run reader.
-    let b = crate::feed::ChangeFeedProcessorBuilder::new_with_lease_store(
+    let b = crate::feed::ChangeFeedProcessorBuilder::new(
         ChangeFeedMode::LatestVersion,
         fixture.source.clone(),
         crate::options::LeaseStoreOptions::DriverConfigured,

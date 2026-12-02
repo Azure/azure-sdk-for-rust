@@ -1,12 +1,12 @@
 # Single-worker CFP - Lease-store abstraction
 
 > **Spec status:** Ready
-> **Revision:** 5
+> **Revision:** 6
 > **Implementation:** Reconciliation required
 > **Last verified revision:** 3
 > **Evidence:** Uncommitted revision-3 local verification: session `32129303-be82-408f-9770-5ca8f2da909c`, `files/client-policy-validation-report.txt`, `files/client-policy-tested-files.json`, `files/client-policy-full-tests.log`, `files/client-policy-analyzer.log`. No live/native validation. Prior: 2026-11-24 local validation, `files/revised-full-tests.log` and `files/revised-analyzer.log`.
 > **Date:** 2026-11-19
-> **Updated:** 2026-12-01
+> **Updated:** 2026-12-02
 > **Author:** Not specified
 > **Scope:** Driver-owned lease-store contract shared by Rust SDK and native shim setup; no backend or FFI implementation
 
@@ -45,21 +45,22 @@ pub enum LeaseStoreOptions {
     DriverConfigured,
 }
 
-pub fn new_with_lease_store(
+pub fn new<F, Fut>(
     mode: ChangeFeedMode,
     monitored_container: ContainerClient,
     lease_store: LeaseStoreOptions,
     workload_name: impl Into<String>,
     worker_name: impl Into<String>,
-    handler: ChangeFeedHandler<T, Fut>,
+    handler: F,
 ) -> Self;
 ```
 
 The handler uses the bounds described in `01-public-api-and-configuration.md`.
-The ordinary two-container constructor is the CosmosDb
-convenience path. `DriverConfigured` uses the provider already attached to the
-source driver. A missing binding fails locally in `build()`. No provider callback,
-trait object, or provider-name lookup is accepted by the SDK builder.
+`LeaseStoreOptions::CosmosDb { lease_container }` selects the built-in Cosmos
+provider, and `LeaseStoreOptions::DriverConfigured` uses the provider already
+attached to the source driver. A missing binding fails locally in `build()`. No
+provider callback, trait object, or provider-name lookup is accepted by the SDK
+builder.
 
 InMemory is test-only. Blob Storage is an illustrative future backend, not a
 required implementation.

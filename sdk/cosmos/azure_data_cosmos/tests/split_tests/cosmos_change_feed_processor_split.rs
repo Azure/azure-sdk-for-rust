@@ -965,7 +965,9 @@ async fn run_case_with_policy(mode: ChangeFeedMode, cosmos: bool, deferred: bool
         let namespace=format!("{}|{}|{}|{}",run.id,reference.account().endpoint().host_str().ok_or("source host missing")?.to_ascii_lowercase(),reference.database_rid(),reference.rid());
         let client=CosmosClient::from(driver.clone());
         let monitored=client.database_client(db.name().unwrap()).container_client("cfp-source",None).await?;
-        let worker=ChangeFeedProcessorBuilder::new_with_lease_store(mode,monitored,
+        let worker = ChangeFeedProcessorBuilder::new(
+            mode,
+            monitored,
             azure_data_cosmos::options::LeaseStoreOptions::DriverConfigured,&run.id,"worker",handle)
             .with_checkpoint_policy(if deferred {ChangeFeedCheckpointPolicy::Deferred {max_interval:Duration::from_secs(86_400)}} else {ChangeFeedCheckpointPolicy::Eager})
             .with_feed_poll_delay(Duration::from_millis(100)).build()?;
