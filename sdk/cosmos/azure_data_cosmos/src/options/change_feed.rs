@@ -3,6 +3,8 @@
 
 //! Change feed options: start position and paging.
 
+#[cfg(feature = "unstable_change_feed_processor")]
+use azure_core::fmt::SafeDebug;
 use azure_data_cosmos_driver::models::{MaxItemCountHint, SessionToken};
 use azure_data_cosmos_driver::options::OperationOptions;
 
@@ -12,6 +14,7 @@ use crate::options::FeedOptions;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
 /// Selects storage for a change feed processor without invoking a provider.
 #[cfg(feature = "unstable_change_feed_processor")]
+#[derive(Clone, SafeDebug)]
 #[non_exhaustive]
 pub enum LeaseStoreOptions {
     /// Uses the built-in Cosmos provider with the supplied container's connection.

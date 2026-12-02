@@ -3347,6 +3347,7 @@ pub mod options {
         Local,
     }
     #[cfg(feature = "unstable_change_feed_processor")]
+    #[derive(Clone, Debug)]
     #[non_exhaustive]
     pub enum LeaseStoreOptions {
         CosmosDb { lease_container: crate::ContainerClient },

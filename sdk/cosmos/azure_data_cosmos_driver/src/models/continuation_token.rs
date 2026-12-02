@@ -43,6 +43,7 @@ pub struct ContinuationToken(String);
 
 impl ContinuationToken {
     // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
+    #[cfg(feature = "unstable_change_feed_processor")]
     pub(crate) fn for_cfp_range(
         &self,
         rid: &str,
