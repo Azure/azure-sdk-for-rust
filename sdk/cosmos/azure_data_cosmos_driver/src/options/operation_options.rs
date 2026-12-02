@@ -67,11 +67,14 @@ pub struct OperationOptions {
     /// Set to `Some(empty)` to clear exclusions; `None` inherits from a lower level.
     pub excluded_regions: Option<ExcludedRegions>,
 
-    /// Whether write responses include the resource body.
+    /// Whether item write responses include the resource body.
     ///
     /// [`ContentResponseOnWrite::Enabled`] returns the written resource in the response.
     /// [`ContentResponseOnWrite::Disabled`] suppresses the body to reduce bandwidth.
     /// `None` inherits from a lower level (default: disabled).
+    ///
+    /// Applies only to item writes, including batches. Database, container,
+    /// script and offer writes are not affected by this setting.
     #[option(env = "AZURE_COSMOS_CONTENT_RESPONSE_ON_WRITE")]
     pub content_response_on_write: Option<ContentResponseOnWrite>,
 
