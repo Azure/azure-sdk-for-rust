@@ -4,7 +4,7 @@
 
 ### Other Changes
 
-- Aligned the crate version with the Cosmos DB driver and client; no public API changes.
+- Aligned the crate version with the Cosmos DB driver and client; no public API changes. ([#5696](https://github.com/Azure/azure-sdk-for-rust/pull/5696))
 
 ## 1.1.0-beta.2 (2026-11-03)
 
