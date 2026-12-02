@@ -1,12 +1,12 @@
 # Single-worker CFP - Shutdown and restart
 
 > **Spec status:** Ready
-> **Revision:** 11
+> **Revision:** 12
 > **Implementation:** Reconciliation required
 > **Last verified revision:** None
 > **Evidence:** Session 32129303-be82-408f-9770-5ca8f2da909c; uncommitted implementation and validation in `05r4-validation-report.txt`. Local: 4,915 passed, 0 failed, 482 ignored; latest selected live: 26 passed, 1 failed. Required timestamp-start coverage remains unresolved; Spec 04 gaps remain visible. Follow-up `timestamp-validation-report.txt` confirms the requested time and an initial raw empty 304 continuation, with no lost SDK callback; its `_ts` eligibility inference is qualified. `timestamp-same-source-report.txt` records actual `crts`/LSN controls and failing CFP/later fresh pull on the same source; cause unresolved. Initial lifecycle evidence was None.
 > **Date:** 2026-11-26
-> **Updated:** 2026-12-01
+> **Updated:** 2026-12-02
 
 ## 1. What stopping a worker means
 
@@ -144,7 +144,8 @@ A conflict, expiry, unknown outcome, or timeout without confirmation ends the
 acquisition. It cannot produce a successful acknowledgment, a retry with a
 refreshed version, or a guessed-version release. Late results cannot revive it.
 
-Empty-page writes obey the same boundary and preserve `processed_at`.
+Empty-page writes obey the same boundary, updating `processed_at` when the
+continuation advances and preserving it when unchanged.
 Resource disposal is not proof of remote rollback.
 
 ### 7.1 Deferred final flush

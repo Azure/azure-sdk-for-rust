@@ -277,12 +277,6 @@ async fn deferred_split_inherits_only_persisted_progress_and_obeys_the_link_canc
                             && body(entry)["feed_range"]["range"]["min"] == ""
                     })
                     .unwrap();
-                let baseline = in_lease(&fixture, &body(&parent), "durable");
-                fixture
-                    .source
-                    .create_item(&baseline.id, &baseline.id, &baseline, None)
-                    .await?;
-                fixture.written_and_persisted(&[baseline]).await?;
                 let durable = store
                     .inner
                     .read(&fixture.namespace, &parent.id)

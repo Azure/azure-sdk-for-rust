@@ -129,11 +129,12 @@ impl ChangeFeedBatch {
     /// Accepts safe progress under the configured checkpoint policy.
     ///
     /// Pass `Some(processed_at)` after handling a nonempty page, or `None` when
-    /// a `200 OK` page deserializes to zero items so the continuation advances
-    /// without modifying `processed_at`. Eager waits for durable persistence.
-    /// Deferred accepts progress in memory and releases this payload; persistence
-    /// failures are reported by processing and shutdown. An ordinary successful
-    /// stop flushes pending Deferred progress.
+    /// a `200 OK` page deserializes to zero items so a changed continuation
+    /// advances together with current UTC `processed_at` (leaving both
+    /// unchanged when the continuation did not change). Eager waits for durable
+    /// persistence. Deferred accepts progress in memory and releases this
+    /// payload; persistence failures are reported by processing and shutdown.
+    /// An ordinary successful stop flushes pending Deferred progress.
     ///
     /// # Errors
     ///
@@ -326,10 +327,12 @@ impl ChangeFeedDriverProcessor {
 
     /// Requests the next `200 OK` page from an eligible acquisition.
     ///
-    /// HTTP `304 Not Modified` responses are handled internally: any changed
-    /// continuation (or pending Deferred progress) is processed without
-    /// advancing `processed_at`, the lease is requeued after `idle_delay`, and
-    /// polling continues until a `200 OK` page, error, or cancellation occurs.
+    /// HTTP `304 Not Modified` responses are handled internally: a changed
+    /// continuation updates `processed_at` with UTC time, an unchanged
+    /// continuation leaves both fields unchanged (while still allowing pending
+    /// Deferred progress to flush when due), the lease is requeued after
+    /// `idle_delay`, and polling continues until a `200 OK` page, error, or
+    /// cancellation occurs.
     ///
     /// # Errors
     ///

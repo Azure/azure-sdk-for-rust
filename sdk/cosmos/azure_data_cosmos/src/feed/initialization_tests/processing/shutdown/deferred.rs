@@ -47,26 +47,54 @@ pub(in crate::feed::initialization_tests::processing) async fn controlled(
     Arc<OwnershipTestClock>,
     Arc<LeaseOwnershipRuntime>,
 )> {
-    let first = fixture.driver_processor(mode, Duration::ZERO).await?;
-    fixture.prime_driver(&first).await?;
-    first.stop().await?;
-    let clock = OwnershipTestClock::new(at);
-    let mode = match mode {
+    let init = fixture.driver_processor(mode, Duration::ZERO).await?;
+    init.stop().await?;
+    let feed_mode = match mode {
         ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
         ChangeFeedMode::AllVersionsAndDeletes => WorkloadFeedMode::AllVersionsAndDeletes,
     };
-    let ownership = Arc::new(
-        clock
-            .start_with_mode(fixture.store.clone(), &fixture.namespace, "worker", mode)
+    let (source, container) = fixture.source.change_feed_source();
+    let prime_clock = OwnershipTestClock::new(at - time::Duration::try_from(INTERVAL).unwrap());
+    let prime_ownership = Arc::new(
+        prime_clock
+            .start_with_mode(
+                fixture.store.clone(),
+                &fixture.namespace,
+                "worker",
+                feed_mode,
+            )
             .await?,
     );
-    let (source, container) = fixture.source.change_feed_source();
+    let primer = ChangeFeedDriverProcessor::new(
+        source.clone(),
+        container.clone(),
+        prime_ownership,
+        ChangeFeedProcessingOptions {
+            mode: feed_mode,
+            start: ChangeFeedStartFrom::Now,
+            idle_delay: Duration::ZERO,
+            max_item_count: MaxItemCountHint::Limit(NonZeroU32::new(1).unwrap()),
+        },
+    )?;
+    fixture.prime_driver(&primer).await?;
+    primer.stop().await?;
+    let clock = OwnershipTestClock::new(at);
+    let ownership = Arc::new(
+        clock
+            .start_with_mode(
+                fixture.store.clone(),
+                &fixture.namespace,
+                "worker",
+                feed_mode,
+            )
+            .await?,
+    );
     let processor = ChangeFeedDriverProcessor::new(
         source,
         container,
         ownership.clone(),
         ChangeFeedProcessingOptions {
-            mode,
+            mode: feed_mode,
             start: ChangeFeedStartFrom::Now,
             idle_delay: Duration::ZERO,
             max_item_count: MaxItemCountHint::Limit(NonZeroU32::new(1).unwrap()),
@@ -315,16 +343,12 @@ async fn deferred_stop_flushes_only_accepted_progress_and_tracks_dropped_stop_wa
             )?;
             processor.start().await?;
             fixture.ready().await?;
-            let baseline = fixture.order("baseline", 0);
-            fixture
-                .source
-                .create_item(&baseline.id, &baseline.id, &baseline, None)
-                .await?;
-            fixture.written_and_persisted(&[baseline]).await?;
             let lease = entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
                 .into_iter()
-                .find(|entry| body(entry)["processed_at"].is_string())
+                .find(|entry| {
+                    entry.id.starts_with("lease.") && body(entry)["processed_at"].is_string()
+                })
                 .unwrap();
             let accepted = in_lease(&fixture, &body(&lease), "accepted");
             fixture
@@ -421,11 +445,11 @@ async fn deferred_checkpoint_gate_uses_null_utc_boundaries_empty_pages_and_chang
         null.stop().await?;
         let empty = saved(&fixture, &null_id).await?;
         assert!(empty["continuation_token"].is_string());
-        assert!(empty["processed_at"].is_null());
+        assert!(empty["processed_at"].is_string());
         assert_eq!(
-            store.count(Phase::EmptyCheckpoint),
+            store.count(Phase::Checkpoint),
             1,
-            "changed empty progress with null baseline is immediately eligible"
+            "changed empty progress with null baseline is immediately eligible and sets processed_at"
         );
         let base = OffsetDateTime::now_utc();
         let mode = ChangeFeedMode::LatestVersion;

@@ -198,14 +198,25 @@ async fn empty_200_page_bubbles_to_sdk_without_handler_and_invalid_json_fails_de
         "empty 200 OK must not invoke the application handler"
     );
     let after = entries(fixture.store.as_ref(), &fixture.namespace).await?;
+    let mut updated = 0;
     for entry in after.iter().filter(|entry| entry.id.starts_with("lease.")) {
         let prior = before.iter().find(|prior| prior.id == entry.id).unwrap();
-        assert_eq!(
-            body(entry)["processed_at"],
-            body(prior)["processed_at"],
-            "empty 200 OK must preserve processed_at"
-        );
+        if body(entry)["continuation_token"] != body(prior)["continuation_token"] {
+            assert!(
+                body(entry)["processed_at"].is_string(),
+                "empty 200 OK advancing continuation must also set processed_at"
+            );
+            assert_ne!(
+                body(entry)["processed_at"],
+                body(prior)["processed_at"],
+                "empty 200 OK advancing continuation must advance processed_at"
+            );
+            updated += 1;
+        } else {
+            assert_eq!(body(entry)["processed_at"], body(prior)["processed_at"]);
+        }
     }
+    assert_eq!(updated, 1);
     processor.stop().await?;
     fixture.cleanup().await?;
 
@@ -276,6 +287,8 @@ async fn eager_checkpoint_retries_persistence_without_repeating_callback_or_time
         processor.start().await?;
         let result: Result<()> = async {
             fixture.ready().await?;
+            store.replacements.store(0, Ordering::SeqCst);
+            store.attempts.lock().unwrap().clear();
             store.fault_count.store(5, Ordering::SeqCst);
             store.retryable.store(true, Ordering::SeqCst);
             let order = fixture.order("retry", 1);
@@ -284,13 +297,7 @@ async fn eager_checkpoint_retries_persistence_without_repeating_callback_or_time
                 .create_item(&order.id, &order.id, &order, None)
                 .await?;
             until(|| async { Ok(store.replacements.load(Ordering::SeqCst) >= 6) }).await?;
-            until(|| async {
-                let records = entries(fixture.store.as_ref(), &fixture.namespace).await?;
-                Ok(records
-                    .iter()
-                    .any(|entry| body(entry)["processed_at"].is_string()))
-            })
-            .await?;
+            fixture.written_and_persisted(&[order]).await?;
             assert_eq!(fixture.app.entered.load(Ordering::SeqCst), 1);
             let attempts = store.attempts.lock().unwrap().clone();
             assert_eq!(attempts.len(), 6);
@@ -499,6 +506,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
             },
         )?;
         fixture.prime_driver(&driver).await?;
+        store.replacements.store(0, Ordering::SeqCst);
         for index in 0..20 {
             let order = fixture.order(&index.to_string(), 1);
             fixture
@@ -562,7 +570,10 @@ async fn first_and_resumed_empty_pages_issue_only_one_source_page_in_both_modes(
             let after_initial = entries(fixture.store.as_ref(), &fixture.namespace).await?;
             for entry in after_initial.iter().filter(|e| e.id.starts_with("lease.")) {
                 assert!(body(entry)["continuation_token"].is_string());
-                assert!(body(entry)["processed_at"].is_null());
+                assert!(
+                    body(entry)["processed_at"].is_string(),
+                    "initial Now 304 advancing continuation must also set processed_at"
+                );
             }
             let before_resumed = fixture.setup.observer.polls.load(Ordering::SeqCst);
             Fixture::drive_not_modified_polls(&driver, leases as u32).await?;
@@ -1084,6 +1095,7 @@ async fn sdk_callback_then_checkpoint_barrier_blocks_the_next_page_and_preserves
         processor.start().await?;
         let result: Result<()> = async {
             fixture.ready().await?;
+            store.replacements.store(0, Ordering::SeqCst);
             let (release_callback, hold_callback) = oneshot::channel();
             *fixture.app.pause.lock().unwrap() = Some(hold_callback);
             let order = fixture.order("barrier", 1);

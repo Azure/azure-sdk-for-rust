@@ -141,7 +141,7 @@ async fn empty_checkpoint_cancellation_preserves_processing_time_and_issued_outc
                     .driver_processor(mode, std::time::Duration::ZERO)
                     .await?;
                 let release = store.hold(
-                    Phase::EmptyCheckpoint,
+                    Phase::Checkpoint,
                     !matches!(outcome, Outcome::NotApplied),
                     outcome,
                 );
@@ -155,12 +155,15 @@ async fn empty_checkpoint_cancellation_preserves_processing_time_and_issued_outc
                 assert!(reading.await.is_err());
                 assert_eq!(stopped.await.is_err(), matches!(outcome, Outcome::Unknown));
                 let saved = fixture.store.read(&fixture.namespace, &id).await?.unwrap();
-                assert!(body(&saved)["processed_at"].is_null());
+                assert_eq!(
+                    body(&saved)["processed_at"].is_string(),
+                    !matches!(outcome, Outcome::NotApplied)
+                );
                 assert_eq!(
                     body(&saved)["continuation_token"].is_string(),
                     !matches!(outcome, Outcome::NotApplied)
                 );
-                assert_eq!(store.count(Phase::EmptyCheckpoint), 1);
+                assert_eq!(store.count(Phase::Checkpoint), 1);
                 fixture.cleanup().await?;
             }
         }
@@ -324,6 +327,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                     .create_item(&order.id, &order.id, &order, None)
                     .await?;
                 let batch = driver.read_next_change_feed_batch().await?;
+                let before_checkpoints = store.count(Phase::Checkpoint);
                 let original = entries(fixture.store.as_ref(), &fixture.namespace).await?;
                 let id = batch.lease_id().await;
                 let release = store.hold_for(
@@ -372,7 +376,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                 }
                 assert_eq!(
                     store.count(Phase::Checkpoint),
-                    0,
+                    before_checkpoints,
                     "canceled lock waiter must not invoke checkpoint"
                 );
                 fixture.cleanup().await?;

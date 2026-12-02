@@ -1415,9 +1415,9 @@ async fn checkpoint_inner(
                 ));
             }
             let deadline = deadline.min(acquisition.deadline(&state, OPERATION_TIMEOUT)?);
-            if processed_at.is_none()
-                && state.lease.continuation_token.as_deref() == Some(continuation)
-            {
+            let continuation_changed =
+                state.lease.continuation_token.as_deref() != Some(continuation);
+            if processed_at.is_none() && !continuation_changed {
                 acquisition.diagnostic_event(
                     "cfp.checkpoint_decided",
                     DiagnosticPhase::Checkpoint,
@@ -1429,6 +1429,8 @@ async fn checkpoint_inner(
             lease.continuation_token = Some(continuation.to_owned());
             if let Some(processed_at) = processed_at {
                 lease.processed_at = Some(processed_at);
+            } else if continuation_changed {
+                lease.processed_at = Some(acquisition.clock.utc_now());
             }
             let payload = serde_json::to_vec(&lease)?;
             write_checkpoint(

@@ -61,7 +61,9 @@ async fn deferred_completed_payloads_are_disposed_while_persistence_is_pending()
                 "worker",
                 drop_payload,
             )
-            .with_checkpoint_policy(ChangeFeedCheckpointPolicy::deferred())
+            .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Deferred {
+                max_interval: Duration::from_nanos(1),
+            })
             .with_feed_poll_delay(Duration::from_millis(10))
             .build()?;
             processor.start().await?;

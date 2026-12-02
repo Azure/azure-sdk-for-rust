@@ -1,7 +1,7 @@
 # Single-worker CFP - Change feed batch processing (Eager)
 
 > **Spec status:** Draft
-> **Revision:** 18
+> **Revision:** 19
 > **Implementation:** Reconciliation required
 > **Last verified revision:** None
 > **Evidence:** 2026-11-26 uncommitted revision-15 reconciliation, session `32129303-be82-408f-9770-5ca8f2da909c`: `files/04r15-validation-report.txt`, `files/04r15-validation-summary.json`, `files/04r15-tested-files.json`, `files/04r15-full-tests.log`, `files/04r15-analyzer.log`. AVAD-enabled live source: history passed with both lease providers; TTL failed with both at unchanged 90-second observation (1 passed, 1 failed, 0 ignored). Persisted TTL/logical expiration and continuing empty source polls are recorded; source tombstone delivery remains unresolved. Local suites: 4,898 passed, 482 ignored. Historical revision-14 evidence retained: `files/04r14-validation-report.txt`, `files/04r14-validation-summary.json`, `files/04r14-tested-files.json`, `files/04r14-stable-full-tests.log`, `files/04r14-stable-analyzer.log` (four-account live 34 passed, 2 failed, 8 ignored); `files/avad-validation-report.txt`, `files/avad-history-ttl-tests.log`, `files/avad-tested-files.json`, `files/avad-analyzer.log` (0 passed, 2 failed under R14 array expectation and TTL deadline). Retained-image/live multi-physical and other required gaps remain; revision 15 is not verified.
@@ -28,13 +28,14 @@ UTC completion time, `processed_at`, are persisted together. No later page may
 advance past unsuccessful processing.
 
 An empty page (either `304 Not Modified` or a `200 OK` response containing zero
-documents) is still a successful source response. It invokes no callback and may
-advance the continuation without advancing `processed_at`. The driver handles
-`304 Not Modified` internally without returning a batch to the SDK; `200 OK`
-responses bubble up unparsed to the SDK, which gracefully handles an empty
-decoded list. A heartbeat advances neither field. Application effects and
-checkpoint writes are not transactional, so recovery may replay work.
-Exactly-once application effects are not promised.
+documents) is still a successful source response. It invokes no callback.
+Whenever a response advances `continuation_token`, it also updates
+`processed_at` with UTC time; an unchanged empty continuation updates neither
+field. The driver handles `304 Not Modified` internally without returning a
+batch to the SDK; `200 OK` responses bubble up unparsed to the SDK, which
+gracefully handles an empty decoded list. A heartbeat advances neither field.
+Application effects and checkpoint writes are not transactional, so recovery
+may replay work. Exactly-once application effects are not promised.
 
 ## 2. One SDK request, one page
 
@@ -55,12 +56,13 @@ pages to satisfy an item-count hint. The lease provider does not fetch source
 data. Before accepting or delivering a response, the driver revalidates the
 originating acquisition and notifies any registered read-diagnostics observer.
 For HTTP `304 Not Modified`, the driver does not return a `ChangeFeedBatch` to
-the SDK: under Eager it conditionally persists the continuation without
-advancing `processed_at` when the continuation changed (skipping no-op writes
-when unchanged); under Deferred it accepts the turn through the deferred
-persistence gate. It then requeues that lease after `idle_delay` and continues
-selecting eligible leases. For HTTP `200 OK`, the driver returns the raw page,
-diagnostics, and candidate continuation once without parsing the JSON body.
+the SDK: under Eager it conditionally persists the changed continuation and UTC
+`processed_at` (skipping no-op writes when unchanged); under Deferred it accepts
+the turn through the deferred persistence gate, updating `processed_at` only
+when the continuation changed. It then requeues that lease after `idle_delay`
+and continues selecting eligible leases. For HTTP `200 OK`, the driver returns
+the raw page, diagnostics, and candidate continuation once without parsing the
+JSON body.
 
 That lease remains unavailable until the batch and checkpoint obligations are
 resolved. A candidate continuation is not durable progress. Canceling demand
@@ -138,8 +140,10 @@ After the entire callback succeeds, the SDK acknowledges the batch with its
 UTC completion time. The illustrative operation
 `acknowledge(self, processed_at: Option<OffsetDateTime>).await` consumes the batch
 and waits for durability under Eager (or accepts progress under Deferred): `Some`
-advances continuation and `processed_at`, while `None` (used for empty `200 OK`
-pages) advances only a changed continuation without modifying `processed_at`.
+advances continuation and `processed_at` with the supplied callback timestamp,
+while `None` (used for empty `200 OK` pages) advances a changed continuation
+together with current UTC `processed_at` (and leaves both unchanged if the
+continuation did not change).
 
 Decode errors, callback errors, and unwind panics cause reporting and abandonment,
 not checkpoint persistence. Panic handling covers both callback invocation and
@@ -154,9 +158,10 @@ responsible for this outstanding batch.
 
 The replacement uses the latest confirmed document and version at mutation time,
 including any heartbeat that completed during the callback. It must not reuse
-the source-read snapshot. The continuation becomes the candidate and nonempty
-processing also updates `processed_at`. Owner, heartbeat, bounds, links, and all
-other fields remain unchanged.
+the source-read snapshot. The continuation becomes the candidate and
+`processed_at` updates whenever the continuation advances (or with the supplied
+callback timestamp for nonempty processing). Owner, heartbeat, bounds, links,
+and all other fields remain unchanged.
 
 On `Applied`, the driver consistently updates its confirmed document and version,
 clears the outstanding obligation, and completes Eager acknowledgment. This uses
@@ -216,8 +221,9 @@ model tests, and pull readers supplement, never replace, CFP coverage.
 4. Use at least two waves with observed callback completion and durable progress between them.
    exact page sizes are not guaranteed. Hold a post-callback checkpoint: no next
    source page until success. Independently inspect the stored continuation and timestamp.
-5. Use finite deadlines and observable barriers. Empty reads invoke no handler and preserve
-   processing time.
+5. Use finite deadlines and observable barriers. Empty reads invoke no handler,
+   update `processed_at` when their continuation advances, and leave both fields
+   unchanged when their continuation does not change.
 
 For LatestVersion, create items and then write distinguishable replacements.
 Verify the typed current documents without requiring every intermediate version,
@@ -271,12 +277,12 @@ Reuse the ingestion fixture and the barriers used by initialization and ownershi
 tests. Add the following focused cases:
 
 - Verify `304 Not Modified` stays inside the driver without returning a batch:
-  initial `Now` establishes a durable continuation without advancing
-  `processed_at` in one source poll per lease, subsequent unchanged `304`s skip
-  no-op Eager writes, and read diagnostics observers still observe `304` polls.
-  Separately verify a `200 OK` response with zero documents bubbles up to the
-  SDK, invokes no handler, updates continuation via `acknowledge(None)` while
-  preserving `processed_at`, and that invalid `200 OK` JSON fails in the SDK's
+  initial `Now` establishes a durable continuation and UTC `processed_at` in one
+  source poll per lease, subsequent unchanged `304`s skip no-op Eager writes
+  and preserve `processed_at`, and read diagnostics observers still observe `304`
+  polls. Separately verify a `200 OK` response with zero documents bubbles up to
+  the SDK, invokes no handler, updates continuation and `processed_at` via
+  `acknowledge(None)`, and that invalid `200 OK` JSON fails in the SDK's
   `Deserialization` phase rather than `SourceRead`.
 - Hold a source attempt for six seconds and reject its late response. With
   lower-level retries disabled, require the timeout to reach the SDK. Also accept
@@ -290,7 +296,7 @@ tests. Add the following focused cases:
 - Hold the callback and then its checkpoint. The first barrier permits no write,
   and the second keeps acknowledgment and the next page pending. Renewal during
   the callback must supply the checkpoint's latest version and heartbeat.
-  Empty-page persistence must preserve processing time.
+  Empty-page persistence updates `processed_at` only when continuation advances.
 - Fail decoding and callbacks, retry known-not-applied writes, lose ownership,
   inject conflicts, and lose a response after application. Verify no unsafe
   checkpoint or stale overwrite. A checkpoint retry retains its timestamp and

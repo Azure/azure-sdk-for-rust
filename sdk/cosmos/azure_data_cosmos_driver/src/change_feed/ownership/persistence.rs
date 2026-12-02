@@ -160,10 +160,16 @@ impl Acquisition {
         self.cancellation.admit(|| {
             let mut progress = self.progress.lock().expect("safe progress mutex");
             self.check_progress(&progress)?;
-            let processed_at = processed_at.or(progress.acknowledged.processed_at);
-            if progress.acknowledged.continuation.as_deref() != Some(continuation)
-                || progress.acknowledged.processed_at != processed_at
-            {
+            let continuation_changed =
+                progress.acknowledged.continuation.as_deref() != Some(continuation);
+            let processed_at = if let Some(at) = processed_at {
+                Some(at)
+            } else if continuation_changed {
+                Some(self.clock.utc_now())
+            } else {
+                progress.acknowledged.processed_at
+            };
+            if continuation_changed || progress.acknowledged.processed_at != processed_at {
                 progress.acknowledged =
                     Snapshot {
                         continuation: Some(continuation.to_owned()),

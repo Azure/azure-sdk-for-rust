@@ -563,13 +563,14 @@ async fn exercise(
                 delivery.item == *expected
                     && confirmed.get(&delivery.lease).is_some_and(|value| {
                         value["continuation_token"].is_string()
-                            && value["processed_at"].as_str().is_some_and(|at| {
-                                OffsetDateTime::parse(
-                                    at,
-                                    &time::format_description::well_known::Rfc3339,
-                                )
-                                .is_ok_and(|at| at >= delivery.finished)
-                            })
+                            && (run.deferred
+                                || value["processed_at"].as_str().is_some_and(|at| {
+                                    OffsetDateTime::parse(
+                                        at,
+                                        &time::format_description::well_known::Rfc3339,
+                                    )
+                                    .is_ok_and(|at| at >= delivery.finished)
+                                }))
                     })
             })
         }))

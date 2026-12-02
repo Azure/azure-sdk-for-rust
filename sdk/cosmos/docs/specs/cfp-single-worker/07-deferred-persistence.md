@@ -1,12 +1,12 @@
 # Single-worker CFP - Deferred persistence
 
 > **Spec status:** Ready
-> **Revision:** 9
+> **Revision:** 10
 > **Implementation:** Reconciliation required
 > **Last verified revision:** None
 > **Evidence:** Session 32129303-be82-408f-9770-5ca8f2da909c; uncommitted revision-8 implementation in `07r8-validation-report.txt`. Local: 4,941 passed, 0 failed, 491 ignored; focused Deferred: 10 passed. Approved AVAD live: 3 core functions and 2 actual service splits passed across lease providers, with reported replay and durable child stop flushes; independent cleanup confirmed. LV service coverage remains unexecuted; final retry-wait cancellation correction has local fault/regression evidence, not live injected coverage. Earlier timestamp/TTL gaps remain separate. Prior evidence: None.
 > **Date:** 2026-11-30
-> **Updated:** 2026-12-01
+> **Updated:** 2026-12-02
 
 ## 1. What Deferred acknowledgment means
 
@@ -18,9 +18,10 @@ processing rules used by Eager. The configured interval defaults to five minutes
 and must be positive and representable.
 
 Acknowledgment is not a durability guarantee under this policy. A nonempty batch
-can be acknowledged only after the entire callback succeeds. An empty page may
-advance the continuation without advancing processing time. Failed batches
-advance neither and cannot be skipped. Application effects remain separate from
+can be acknowledged only after the entire callback succeeds. When an empty page
+advances the continuation, it also updates `processed_at` with UTC time; an
+unchanged empty continuation advances neither field. Failed batches advance
+neither and cannot be skipped. Application effects remain separate from
 checkpoint storage.
 
 Each acquisition distinguishes three forms of progress. Acknowledged progress
@@ -62,11 +63,13 @@ and introduces no dedicated timer, task, or heartbeat-triggered flush.
 Without checkpoint-step execution there is no timer guarantee. Normal empty polls
 offer opportunities.
 
-Empty-page writes preserve latest safe processing time, potentially including
-earlier acknowledged nonempty work. An old or null timestamp can make every changed
-empty continuation eligible. Unchanged progress never needs a write. Negative
-UTC elapsed clamps to zero. Clock movement affects the decision, while operation and retry
-budgets remain monotonic. Gate skips are not failures or durable completion.
+An empty page whose continuation did not change preserves latest safe processing
+time, potentially including earlier acknowledged nonempty work, while still
+giving pending dirty progress an opportunity to persist once `max_interval` has
+elapsed. An empty page whose continuation changed updates `processed_at` with
+UTC time. Unchanged progress never needs a write. Negative UTC elapsed clamps to
+zero. Clock movement affects the decision, while operation and retry budgets
+remain monotonic. Gate skips are not failures or durable completion.
 
 ## 3. Acknowledgments during persistence
 
