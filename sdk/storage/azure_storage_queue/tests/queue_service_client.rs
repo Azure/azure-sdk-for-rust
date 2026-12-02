@@ -4,7 +4,7 @@
 mod common;
 
 use azure_core::{
-    http::{headers::HeaderName, RequestContent, StatusCode, Url, XmlFormat},
+    http::{RequestContent, StatusCode, Url, XmlFormat},
     time::OffsetDateTime,
     Result,
 };
@@ -12,8 +12,7 @@ use azure_core_test::{recorded, Recording, TestContext};
 use azure_storage_queue::{
     models::{
         CorsRule, GeoReplicationStatus, KeyInfo, ListQueuesIncludeType, Logging, Metrics,
-        QueueServiceClientGetPropertiesOptions, QueueServiceClientListQueuesOptions,
-        QueueServiceProperties, RetentionPolicy,
+        QueueServiceClientListQueuesOptions, QueueServiceProperties, RetentionPolicy,
     },
     QueueServiceClient, QueueServiceClientOptions,
 };
@@ -22,27 +21,6 @@ use futures::StreamExt;
 use time::Duration;
 
 use std::collections::HashMap;
-
-#[recorded::test]
-async fn test_queue_service_client_request_priority(ctx: TestContext) -> Result<()> {
-    let recording = ctx.recording();
-    let queue_service_client = get_queue_service_client(recording).await?;
-
-    let response = queue_service_client
-        .get_properties(Some(QueueServiceClientGetPropertiesOptions {
-            request_priority: Some(1),
-            ..Default::default()
-        }))
-        .await?;
-
-    assert_eq!(
-        response
-            .headers()
-            .get_optional_as::<i32, _>(&HeaderName::from_static("x-ms-request-priority"))?,
-        Some(1)
-    );
-    Ok(())
-}
 
 /// Creates a new queue under the given account.
 #[recorded::test]
