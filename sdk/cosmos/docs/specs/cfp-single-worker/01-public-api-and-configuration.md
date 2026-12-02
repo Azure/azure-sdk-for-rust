@@ -1,7 +1,7 @@
 # Single-worker CFP - Public API and configuration
 
 > **Spec status:** Draft
-> **Revision:** 9
+> **Revision:** 10
 > **Implementation:** Reconciliation required
 > **Last verified revision:** None
 > **Evidence:** Related implementation session `32129303-be82-408f-9770-5ca8f2da909c`, `files/revised-full-tests.log`; its 2026-11-24 local results predate the revised CFP start-option contract and do not verify this revision.
@@ -88,19 +88,15 @@ tasks or cancellation machinery to simulate that cleanup.
 
 ## 4. Decisions required before API approval
 
-Two decisions remain before the affected public APIs can be finalized (the
-earlier handler-capture decision is resolved above: builders accept
-`F: Fn(...) -> Fut + Send + Sync + 'static` and type-erase the handler and its
-future internally so `ChangeFeedProcessor<T>` carries no `Fut` generic):
+One decision remains before the affected public API can be finalized (the
+handler-capture decision is resolved above, and minimum/maximum lease-count
+scale options are deferred to multi-worker balancing rather than exposed in the
+single-worker API):
 
-- The context's diagnostics accessor also remains undecided. Its contract must
+- The context's diagnostics accessor remains undecided. Its contract must
   specify borrowed or owned access and explain whether diagnostics can survive
   callback return. Do not promise retention or fabricate diagnostics to satisfy
   tests before that lifetime contract is agreed.
-- Decide whether minimum and maximum lease-count options belong in this
-  single-worker API. If retained, they need defined defaults, validation, and
-  observable behavior. Existing scaffolding must remain unchanged until that
-  decision is made.
 
 These are design decisions, not implementation choices delegated to an agent.
 The spec remains Draft. Record each accepted decision in the contract and its

@@ -223,27 +223,6 @@ async fn validates_timeout_and_checkpoint_boundaries() -> crate::Result<()> {
 }
 
 #[tokio::test]
-async fn validates_capped_and_uncapped_lease_counts() -> crate::Result<()> {
-    let fixture = Fixture::new().await?;
-    assert_rejected(
-        fixture
-            .latest()
-            .with_min_scale_count(2)
-            .with_max_scale_count(1),
-        StatusCode::BadRequest,
-        "max_scale_count",
-    );
-    for (minimum, maximum) in [(0, 0), (1, 1), (1, 2), (u32::MAX, 0), (u32::MAX, u32::MAX)] {
-        fixture
-            .latest()
-            .with_min_scale_count(minimum)
-            .with_max_scale_count(maximum)
-            .build()?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn build_and_unavailable_stop_do_not_issue_requests_or_invoke_handler() -> crate::Result<()> {
     #[derive(serde::Deserialize)]
     struct Order {
@@ -288,10 +267,6 @@ async fn build_and_unavailable_stop_do_not_issue_requests_or_invoke_handler() ->
     );
     assert_eq!(configuration.feed_poll_delay, Duration::from_secs(5));
     assert_eq!(configuration.bootstrap_timeout, Duration::from_secs(120));
-    assert_eq!(
-        (configuration.min_scale_count, configuration.max_scale_count),
-        (0, 0)
-    );
     assert!(!configuration._lease_verification_enabled_on_restart);
 
     let configured = fixture

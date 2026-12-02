@@ -183,8 +183,6 @@ pub struct ChangeFeedProcessorBuilder<T> {
     _max_item_count: MaxItemCountHint,
     feed_poll_delay: Duration,
     bootstrap_timeout: Duration,
-    min_scale_count: u32,
-    max_scale_count: u32,
     _lease_verification_enabled_on_restart: bool,
 }
 
@@ -291,8 +289,6 @@ where
             _max_item_count: MaxItemCountHint::Limit(DEFAULT_MAX_ITEM_COUNT),
             feed_poll_delay: Duration::from_secs(5),
             bootstrap_timeout: Duration::from_secs(120),
-            min_scale_count: 0,
-            max_scale_count: 0,
             _lease_verification_enabled_on_restart: false,
         }
     }
@@ -344,22 +340,6 @@ where
         self
     }
 
-    /// Sets the minimum target lease count; defaults to zero.
-    ///
-    /// This does not guarantee available work.
-    pub fn with_min_scale_count(mut self, minimum: u32) -> Self {
-        self.min_scale_count = minimum;
-        self
-    }
-
-    /// Sets the maximum owned lease count; zero (the default) means uncapped.
-    ///
-    /// A nonzero maximum must be at least the minimum target lease count.
-    pub fn with_max_scale_count(mut self, maximum: u32) -> Self {
-        self.max_scale_count = maximum;
-        self
-    }
-
     /// Selects whether restart would verify lease coverage; defaults to `false`.
     ///
     /// Missing coverage must not be restored without a safe resume position.
@@ -376,10 +356,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a bad-request error for blank names or disallowed
+    /// Returns a bad-request error for blank names, disallowed
     /// All Versions and Deletes start positions, zero checkpoint/bootstrap
-    /// intervals, durations outside the platform's monotonic-clock range, or
-    /// a nonzero maximum lease count below the minimum.
+    /// intervals, or durations outside the platform's monotonic-clock range.
     /// Selecting `DriverConfigured` without a configured source-driver provider fails.
     pub fn build(mut self) -> crate::Result<ChangeFeedProcessor<T>> {
         if let LeaseStorage::Custom { store } = &mut self._lease_storage {
@@ -404,11 +383,6 @@ where
         }
         validate_duration(self.bootstrap_timeout, false, "bootstrap_timeout")?;
         validate_duration(self.feed_poll_delay, true, "feed_poll_delay")?;
-        if self.max_scale_count != 0 && self.max_scale_count < self.min_scale_count {
-            return Err(invalid_configuration(
-                "nonzero max_scale_count must be at least min_scale_count",
-            ));
-        }
         Ok(ChangeFeedProcessor {
             _configuration: self,
             run: Mutex::new(None),

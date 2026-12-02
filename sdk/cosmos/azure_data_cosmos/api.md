@@ -1241,8 +1241,6 @@ pub mod feed {
         pub fn with_feed_poll_delay(self, delay: Duration) -> Self;
         pub fn with_lease_verification_enabled_on_restart(self, enabled: bool) -> Self;
         pub fn with_max_item_count(self, hint: MaxItemCountHint) -> Self;
-        pub fn with_max_scale_count(self, maximum: u32) -> Self;
-        pub fn with_min_scale_count(self, minimum: u32) -> Self;
         pub fn with_start_from_now(self) -> Self;
         pub fn with_start_time(self, time: OffsetDateTime) -> Self;
     }
