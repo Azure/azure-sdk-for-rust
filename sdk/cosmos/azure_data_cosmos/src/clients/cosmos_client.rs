@@ -78,6 +78,34 @@ pub struct CosmosClient {
     pub(crate) context: ClientContext,
 }
 
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
+#[cfg(feature = "unstable_change_feed_processor")]
+impl From<std::sync::Arc<azure_data_cosmos_driver::CosmosDriver>> for CosmosClient {
+    /// Wraps an already-configured driver without rebuilding it or performing I/O.
+    ///
+    /// Retains its provider, credentials, routing, and runtime. SDK binary
+    /// encoding honors resolved driver options with ordinary SDK defaults;
+    /// SDK diagnostics emission starts with no registered handlers.
+    fn from(driver: std::sync::Arc<azure_data_cosmos_driver::CosmosDriver>) -> Self {
+        let info = crate::diagnostics::CosmosClientInfo::from_endpoint(driver.account().endpoint());
+        let options = crate::options::OperationOptions::default();
+        let binary = crate::clients::resolve_binary_encoding(
+            driver
+                .operation_options_view(&options)
+                .binary_encoding()
+                .cloned(),
+        );
+        Self {
+            context: ClientContext::new(
+                driver,
+                binary,
+                crate::diagnostics::DiagnosticsHandlerChain::default(),
+                &info,
+            ),
+        }
+    }
+}
+
 impl CosmosClient {
     /// Creates a new [`CosmosClientBuilder`] for constructing a `CosmosClient`.
     ///

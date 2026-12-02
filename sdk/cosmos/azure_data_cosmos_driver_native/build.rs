@@ -152,6 +152,16 @@ fn generate_c_header() {
         ("FeedRangeHandle".into(), "feed_range_t".into()),
         ("DiagnosticsContext".into(), "diagnostics_t".into()),
         ("CosmosDiagnostics".into(), "diagnostics_t".into()),
+        // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
+        (
+            "CosmosCfpDiagnosticsReader".into(),
+            "cfp_diagnostics_reader_t".into(),
+        ),
+        (
+            "CosmosCfpDiagnosticsSnapshot".into(),
+            "cfp_diagnostics_snapshot_t".into(),
+        ),
+        ("CosmosCfpFailure".into(), "cfp_failure_t".into()),
         (
             "CosmosDiagnosticsVerbosity".into(),
             "diagnostics_verbosity_t".into(),
@@ -280,6 +290,10 @@ fn generate_c_header() {
     ]);
 
     let config = cbindgen::Config {
+        defines: HashMap::from([(
+            "feature = unstable_change_feed_processor".into(),
+            "COSMOS_FEATURE_CHANGE_FEED_PROCESSOR".into(),
+        )]),
         language: cbindgen::Language::C,
         header: Some(header),
         after_includes: Some(after_includes),

@@ -15,6 +15,11 @@ use crate::diagnostics::{CosmosOperationContext, DiagnosticsContext, Diagnostics
 #[doc(inline)]
 pub use azure_data_cosmos_driver::models::{ContinuationToken, FeedRange};
 pub use change_feed_iterator::ChangeFeedPageIterator;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01-public-api-and-configuration.md
+#[cfg(feature = "unstable_change_feed_processor")]
+pub use change_feed_processor::{
+    ChangeFeedProcessor, ChangeFeedProcessorBuilder, ChangeFeedProcessorContext,
+};
 pub use iterator::{QueryItemIterator, QueryPageIterator};
 pub use page::FeedPage;
 pub use query::{FeedScope, Query};
@@ -34,6 +39,15 @@ pub(crate) use page::FeedBody;
 // =========================================================================
 
 mod change_feed_iterator;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01-public-api-and-configuration.md
+#[cfg(feature = "unstable_change_feed_processor")]
+mod change_feed_processor;
+#[cfg(all(
+    test,
+    feature = "unstable_change_feed_processor",
+    feature = "__internal_in_memory_emulator"
+))]
+mod change_feed_processor_tests;
 mod iterator;
 mod page;
 mod query;

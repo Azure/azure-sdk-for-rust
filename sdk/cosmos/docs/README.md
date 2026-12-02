@@ -31,6 +31,10 @@ directly by Rust source remain with their crates.
 
 ## Specifications
 
+The single-worker CFP implementation sequence is in
+`specs/cfp-single-worker/index.md`. Its draft specs and placeholders define
+review increments, not a completed processor.
+
 | Number | Specification |
 | --- | --- |
 | 0001 | Configuration options (`specs/0001-configuration-options.md`) |

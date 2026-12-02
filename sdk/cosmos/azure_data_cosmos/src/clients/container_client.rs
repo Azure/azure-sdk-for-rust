@@ -36,6 +36,10 @@ use crate::{
     options::{DeleteContainerOptions, ReplaceContainerOptions, ThroughputOptions},
 };
 
+#[cfg(feature = "unstable_change_feed_processor")]
+pub(crate) type CfpReadDiagnosticsObserver =
+    std::sync::Arc<dyn Fn(&crate::diagnostics::DiagnosticsContext) + Send + Sync>;
+
 /// A client for working with a specific container in a Cosmos DB account.
 ///
 /// You can get a `Container` by calling [`DatabaseClient::container_client()`](crate::clients::DatabaseClient::container_client()).
@@ -46,6 +50,30 @@ pub struct ContainerClient {
 }
 
 impl ContainerClient {
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn cfp_read_diagnostics_observer(&self) -> Option<CfpReadDiagnosticsObserver> {
+        if self.context.diagnostics_handlers.is_empty() {
+            return None;
+        }
+        let context = self.context.clone();
+        let op_context = self.operation_context("query_change_feed");
+        Some(std::sync::Arc::new(move |diagnostics| {
+            context.dispatch_diagnostics(diagnostics, || op_context.clone());
+        }))
+    }
+
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn change_feed_source(
+        &self,
+    ) -> (
+        std::sync::Arc<azure_data_cosmos_driver::CosmosDriver>,
+        ContainerReference,
+    ) {
+        (self.context.driver.clone(), self.container_ref.clone())
+    }
+
     /// Reads selected items, logical partitions, or feed ranges as unordered pages.
     ///
     /// Duplicate selections are removed. Missing or filtered-out items are

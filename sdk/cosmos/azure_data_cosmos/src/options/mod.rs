@@ -27,6 +27,9 @@ pub use azure_data_cosmos_driver::options::{
 pub use batch::{
     BatchDeleteOptions, BatchOptions, BatchReadOptions, BatchReplaceOptions, BatchUpsertOptions,
 };
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01-public-api-and-configuration.md
+#[cfg(feature = "unstable_change_feed_processor")]
+pub use change_feed::{ChangeFeedCheckpointPolicy, LeaseStoreOptions};
 pub use change_feed::{ChangeFeedMode, ChangeFeedOptions, ChangeFeedStartFrom};
 pub(crate) use client::CosmosClientOptions;
 #[cfg(feature = "unstable_delete_by_partition_key")]

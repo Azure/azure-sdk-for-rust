@@ -1662,6 +1662,8 @@ pub(crate) struct HedgeFanout {
 /// All methods on this builder are `pub(crate)` as it is an internal type.
 #[derive(Debug)]
 pub(crate) struct DiagnosticsContextBuilder {
+    #[cfg(feature = "unstable_change_feed_processor")]
+    processor: Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics>,
     /// Operation-level activity ID.
     activity_id: ActivityId,
 
@@ -1733,6 +1735,8 @@ impl DiagnosticsContextBuilder {
     pub(crate) fn new(activity_id: ActivityId, options: Arc<DiagnosticsOptions>) -> Self {
         let clock_anchor = ClockAnchor::now();
         Self {
+            #[cfg(feature = "unstable_change_feed_processor")]
+            processor: crate::change_feed::diagnostics::current(),
             activity_id,
             started_at: clock_anchor.instant,
             clock_anchor,
@@ -1836,6 +1840,8 @@ impl DiagnosticsContextBuilder {
         Self {
             activity_id: self.activity_id.clone(),
             started_at: Instant::now(),
+            #[cfg(feature = "unstable_change_feed_processor")]
+            processor: self.processor.clone(),
             clock_anchor: self.clock_anchor,
             requests: Vec::with_capacity(2),
             status: None,
@@ -2278,6 +2284,8 @@ impl DiagnosticsContextBuilder {
 
         DiagnosticsContext {
             activity_id: self.activity_id,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            processor: self.processor,
             started_at: self.started_at,
             start_time_utc: self.clock_anchor.system_time_at(self.started_at),
             duration,
@@ -2331,6 +2339,10 @@ impl DiagnosticsContextBuilder {
 /// immutable. All data is frozen at completion time, and no further mutations are possible.
 /// This enables lock-free access and efficient sharing via `Arc`.
 ///
+/// With processor support enabled, the optional processor reader is a separate
+/// live view of its originating run. Explicitly reading that view does not
+/// mutate or serialize additional state into this request context.
+///
 /// # Efficient Multi-Read
 ///
 /// The [`requests`](Self::requests) method returns `Arc<Vec<RequestDiagnostics>>`,
@@ -2348,6 +2360,9 @@ impl DiagnosticsContextBuilder {
 /// - **Detailed**: Full information about every request
 #[non_exhaustive]
 pub struct DiagnosticsContext {
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
+    #[cfg(feature = "unstable_change_feed_processor")]
+    processor: Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics>,
     /// Operation-level activity ID.
     activity_id: ActivityId,
 
@@ -2525,6 +2540,18 @@ fn aggregate_run_rollup(sources: &[Arc<DiagnosticsContext>], cap: usize) -> Aggr
 }
 
 impl DiagnosticsContext {
+    /// Returns the originating change feed processor run's live failure reader.
+    ///
+    /// Unrelated requests return `None`. Reading the associated processor does
+    /// not change this request's immutable timing, charges, history, or JSON.
+    /// Retaining the reader does not retain the request or processor tasks.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub fn change_feed_processor_diagnostics(
+        &self,
+    ) -> Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics> {
+        self.processor.clone()
+    }
+
     /// **Internal escape hatch — do not call.**
     ///
     /// Synthesizes a placeholder [`DiagnosticsContext`] for legacy SDK code
@@ -2628,6 +2655,8 @@ impl DiagnosticsContext {
             .unwrap_or_else(ClockAnchor::now);
         DiagnosticsContext {
             activity_id,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            processor: crate::change_feed::diagnostics::current(),
             started_at: start.instant,
             start_time_utc: start.system_time,
             duration,
@@ -2936,6 +2965,8 @@ impl DiagnosticsContext {
 
         Some(DiagnosticsContext {
             activity_id: last.activity_id.clone(),
+            #[cfg(feature = "unstable_change_feed_processor")]
+            processor: last.processor.clone(),
             started_at: first.started_at,
             start_time_utc: first.start_time_utc,
             duration: aggregated_duration,
@@ -3380,6 +3411,8 @@ impl DiagnosticsContext {
     pub(crate) fn clone_with_operation_name(&self, operation_name: Option<Arc<str>>) -> Self {
         DiagnosticsContext {
             activity_id: self.activity_id.clone(),
+            #[cfg(feature = "unstable_change_feed_processor")]
+            processor: self.processor.clone(),
             started_at: self.started_at,
             start_time_utc: self.start_time_utc,
             duration: self.duration,
@@ -3720,6 +3753,8 @@ impl Clone for DiagnosticsContext {
     fn clone(&self) -> Self {
         Self {
             activity_id: self.activity_id.clone(),
+            #[cfg(feature = "unstable_change_feed_processor")]
+            processor: self.processor.clone(),
             started_at: self.started_at,
             start_time_utc: self.start_time_utc,
             duration: self.duration,

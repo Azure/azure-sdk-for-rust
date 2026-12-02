@@ -1261,12 +1261,20 @@ pub(crate) async fn build_unordered_merge(
     // means "nothing has been polled yet". A resume that already carries saved
     // continuations must NOT prime: those ranges would re-poll from their real
     // ETags and the discarded primed page would lose real data.
+    // CFP returns the first page, including empty pages; pull readers retain whole-scope priming.
     let prime_on_first_drain = operation.request_headers().full_fidelity_feed
+        && !operation.change_feed_processing
         && saved_tokens.as_ref().is_none_or(|tokens| tokens.is_empty());
 
     let resolved = topology_provider
         .resolve_ranges(feed_range, PartitionRoutingRefresh::UseCached)
         .await?;
+
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
+    #[cfg(feature = "unstable_change_feed_processor")]
+    if operation.change_feed_processing && resolved.len() > 1 {
+        return Err(crate::change_feed::topology::planning_split());
+    }
 
     let mut request_nodes: Vec<Box<dyn PipelineNode>> = Vec::new();
 

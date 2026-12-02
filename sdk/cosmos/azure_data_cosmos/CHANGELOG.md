@@ -4,6 +4,15 @@
 
 ### Features Added
 
+- Added run-bound change feed processor failure snapshots through batch and processor diagnostics, with sanitized lifecycle logs and independent old-run readers.
+- Added Deferred typed change feed processing with persisted-time interval checks, ordinary shutdown flushing, and persisted-only split inheritance.
+- Added crash-safe CFP split handoff and restart reconciliation, preserving saved child progress and logical leases across physical merges.
+- Added run-scoped processor cancellation, tracked startup/shutdown settlement, shared stop outcomes, and restart from actual saved progress without saving checkpoints for incomplete callbacks.
+- Added Eager typed change feed callbacks, one-page driver polling, conditional durable checkpoints, and round-robin retry-later handling without reacquiring safely owned failed leases.
+- Added workload initialization through the selected lease store, including the built-in Cosmos provider, conditional bootstrap claims, compatible range coverage, and partial-initialization recovery.
+- Added ownership-only processor start/stop with conditional acquisition, independent 10-second lease renewal, 90-second expiration, and serialized release; no feed polling or handlers run.
+- Added `LeaseStoreOptions::{CosmosDb, DriverConfigured}` for change feed backend selection and feature-gated `CosmosClient::from(Arc<CosmosDriver>)` composition using the same configured driver.
+- Added change feed processor configuration behind `unstable_change_feed_processor`; feed processing remains unavailable.
 - Reuse `QueryOptions::max_buffered_query_window` to cap unique groups retained by cross-partition `GROUP BY` (default 1000); queries exceeding the cap fail before returning partial results, without requiring TOP/LIMIT. ([#5684](https://github.com/Azure/azure-sdk-for-rust/pull/5684))
 - Added `ContainerClient::begin_delete_by_partition_key` behind the off-by-default `unstable_delete_by_partition_key` feature to start background deletion of items in a logical partition. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 - Added UTC timestamps to diagnostics JSON and `DiagnosticsContext::start_time()` for correlating operations with service incidents. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
@@ -16,10 +25,14 @@
 
 ### Breaking Changes
 
+- Lease records require `last_heartbeat_at` instead of `heartbeat_at`; legacy-only or mixed-field records are rejected without migration.
+- CFP accepts only Now or timestamp starts; beginning and customer-supplied continuation setters are removed without changing the pull-reader API.
+- Custom change feed stores now implement the driver-owned `ChangeFeedLeaseStore`; the SDK no longer exports duplicate storage types or accepts provider callbacks in its processor builder.
 - Consumed legacy single-request prefix checkpoints cannot safely resume across physical ranges and are rejected; start a new feed with an explicit start position. Older unpolled single-request checkpoints require the original start on resume. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 
 ### Bugs Fixed
 
+- Initialize tagged coordination records with empty `processed_at`, preserve saved fields, and reject overlap unless validated through an explicit split handoff.
 - Keep shared partition topology loading independent of caller deadlines and cancellation, so other callers can reuse completed pages without restarting the fill. Dropping the final external driver owner aborts pending fills, including overlapping fills for different containers. Token acquisition remains unbounded while the driver is owned. ([#5603](https://github.com/Azure/azure-sdk-for-rust/pull/5603))
 - Preserve query routing for complex FROM sources and JOIN aliases by limiting Rust-local planning to proven container-document references; reject unescaped keyword aliases and distinguish actual OFFSET clauses during rewriting. ([#5664](https://github.com/Azure/azure-sdk-for-rust/pull/5664))
 - Retain partition-key-range pages across HTTP 429 retries, bypassing configured throttle caps until success, a non-429 result, deadline, or cancellation; persistent throttling without a deadline or cancellation can wait indefinitely, while joined callers keep independent deadlines. ([#5595](https://github.com/Azure/azure-sdk-for-rust/pull/5595))

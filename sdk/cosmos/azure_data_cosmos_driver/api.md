@@ -13,6 +13,7 @@
 - `native_tls`
 - `rustls`
 - `tokio`
+- `unstable_change_feed_processor`
 - `unstable_dtx`
 - `unstable_patch`
 
@@ -172,6 +173,188 @@ pub mod binary_json {
         pub fn encode(value: &serde_json::Value) -> Vec<u8>;
     }
 }
+#[cfg(feature = "unstable_change_feed_processor")]
+pub mod change_feed {
+    pub struct CosmosLeaseStore {
+    }
+    impl CosmosLeaseStore {
+        pub fn new(driver: Arc<CosmosDriver>, container: ContainerReference) -> Self;
+        pub async fn validate(&self) -> Result<()>;
+    }
+    #[async_trait]
+    impl ChangeFeedLeaseStore for CosmosLeaseStore {
+        fn classify_error(&self, error: &CosmosError) -> LeaseStoreErrorClassification;
+        async fn create(&self, namespace: &str, id: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
+        async fn delete(&self, namespace: &str, id: &str, expected_version: &str) -> Result<LeaseStoreMutation<()>>;
+        async fn list(&self, namespace: &str, continuation: Option<&str>, limit: NonZeroU32) -> Result<LeaseStorePage>;
+        async fn read(&self, namespace: &str, id: &str) -> Result<Option<LeaseStoreEntry>>;
+        async fn replace(&self, namespace: &str, id: &str, expected_version: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct LeaseStoreEntry {
+        pub id: String,
+        pub payload: Vec<u8>,
+        pub version: String,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct LeaseStoreErrorClassification {
+        pub retry_disposition: LeaseStoreRetryDisposition,
+        pub write_outcome: LeaseStoreWriteOutcome,
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct LeaseStorePage {
+        pub entries: Vec<LeaseStoreEntry>,
+        pub continuation: Option<String>,
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum LeaseStoreMutation<T> {
+        Applied(T),
+        AlreadyExists,
+        NotFound,
+        VersionMismatch,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum LeaseStoreRetryDisposition {
+        Retryable,
+        NonRetryable,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum LeaseStoreWriteOutcome {
+        NotApplied,
+        Unknown,
+    }
+    #[async_trait]
+    pub trait ChangeFeedLeaseStore: Send + Sync {
+        fn classify_error(&self, error: &CosmosError) -> LeaseStoreErrorClassification;
+        async fn create(&self, namespace: &str, id: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
+        async fn delete(&self, namespace: &str, id: &str, expected_version: &str) -> Result<LeaseStoreMutation<()>>;
+        async fn list(&self, namespace: &str, continuation: Option<&str>, limit: NonZeroU32) -> Result<LeaseStorePage>;
+        async fn read(&self, namespace: &str, id: &str) -> Result<Option<LeaseStoreEntry>>;
+        async fn replace(&self, namespace: &str, id: &str, expected_version: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
+    }
+    pub mod cancellation {
+        pub struct RunCancellation {
+        }
+        impl RunCancellation {
+            pub fn admit<T, impl FnOnce() -> T: FnOnce() -> T>(&self, action: impl FnOnce() -> T) -> Result<T>;
+            pub fn check(&self) -> Result<()>;
+            pub fn diagnostics(&self) -> Option<super::diagnostics::ChangeFeedProcessorDiagnostics>;
+            pub fn error() -> CosmosError;
+            pub fn is_canceled(error: &CosmosError) -> bool;
+            pub fn is_requested(&self) -> bool;
+            pub async fn issued<T, impl Future<Output = Result<T>>: Future<Output = Result<T>>>(&self, future: impl Future<Output = Result<T>>) -> Result<T>;
+            pub fn request(&self);
+            pub async fn requested(&self);
+            pub async fn wait<T, impl Future<Output = Result<T>>: Future<Output = Result<T>>>(&self, future: impl Future<Output = Result<T>>) -> Result<T>;
+        }
+        impl Default for RunCancellation {
+            fn default() -> Self;
+        }
+    }
+    pub mod diagnostics {
+        #[derive(Clone)]
+        pub struct ChangeFeedProcessorDiagnostics(/* private fields */);
+        impl ChangeFeedProcessorDiagnostics {
+            pub fn snapshot(&self) -> Result<ChangeFeedProcessorDiagnosticsSnapshot>;
+        }
+        impl Debug for ChangeFeedProcessorDiagnostics {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+        }
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct ChangeFeedProcessorDiagnosticsSnapshot {
+        }
+        impl ChangeFeedProcessorDiagnosticsSnapshot {
+            pub fn failures(&self) -> &[ChangeFeedProcessorFailure];
+            pub fn worker_name(&self) -> &str;
+            pub fn workload_name(&self) -> &str;
+        }
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct ChangeFeedProcessorFailure {
+        }
+        impl ChangeFeedProcessorFailure {
+            pub fn lease_token(&self) -> Option<&str>;
+            pub fn message(&self) -> &str;
+            pub fn observed_at(&self) -> OffsetDateTime;
+            pub fn phase(&self) -> ChangeFeedProcessorPhase;
+        }
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        #[non_exhaustive]
+        #[repr(u32)]
+        pub enum ChangeFeedProcessorPhase {
+            Initialization = 1,
+            Acquisition = 2,
+            Renewal = 3,
+            SourceRead = 4,
+            Deserialization = 5,
+            ApplicationCallback = 6,
+            Acknowledgment = 7,
+            Checkpoint = 8,
+            TopologyRecovery = 9,
+            Release = 10,
+            Shutdown = 11,
+        }
+        impl TryFrom<u32> for ChangeFeedProcessorPhase {
+            type Error = CosmosError;
+            fn try_from(value: u32) -> Result<Self>;
+        }
+    }
+    pub mod initialization {
+        pub async fn initialize_workload(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: WorkloadInitializationOptions) -> crate::Result<()>;
+        pub struct WorkloadInitializationOptions {
+            pub workload_name: String,
+            pub worker_name: String,
+            pub feed_mode: WorkloadFeedMode,
+            pub bootstrap_timeout: std::time::Duration,
+            pub verify_lease_coverage: bool,
+        }
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+        pub enum WorkloadFeedMode {
+            LatestVersion,
+            AllVersionsAndDeletes,
+        }
+    }
+    pub mod ownership {
+        pub async fn start_lease_ownership(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::initialization::WorkloadInitializationOptions) -> crate::Result<LeaseOwnershipRuntime>;
+        pub async fn start_lease_ownership_with_cancellation(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::initialization::WorkloadInitializationOptions, cancellation: std::sync::Arc<crate::change_feed::cancellation::RunCancellation>) -> crate::Result<LeaseOwnershipRuntime>;
+        pub struct LeaseOwnershipRuntime {
+        }
+        impl LeaseOwnershipRuntime {
+            pub fn cancellation(&self) -> Arc<RunCancellation>;
+            pub fn is_running(&self) -> bool;
+            pub async fn stop(&self) -> Result<()>;
+        }
+    }
+    pub mod processing {
+        pub struct ChangeFeedBatch {
+        }
+        impl ChangeFeedBatch {
+            pub fn abandon(self);
+            pub async fn acknowledge(self, processed_at: Option<OffsetDateTime>) -> Result<()>;
+            pub async fn lease_id(&self) -> String;
+            pub fn response(&self) -> &CosmosResponse;
+        }
+        pub struct ChangeFeedDriverProcessor {
+        }
+        impl ChangeFeedDriverProcessor {
+            pub fn is_processing_stopped(&self) -> bool;
+            pub fn new(source: Arc<CosmosDriver>, container: ContainerReference, ownership: Arc<LeaseOwnershipRuntime>, options: ChangeFeedProcessingOptions) -> Result<Self>;
+            pub async fn next_batch(&self) -> Result<ChangeFeedBatch>;
+            pub async fn settle_recovery(&self) -> Result<()>;
+            pub async fn stop(&self) -> Result<()>;
+            pub fn stop_processing(&self);
+            pub fn with_deferred_persistence(self, max_interval: Duration) -> Result<Self>;
+        }
+        impl Drop for ChangeFeedDriverProcessor {
+            fn drop(&mut self);
+        }
+        pub struct ChangeFeedProcessingOptions {
+            pub start: crate::models::ChangeFeedStartFrom,
+            pub mode: crate::change_feed::initialization::WorkloadFeedMode,
+            pub max_item_count: crate::models::MaxItemCountHint,
+            pub idle_delay: std::time::Duration,
+        }
+    }
+}
 pub mod diagnostics {
     #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
     #[non_exhaustive]
@@ -212,6 +395,8 @@ pub mod diagnostics {
     }
     impl DiagnosticsContext {
         pub fn activity_id(&self) -> &ActivityId;
+        #[cfg(feature = "unstable_change_feed_processor")]
+        pub fn change_feed_processor_diagnostics(&self) -> Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics>;
         pub fn clone_with_status(&self, status: CosmosStatus) -> Self;
         pub fn compaction(&self) -> Option<&CompactionInfo>;
         pub fn duration(&self) -> Duration;
@@ -2705,6 +2890,8 @@ pub mod options {
     impl DriverOptions {
         pub fn account(&self) -> &AccountReference;
         pub fn builder(account: AccountReference) -> DriverOptionsBuilder;
+        #[cfg(feature = "unstable_change_feed_processor")]
+        pub fn change_feed_lease_store(&self) -> Option<&Arc<dyn ChangeFeedLeaseStore>>;
         #[cfg(feature = "fault_injection")]
         pub fn fault_injection_rules(&self) -> Option<&[Arc<FaultInjectionRule>]>;
         pub fn hedging_options(&self) -> &HedgingOptions;
@@ -2721,6 +2908,8 @@ pub mod options {
     impl DriverOptionsBuilder {
         pub fn build(self) -> DriverOptions;
         pub fn new(account: AccountReference) -> Self;
+        #[cfg(feature = "unstable_change_feed_processor")]
+        pub fn with_change_feed_lease_store(self, store: Arc<dyn ChangeFeedLeaseStore>) -> Self;
         #[cfg(feature = "fault_injection")]
         pub fn with_fault_injection_rules(self, rules: Vec<Arc<FaultInjectionRule>>) -> crate::error::Result<Self>;
         pub fn with_hedging_options(self, options: HedgingOptions) -> Self;

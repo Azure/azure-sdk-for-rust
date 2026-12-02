@@ -4,6 +4,14 @@
 
 ### Features Added
 
+- Added per-phase CFP failure readers, request-diagnostics associations, and occurrence-time logs without retaining request bodies, tokens, or exception graphs.
+- Added acquisition-owned Deferred progress, serialized checkpoint snapshots, and bounded shutdown draining while maintaining ownership.
+- Added CFP-visible topology recovery with immutable split journals, same-ID retirement fencing, crash reconciliation, and logical-range preservation after physical merges.
+- Added ordered run cancellation and tracked acknowledgment settlement, preserving conditional cleanup and safe replay when lifecycle or acknowledgment waits are dropped.
+- Added acquisition-bound one-page change feed batches with durable Eager acknowledgment, safe abandonment, per-I/O source timeouts, and bounded poll retries.
+- Added bounded workload initialization with versioned coordination records, conditional claim takeover/release, and split-parent coverage preservation, without feed polling or range ownership.
+- Added conditional lease ownership with per-acquisition serialization, independent heartbeat scheduling, bounded classified retries, and fail-closed release/ownership-loss handling.
+- Added driver-owned lease-store records, typed failure classification, direct provider configuration, and the built-in Cosmos provider behind `unstable_change_feed_processor`; feed processing remains unavailable.
 - Enforce `PlanOptions::max_buffered_query_window` as a runtime cap on unique groups retained by cross-partition `GROUP BY` (default 1000); exceeding it returns 400/20130 before partial results are emitted. ([#5684](https://github.com/Azure/azure-sdk-for-rust/pull/5684))
 - Added the container-scoped `CosmosOperation::delete_by_partition_key` operation and in-memory emulator support. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 - Added UTC timestamps to operation, attempt, and event diagnostics, with `SystemTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
@@ -17,10 +25,16 @@
 
 ### Breaking Changes
 
+- Lease records require nullable `last_heartbeat_at` instead of `heartbeat_at`; releasing ownership preserves its historical heartbeat and saved progress.
+- Coordination records require a `record_type` tag and lease handoff links; previous `schema_version` records are rejected without migration.
 - Consumed legacy single-request prefix checkpoints cannot safely resume across physical ranges and are rejected; start a new feed with an explicit start position. Older unpolled single-request checkpoints require the original start on resume. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 
 ### Bugs Fixed
 
+- Match discovered intervals to adjacent, non-overlapping lease coverage in linear time after sorting, preserving parent leases while rejecting coexisting parent/child documents.
+- Cosmos lease storage uses the supplied client's consistency, regional routing, and write-mode behavior without lease-specific checks, prerequisites, or overrides; conditional writes and classified failures are preserved.
+- Retry classified initialization failures within the original deadline and reconcile uncertain lease/completion creates without adopting uncertain claim authority or overwriting progress.
+- Keep initialization claim checks inside bounded create slots instead of serializing lease admission, while stopping unissued writes after a create failure.
 - Keep shared partition-key-range fills running when an initiating caller times out or cancels, preserving pagination progress for other callers. Dropping the final external driver owner aborts pending fills, including overlapping fills for different containers. Token acquisition remains unbounded while the driver is owned. ([#5603](https://github.com/Azure/azure-sdk-for-rust/pull/5603))
 - Fall back to native/Gateway planning for derived-table and nested document sources, standalone array iterators, and source-less aggregates; prevent JOIN aliases from being mistaken for partition keys, reject unescaped keyword aliases, and use parsed clause boundaries for query rewrites. ([#5664](https://github.com/Azure/azure-sdk-for-rust/pull/5664))
 - Fixed metadata writes such as container delete, container replace, and offer replace failing with HTTP 500 or 404 by sending `Prefer: return=minimal` only for item writes, not for database, container, script, or offer operations. ([#5673](https://github.com/Azure/azure-sdk-for-rust/pull/5673))
