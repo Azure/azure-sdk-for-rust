@@ -784,12 +784,14 @@ async fn process_batches<T>(
     }
 }
 
+// Catch handler panics (including sync panics before the first `.await`) so a buggy
+// callback only fails this lease turn instead of crashing the entire worker task.
 async fn invoke_handler<T>(
     handler: &BoxedChangeFeedHandler<T>,
     context: ChangeFeedProcessorContext,
     items: Vec<ChangeFeedItem<T>>,
 ) -> crate::Result<()> {
-    AssertUnwindSafe(handler(context, items))
+    AssertUnwindSafe(async { handler(context, items).await })
         .catch_unwind()
         .await
         .unwrap_or_else(|panic| {
