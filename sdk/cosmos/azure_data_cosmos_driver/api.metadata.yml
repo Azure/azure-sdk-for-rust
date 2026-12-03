@@ -1,5 +1,5 @@
-apiHash: 86f91aa0cb3c8ee91f08c7817337a34465242b525e2e4eeca26b591b692f29d5
-packageVersion: 1.0.0
+apiHash: 81706268ff86ed9719f5660a0b7a886ee5e52c87be02d0741c78ae4e8b18a162
+packageVersion: 1.1.0
 packageRelativePath: sdk/cosmos/azure_data_cosmos_driver
 parserVersion: 2.3.1
 rustVersion: 1.97.0-nightly

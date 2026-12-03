@@ -13,6 +13,8 @@
 - `native_tls`
 - `rustls`
 - `tokio`
+- `unstable_dtx`
+- `unstable_patch`
 
 ```rust
 #![crate_name = "azure_data_cosmos_driver"]
@@ -39,6 +41,8 @@ pub use azure_data_cosmos_driver::diagnostics::diagnostics_context::RequestHandl
 pub use azure_data_cosmos_driver::models::response_body::ResponseBody;
 pub use azure_data_cosmos_driver::error::Result;
 pub use azure_data_cosmos_driver::error::cosmos_status::SubStatusCode;
+#[cfg(feature = "__internal_transport_observer")]
+pub use azure_data_cosmos_driver::pipeline::transport::observer as transport_observer;
 pub mod binary_json {
     pub use azure_data_cosmos_driver::binary_json::error::BinaryError;
     pub use azure_data_cosmos_driver::binary_json::error::Result;
@@ -181,6 +185,10 @@ pub mod diagnostics {
         pub status: crate::models::CosmosStatus,
         pub execution_context: super::diagnostics_context::ExecutionContext,
         pub count: usize,
+        #[serde(serialize_with = "azure_core::time::rfc3339::serialize")]
+        pub first_start_time_utc: azure_core::time::OffsetDateTime,
+        #[serde(serialize_with = "azure_core::time::rfc3339::serialize")]
+        pub last_start_time_utc: azure_core::time::OffsetDateTime,
         pub total_request_charge: crate::models::RequestCharge,
         pub min_duration_ms: u64,
         pub max_duration_ms: u64,
@@ -206,12 +214,14 @@ pub mod diagnostics {
     }
     impl DiagnosticsContext {
         pub fn activity_id(&self) -> &ActivityId;
+        pub fn clone_with_status(&self, status: CosmosStatus) -> Self;
         pub fn compaction(&self) -> Option<&CompactionInfo>;
         pub fn duration(&self) -> Duration;
         pub fn effective_status(&self) -> Option<CosmosStatus>;
         pub fn fault_injection_enabled(&self) -> bool;
         pub fn hedge_diagnostics(&self) -> Option<&HedgeDiagnostics>;
         pub fn hedging_started(&self) -> bool;
+        pub fn invalid_utf8_was_recovered(&self) -> bool;
         pub fn is_completed(&self) -> bool;
         pub fn is_failure(&self) -> bool;
         pub fn is_threshold_violated(&self, thresholds: &DiagnosticsThresholds) -> bool;
@@ -225,6 +235,7 @@ pub mod diagnostics {
         pub fn requests(&self) -> Arc<Vec<RequestDiagnostics>>;
         pub fn responded_regions(&self) -> Vec<&Region>;
         pub fn retained_request_count(&self) -> usize;
+        pub fn start_time(&self) -> OffsetDateTime;
         pub fn status(&self) -> Option<&CosmosStatus>;
         pub fn threshold_breach_for(&self, thresholds: &DiagnosticsThresholds, operation_name: Option<&str>) -> Option<ThresholdBreach>;
         pub fn to_json_string(&self, verbosity: Option<DiagnosticsVerbosity>) -> &str;
@@ -305,6 +316,7 @@ pub mod diagnostics {
         pub fn request_sent(&self) -> RequestSentStatus;
         pub fn server_duration_ms(&self) -> Option<f64>;
         pub fn session_token(&self) -> Option<&str>;
+        pub fn start_time(&self) -> OffsetDateTime;
         pub fn started_at(&self) -> Instant;
         pub fn status(&self) -> &CosmosStatus;
         pub fn timed_out(&self) -> bool;
@@ -323,6 +335,7 @@ pub mod diagnostics {
         pub fn event_type(&self) -> &RequestEventType;
         pub fn new(event_type: RequestEventType) -> Self;
         pub fn timestamp(&self) -> Instant;
+        pub fn timestamp_utc(&self) -> OffsetDateTime;
         pub fn with_details<impl Into<String>: Into<String>>(self, details: impl Into<String>) -> Self;
         pub fn with_duration(event_type: RequestEventType, duration: Duration) -> Self;
     }
@@ -411,6 +424,7 @@ pub mod diagnostics {
         ResponseHeadersReceived,
         TransportComplete,
         TransportFailed,
+        CompoundSessionTokenFallback,
     }
     impl RequestEventType {
         pub fn as_str(&self) -> &str;
@@ -721,6 +735,7 @@ pub mod error {
         pub const AUTHENTICATION_TOKEN_ACQUISITION_FAILED: crate::error::CosmosStatus = _;
         pub const CLIENT_BAD_REQUEST: crate::error::CosmosStatus = _;
         pub const CLIENT_BUFFERED_QUERY_CONTINUATION_UNSUPPORTED: crate::error::CosmosStatus = _;
+        pub const CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED: crate::error::CosmosStatus = _;
         pub const CLIENT_BUFFERED_QUERY_REQUIRES_FINITE_WINDOW: crate::error::CosmosStatus = _;
         pub const CLIENT_BUILD_RESPONSE_INVOKED_ON_FAILURE: crate::error::CosmosStatus = _;
         pub const CLIENT_CHANGE_FEED_PIPELINE_UNEXPECTEDLY_DRAINED: crate::error::CosmosStatus = _;
@@ -1280,6 +1295,7 @@ pub mod in_memory_emulator {
         pub fn throttling_enabled(&self) -> bool;
         pub fn topology_snapshot(&self) -> TopologySnapshot;
         pub fn with_consistency(self, level: ConsistencyLevel) -> Self;
+        pub fn with_continuous_backup(self, enabled: bool) -> Self;
         pub fn with_cross_region_hedging_disabled(self, disabled: bool) -> Self;
         pub fn with_per_partition_failover(self, enabled: bool) -> Self;
         pub fn with_replication_config(self, config: ReplicationConfig) -> Self;
@@ -1343,6 +1359,7 @@ pub mod in_memory_emulator {
 pub mod models {
     pub use azure_data_cosmos_driver::models::effective_partition_key::EffectivePartitionKey;
     pub fn is_database_rid(rid: &str) -> bool;
+    pub fn partition_key_bounds(partition_key: &crate::models::PartitionKey, definition: &crate::models::PartitionKeyDefinition) -> crate::error::Result<FeedRange>;
     #[derive(Clone, Debug)]
     #[non_exhaustive]
     pub struct AccountReference(/* private fields */);
@@ -1484,6 +1501,7 @@ pub mod models {
         pub fn create_database(account: AccountReference) -> Self;
         pub fn create_item(item: ItemReference) -> Self;
         pub fn db_operation_name(&self) -> Option<&'static str>;
+        pub fn delete_by_partition_key(container: ContainerReference, partition_key: PartitionKey) -> Self;
         pub fn delete_container(container: ContainerReference) -> Self;
         pub fn delete_database(database: DatabaseReference) -> Self;
         pub fn delete_item(item: ItemReference) -> Self;
@@ -1516,6 +1534,7 @@ pub mod models {
         pub fn read_container_by_rid<impl Into<std::borrow::Cow<'static, str>>: Into<std::borrow::Cow<'static, str>>, impl Into<std::borrow::Cow<'static, str>>: Into<std::borrow::Cow<'static, str>>>(account: AccountReference, db_rid: impl Into<std::borrow::Cow<'static, str>>, container_rid: impl Into<std::borrow::Cow<'static, str>>) -> Self;
         pub fn read_database(database: DatabaseReference) -> Self;
         pub fn read_item(item: ItemReference) -> Self;
+        pub fn read_many<impl Into<crate::read_many::ItemSelector>: Into<crate::read_many::ItemSelector>>(container: ContainerReference, selection: impl Into<crate::read_many::ItemSelector>) -> Self;
         pub fn read_offer<impl Into<Cow<'static, str>>: Into<Cow<'static, str>>>(account: AccountReference, offer_id: impl Into<Cow<'static, str>>) -> Self;
         pub fn replace_container(container: ContainerReference) -> Self;
         pub fn replace_item(item: ItemReference) -> Self;
@@ -2022,8 +2041,10 @@ pub mod models {
         pub operations: Vec<PatchOperation>,
     }
     impl PatchInstructions {
+        pub fn filter_predicate(&self) -> Option<&str>;
         pub fn is_retry_safe(&self) -> bool;
         pub fn new() -> Self;
+        pub fn with_filter_predicate<impl Into<Cow<'static, str>>: Into<Cow<'static, str>>>(self, predicate: impl Into<Cow<'static, str>>) -> Self;
         pub fn with_operation(self, operation: PatchOperation) -> Self;
     }
     impl From<Vec<PatchOperation>> for PatchInstructions {
@@ -2305,6 +2326,7 @@ pub mod models {
         CommitDistributedTransaction,
         #[cfg(feature = "unstable_dtx")]
         ReadDistributedTransaction,
+        DeleteByPartitionKey,
     }
     impl OperationType {
         pub fn as_str(self) -> &'static str;
@@ -2694,6 +2716,9 @@ pub mod options {
         pub fn operation_options(&self) -> &Arc<OperationOptions>;
         pub fn partition_failover_options(&self) -> &PartitionFailoverOptions;
         pub fn preferred_regions(&self) -> &[Region];
+        pub fn resource_name_validation_enabled(&self) -> bool;
+        #[cfg(feature = "__internal_transport_observer")]
+        pub fn transport_observer(&self) -> Option<&Arc<dyn TransportObserver>>;
         pub fn user_agent_suffix(&self) -> Option<&UserAgentSuffix>;
     }
     #[derive(Clone, Debug)]
@@ -2709,6 +2734,9 @@ pub mod options {
         pub fn with_operation_options(self, options: OperationOptions) -> Self;
         pub fn with_partition_failover_options(self, options: PartitionFailoverOptions) -> Self;
         pub fn with_preferred_regions(self, regions: Vec<Region>) -> Self;
+        pub fn with_resource_name_validation(self, enabled: bool) -> Self;
+        #[cfg(feature = "__internal_transport_observer")]
+        pub fn with_transport_observer(self, observer: Arc<dyn TransportObserver>) -> Self;
         pub fn with_user_agent_suffix(self, suffix: UserAgentSuffix) -> Self;
     }
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2787,6 +2815,7 @@ pub mod options {
         pub availability_strategy: Option<crate::options::AvailabilityStrategy>,
         pub custom_headers: Option<std::collections::HashMap<azure_core::http::headers::HeaderName, azure_core::http::headers::HeaderValue>>,
         pub binary_encoding: Option<crate::options::BinaryEncodingOptions>,
+        pub utf8_decoding_mode: Option<crate::options::Utf8DecodingMode>,
     }
     #[automatically_derived]
     impl OperationOptions {
@@ -2817,6 +2846,7 @@ pub mod options {
         pub fn with_session_capturing_disabled(self, value: bool) -> Self;
         pub fn with_throttling_retry_options(self, value: ThrottlingRetryOptions) -> Self;
         pub fn with_throughput_control(self, value: ThroughputControlOptions) -> Self;
+        pub fn with_utf8_decoding_mode(self, value: Utf8DecodingMode) -> Self;
     }
     #[automatically_derived]
     pub struct OperationOptionsView<'a> {
@@ -2841,6 +2871,7 @@ pub mod options {
         pub fn session_capturing_disabled(&self) -> Option<&bool>;
         pub fn throttling_retry_options(&self) -> ThrottlingRetryOptionsView<'_>;
         pub fn throughput_control(&self) -> ThroughputControlOptionsView<'_>;
+        pub fn utf8_decoding_mode(&self) -> Option<&Utf8DecodingMode>;
     }
     #[derive(Clone, Debug)]
     #[non_exhaustive]
@@ -2879,11 +2910,13 @@ pub mod options {
     #[derive(Clone, Debug)]
     #[non_exhaustive]
     pub struct PlanOptions {
+        pub full_text_score_scope: crate::options::FullTextScoreScope,
         pub max_buffered_query_window: u64,
         pub query_plan_mode: crate::options::QueryPlanMode,
         pub max_fan_out: u32,
     }
     impl PlanOptions {
+        pub fn with_full_text_score_scope(self, scope: FullTextScoreScope) -> Self;
         pub fn with_max_buffered_query_window(self, max_buffered_query_window: u64) -> Self;
         pub fn with_max_fan_out(self, max_fan_out: u32) -> Self;
         pub fn with_query_plan_mode(self, mode: QueryPlanMode) -> Self;
@@ -3180,6 +3213,13 @@ pub mod options {
         type Err = String;
         fn from_str(s: &str) -> Result<Self, <Self as >::Err>;
     }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum FullTextScoreScope {
+        #[default]
+        Global,
+        Local,
+    }
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
     #[non_exhaustive]
     pub enum PartitionTopologyCacheMode {
@@ -3275,9 +3315,44 @@ pub mod options {
         #[default]
         Rustls,
     }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum Utf8DecodingMode {
+        #[default]
+        Strict,
+        Lossy,
+    }
     pub const DEFAULT_MAX_BUFFERED_QUERY_WINDOW: u64 = 1000;
     pub const DEFAULT_MAX_CONCURRENT_METADATA_ATTEMPTS: usize = 32;
     pub const DEFAULT_MAX_FAN_OUT: u32 = 100;
+}
+pub mod read_many {
+    #[derive(Clone, Debug)]
+    pub struct ItemFilter {
+    }
+    impl ItemFilter {
+        pub fn with_parameter<impl Into<String>: Into<String>, impl Serialize: Serialize>(self, name: impl Into<String>, value: impl Serialize) -> crate::Result<Self>;
+    }
+    impl FromStr for ItemFilter {
+        type Err = CosmosError;
+        fn from_str(value: &str) -> crate::Result<Self>;
+    }
+    #[derive(Clone, Debug)]
+    pub struct ItemSelector {
+    }
+    impl ItemSelector {
+        pub fn with_filter<impl Into<ItemFilter>: Into<ItemFilter>>(self, filter: impl Into<ItemFilter>) -> Self;
+    }
+    #[derive(Clone, Debug)]
+    #[non_exhaustive]
+    pub enum ItemScope {
+        Items(Vec<(crate::models::PartitionKey, String)>),
+        Partitions(Vec<crate::models::PartitionKey>),
+        FeedRanges(Vec<crate::models::FeedRange>),
+    }
+    impl From<ItemScope> for ItemSelector {
+        fn from(selection: ItemScope) -> Self;
+    }
 }
 #[cfg(feature = "__internal_mocking")]
 pub mod test {
