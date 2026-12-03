@@ -16,14 +16,14 @@ use crate::{
     options::{DiagnosticsOptions, DiagnosticsThresholds, DiagnosticsVerbosity, Region},
     system::CpuMemoryMonitor,
 };
-use azure_core::http::StatusCode;
+use azure_core::{http::StatusCode, time::OffsetDateTime};
 use serde::{ser::Error as _, Serialize, Serializer};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
-use time::{macros::format_description, OffsetDateTime};
+use time::{macros::format_description, UtcOffset};
 
 use super::compaction::{compact_requests, merge_carried_runs, CompactedRun, CompactionInfo};
 
@@ -63,6 +63,16 @@ pub(super) fn serialize_utc<S: Serializer>(
         Err(error) => -(error.duration().as_nanos() as i128),
     };
     let timestamp = OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(S::Error::custom)?;
+    serialize_offset_utc(&timestamp, serializer)
+}
+
+pub(super) fn serialize_offset_utc<S: Serializer>(
+    timestamp: &OffsetDateTime,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let timestamp = timestamp
+        .checked_to_offset(UtcOffset::UTC)
+        .ok_or_else(|| S::Error::custom("diagnostics timestamp is outside the UTC range"))?;
     if !(0..=9999).contains(&timestamp.year()) {
         return Err(S::Error::custom(
             "diagnostics timestamp year is outside the RFC 3339 range",
@@ -912,8 +922,8 @@ impl RequestDiagnostics {
     ///
     /// Derived from the operation's clock anchor, so later system-clock adjustments
     /// don't shift this timestamp. Use [`Self::started_at()`] to measure elapsed time.
-    pub fn start_time(&self) -> SystemTime {
-        self.start_time_utc
+    pub fn start_time(&self) -> OffsetDateTime {
+        OffsetDateTime::from(self.start_time_utc)
     }
 
     /// Returns when this request completed, if it has completed.
@@ -1290,8 +1300,8 @@ impl RequestEvent {
     ///
     /// SDK events use the operation's clock anchor; standalone constructors capture
     /// the current system time. Use [`Self::timestamp()`] to measure elapsed time.
-    pub fn timestamp_utc(&self) -> SystemTime {
-        self.timestamp_utc
+    pub fn timestamp_utc(&self) -> OffsetDateTime {
+        OffsetDateTime::from(self.timestamp_utc)
     }
 
     /// Returns the duration of this stage in milliseconds, if applicable.
@@ -3033,8 +3043,8 @@ impl DiagnosticsContext {
     /// For an aggregate, this is the earliest sub-operation's captured start, while
     /// [`duration`](Self::duration) is the sum of sub-operation durations. Adding
     /// that duration to this start time may not identify the aggregate's completion.
-    pub fn start_time(&self) -> SystemTime {
-        self.start_time_utc
+    pub fn start_time(&self) -> OffsetDateTime {
+        OffsetDateTime::from(self.start_time_utc)
     }
 
     /// Returns the operation-level combined HTTP status and sub-status code.
@@ -4279,14 +4289,17 @@ mod tests {
             json["requests"][1]["start_time_utc"],
             "1970-01-02T00:00:01.001Z"
         );
-        assert_eq!(context.start_time(), anchor.system_time);
+        assert_eq!(
+            context.start_time(),
+            OffsetDateTime::from(anchor.system_time)
+        );
         assert_eq!(
             context.requests()[0].start_time(),
-            anchor.system_time + Duration::from_millis(2)
+            OffsetDateTime::from(anchor.system_time + Duration::from_millis(2))
         );
         assert_eq!(
             context.requests()[0].events()[0].timestamp_utc(),
-            anchor.system_time + Duration::from_millis(5)
+            OffsetDateTime::from(anchor.system_time + Duration::from_millis(5))
         );
         assert_eq!(
             context.to_json_string(Some(DiagnosticsVerbosity::Detailed)),
@@ -4361,11 +4374,14 @@ mod tests {
             })
             .collect();
         let aggregate = DiagnosticsContext::aggregate_sub_operations(&sources).unwrap();
-        assert_eq!(aggregate.start_time(), first.system_time);
+        assert_eq!(
+            aggregate.start_time(),
+            OffsetDateTime::from(first.system_time)
+        );
         assert_eq!(aggregate.requests()[0], sources[0].requests()[0]);
         assert_eq!(aggregate.requests()[1], sources[1].requests()[0]);
         let nested = DiagnosticsContext::aggregate_sub_operations(&[Arc::new(aggregate)]).unwrap();
-        assert_eq!(nested.start_time(), first.system_time);
+        assert_eq!(nested.start_time(), OffsetDateTime::from(first.system_time));
         for cloned in [
             nested.clone(),
             nested.clone_with_status(CosmosStatus::new(StatusCode::BadRequest)),
@@ -4378,12 +4394,12 @@ mod tests {
 
     #[test]
     fn standalone_events_capture_stable_utc_times() {
-        let before = SystemTime::now();
+        let before = OffsetDateTime::from(SystemTime::now());
         let events = [
             RequestEvent::new(RequestEventType::TransportStart),
             RequestEvent::with_duration(RequestEventType::TransportFailed, Duration::from_secs(1)),
         ];
-        let after = SystemTime::now();
+        let after = OffsetDateTime::from(SystemTime::now());
         for event in events {
             let timestamp = event.timestamp_utc();
             assert!(timestamp >= before && timestamp <= after);
@@ -4393,13 +4409,8 @@ mod tests {
                 &time::format_description::well_known::Rfc3339,
             )
             .unwrap();
-            assert_eq!(
-                timestamp
-                    .duration_since(SystemTime::from(parsed))
-                    .unwrap()
-                    .as_millis(),
-                0
-            );
+            let truncated = timestamp - parsed;
+            assert!(truncated >= time::Duration::ZERO && truncated < time::Duration::MILLISECOND);
         }
         let before_epoch = RequestEvent::new_at(
             RequestEventType::TransportStart,
@@ -6278,12 +6289,12 @@ mod tests {
         for request in ctx.requests().iter() {
             assert_eq!(
                 request.start_time(),
-                ctx.start_time() + (request.started_at() - ctx.started_at)
+                OffsetDateTime::from(ctx.start_time_utc + (request.started_at() - ctx.started_at))
             );
             for event in request.events() {
                 assert_eq!(
                     event.timestamp_utc(),
-                    ctx.start_time() + (event.timestamp() - ctx.started_at)
+                    OffsetDateTime::from(ctx.start_time_utc + (event.timestamp() - ctx.started_at))
                 );
             }
         }
@@ -7017,11 +7028,11 @@ mod tests {
                 };
                 assert_eq!(
                     run.first_start_time_utc,
-                    SystemTime::UNIX_EPOCH + Duration::from_millis(first_ms)
+                    OffsetDateTime::UNIX_EPOCH + Duration::from_millis(first_ms)
                 );
                 assert_eq!(
                     run.last_start_time_utc,
-                    SystemTime::UNIX_EPOCH
+                    OffsetDateTime::UNIX_EPOCH
                         + Duration::from_secs(10)
                         + Duration::from_millis(last_ms)
                 );

@@ -33,12 +33,13 @@
 //! out while the operation is in flight. The bound is on the finalized serialized
 //! artifact, not on live mid-operation memory.
 
-use std::{collections::HashMap, time::SystemTime};
+use std::collections::HashMap;
 
+use azure_core::time::OffsetDateTime;
 use serde::Serialize;
 
 use super::diagnostics_context::{
-    percentile_sorted, serialize_utc, ExecutionContext, RequestDiagnostics,
+    percentile_sorted, serialize_offset_utc, ExecutionContext, RequestDiagnostics,
 };
 use crate::models::{CosmosStatus, RequestCharge};
 use crate::options::Region;
@@ -115,11 +116,11 @@ pub struct CompactedRun {
     /// Number of attempts in the run.
     pub count: usize,
     /// Earliest captured UTC start time among the attempts represented by this run.
-    #[serde(serialize_with = "serialize_utc")]
-    pub first_start_time_utc: SystemTime,
+    #[serde(serialize_with = "serialize_offset_utc")]
+    pub first_start_time_utc: OffsetDateTime,
     /// Latest captured UTC start time among the attempts represented by this run.
-    #[serde(serialize_with = "serialize_utc")]
-    pub last_start_time_utc: SystemTime,
+    #[serde(serialize_with = "serialize_offset_utc")]
+    pub last_start_time_utc: OffsetDateTime,
     /// Total request charge (RU) across the run.
     pub total_request_charge: RequestCharge,
     /// Minimum per-attempt duration in the run, in milliseconds.
