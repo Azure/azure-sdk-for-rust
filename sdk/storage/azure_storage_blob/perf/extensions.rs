@@ -1,10 +1,14 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-use azure_core::{credentials::TokenCredential, http::Url, Result};
+use azure_core::{
+    credentials::TokenCredential,
+    http::{ClientOptions, Url},
+    Result,
+};
 use azure_core_test::{Recording, TestMode};
 use azure_identity::ManagedIdentityCredential;
-use azure_storage_blob::BlobContainerClient;
+use azure_storage_blob::{clients::BlobContainerClientOptions, BlobContainerClient};
 use std::sync::Arc;
 
 /// Returns a credential suitable for storage operations.
@@ -66,11 +70,24 @@ impl<T> OnceLockExt for std::sync::OnceLock<T> {
 }
 
 pub trait RecordingExt {
-    fn get_container_client(&self, endpoint: Option<Url>) -> Result<BlobContainerClient>;
+    fn get_container_client(&self, endpoint: Option<Url>) -> Result<BlobContainerClient> {
+        self.get_container_client_with_options(endpoint, None)
+    }
+
+    /// Like `get_container_client()`, with custom client options such as a transport.
+    fn get_container_client_with_options(
+        &self,
+        endpoint: Option<Url>,
+        client_options: Option<ClientOptions>,
+    ) -> Result<BlobContainerClient>;
 }
 
 impl RecordingExt for Recording {
-    fn get_container_client(&self, endpoint: Option<Url>) -> Result<BlobContainerClient> {
+    fn get_container_client_with_options(
+        &self,
+        endpoint: Option<Url>,
+        client_options: Option<ClientOptions>,
+    ) -> Result<BlobContainerClient> {
         let mut container_url = match endpoint {
             Some(url) => url,
             None => Url::parse(&format!(
@@ -82,6 +99,10 @@ impl RecordingExt for Recording {
             .path_segments_mut()
             .expect("endpoint must be a valid base URL")
             .push(&format!("perf-container-{}", azure_core::Uuid::new_v4()));
-        BlobContainerClient::new(container_url, Some(get_test_credential(self)), None)
+        let options = client_options.map(|client_options| BlobContainerClientOptions {
+            client_options,
+            ..Default::default()
+        });
+        BlobContainerClient::new(container_url, Some(get_test_credential(self)), options)
     }
 }

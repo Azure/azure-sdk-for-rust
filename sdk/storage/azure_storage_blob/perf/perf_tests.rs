@@ -4,9 +4,12 @@
 mod clap_parsers;
 mod download_blob_test;
 mod download_into_blob_test;
+mod download_into_raw_blob_test;
 mod extensions;
 /// list_blob performance test.
 mod list_blob_test;
+#[path = "../examples/per_thread_runtime/mod.rs"]
+mod per_thread_runtime;
 mod upload_blob_test;
 
 use azure_core::error::ResultExt;
@@ -18,7 +21,10 @@ use download_blob_test::DownloadBlobTestOptions;
 use list_blob_test::ListBlobTestOptions;
 use upload_blob_test::UploadBlobTestOptions;
 
-use crate::download_into_blob_test::DownloadIntoBlobTestOptions;
+use crate::{
+    download_into_blob_test::DownloadIntoBlobTestOptions,
+    download_into_raw_blob_test::DownloadIntoRawBlobTestOptions,
+};
 
 #[tokio::main]
 async fn main() -> azure_core::Result<()> {
@@ -36,6 +42,7 @@ enum BlobTest {
     Upload(UploadBlobTestOptions),
     Download(DownloadBlobTestOptions),
     DownloadInto(DownloadIntoBlobTestOptions),
+    DownloadIntoRaw(DownloadIntoRawBlobTestOptions),
     List(ListBlobTestOptions),
 }
 
@@ -45,6 +52,7 @@ impl PerfTestFactory for BlobTest {
             BlobTest::Upload(_) => "UploadBlob",
             BlobTest::Download(_) => "DownloadBlob",
             BlobTest::DownloadInto(_) => "DownloadIntoBlob",
+            BlobTest::DownloadIntoRaw(_) => "DownloadIntoRawBlob",
             BlobTest::List(_) => "ListBlob",
         }
     }
@@ -59,6 +67,9 @@ impl PerfTestFactory for BlobTest {
             BlobTest::DownloadInto(options) => PeekSubcommandInfo {
                 size: Some(options.size as i64),
             },
+            BlobTest::DownloadIntoRaw(options) => PeekSubcommandInfo {
+                size: Some(options.size as i64),
+            },
             BlobTest::List(_) => PeekSubcommandInfo { size: None },
         }
     }
@@ -70,6 +81,9 @@ impl PerfTestFactory for BlobTest {
             }
             BlobTest::DownloadInto(options) => {
                 download_into_blob_test::DownloadIntoBlobTest::new(options.clone())
+            }
+            BlobTest::DownloadIntoRaw(options) => {
+                download_into_raw_blob_test::DownloadIntoRawBlobTest::new(options.clone())
             }
             BlobTest::List(options) => list_blob_test::ListBlobTest::new(options.clone()),
         }
