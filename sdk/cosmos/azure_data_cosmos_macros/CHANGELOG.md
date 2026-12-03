@@ -1,14 +1,10 @@
 # Release History
 
-## 1.1.0-beta.3 (Unreleased)
-
-### Features Added
-
-### Breaking Changes
-
-### Bugs Fixed
+## 1.1.0 (2026-12-03)
 
 ### Other Changes
+
+- Aligned the crate version with the Cosmos DB driver and client; no public API changes. ([#5696](https://github.com/Azure/azure-sdk-for-rust/pull/5696))
 
 ## 1.1.0-beta.2 (2026-11-03)
 
