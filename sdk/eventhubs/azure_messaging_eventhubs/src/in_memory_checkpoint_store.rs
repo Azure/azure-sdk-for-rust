@@ -115,7 +115,22 @@ impl InMemoryCheckpointStore {
                 }
                 true
             }
-            None => false,
+            None => {
+                // The caller carries an ETag, which makes a statement about a
+                // record that exists. No record exists for the key, so the
+                // statement is false and the claim is lost.
+                if ownership.etag.is_some() {
+                    debug!(
+                        event = "claim-conflict",
+                        partition_id = %ownership.partition_id,
+                        expected_etag = ?ownership.etag,
+                        "Lost ownership claim: ETag mismatch for absent key {}",
+                        key
+                    );
+                    return Ok(None);
+                }
+                false
+            }
         };
 
         // A renewal and a first claim share one path, so the two cannot drift
