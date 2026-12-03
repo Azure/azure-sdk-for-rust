@@ -287,7 +287,6 @@ static int test_prefix_change_feed_checkpoints(void) {
     int result = TEST_PASS;
     fixture f = {0};
     cosmos_partition_key_t *key = NULL;
-    cosmos_feed_range_t *range = NULL;
     cosmos_cursor_t *cursor = NULL, *resumed = NULL;
     cosmos_cursor_completion_t *page = NULL, *checkpoint = NULL;
     REQUIRE(fixture_create(&f, 2), "two ranges overlapping the same hierarchical prefix");
@@ -297,13 +296,12 @@ static int test_prefix_change_feed_checkpoints(void) {
     components[1].value.string_value = SV("user");
     for (size_t levels = 1; levels <= 2; ++levels) {
         REQUIRE(!cosmos_partition_key_create(components, levels, &key), "prefix key");
-        REQUIRE(!cosmos_feed_range_for_partition_key(f.container, key, &range), "prefix range handle");
         cosmos_cursor_request_t request;
         cosmos_cursor_request_init(&request);
         request.change_feed_mode = 1;
         request.start_from = 1;
         request.operation.container = f.container;
-        request.operation.feed_range = range;
+        request.operation.partition_key = key;
         cursor = open_cursor(&f, &request);
         REQUIRE(cursor, "open prefix cursor");
         int populated = 0, idle = 0;
@@ -329,7 +327,6 @@ static int test_prefix_change_feed_checkpoints(void) {
         }
         ASSERT(populated == 2 && idle == 3, "both physical ranges consumed and remain idle");
         cosmos_cursor_free(cursor); cursor = NULL;
-        cosmos_feed_range_free(range); range = NULL;
         cosmos_partition_key_free(key); key = NULL;
     }
 cleanup:
@@ -337,7 +334,6 @@ cleanup:
     cosmos_cursor_completion_free(page);
     cosmos_cursor_free(cursor);
     cosmos_cursor_free(resumed);
-    cosmos_feed_range_free(range);
     cosmos_partition_key_free(key);
     fixture_free(&f);
     return result;

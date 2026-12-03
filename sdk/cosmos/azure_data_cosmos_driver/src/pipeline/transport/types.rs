@@ -38,6 +38,22 @@ impl TransportMode {
     }
 }
 
+/// Consistency outcome when a gateway falls back to sending without the caller's compound token.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SessionTokenFallback {
+    ConsistencyUnchanged,
+    SessionDowngradedToEventual,
+}
+
+impl SessionTokenFallback {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ConsistencyUnchanged => "consistency_unchanged",
+            Self::SessionDowngradedToEventual => "session_downgraded_to_eventual",
+        }
+    }
+}
+
 /// A fixed target and request data for one transport invocation.
 ///
 /// The operation pipeline supplies this data for each operation attempt or
@@ -88,6 +104,8 @@ pub(crate) struct TransportRequest {
     pub execution_context: ExecutionContext,
     /// Why this request fell back from its operation-specific route.
     pub routing_fallback: Option<RoutingFallbackReason>,
+    /// Diagnostic outcome for the current send, including transport-local retries.
+    pub session_token_fallback: Option<SessionTokenFallback>,
     /// End-to-end deadline for the overall operation.
     pub deadline: Deadline,
 }

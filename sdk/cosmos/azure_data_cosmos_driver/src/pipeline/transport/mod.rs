@@ -10,6 +10,7 @@
 use crate::{
     clock::Clock,
     diagnostics::{DiagnosticsContextBuilder, PipelineKind, RequestSentStatus, TransportSecurity},
+    driver::pipeline::operation_pipeline::SessionTokenRetryState,
     models::Credential,
     pipeline::{
         transport::{
@@ -35,6 +36,8 @@ mod dispatch;
 mod fault_injection;
 mod gateway_v2;
 pub(crate) mod http_client_factory;
+#[cfg(feature = "__internal_transport_observer")]
+pub mod observer;
 pub(crate) mod recovery;
 mod request;
 pub(crate) mod request_signing;
@@ -75,14 +78,13 @@ pub(crate) struct TransportPipelineServices<'a> {
 
 /// Prepares and dispatches a request, recovering failures only against the same target.
 pub(crate) async fn execute(
-    request: TransportRequest,
+    mut request: TransportRequest,
     config: &TransportPipelineConfig<'_>,
     services: &TransportPipelineServices<'_>,
     diagnostics: &mut DiagnosticsContextBuilder,
+    mut session: Option<SessionTokenRetryState<'_>>,
 ) -> TransportResult {
     let mut progress = TransportRetryProgress::default();
-    #[cfg(feature = "unstable_dtx")]
-    let mut request = request;
     // Socket resends reuse the policy dispatch's headers without advancing its history.
     #[cfg(feature = "unstable_dtx")]
     let mut record_dtx_dispatch = true;
@@ -116,6 +118,9 @@ pub(crate) async fn execute(
             }
         }
 
+        if let Some(state) = &mut session {
+            state.scope_gateway_request(&mut request);
+        }
         let mut request_diagnostics =
             diagnostics::start_attempt(&request, config, services, &progress, diagnostics);
         let prepared = match request::prepare(
@@ -133,6 +138,13 @@ pub(crate) async fn execute(
             }
         };
         diagnostics::start_transport(&mut request_diagnostics);
+
+        #[cfg(feature = "__internal_transport_observer")]
+        let prepared = observer::attach_context(
+            prepared,
+            &request,
+            progress.execution_context(request.execution_context),
+        );
 
         #[cfg(feature = "fault_injection")]
         let (prepared, collector) = fault_injection::attach_collector(
@@ -158,6 +170,14 @@ pub(crate) async fn execute(
             Err(error) => error.result(),
         };
         tracing::debug!(outcome = ?result.outcome, "transport request complete");
+        if let (Some(state), Some(id)) = (
+            &session,
+            result
+                .cosmos_headers()
+                .and_then(|headers| headers.partition_key_range_id.as_ref()),
+        ) {
+            state.response_range.get_or_init(|| id.clone().into());
+        }
 
         #[cfg(feature = "unstable_dtx")]
         let throttle_before_recovery = progress.throttle;

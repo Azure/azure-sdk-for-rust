@@ -1202,6 +1202,8 @@ impl CosmosDriver {
             timeout: None,
             #[cfg(feature = "fault_injection")]
             evaluation_collector: None,
+            #[cfg(feature = "__internal_transport_observer")]
+            observer_context: None,
         };
         cosmos_headers::apply_cosmos_headers(&mut request, user_agent, client_id);
         request.headers.insert(
@@ -1819,6 +1821,18 @@ impl CosmosDriver {
                 Arc::clone(runtime.http_client_factory())
             }
         };
+        #[cfg(feature = "__internal_transport_observer")]
+        let http_client_factory: Arc<
+            dyn crate::pipeline::transport::http_client_factory::HttpClientFactory,
+        > = match options.transport_observer() {
+            Some(observer) => Arc::new(
+                crate::pipeline::transport::observer::ObservingHttpClientFactory::new(
+                    http_client_factory,
+                    Arc::clone(observer),
+                ),
+            ),
+            None => http_client_factory,
+        };
 
         // Shared transport holder — used by both the driver and the refresh callback.
         // ArcSwap provides lock-free reads on the hot path (every operation)
@@ -2116,6 +2130,15 @@ impl CosmosDriver {
             writable,
             readable,
         ))
+    }
+
+    /// Returns the continuous backup flag from cached account discovery, without fetching it again.
+    #[cfg(feature = "__internal_in_memory_emulator")]
+    #[doc(hidden)]
+    pub async fn cached_continuous_backup_enabled_for_testing(&self) -> Option<bool> {
+        let endpoint = AccountEndpoint::from(self.options.account());
+        let props = self.runtime.account_metadata_cache().get(&endpoint).await?;
+        Some(props.continuous_backup_enabled)
     }
 
     /// Returns the runtime.
@@ -4923,11 +4946,12 @@ impl CosmosDriver {
         if query_plan.query_info.as_ref().is_some_and(|info| {
             info.has_aggregates() || info.has_group_by() || info.d_count_info.is_some()
         }) {
-            let pipeline = planner::build_advanced_query_pipeline(
+            let pipeline = planner::build_advanced_query_pipeline_with_max_buffered_query_window(
                 &query_plan,
                 &mut topology,
                 &operation,
                 resume_state,
+                plan_options.max_buffered_query_window,
             )
             .await?;
             return planner::finalize_plan(pipeline, operation, is_fresh, plan_options);
@@ -5168,6 +5192,8 @@ async fn probe_endpoint_connectivity(
         timeout: None,
         #[cfg(feature = "fault_injection")]
         evaluation_collector: None,
+        #[cfg(feature = "__internal_transport_observer")]
+        observer_context: None,
     };
     cosmos_headers::apply_cosmos_headers(&mut request, user_agent, client_id);
 

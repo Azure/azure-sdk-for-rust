@@ -104,6 +104,53 @@ async fn create_container_with_pk() {
 }
 
 #[tokio::test]
+async fn container_backup_policy_follows_account() {
+    let gateway = Url::parse(GATEWAY_URL).unwrap();
+    let default =
+        VirtualAccountConfig::new(vec![VirtualRegion::new("East US", gateway.clone())]).unwrap();
+    for (config, continuous) in [
+        (default.clone(), false),
+        (default.with_continuous_backup(true), true),
+    ] {
+        let emulator = InMemoryEmulatorHttpClient::new(config);
+        emulator.store().create_database("testdb");
+        let account = Request::new(gateway.clone(), Method::Get);
+        let (_, _, account) =
+            collect_response(emulator.execute_request(&account).await.unwrap()).await;
+        assert_eq!(account["continuousBackupEnabled"], continuous);
+
+        let collection = gateway.join("dbs/testdb/colls").unwrap();
+        let container = gateway.join("dbs/testdb/colls/mycoll").unwrap();
+        let properties = serde_json::json!({
+            "id": "mycoll", "partitionKey": { "paths": ["/pk"], "kind": "Hash", "version": 2 },
+            "backupPolicy": { "type": 99 }
+        });
+        let policy = continuous.then(|| serde_json::json!({ "type": 1 }));
+        for (method, url, expected_status) in [
+            (Method::Post, &collection, StatusCode::Created),
+            (Method::Put, &container, StatusCode::Ok),
+            (Method::Get, &container, StatusCode::Ok),
+        ] {
+            let mut req = Request::new(url.clone(), method);
+            if req.method() != Method::Get {
+                req.set_body(serde_json::to_vec(&properties).unwrap());
+            }
+            let (status, _, body) =
+                collect_response(emulator.execute_request(&req).await.unwrap()).await;
+            assert_eq!(status, expected_status);
+            assert_eq!(body.get("backupPolicy"), policy.as_ref());
+        }
+        let feed = Request::new(collection, Method::Get);
+        let (status, _, body) =
+            collect_response(emulator.execute_request(&feed).await.unwrap()).await;
+        assert_eq!(status, StatusCode::Ok);
+        let entry = &body["DocumentCollections"][0];
+        assert_eq!(entry["id"], "mycoll");
+        assert_eq!(entry.get("backupPolicy"), policy.as_ref());
+    }
+}
+
+#[tokio::test]
 async fn read_container() {
     let ctx = setup_single_region().await;
 
