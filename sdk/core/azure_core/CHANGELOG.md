@@ -8,6 +8,8 @@
 
 ### Bugs Fixed
 
+- Aligned Resource Manager polling and final-result selection with Azure Core's method, header, and response-status rules.
+
 ### Other Changes
 
 ## 1.2.0-beta.2 (2026-11-05)
