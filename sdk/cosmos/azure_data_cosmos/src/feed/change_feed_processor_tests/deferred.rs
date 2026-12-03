@@ -17,7 +17,6 @@ use crate::{
 use azure_core::time::OffsetDateTime;
 use azure_data_cosmos_driver::{
     change_feed::{
-        initialization::WorkloadFeedMode,
         ownership::{
             test_support::{settle_checkpoints, OwnershipTestClock},
             LeaseOwnershipRuntime,
@@ -53,20 +52,11 @@ pub(super) async fn controlled(
 )> {
     let init = fixture.driver_processor(mode, Duration::ZERO).await?;
     init.stop().await?;
-    let feed_mode = match mode {
-        ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
-        ChangeFeedMode::AllVersionsAndDeletes => WorkloadFeedMode::AllVersionsAndDeletes,
-    };
     let (source, container) = fixture.source.change_feed_source();
     let prime_clock = OwnershipTestClock::new(at - time::Duration::try_from(INTERVAL).unwrap());
     let prime_ownership = Arc::new(
         prime_clock
-            .start_with_mode(
-                fixture.store.clone(),
-                &fixture.namespace,
-                "worker",
-                feed_mode,
-            )
+            .start_with_mode(fixture.store.clone(), &fixture.namespace, "worker", mode)
             .await?,
     );
     let primer = ChangeFeedDriverProcessor::new(
@@ -74,7 +64,6 @@ pub(super) async fn controlled(
         container.clone(),
         prime_ownership,
         ChangeFeedProcessingOptions {
-            mode: feed_mode,
             start: ChangeFeedStartFrom::Now,
             idle_delay: Duration::ZERO,
             max_item_count: MaxItemCountHint::Limit(NonZeroU32::new(1).unwrap()),
@@ -85,12 +74,7 @@ pub(super) async fn controlled(
     let clock = OwnershipTestClock::new(at);
     let ownership = Arc::new(
         clock
-            .start_with_mode(
-                fixture.store.clone(),
-                &fixture.namespace,
-                "worker",
-                feed_mode,
-            )
+            .start_with_mode(fixture.store.clone(), &fixture.namespace, "worker", mode)
             .await?,
     );
     let processor = ChangeFeedDriverProcessor::new(
@@ -98,7 +82,6 @@ pub(super) async fn controlled(
         container,
         ownership.clone(),
         ChangeFeedProcessingOptions {
-            mode: feed_mode,
             start: ChangeFeedStartFrom::Now,
             idle_delay: Duration::ZERO,
             max_item_count: MaxItemCountHint::Limit(NonZeroU32::new(1).unwrap()),

@@ -25,10 +25,7 @@ use azure_core::{
 use azure_data_cosmos_driver::{
     change_feed::{
         self as driver,
-        initialization::{
-            test_support::InitializationTestContext, WorkloadFeedMode,
-            WorkloadInitializationOptions,
-        },
+        bootstrap::{test_support::InitializationTestContext, WorkloadInitializationOptions},
         ChangeFeedLeaseStore, CosmosLeaseStore, LeaseStoreEntry, LeaseStoreErrorClassification,
         LeaseStoreMutation, LeaseStorePage, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
     },
@@ -537,7 +534,7 @@ fn options(worker: &str) -> WorkloadInitializationOptions {
     WorkloadInitializationOptions {
         workload_name: "orders".into(),
         worker_name: worker.into(),
-        feed_mode: WorkloadFeedMode::LatestVersion,
+        feed_mode: ChangeFeedMode::LatestVersion,
         bootstrap_timeout: Duration::from_secs(120),
         verify_lease_coverage: false,
     }

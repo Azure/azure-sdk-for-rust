@@ -19,7 +19,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use azure_core::{fmt::SafeDebug, http::StatusCode};
+use azure_core::http::StatusCode;
 use futures::{
     future::{select, Either},
     stream::FuturesUnordered,
@@ -33,7 +33,7 @@ use crate::{
         cancellation::RunCancellation, ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreMutation,
         LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
     },
-    models::{partition_key_range::PartitionKeyRange, ContainerReference},
+    models::{partition_key_range::PartitionKeyRange, ChangeFeedMode, ContainerReference},
     options::OperationOptions,
     CosmosDriver, CosmosError, CosmosErrorBuilder, CosmosStatus, Result,
 };
@@ -42,13 +42,32 @@ const CLAIM_DURATION: time::Duration = time::Duration::seconds(600);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CREATES: usize = 16;
 
-/// Feed mode recorded in workload coordination records.
-#[derive(Clone, Copy, SafeDebug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WorkloadFeedMode {
-    /// Latest versions of changed items.
-    LatestVersion,
-    /// Retained versions and delete events.
-    AllVersionsAndDeletes,
+pub(crate) mod feed_mode_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::models::ChangeFeedMode;
+
+    pub(crate) fn serialize<S: Serializer>(
+        mode: &ChangeFeedMode,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let value = match mode {
+            ChangeFeedMode::LatestVersion => "LatestVersion",
+            ChangeFeedMode::AllVersionsAndDeletes => "AllVersionsAndDeletes",
+        };
+        serializer.serialize_str(value)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ChangeFeedMode, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "LatestVersion" => Ok(ChangeFeedMode::LatestVersion),
+            "AllVersionsAndDeletes" => Ok(ChangeFeedMode::AllVersionsAndDeletes),
+            _ => Err(serde::de::Error::custom("unknown or invalid feed_mode")),
+        }
+    }
 }
 
 /// Configuration passed by SDK adapters to workload initialization.
@@ -60,7 +79,7 @@ pub struct WorkloadInitializationOptions {
     /// Initializer's worker identifier.
     pub worker_name: String,
     /// Required persisted feed mode.
-    pub feed_mode: WorkloadFeedMode,
+    pub feed_mode: ChangeFeedMode,
     /// Positive initialization wait budget.
     pub bootstrap_timeout: Duration,
     /// Recheck complete coverage even if a completion record exists.
@@ -69,14 +88,14 @@ pub struct WorkloadInitializationOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum RecordType {
+pub(crate) enum LeaseRecordType {
     Info,
     InitializationClaim,
     Lease,
     Handoff,
     RetirementFence,
 }
-impl<'de> Deserialize<'de> for RecordType {
+impl<'de> Deserialize<'de> for LeaseRecordType {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
@@ -96,18 +115,20 @@ impl<'de> Deserialize<'de> for RecordType {
 #[serde(deny_unknown_fields)]
 struct Metadata {
     id: String,
-    record_type: RecordType,
+    record_type: LeaseRecordType,
     workload_identity: String,
-    feed_mode: WorkloadFeedMode,
+    #[serde(with = "feed_mode_serde")]
+    feed_mode: ChangeFeedMode,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
     id: String,
-    record_type: RecordType,
+    record_type: LeaseRecordType,
     workload_identity: String,
-    feed_mode: WorkloadFeedMode,
+    #[serde(with = "feed_mode_serde")]
+    feed_mode: ChangeFeedMode,
     worker_name: String,
     #[serde(with = "time::serde::rfc3339")]
     expires_at: OffsetDateTime,
@@ -117,9 +138,10 @@ struct Claim {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Lease {
     pub(crate) id: String,
-    pub(crate) record_type: RecordType,
+    pub(crate) record_type: LeaseRecordType,
     pub(crate) workload_identity: String,
-    pub(crate) feed_mode: WorkloadFeedMode,
+    #[serde(with = "feed_mode_serde")]
+    pub(crate) feed_mode: ChangeFeedMode,
     pub(crate) feed_range: LeaseFeedRange,
     #[serde(deserialize_with = "required_nullable")]
     pub(crate) created_by_handoff_id: Option<String>,
@@ -257,7 +279,6 @@ pub(crate) async fn initialize_with_identity(
             .refresh_container_if_recreated(&container, OperationOptions::default())
             .await?
             .unwrap_or_else(|| container.clone());
-        let endpoint = driver.account().endpoint();
         let key = crate::models::AccountEndpoint::from(driver.account());
         let properties = driver
             .runtime()
@@ -265,20 +286,13 @@ pub(crate) async fn initialize_with_identity(
             .get(&key)
             .await
             .ok_or_else(|| invalid("source account metadata is unavailable"))?;
-        let host = endpoint
-            .host_str()
-            .ok_or_else(|| invalid("source account hostname is missing"))?;
-        let (label, suffix) = host
-            .split_once('.')
-            .ok_or_else(|| invalid("source global hostname cannot be established"))?;
-        if !label.eq_ignore_ascii_case(&properties.id) || !suffix.starts_with("documents.") {
-            return Err(invalid(
-                "source global hostname cannot be established; use the global account endpoint",
-            ));
+        let account_id = properties.id.trim();
+        if account_id.is_empty() {
+            return Err(invalid("source account ID is unavailable"));
         }
         let identity = workload_identity(
             &options.workload_name,
-            host,
+            account_id,
             container.database_rid(),
             container.rid(),
         );
@@ -309,10 +323,15 @@ pub(crate) async fn initialize_with_identity(
     Ok(identity)
 }
 
-fn workload_identity(workload: &str, host: &str, database: &str, container: &str) -> String {
-    [workload, &host.to_ascii_lowercase(), database, container]
-        .map(|value| value.replace('%', "%25").replace('|', "%7C"))
-        .join("|")
+fn workload_identity(workload: &str, account_id: &str, database: &str, container: &str) -> String {
+    [
+        workload,
+        &account_id.to_ascii_lowercase(),
+        database,
+        container,
+    ]
+    .map(|value| value.replace('%', "%25").replace('|', "%7C"))
+    .join("|")
 }
 
 fn validate_options(options: &WorkloadInitializationOptions) -> Result<()> {
@@ -520,7 +539,7 @@ impl Initializer<'_> {
     fn metadata(&self, id: &str) -> Metadata {
         Metadata {
             id: id.into(),
-            record_type: RecordType::Info,
+            record_type: LeaseRecordType::Info,
             workload_identity: self.identity.clone(),
             feed_mode: self.options.feed_mode,
         }
@@ -529,9 +548,9 @@ impl Initializer<'_> {
     fn compatible(
         &self,
         id: &str,
-        record_type: RecordType,
+        record_type: LeaseRecordType,
         identity: &str,
-        mode: WorkloadFeedMode,
+        mode: ChangeFeedMode,
         expected_id: &str,
     ) -> Result<()> {
         if id != expected_id {
@@ -539,7 +558,7 @@ impl Initializer<'_> {
                 "record ID mismatch: expected {expected_id}, got {id}"
             )));
         }
-        if record_type != RecordType::InitializationClaim {
+        if record_type != LeaseRecordType::InitializationClaim {
             return Err(invalid(&format!("incompatible record_type in {id}")));
         }
         if identity != self.identity {
@@ -587,7 +606,7 @@ impl Initializer<'_> {
             }
             let claim = Claim {
                 id: ".lock".into(),
-                record_type: RecordType::InitializationClaim,
+                record_type: LeaseRecordType::InitializationClaim,
                 workload_identity: self.identity.clone(),
                 feed_mode: self.options.feed_mode,
                 worker_name: self.options.worker_name.clone(),
@@ -785,7 +804,7 @@ impl Initializer<'_> {
     ) -> Result<()> {
         let lease = Lease {
             id: range.id(),
-            record_type: RecordType::Lease,
+            record_type: LeaseRecordType::Lease,
             workload_identity: self.identity.clone(),
             feed_mode: self.options.feed_mode,
             feed_range: LeaseFeedRange { range },
@@ -839,11 +858,11 @@ impl Initializer<'_> {
 pub(crate) fn validate_lease(
     entry: &LeaseStoreEntry,
     identity: &str,
-    mode: WorkloadFeedMode,
+    mode: ChangeFeedMode,
 ) -> Result<Lease> {
     validate_entry(entry, &entry.id)?;
     let mut lease: Lease = decode(&entry.payload)?;
-    if lease.record_type != RecordType::Lease {
+    if lease.record_type != LeaseRecordType::Lease {
         return Err(invalid("incompatible record_type in range lease"));
     }
     let range = Bounds::new(&lease.feed_range.range.min, &lease.feed_range.range.max)?;
@@ -867,11 +886,11 @@ pub(crate) fn validate_lease(
 pub(crate) fn validate_completion(
     entry: &LeaseStoreEntry,
     identity: &str,
-    mode: WorkloadFeedMode,
+    mode: ChangeFeedMode,
 ) -> Result<()> {
     validate_entry(entry, ".info")?;
     let metadata: Metadata = decode(&entry.payload)?;
-    if metadata.record_type != RecordType::Info {
+    if metadata.record_type != LeaseRecordType::Info {
         return Err(invalid("incompatible record_type in workload completion"));
     }
     if metadata.id != ".info"
@@ -886,13 +905,13 @@ pub(crate) fn validate_completion(
 pub(crate) fn validate_claim_record(
     entry: &LeaseStoreEntry,
     identity: &str,
-    mode: WorkloadFeedMode,
+    mode: ChangeFeedMode,
 ) -> Result<()> {
     let claim: Claim = decode(&entry.payload)?;
     if entry.version.is_empty()
         || claim.id != ".lock"
         || entry.id != claim.id
-        || claim.record_type != RecordType::InitializationClaim
+        || claim.record_type != LeaseRecordType::InitializationClaim
         || claim.workload_identity != identity
         || claim.feed_mode != mode
         || claim.worker_name.trim().is_empty()

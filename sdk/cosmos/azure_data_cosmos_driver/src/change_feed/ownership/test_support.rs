@@ -9,8 +9,8 @@
 use std::sync::Mutex;
 
 use super::{
-    Acquisition, Arc, ChangeFeedLeaseStore, Clock, Duration, Instant, LeaseOwnershipRuntime,
-    OffsetDateTime, Result, WorkloadFeedMode, CLEANUP_TIMEOUT,
+    Acquisition, Arc, ChangeFeedLeaseStore, ChangeFeedMode, Clock, Duration, Instant,
+    LeaseOwnershipRuntime, OffsetDateTime, Result, CLEANUP_TIMEOUT,
 };
 use futures::channel::oneshot;
 
@@ -94,7 +94,7 @@ impl OwnershipTestClock {
         identity: &str,
         worker: &str,
     ) -> Result<LeaseOwnershipRuntime> {
-        self.start_with_mode(store, identity, worker, WorkloadFeedMode::LatestVersion)
+        self.start_with_mode(store, identity, worker, ChangeFeedMode::LatestVersion)
             .await
     }
 
@@ -104,7 +104,7 @@ impl OwnershipTestClock {
         store: Arc<dyn ChangeFeedLeaseStore>,
         identity: &str,
         worker: &str,
-        mode: WorkloadFeedMode,
+        mode: ChangeFeedMode,
     ) -> Result<LeaseOwnershipRuntime> {
         LeaseOwnershipRuntime::start(store, self.clone(), identity.into(), worker.into(), mode)
             .await
@@ -124,7 +124,7 @@ impl OwnershipTestClock {
                 self.clone(),
                 identity,
                 worker,
-                WorkloadFeedMode::LatestVersion,
+                ChangeFeedMode::LatestVersion,
                 id,
             )
             .await?,

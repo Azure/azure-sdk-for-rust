@@ -28,6 +28,25 @@ enum ChangeFeedFactoryMode {
     FullFidelity,
 }
 
+/// Selects which change feed mode to read.
+///
+/// * [`LatestVersion`](Self::LatestVersion) (default) returns the latest
+///   version of each created or replaced item ("incremental" feed).
+/// * [`AllVersionsAndDeletes`](Self::AllVersionsAndDeletes) returns every
+///   intermediate version plus deletes ("full-fidelity" feed). Reading from the
+///   beginning is not supported for this mode because intermediate versions and
+///   deletes are only retained within the container's retention window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangeFeedMode {
+    /// Returns the latest version of each changed item ("incremental" feed).
+    #[default]
+    LatestVersion,
+
+    /// Returns every intermediate version plus deletes ("full-fidelity" feed).
+    AllVersionsAndDeletes,
+}
+
 /// The position a change feed is started from.
 ///
 /// Passed explicitly when starting a change feed read and persisted inside the

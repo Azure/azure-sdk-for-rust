@@ -24,8 +24,8 @@ use azure_core::{
     time::OffsetDateTime,
 };
 use azure_data_cosmos_driver::change_feed::{
+    bootstrap::WorkloadInitializationOptions,
     diagnostics::ChangeFeedProcessorDiagnostics,
-    initialization::{WorkloadFeedMode, WorkloadInitializationOptions},
     processing::{
         ChangeFeedDriverProcessor, ChangeFeedDriverStartOptions, ChangeFeedLeaseStoreTarget,
         ChangeFeedProcessingOptions,
@@ -469,10 +469,6 @@ impl WorkerControl {
 fn configure_driver_processor<T>(
     config: &WorkerConfig<T>,
 ) -> crate::Result<ChangeFeedDriverProcessor> {
-    let mode = match config.mode {
-        ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
-        ChangeFeedMode::AllVersionsAndDeletes => WorkloadFeedMode::AllVersionsAndDeletes,
-    };
     let lease_store = match &config.lease_storage {
         LeaseStorage::Container { store } => ChangeFeedLeaseStoreTarget::Cosmos(store.clone()),
         LeaseStorage::Custom { store } => {
@@ -486,13 +482,12 @@ fn configure_driver_processor<T>(
         initialization: WorkloadInitializationOptions {
             workload_name: config.workload_name.clone(),
             worker_name: config.worker_name.clone(),
-            feed_mode: mode,
+            feed_mode: config.mode,
             bootstrap_timeout: config.bootstrap_timeout,
             verify_lease_coverage: config.lease_verification_enabled_on_restart,
         },
         processing: ChangeFeedProcessingOptions {
             start: config.start.clone(),
-            mode,
             max_item_count: config.max_item_count,
             idle_delay: config.feed_poll_delay,
         },

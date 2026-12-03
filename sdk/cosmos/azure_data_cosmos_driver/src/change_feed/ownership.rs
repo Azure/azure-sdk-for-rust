@@ -33,15 +33,15 @@ use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
-        cancellation::RunCancellation,
-        initialization::{
-            initialize_with_identity, validate_completion, validate_lease, Lease, WorkloadFeedMode,
+        bootstrap::{
+            initialize_with_identity, validate_completion, validate_lease, Lease,
             WorkloadInitializationOptions,
         },
+        cancellation::RunCancellation,
         ChangeFeedLeaseStore, LeaseStoreMutation, LeaseStoreRetryDisposition,
         LeaseStoreWriteOutcome,
     },
-    models::ContainerReference,
+    models::{ChangeFeedMode, ContainerReference},
     CosmosDriver, CosmosError, CosmosErrorBuilder, CosmosStatus, Result,
 };
 
@@ -265,7 +265,7 @@ impl Acquisition {
         clock: Arc<dyn Clock>,
         identity: &str,
         worker: &str,
-        mode: WorkloadFeedMode,
+        mode: ChangeFeedMode,
         id: &str,
     ) -> Result<Arc<Self>> {
         Self::acquire_with_cancellation(store, clock, identity, worker, mode, id, Arc::default())
@@ -278,7 +278,7 @@ impl Acquisition {
         clock: Arc<dyn Clock>,
         identity: &str,
         worker: &str,
-        mode: WorkloadFeedMode,
+        mode: ChangeFeedMode,
         id: &str,
         cancellation: Arc<RunCancellation>,
     ) -> Result<Arc<Self>> {
@@ -299,7 +299,7 @@ impl Acquisition {
         clock: Arc<dyn Clock>,
         identity: &str,
         worker: &str,
-        mode: WorkloadFeedMode,
+        mode: ChangeFeedMode,
         target: (&str, Option<&super::topology::Inventory>),
         cancellation: Arc<RunCancellation>,
     ) -> Result<Arc<Self>> {
@@ -919,7 +919,7 @@ pub struct LeaseOwnershipRuntime {
     clock: Arc<dyn Clock>,
     identity: String,
     worker: String,
-    mode: WorkloadFeedMode,
+    mode: ChangeFeedMode,
     deferred_interval: std::sync::Mutex<Option<Duration>>,
 }
 
@@ -927,6 +927,9 @@ impl LeaseOwnershipRuntime {
     /// Returns the shared signal for this run without creating independent cancellation state.
     pub fn cancellation(&self) -> Arc<RunCancellation> {
         self.cancellation.clone()
+    }
+    pub(super) fn mode(&self) -> ChangeFeedMode {
+        self.mode
     }
     pub(super) fn acquisitions(&self) -> Vec<Arc<Acquisition>> {
         self.leases
@@ -951,7 +954,7 @@ impl LeaseOwnershipRuntime {
         clock: Arc<dyn Clock>,
         identity: String,
         worker: String,
-        mode: WorkloadFeedMode,
+        mode: ChangeFeedMode,
     ) -> Result<Self> {
         Self::start_with_cancellation(store, clock, identity, worker, mode, Arc::default()).await
     }
@@ -961,7 +964,7 @@ impl LeaseOwnershipRuntime {
         clock: Arc<dyn Clock>,
         identity: String,
         worker: String,
-        mode: WorkloadFeedMode,
+        mode: ChangeFeedMode,
         cancellation: Arc<RunCancellation>,
     ) -> Result<Self> {
         if cancellation.diagnostics().is_none() {
@@ -1109,7 +1112,7 @@ impl LeaseOwnershipRuntime {
                     let parent = match view.entries.get(&journal.parent.id) {
                         Some(entry)
                             if super::topology::record_type(entry)?
-                                == super::initialization::RecordType::Lease =>
+                                == super::bootstrap::LeaseRecordType::Lease =>
                         {
                             let mut lease = validate_lease(entry, &self.identity, self.mode)?;
                             lease.owner = Some(self.worker.clone());

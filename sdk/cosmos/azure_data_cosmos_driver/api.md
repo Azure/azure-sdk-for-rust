@@ -232,6 +232,16 @@ pub mod change_feed {
         async fn read(&self, namespace: &str, id: &str) -> Result<Option<LeaseStoreEntry>>;
         async fn replace(&self, namespace: &str, id: &str, expected_version: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
     }
+    pub mod bootstrap {
+        pub async fn initialize_workload(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: WorkloadInitializationOptions) -> crate::Result<()>;
+        pub struct WorkloadInitializationOptions {
+            pub workload_name: String,
+            pub worker_name: String,
+            pub feed_mode: crate::models::ChangeFeedMode,
+            pub bootstrap_timeout: std::time::Duration,
+            pub verify_lease_coverage: bool,
+        }
+    }
     pub mod cancellation {
         pub struct RunCancellation {
         }
@@ -298,24 +308,9 @@ pub mod change_feed {
             fn try_from(value: u32) -> Result<Self>;
         }
     }
-    pub mod initialization {
-        pub async fn initialize_workload(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: WorkloadInitializationOptions) -> crate::Result<()>;
-        pub struct WorkloadInitializationOptions {
-            pub workload_name: String,
-            pub worker_name: String,
-            pub feed_mode: WorkloadFeedMode,
-            pub bootstrap_timeout: std::time::Duration,
-            pub verify_lease_coverage: bool,
-        }
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-        pub enum WorkloadFeedMode {
-            LatestVersion,
-            AllVersionsAndDeletes,
-        }
-    }
     pub mod ownership {
-        pub async fn start_lease_ownership(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::initialization::WorkloadInitializationOptions) -> crate::Result<LeaseOwnershipRuntime>;
-        pub async fn start_lease_ownership_with_cancellation(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::initialization::WorkloadInitializationOptions, cancellation: std::sync::Arc<crate::change_feed::cancellation::RunCancellation>) -> crate::Result<LeaseOwnershipRuntime>;
+        pub async fn start_lease_ownership(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::bootstrap::WorkloadInitializationOptions) -> crate::Result<LeaseOwnershipRuntime>;
+        pub async fn start_lease_ownership_with_cancellation(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::bootstrap::WorkloadInitializationOptions, cancellation: std::sync::Arc<crate::change_feed::cancellation::RunCancellation>) -> crate::Result<LeaseOwnershipRuntime>;
         pub struct LeaseOwnershipRuntime {
         }
         impl LeaseOwnershipRuntime {
@@ -359,12 +354,11 @@ pub mod change_feed {
             fn drop(&mut self);
         }
         pub struct ChangeFeedDriverStartOptions {
-            pub initialization: crate::change_feed::initialization::WorkloadInitializationOptions,
+            pub initialization: crate::change_feed::bootstrap::WorkloadInitializationOptions,
             pub processing: ChangeFeedProcessingOptions,
         }
         pub struct ChangeFeedProcessingOptions {
             pub start: crate::models::ChangeFeedStartFrom,
-            pub mode: crate::change_feed::initialization::WorkloadFeedMode,
             pub max_item_count: crate::models::MaxItemCountHint,
             pub idle_delay: std::time::Duration,
         }
@@ -2419,6 +2413,13 @@ pub mod models {
     }
     impl Display for UserAgent {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+    }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum ChangeFeedMode {
+        #[default]
+        LatestVersion,
+        AllVersionsAndDeletes,
     }
     #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
     #[non_exhaustive]

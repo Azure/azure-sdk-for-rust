@@ -8,7 +8,7 @@ use super::{
     provider_races, ranges, Arc, Backend, BarrierStore, ChangeFeedItem, ChangeFeedMode,
     ChangeFeedProcessorBuilder, ChangeFeedProcessorContext, Duration, InitializationTestContext,
     LeaseStoreOptions, MapStore, NonZeroUsize, OffsetDateTime, Ordering, Result, Setup, StatusCode,
-    Value, WorkloadFeedMode,
+    Value,
 };
 
 mod classified_failures;
@@ -133,7 +133,7 @@ async fn shared_providers_fail_closed_for_incompatible_records_and_missing_compl
             .await?;
         let before = entries(store.as_ref(), ns).await?;
         let mut mismatch = options("B");
-        mismatch.feed_mode = WorkloadFeedMode::AllVersionsAndDeletes;
+        mismatch.feed_mode = ChangeFeedMode::AllVersionsAndDeletes;
         assert!(ctx
             .run(store.as_ref(), &mismatch, NonZeroUsize::new(1).unwrap())
             .await
@@ -411,7 +411,7 @@ pub(super) async fn handler(
 }
 
 #[tokio::test]
-async fn sdk_start_bootstraps_then_runs_ownership_without_feed_processing() -> Result<()> {
+async fn sdk_start_bootstraps_acquires_restarts_and_releases_ownership() -> Result<()> {
     for cosmos in [false, true] {
         let setup = Setup::new(cosmos).await?;
         let workload = format!("sdk-workload-{}", uuid::Uuid::new_v4().simple());
@@ -470,9 +470,17 @@ async fn sdk_start_bootstraps_then_runs_ownership_without_feed_processing() -> R
             assert!(processor.is_started());
         }
         let (_, source_ref) = setup.source.change_feed_source();
+        let account_id = source_ref
+            .account()
+            .endpoint()
+            .host_str()
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap();
         let ctx = InitializationTestContext::new(
             &workload,
-            source_ref.account().endpoint().host_str().unwrap(),
+            account_id,
             source_ref.database_rid(),
             source_ref.rid(),
             ranges(false),
@@ -501,7 +509,6 @@ async fn sdk_start_bootstraps_then_runs_ownership_without_feed_processing() -> R
             assert!(body(lease)["owner"].is_null());
         }
         cleanup(store.as_ref(), ctx.namespace()).await?;
-        setup.assert_no_feed_polls();
     }
     Ok(())
 }

@@ -5,62 +5,27 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
 use super::{
-    lease_coverage, match_ranges, workload_identity, Bounds, Lease, LeaseFeedRange, RecordType,
-    WorkloadFeedMode,
+    lease_coverage, match_ranges, workload_identity, Bounds, ChangeFeedMode, Lease, LeaseFeedRange,
+    LeaseRecordType,
 };
 
 #[test]
-fn identity_is_host_case_insensitive_and_escapes_component_separators() {
-    let expected = "orders%7C50%25|example.documents.azure.com|db%7C%25|container";
+fn identity_is_account_id_case_insensitive_and_escapes_component_separators() {
+    let expected = "orders%7C50%25|example|db%7C%25|container";
     assert_eq!(
-        workload_identity(
-            "orders|50%",
-            "EXAMPLE.documents.azure.com",
-            "db|%",
-            "container"
-        ),
+        workload_identity("orders|50%", "EXAMPLE", "db|%", "container"),
         expected
     );
     assert_eq!(
-        workload_identity(
-            "orders|50%",
-            "example.documents.azure.com",
-            "db|%",
-            "container"
-        ),
+        workload_identity("orders|50%", "example", "db|%", "container"),
         expected
     );
-    let source = workload_identity(
-        "orders",
-        "example.documents.azure.com",
-        "database",
-        "container",
-    );
+    let source = workload_identity("orders", "example", "database", "container");
     for changed in [
-        workload_identity(
-            "other",
-            "example.documents.azure.com",
-            "database",
-            "container",
-        ),
-        workload_identity(
-            "orders",
-            "another.documents.azure.com",
-            "database",
-            "container",
-        ),
-        workload_identity(
-            "orders",
-            "example.documents.azure.com",
-            "recreated",
-            "container",
-        ),
-        workload_identity(
-            "orders",
-            "example.documents.azure.com",
-            "database",
-            "recreated",
-        ),
+        workload_identity("other", "example", "database", "container"),
+        workload_identity("orders", "another", "database", "container"),
+        workload_identity("orders", "example", "recreated", "container"),
+        workload_identity("orders", "example", "database", "recreated"),
     ] {
         assert_ne!(source, changed);
     }
@@ -94,9 +59,9 @@ fn lease(min: &str, max: &str) -> Lease {
     let range = Bounds::new(min, max).unwrap();
     Lease {
         id: range.id(),
-        record_type: RecordType::Lease,
+        record_type: LeaseRecordType::Lease,
         workload_identity: "test".into(),
-        feed_mode: WorkloadFeedMode::LatestVersion,
+        feed_mode: ChangeFeedMode::LatestVersion,
         feed_range: LeaseFeedRange { range },
         owner: None,
         created_by_handoff_id: None,

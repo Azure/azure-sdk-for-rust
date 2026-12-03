@@ -28,9 +28,9 @@ use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
+        bootstrap::WorkloadInitializationOptions,
         cancellation::RunCancellation,
         diagnostics::ChangeFeedProcessorDiagnostics,
-        initialization::{WorkloadFeedMode, WorkloadInitializationOptions},
         ownership::{
             checkpoint, start_lease_ownership_with_cancellation, Acquisition, LeaseOwnershipRuntime,
         },
@@ -38,8 +38,8 @@ use crate::{
     },
     diagnostics::DiagnosticsContext,
     models::{
-        ChangeFeedStartFrom, ContainerReference, ContinuationToken, CosmosOperation,
-        CosmosResponse, FeedRange, MaxItemCountHint,
+        ChangeFeedMode, ChangeFeedStartFrom, ContainerReference, ContinuationToken,
+        CosmosOperation, CosmosResponse, FeedRange, MaxItemCountHint,
     },
     options::{OperationOptions, PlanOptions},
     CosmosDriver, CosmosError, CosmosStatus, Result,
@@ -67,8 +67,6 @@ pub struct ChangeFeedDriverStartOptions {
 pub struct ChangeFeedProcessingOptions {
     /// Initial position used only when no durable continuation is present.
     pub start: ChangeFeedStartFrom,
-    /// Feed mode, matching the workload's persisted mode.
-    pub mode: WorkloadFeedMode,
     /// Service item-count hint; a call still returns only one page.
     pub max_item_count: MaxItemCountHint,
     /// Per-lease delay after empty or failed turns.
@@ -265,6 +263,7 @@ struct DriverStartup {
 pub struct ChangeFeedDriverProcessor {
     source: Arc<CosmosDriver>,
     container: ContainerReference,
+    mode: ChangeFeedMode,
     options: ChangeFeedProcessingOptions,
     deferred_interval: Option<Duration>,
     startup: Mutex<Option<DriverStartup>>,
@@ -307,7 +306,8 @@ impl ChangeFeedDriverProcessor {
         lease_store: ChangeFeedLeaseStoreTarget,
         options: ChangeFeedDriverStartOptions,
     ) -> Result<Self> {
-        validate_processing_options(&options.processing)?;
+        let mode = options.initialization.feed_mode;
+        validate_processing_options(mode, &options.processing)?;
         let timeout = options.initialization.bootstrap_timeout;
         if timeout.is_zero()
             || Instant::now().checked_add(timeout).is_none()
@@ -327,6 +327,7 @@ impl ChangeFeedDriverProcessor {
         Ok(Self {
             source,
             container,
+            mode,
             options: options.processing,
             deferred_interval: None,
             startup: Mutex::new(Some(DriverStartup {
@@ -364,7 +365,8 @@ impl ChangeFeedDriverProcessor {
                 "invalid processing ownership, idle delay, or start configuration",
             ));
         }
-        validate_processing_options(&options)?;
+        let mode = ownership.mode();
+        validate_processing_options(mode, &options)?;
         let (send, receive) = mpsc::unbounded();
         let cancellation = ownership.cancellation();
         let ready = ownership
@@ -378,6 +380,7 @@ impl ChangeFeedDriverProcessor {
         Ok(Self {
             source,
             container,
+            mode,
             options,
             deferred_interval: None,
             startup: Mutex::new(None),
@@ -724,11 +727,11 @@ impl ChangeFeedDriverProcessor {
                 range.min.as_str().try_into()?,
                 range.max.as_str().try_into()?,
             )?;
-            let mut operation = match self.options.mode {
-                WorkloadFeedMode::LatestVersion => {
+            let mut operation = match self.mode {
+                ChangeFeedMode::LatestVersion => {
                     CosmosOperation::change_feed(self.container.clone(), Some(range))
                 }
-                WorkloadFeedMode::AllVersionsAndDeletes => {
+                ChangeFeedMode::AllVersionsAndDeletes => {
                     CosmosOperation::change_feed_all_versions_and_deletes(
                         self.container.clone(),
                         Some(range),
@@ -919,7 +922,7 @@ impl ChangeFeedDriverProcessor {
                             return Err(crate::CosmosErrorBuilder::from_error(error)
                                 .with_context(format!(
                                     "change feed source poll: lease={id}, workload={}, mode={:?}",
-                                    acquisition.identity, self.options.mode
+                                    acquisition.identity, self.mode
                                 ))
                                 .build());
                         }
@@ -1068,11 +1071,14 @@ fn combine_stop_errors(primary: Result<()>, secondary: Result<()>, label: &str) 
             .build()),
     }
 }
-fn validate_processing_options(options: &ChangeFeedProcessingOptions) -> Result<()> {
+fn validate_processing_options(
+    mode: ChangeFeedMode,
+    options: &ChangeFeedProcessingOptions,
+) -> Result<()> {
     if Instant::now().checked_add(options.idle_delay).is_none()
         || time::Duration::try_from(options.idle_delay).is_err()
         || matches!(options.start, ChangeFeedStartFrom::Beginning)
-        || (options.mode == WorkloadFeedMode::AllVersionsAndDeletes
+        || (mode == ChangeFeedMode::AllVersionsAndDeletes
             && matches!(options.start, ChangeFeedStartFrom::PointInTime(_)))
     {
         return Err(error(

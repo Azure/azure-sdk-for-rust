@@ -962,7 +962,21 @@ async fn run_case_with_policy(mode: ChangeFeedMode, cosmos: bool, deferred: bool
         let driver=runtime.create_driver(DriverOptions::builder(account).with_operation_options(options)
             .with_change_feed_lease_store(store.clone()).build()).await?;
         let reference=driver.resolve_container(db.name().unwrap(),"cfp-source",OperationOptions::default()).await?;
-        let namespace=format!("{}|{}|{}|{}",run.id,reference.account().endpoint().host_str().ok_or("source host missing")?.to_ascii_lowercase(),reference.database_rid(),reference.rid());
+        let account_id = reference
+            .account()
+            .endpoint()
+            .host_str()
+            .ok_or("source host missing")?
+            .split('.')
+            .next()
+            .ok_or("source account ID missing")?
+            .to_ascii_lowercase();
+        let namespace = format!(
+            "{}|{account_id}|{}|{}",
+            run.id,
+            reference.database_rid(),
+            reference.rid()
+        );
         let client=CosmosClient::from(driver.clone());
         let monitored=client.database_client(db.name().unwrap()).container_client("cfp-source",None).await?;
         let worker = ChangeFeedProcessorBuilder::new(

@@ -1,12 +1,12 @@
 # Single-worker CFP - Workload initialization
 
 > **Spec status:** Draft
-> **Revision:** 10
+> **Revision:** 11
 > **Implementation:** Reconciliation required
 > **Last verified revision:** 8
 > **Evidence:** 2026-11-25 uncommitted revision-8 reconciliation/verification with ownership revision 6: session `32129303-be82-408f-9770-5ca8f2da909c`, `files/03r6-validation-report.txt`, `files/03r6-tested-files.json`, `files/03r6-validation-summary.json`, `files/03r6-final-full-tests.log`, `files/03r6-analyzer.log`. Current HashMap/emulator/four-account scenarios, parent/linear checks, three 100,000-lease rounds, and transport faults passed after field reconciliation. Prior revision-7 verification: `files/r7-barrier-validation-report.txt`, `files/r7-barrier-tested-files.json`, `files/r7-barrier-analyzer.log` (12/12 corrected crash-setup cases); initial rerun `files/r7-live-validation-report.txt`, `files/r7-live-summary.json`, `files/r7-live-before-hashes.json`, `files/r7-live-analyzer.log` (88 passed, 8 subsequently resolved crash-setup failures; scale/faults passed). Earlier local reconciliation: `files/client-policy-validation-report.txt`, `files/client-policy-tested-files.json`, `files/client-policy-full-tests.log`, `files/client-policy-analyzer.log`; revision-5 validation `files/r5-validation-report.txt`, `files/r5-full-tests.log`, `files/r5-linear-tests.log`, `files/r5-analyzer.log`; `files/revised-final-init-tests.log`, `files/revised-full-tests.log`, `files/revised-analyzer.log` (2026-11-24) and live/scale results (2026-11-20, turns 5-6) predate this contract.
 > **Date:** 2026-11-19
-> **Updated:** 2026-12-01
+> **Updated:** 2026-12-02
 
 ## 1. Workload identity
 
@@ -19,11 +19,13 @@ a different provider.
 The namespace is:
 
 ```text
-workload_name|account_global_hostname|feed_database_rid|feed_container_rid
+workload_name|account_id|feed_database_rid|feed_container_rid
 ```
 
-Use the lowercase global hostname without a scheme, port, or path, rather than a
-regional hostname. Escape each component's `%` as `%25` and `|` as `%7C` before joining.
+Use the lowercase Cosmos DB account ID from source account metadata rather than
+parsing the client endpoint hostname, so global, regional, Private Link,
+emulator, and custom endpoints resolve to the same account identity. Escape each
+component's `%` as `%25` and `|` as `%7C` before joining.
 Worker identity is excluded. Credentials and regional routing must not change identity.
 Recreated source RIDs must not reuse old checkpoints.
 
@@ -144,7 +146,7 @@ The following example shows a lease after acquisition and checkpoint persistence
 {
   "id": "lease.00.80",
   "record_type": "lease",
-  "workload_identity": "orders|example.documents.azure.com|db-rid|container-rid",
+  "workload_identity": "orders|example|db-rid|container-rid",
   "feed_mode": "LatestVersion",
   "feed_range": { "range": { "min": "00", "max": "80" } },
   "created_by_handoff_id": null,

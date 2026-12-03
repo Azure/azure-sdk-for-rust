@@ -12,7 +12,6 @@ use super::{
 };
 use async_trait::async_trait;
 use azure_data_cosmos_driver::change_feed::{
-    initialization::WorkloadFeedMode,
     ownership::test_support::OwnershipTestClock,
     processing::{ChangeFeedDriverProcessor, ChangeFeedProcessingOptions},
 };
@@ -293,20 +292,9 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                 fixture.prime_driver(&first).await?;
                 first.stop().await?;
                 let clock = OwnershipTestClock::new(azure_core::time::OffsetDateTime::now_utc());
-                let feed_mode = match mode {
-                    ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
-                    ChangeFeedMode::AllVersionsAndDeletes => {
-                        WorkloadFeedMode::AllVersionsAndDeletes
-                    }
-                };
                 let runtime = Arc::new(
                     clock
-                        .start_with_mode(
-                            fixture.store.clone(),
-                            &fixture.namespace,
-                            "worker",
-                            feed_mode,
-                        )
+                        .start_with_mode(fixture.store.clone(), &fixture.namespace, "worker", mode)
                         .await?,
                 );
                 let (source, container) = fixture.source.change_feed_source();
@@ -315,7 +303,6 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                     container,
                     runtime.clone(),
                     ChangeFeedProcessingOptions {
-                        mode: feed_mode,
                         start: crate::options::ChangeFeedStartFrom::Now,
                         idle_delay: std::time::Duration::ZERO,
                         max_item_count: crate::options::MaxItemCountHint::Limit(
@@ -485,10 +472,7 @@ async fn canceled_initializer_cleanup_is_admitted_even_when_its_deadline_equals_
             let context = super::context();
             let mut options = super::options("initializer");
             options.bootstrap_timeout = std::time::Duration::from_secs(5);
-            options.feed_mode = match mode {
-                ChangeFeedMode::LatestVersion => WorkloadFeedMode::LatestVersion,
-                ChangeFeedMode::AllVersionsAndDeletes => WorkloadFeedMode::AllVersionsAndDeletes,
-            };
+            options.feed_mode = mode;
             let cancellation =
                 azure_data_cosmos_driver::change_feed::cancellation::RunCancellation::default();
             let release = store.hold(Phase::Claim, true, Outcome::Confirm);

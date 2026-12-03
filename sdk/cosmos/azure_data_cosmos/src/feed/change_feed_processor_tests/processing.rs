@@ -455,18 +455,26 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
             .resolve_all_partition_key_ranges(&container, true)
             .await?
             .unwrap();
+        let account_id = container
+            .account()
+            .endpoint()
+            .host_str()
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap();
         let context = super::InitializationTestContext::new(
             &fixture.run,
-            container.account().endpoint().host_str().unwrap(),
+            account_id,
             container.database_rid(),
             container.rid(),
             ranges,
             azure_core::time::OffsetDateTime::UNIX_EPOCH,
         );
-        let options = super::driver::initialization::WorkloadInitializationOptions {
+        let options = super::driver::bootstrap::WorkloadInitializationOptions {
             workload_name: fixture.run.clone(),
             worker_name: "worker".into(),
-            feed_mode: super::driver::initialization::WorkloadFeedMode::LatestVersion,
+            feed_mode: ChangeFeedMode::LatestVersion,
             bootstrap_timeout: Duration::from_secs(120),
             verify_lease_coverage: false,
         };
@@ -490,7 +498,6 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
             container,
             runtime,
             super::driver::processing::ChangeFeedProcessingOptions {
-                mode: super::driver::initialization::WorkloadFeedMode::LatestVersion,
                 start: crate::options::ChangeFeedStartFrom::Now,
                 idle_delay: Duration::ZERO,
                 max_item_count: crate::options::MaxItemCountHint::Limit(
@@ -870,14 +877,17 @@ impl Fixture {
         }
         let source = database.container_client(&source_name, None).await?;
         let (source_driver, reference) = source.change_feed_source();
+        let account_id = reference
+            .account()
+            .endpoint()
+            .host_str()
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
         let namespace = format!(
-            "{run}|{}|{}|{}",
-            reference
-                .account()
-                .endpoint()
-                .host_str()
-                .unwrap()
-                .to_ascii_lowercase(),
+            "{run}|{account_id}|{}|{}",
             reference.database_rid(),
             reference.rid()
         );
@@ -1536,20 +1546,12 @@ impl Fixture {
         idle_delay: Duration,
     ) -> Result<azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor> {
         let (driver, container) = self.source.change_feed_source();
-        let mode = match mode {
-            ChangeFeedMode::LatestVersion => {
-                super::driver::initialization::WorkloadFeedMode::LatestVersion
-            }
-            ChangeFeedMode::AllVersionsAndDeletes => {
-                super::driver::initialization::WorkloadFeedMode::AllVersionsAndDeletes
-            }
-        };
         let ownership = Arc::new(
             azure_data_cosmos_driver::change_feed::ownership::start_lease_ownership(
                 driver.clone(),
                 container.clone(),
                 self.store.clone(),
-                super::driver::initialization::WorkloadInitializationOptions {
+                super::driver::bootstrap::WorkloadInitializationOptions {
                     workload_name: self.run.clone(),
                     worker_name: "worker".into(),
                     feed_mode: mode,
@@ -1565,7 +1567,6 @@ impl Fixture {
             ownership,
             azure_data_cosmos_driver::change_feed::processing::ChangeFeedProcessingOptions {
                 start: crate::options::ChangeFeedStartFrom::Now,
-                mode,
                 max_item_count: crate::options::MaxItemCountHint::Limit(
                     NonZeroU32::new(100).unwrap(),
                 ),

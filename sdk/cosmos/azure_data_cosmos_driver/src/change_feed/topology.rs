@@ -9,16 +9,16 @@
 use super::diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase};
 use crate::{
     change_feed::{
-        cancellation::RunCancellation,
-        initialization::{
-            validate_completion, validate_lease, Bounds, Lease, LeaseFeedRange, RecordType,
-            WorkloadFeedMode,
+        bootstrap::{
+            feed_mode_serde, validate_completion, validate_lease, Bounds, Lease, LeaseFeedRange,
+            LeaseRecordType,
         },
+        cancellation::RunCancellation,
         ownership::{retry, Acquisition, Clock, MutationGuard, OPERATION_TIMEOUT},
         ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreMutation, LeaseStoreRetryDisposition,
         LeaseStoreWriteOutcome,
     },
-    models::{ChangeFeedStartFrom, ContinuationToken, FeedRange},
+    models::{ChangeFeedMode, ChangeFeedStartFrom, ContinuationToken, FeedRange},
     CosmosDriver, CosmosError, CosmosStatus, Result,
 };
 use azure_core::http::StatusCode;
@@ -35,10 +35,10 @@ use time::OffsetDateTime;
 pub(crate) struct Parent {
     pub(crate) id: String,
     pub(crate) feed_range: LeaseFeedRange,
-    #[serde(deserialize_with = "super::initialization::required_nullable")]
+    #[serde(deserialize_with = "super::bootstrap::required_nullable")]
     pub(crate) created_by_handoff_id: Option<String>,
     pub(crate) expected_version: String,
-    #[serde(deserialize_with = "super::initialization::required_nullable")]
+    #[serde(deserialize_with = "super::bootstrap::required_nullable")]
     pub(crate) continuation_token: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub(crate) processed_at: Option<OffsetDateTime>,
@@ -48,16 +48,17 @@ pub(crate) struct Parent {
 pub(crate) struct Child {
     pub(crate) id: String,
     pub(crate) feed_range: LeaseFeedRange,
-    #[serde(deserialize_with = "super::initialization::required_nullable")]
+    #[serde(deserialize_with = "super::bootstrap::required_nullable")]
     pub(crate) continuation_token: Option<String>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Journal {
     pub(crate) id: String,
-    pub(crate) record_type: RecordType,
+    pub(crate) record_type: LeaseRecordType,
     pub(crate) workload_identity: String,
-    pub(crate) feed_mode: WorkloadFeedMode,
+    #[serde(with = "feed_mode_serde")]
+    pub(crate) feed_mode: ChangeFeedMode,
     pub(crate) parent: Parent,
     pub(crate) start_from: ChangeFeedStartFrom,
     pub(crate) children: Vec<Child>,
@@ -66,9 +67,10 @@ pub(crate) struct Journal {
 #[serde(deny_unknown_fields)]
 struct Fence {
     id: String,
-    record_type: RecordType,
+    record_type: LeaseRecordType,
     workload_identity: String,
-    feed_mode: WorkloadFeedMode,
+    #[serde(with = "feed_mode_serde")]
+    feed_mode: ChangeFeedMode,
     handoff_id: String,
 }
 pub(crate) fn failure(message: impl Into<String>) -> CosmosError {
@@ -90,7 +92,7 @@ pub(crate) fn planning_split() -> CosmosError {
         .with_message("CFP planning requires explicit lease split recovery")
         .build()
 }
-pub(crate) fn record_type(entry: &LeaseStoreEntry) -> Result<RecordType> {
+pub(crate) fn record_type(entry: &LeaseStoreEntry) -> Result<LeaseRecordType> {
     let value: serde_json::Value = serde_json::from_slice(&entry.payload)?;
     serde_json::from_value(
         value
@@ -123,7 +125,7 @@ fn decision(cancellation: &RunCancellation, parent: &str, message: &str) {
 fn validate_progress(
     value: &Option<String>,
     identity: &str,
-    mode: WorkloadFeedMode,
+    mode: ChangeFeedMode,
     bounds: &Bounds,
 ) -> Result<()> {
     if let Some(token) = value {
@@ -134,7 +136,7 @@ fn validate_progress(
         let range = range(bounds)?;
         ContinuationToken::from_string(token.clone()).for_cfp_range(
             rid,
-            mode == WorkloadFeedMode::AllVersionsAndDeletes,
+            mode == ChangeFeedMode::AllVersionsAndDeletes,
             &range,
             &range,
         )?;
@@ -259,7 +261,7 @@ async fn recover_inner(
                         ContinuationToken::from_string(token.clone())
                             .for_cfp_range(
                                 container.rid(),
-                                state.lease.feed_mode == WorkloadFeedMode::AllVersionsAndDeletes,
+                                state.lease.feed_mode == ChangeFeedMode::AllVersionsAndDeletes,
                                 &parent_range,
                                 &intersection,
                             )
@@ -288,7 +290,7 @@ async fn recover_inner(
     acquisition.diagnostic_event("cfp.topology_decision",DiagnosticPhase::TopologyRecovery,"Replacement coverage validated. Preparing an immutable journal from persisted parent progress; children remain blocked.");
     let journal = Journal {
         id: format!(".handoff.{}", uuid::Uuid::new_v4()),
-        record_type: RecordType::Handoff,
+        record_type: LeaseRecordType::Handoff,
         workload_identity: acquisition.identity.clone(),
         feed_mode: state.lease.feed_mode,
         parent: Parent {
@@ -435,19 +437,19 @@ async fn recover_inner(
     )
     .await
 }
-fn journal(entry: &LeaseStoreEntry, identity: &str, mode: WorkloadFeedMode) -> Result<Journal> {
+fn journal(entry: &LeaseStoreEntry, identity: &str, mode: ChangeFeedMode) -> Result<Journal> {
     let journal: Journal = serde_json::from_slice(&entry.payload)?;
     if entry.version.is_empty()
         || journal.id != entry.id
         || !journal.id.starts_with(".handoff.")
-        || journal.record_type != RecordType::Handoff
+        || journal.record_type != LeaseRecordType::Handoff
         || journal.workload_identity != identity
         || journal.feed_mode != mode
         || journal.parent.expected_version.is_empty()
         || journal.children.len() < 2
         || journal.parent.id != journal.parent.feed_range.range.id()
         || matches!(journal.start_from, ChangeFeedStartFrom::Beginning)
-        || (mode == WorkloadFeedMode::AllVersionsAndDeletes
+        || (mode == ChangeFeedMode::AllVersionsAndDeletes
             && !matches!(journal.start_from, ChangeFeedStartFrom::Now))
     {
         return Err(failure(format!("invalid handoff journal {}", entry.id)));
@@ -479,7 +481,7 @@ fn journal(entry: &LeaseStoreEntry, identity: &str, mode: WorkloadFeedMode) -> R
             Some(token) => {
                 let expected = ContinuationToken::from_string(token.clone()).for_cfp_range(
                     identity.rsplit('|').next().expect("workload RID"),
-                    mode == WorkloadFeedMode::AllVersionsAndDeletes,
+                    mode == ChangeFeedMode::AllVersionsAndDeletes,
                     &range(parent)?,
                     &range(bounds)?,
                 )?;
@@ -509,7 +511,7 @@ fn linked(lease: &Lease, journal: &Journal) -> bool {
 fn fence(journal: &Journal) -> Fence {
     Fence {
         id: journal.parent.id.clone(),
-        record_type: RecordType::RetirementFence,
+        record_type: LeaseRecordType::RetirementFence,
         workload_identity: journal.workload_identity.clone(),
         feed_mode: journal.feed_mode,
         handoff_id: journal.id.clone(),
@@ -535,7 +537,7 @@ pub(crate) async fn inventory(
     store: &dyn ChangeFeedLeaseStore,
     clock: &dyn Clock,
     identity: &str,
-    mode: WorkloadFeedMode,
+    mode: ChangeFeedMode,
     cancellation: &RunCancellation,
 ) -> Result<Inventory> {
     let mut diagnostic = Phase::new(
@@ -562,7 +564,7 @@ pub(super) async fn inventory_at(
     store: &dyn ChangeFeedLeaseStore,
     clock: &dyn Clock,
     identity: &str,
-    mode: WorkloadFeedMode,
+    mode: ChangeFeedMode,
     cancellation: &RunCancellation,
     deadline: std::time::Instant,
     bootstrap: bool,
@@ -613,17 +615,17 @@ pub(super) async fn inventory_at(
         for entry in entries.values() {
             cancellation.check()?;
             match record_type(entry)? {
-                RecordType::Lease => {
+                LeaseRecordType::Lease => {
                     let lease = validate_lease(entry, identity, mode)?;
                     needed.extend(lease.created_by_handoff_id);
                     needed.extend(lease.pending_handoff_id);
                 }
-                RecordType::Handoff => {
+                LeaseRecordType::Handoff => {
                     let value = journal(entry, identity, mode)?;
                     needed.insert(value.parent.id);
                     needed.extend(value.children.into_iter().map(|child| child.id));
                 }
-                RecordType::RetirementFence => {
+                LeaseRecordType::RetirementFence => {
                     let value: Fence = serde_json::from_slice(&entry.payload)?;
                     needed.insert(value.handoff_id);
                 }
@@ -668,18 +670,18 @@ pub(super) async fn inventory_at(
     let mut fences = BTreeMap::new();
     for entry in view.entries.values() {
         match record_type(entry)? {
-            RecordType::Info => validate_completion(entry, identity, mode)?,
-            RecordType::InitializationClaim => {
-                super::initialization::validate_claim_record(entry, identity, mode)?;
+            LeaseRecordType::Info => validate_completion(entry, identity, mode)?,
+            LeaseRecordType::InitializationClaim => {
+                super::bootstrap::validate_claim_record(entry, identity, mode)?;
             }
-            RecordType::Lease => {
+            LeaseRecordType::Lease => {
                 leases.insert(entry.id.clone(), validate_lease(entry, identity, mode)?);
             }
-            RecordType::Handoff => {
+            LeaseRecordType::Handoff => {
                 view.journals
                     .insert(entry.id.clone(), journal(entry, identity, mode)?);
             }
-            RecordType::RetirementFence => {
+            LeaseRecordType::RetirementFence => {
                 let value: Fence = serde_json::from_slice(&entry.payload)?;
                 let handoff = view
                     .entries
@@ -785,7 +787,7 @@ pub(super) async fn inventory_at(
 fn parent_lease(journal: &Journal) -> Lease {
     Lease {
         id: journal.parent.id.clone(),
-        record_type: RecordType::Lease,
+        record_type: LeaseRecordType::Lease,
         workload_identity: journal.workload_identity.clone(),
         feed_mode: journal.feed_mode,
         feed_range: journal.parent.feed_range.clone(),
@@ -906,7 +908,7 @@ pub(crate) async fn complete(
         .await?;
         if let Some(entry) = existing {
             match record_type(&entry)? {
-                RecordType::Lease => {
+                LeaseRecordType::Lease => {
                     let lease = validate_lease(&entry, identity, journal.feed_mode)?;
                     if lease.created_by_handoff_id.as_deref() != Some(&journal.id)
                         || lease.feed_range != child.feed_range
@@ -922,7 +924,7 @@ pub(crate) async fn complete(
                         &child.feed_range.range,
                     )?;
                 }
-                RecordType::RetirementFence => {
+                LeaseRecordType::RetirementFence => {
                     let view =
                         inventory(store, clock, identity, journal.feed_mode, cancellation).await?;
                     let f: Fence = serde_json::from_slice(&entry.payload)?;
@@ -962,7 +964,7 @@ pub(crate) async fn complete(
             };
             let lease = Lease {
                 id: child.id.clone(),
-                record_type: RecordType::Lease,
+                record_type: LeaseRecordType::Lease,
                 workload_identity: identity.clone(),
                 feed_mode: journal.feed_mode,
                 feed_range: child.feed_range.clone(),

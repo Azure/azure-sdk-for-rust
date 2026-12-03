@@ -613,9 +613,17 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
         };
         let (_, source_ref) = source.change_feed_source();
         let workload = format!("start-options-{}", uuid::Uuid::new_v4().simple());
+        let account_id = source_ref
+            .account()
+            .endpoint()
+            .host_str()
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap();
         let ctx = InitializationTestContext::new(
             &workload,
-            source_ref.account().endpoint().host_str().unwrap(),
+            account_id,
             source_ref.database_rid(),
             source_ref.rid(),
             ranges(false),
@@ -637,15 +645,61 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
                 "worker",
                 handler,
             );
-            let builder = if timestamp {
-                builder.with_start_time(azure_core::time::OffsetDateTime::UNIX_EPOCH)
+            let _sdk_processor = if timestamp {
+                builder
+                    .with_start_time(azure_core::time::OffsetDateTime::UNIX_EPOCH)
+                    .build()?
             } else {
-                builder.with_start_from_now()
+                builder.with_start_from_now().build()?
             };
-            let processor = builder.build()?;
-            processor.start().await?;
-            assert!(processor.is_started());
-            processor.stop().await?;
+            let (source_driver, source_container) = source.change_feed_source();
+            let lease_store = match &setup.backend {
+                super::Backend::Cosmos(leases) => {
+                    let (lease_driver, lease_container) = leases.change_feed_source();
+                    driver::processing::ChangeFeedLeaseStoreTarget::Cosmos(Arc::new(
+                        driver::CosmosLeaseStore::new(lease_driver, lease_container),
+                    ))
+                }
+                super::Backend::Map(_) => driver::processing::ChangeFeedLeaseStoreTarget::Custom(
+                    source_driver
+                        .options()
+                        .change_feed_lease_store()
+                        .cloned()
+                        .expect("configured custom lease store"),
+                ),
+            };
+            let start = if timestamp {
+                crate::options::ChangeFeedStartFrom::PointInTime(
+                    azure_core::time::OffsetDateTime::UNIX_EPOCH,
+                )
+            } else {
+                crate::options::ChangeFeedStartFrom::Now
+            };
+            // Verify initialization + ownership without issuing feed polls so the test
+            // deterministically checks initial lease payloads instead of racing `process_batches`.
+            let driver_processor = driver::processing::ChangeFeedDriverProcessor::configure(
+                source_driver,
+                source_container,
+                lease_store,
+                driver::processing::ChangeFeedDriverStartOptions {
+                    initialization: driver::bootstrap::WorkloadInitializationOptions {
+                        workload_name: workload.clone(),
+                        worker_name: "worker".into(),
+                        feed_mode: ChangeFeedMode::LatestVersion,
+                        bootstrap_timeout: std::time::Duration::from_secs(120),
+                        verify_lease_coverage: false,
+                    },
+                    processing: driver::processing::ChangeFeedProcessingOptions {
+                        start,
+                        max_item_count: crate::options::MaxItemCountHint::Limit(
+                            std::num::NonZeroU32::new(100).unwrap(),
+                        ),
+                        idle_delay: std::time::Duration::from_secs(5),
+                    },
+                },
+            )?;
+            driver_processor.start().await?;
+            driver_processor.stop().await?;
             let inner = setup.provider().await?;
             let payloads = entries(inner.as_ref(), ctx.namespace())
                 .await?

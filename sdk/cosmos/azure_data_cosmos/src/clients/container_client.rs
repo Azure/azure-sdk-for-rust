@@ -1441,6 +1441,14 @@ impl ContainerClient {
             ChangeFeedMode::LatestVersion => {
                 CosmosOperation::change_feed(self.container_ref.clone(), Some(feed_range))
             }
+            mode => {
+                return Err(crate::CosmosError::builder()
+                    .with_status(crate::CosmosStatus::new(
+                        azure_core::http::StatusCode::BadRequest,
+                    ))
+                    .with_message(format!("unsupported change feed mode: {mode:?}"))
+                    .build());
+            }
         };
 
         if let Some(token) = options.session_token {

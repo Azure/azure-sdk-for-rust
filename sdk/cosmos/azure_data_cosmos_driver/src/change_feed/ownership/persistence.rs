@@ -16,7 +16,7 @@ pub(super) enum CheckpointObservation {
     Unconfirmed,
     Confirmed,
 }
-use crate::change_feed::initialization::Bounds;
+use crate::change_feed::bootstrap::Bounds;
 use futures::{
     channel::oneshot,
     future::{select, Either},

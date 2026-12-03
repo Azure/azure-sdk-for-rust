@@ -10,7 +10,7 @@
 //! must not cross a C ABI.
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
-pub mod initialization;
+pub mod bootstrap;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 mod cosmos_lease_store;
 pub use cosmos_lease_store::CosmosLeaseStore;

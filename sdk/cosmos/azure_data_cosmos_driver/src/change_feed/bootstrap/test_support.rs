@@ -34,14 +34,14 @@ impl InitializationTestContext {
     /// Creates controls for one namespace without performing source or storage I/O.
     pub fn new(
         workload: &str,
-        host: &str,
+        account_id: &str,
         database: &str,
         container: &str,
         ranges: Vec<PartitionKeyRange>,
         utc: OffsetDateTime,
     ) -> Self {
         Self {
-            identity: workload_identity(workload, host, database, container),
+            identity: workload_identity(workload, account_id, database, container),
             state: Mutex::new(State {
                 utc,
                 instant: Instant::now(),
@@ -59,14 +59,14 @@ impl InitializationTestContext {
     /// deadlines cannot be bypassed by a stationary test clock.
     pub fn with_real_time(
         workload: &str,
-        host: &str,
+        account_id: &str,
         database: &str,
         container: &str,
         ranges: Vec<PartitionKeyRange>,
     ) -> Self {
         let context = Self::new(
             workload,
-            host,
+            account_id,
             database,
             container,
             ranges,
