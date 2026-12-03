@@ -38,9 +38,7 @@ use std::collections::HashMap;
 use azure_core::time::OffsetDateTime;
 use serde::Serialize;
 
-use super::diagnostics_context::{
-    percentile_sorted, serialize_offset_utc, ExecutionContext, RequestDiagnostics,
-};
+use super::diagnostics_context::{percentile_sorted, ExecutionContext, RequestDiagnostics};
 use crate::models::{CosmosStatus, RequestCharge};
 use crate::options::Region;
 
@@ -116,10 +114,10 @@ pub struct CompactedRun {
     /// Number of attempts in the run.
     pub count: usize,
     /// Earliest captured UTC start time among the attempts represented by this run.
-    #[serde(serialize_with = "serialize_offset_utc")]
+    #[serde(serialize_with = "azure_core::time::rfc3339::serialize")]
     pub first_start_time_utc: OffsetDateTime,
     /// Latest captured UTC start time among the attempts represented by this run.
-    #[serde(serialize_with = "serialize_offset_utc")]
+    #[serde(serialize_with = "azure_core::time::rfc3339::serialize")]
     pub last_start_time_utc: OffsetDateTime,
     /// Total request charge (RU) across the run.
     pub total_request_charge: RequestCharge,

@@ -242,7 +242,8 @@ asks for it, so the expensive JSON step is never paid on a metrics-only or span-
 
 ### 6.1 UTC timestamps
 
-The string representation emits RFC 3339 UTC timestamps with fixed millisecond precision:
+The string representation emits RFC 3339 UTC timestamps using `azure_core::time::rfc3339`,
+which writes only the significant fractional-second digits (up to nanoseconds):
 
 | Record | Timestamp fields |
 | --- | --- |
@@ -253,7 +254,7 @@ The string representation emits RFC 3339 UTC timestamps with fixed millisecond p
 
 `DiagnosticsContext::start_time()`, `RequestDiagnostics::start_time()`, and
 `RequestEvent::timestamp_utc()` return the captured UTC time as
-`azure_core::time::OffsetDateTime` without the JSON precision reduction, as do the public
+`azure_core::time::OffsetDateTime`, as do the public
 `CompactedRun::first_start_time_utc` and `last_start_time_utc` fields. Existing `Instant`
 getters and monotonic duration measurements remain unchanged.
 

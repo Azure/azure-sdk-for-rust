@@ -185,9 +185,9 @@ pub mod diagnostics {
         pub status: crate::models::CosmosStatus,
         pub execution_context: super::diagnostics_context::ExecutionContext,
         pub count: usize,
-        #[serde(serialize_with = "serialize_offset_utc")]
+        #[serde(serialize_with = "azure_core::time::rfc3339::serialize")]
         pub first_start_time_utc: azure_core::time::OffsetDateTime,
-        #[serde(serialize_with = "serialize_offset_utc")]
+        #[serde(serialize_with = "azure_core::time::rfc3339::serialize")]
         pub last_start_time_utc: azure_core::time::OffsetDateTime,
         pub total_request_charge: crate::models::RequestCharge,
         pub min_duration_ms: u64,

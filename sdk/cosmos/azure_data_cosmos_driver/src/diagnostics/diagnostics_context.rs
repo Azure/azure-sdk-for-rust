@@ -16,14 +16,16 @@ use crate::{
     options::{DiagnosticsOptions, DiagnosticsThresholds, DiagnosticsVerbosity, Region},
     system::CpuMemoryMonitor,
 };
-use azure_core::{http::StatusCode, time::OffsetDateTime};
+use azure_core::{
+    http::StatusCode,
+    time::{rfc3339, OffsetDateTime},
+};
 use serde::{ser::Error as _, Serialize, Serializer};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
-use time::{macros::format_description, UtcOffset};
 
 use super::compaction::{compact_requests, merge_carried_runs, CompactedRun, CompactionInfo};
 
@@ -62,29 +64,9 @@ pub(super) fn serialize_utc<S: Serializer>(
         Ok(duration) => duration.as_nanos() as i128,
         Err(error) => -(error.duration().as_nanos() as i128),
     };
+    // Avoids the panic in `OffsetDateTime::from(SystemTime)` for out-of-range values.
     let timestamp = OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(S::Error::custom)?;
-    serialize_offset_utc(&timestamp, serializer)
-}
-
-pub(super) fn serialize_offset_utc<S: Serializer>(
-    timestamp: &OffsetDateTime,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let timestamp = timestamp
-        .checked_to_offset(UtcOffset::UTC)
-        .ok_or_else(|| S::Error::custom("diagnostics timestamp is outside the UTC range"))?;
-    if !(0..=9999).contains(&timestamp.year()) {
-        return Err(S::Error::custom(
-            "diagnostics timestamp year is outside the RFC 3339 range",
-        ));
-    }
-    // cspell:ignore subsecond
-    let formatted = timestamp
-        .format(format_description!(
-            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
-        ))
-        .map_err(S::Error::custom)?;
-    serializer.serialize_str(&formatted)
+    rfc3339::serialize(&timestamp, serializer)
 }
 
 // =============================================================================
@@ -3557,8 +3539,8 @@ impl DiagnosticsContext {
     /// The top-level `status`, when recorded, describes the operation outcome.
     /// Request and region entries retain the original attempt statuses.
     ///
-    /// Timestamp fields use RFC 3339 UTC with three fractional-second digits;
-    /// fractional seconds are truncated, not rounded. Detailed output includes
+    /// Timestamp fields use RFC 3339 UTC and emit only the significant
+    /// fractional-second digits, up to nanosecond precision. Detailed output includes
     /// operation, attempt, and event timestamps. Summary output includes the
     /// operation start, each region's first and last attempt starts, and any
     /// compacted-run time ranges, but not every attempt or event. A size-truncated
@@ -4276,18 +4258,18 @@ mod tests {
         let context = builder.complete();
         let detailed = context.to_json_string(Some(DiagnosticsVerbosity::Detailed));
         let json: serde_json::Value = serde_json::from_str(detailed).unwrap();
-        assert_eq!(json["start_time_utc"], "1970-01-01T23:59:59.999Z");
+        assert_eq!(json["start_time_utc"], "1970-01-01T23:59:59.999123Z");
         assert_eq!(
             json["requests"][0]["start_time_utc"],
-            "1970-01-02T00:00:00.001Z"
+            "1970-01-02T00:00:00.001123Z"
         );
         assert_eq!(
             json["requests"][0]["events"][0]["timestamp_utc"],
-            "1970-01-02T00:00:00.004Z"
+            "1970-01-02T00:00:00.004123Z"
         );
         assert_eq!(
             json["requests"][1]["start_time_utc"],
-            "1970-01-02T00:00:01.001Z"
+            "1970-01-02T00:00:01.001123Z"
         );
         assert_eq!(
             context.start_time(),
@@ -4338,7 +4320,7 @@ mod tests {
         ] {
             let json: serde_json::Value =
                 serde_json::from_str(empty.to_json_string(Some(verbosity))).unwrap();
-            assert_eq!(json["start_time_utc"], "1970-01-01T00:00:00.000Z");
+            assert_eq!(json["start_time_utc"], "1970-01-01T00:00:00Z");
         }
         let mut builder = anchored_builder(anchor, options);
         record_at(
@@ -4351,7 +4333,7 @@ mod tests {
         assert!(json.len() <= context.options.max_summary_size_bytes());
         let json: serde_json::Value = serde_json::from_str(json).unwrap();
         assert_eq!(json["truncated"], true);
-        assert_eq!(json["start_time_utc"], "1970-01-01T00:00:00.000Z");
+        assert_eq!(json["start_time_utc"], "1970-01-01T00:00:00Z");
     }
 
     #[test]
@@ -4404,13 +4386,9 @@ mod tests {
             let timestamp = event.timestamp_utc();
             assert!(timestamp >= before && timestamp <= after);
             let json = serde_json::to_value(&event).unwrap();
-            let parsed = OffsetDateTime::parse(
-                json["timestamp_utc"].as_str().unwrap(),
-                &time::format_description::well_known::Rfc3339,
-            )
-            .unwrap();
-            let truncated = timestamp - parsed;
-            assert!(truncated >= time::Duration::ZERO && truncated < time::Duration::MILLISECOND);
+            let parsed =
+                azure_core::time::parse_rfc3339(json["timestamp_utc"].as_str().unwrap()).unwrap();
+            assert_eq!(parsed, timestamp);
         }
         let before_epoch = RequestEvent::new_at(
             RequestEventType::TransportStart,
