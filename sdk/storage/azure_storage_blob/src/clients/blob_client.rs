@@ -411,7 +411,14 @@ impl PartitionedDownloadBehavior for BlobClientDownloadBehavior<'_> {
     }
 
     async fn prepare(&self, initial_headers: &Headers, etag_lock: Option<&Etag>) -> Result<()> {
-        if self.layout_aware_routing != LayoutAwareRouting::Enabled {
+        if self.layout_aware_routing != LayoutAwareRouting::Enabled
+            || self
+                .options
+                .method_options
+                .context
+                .value::<LayoutEndpoint>()
+                .is_some()
+        {
             return Ok(());
         }
         if initial_headers.get_optional_str(&"x-ms-download-hint".into()) != Some("layout") {

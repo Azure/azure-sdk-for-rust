@@ -13,7 +13,6 @@ use std::{collections::HashMap, sync::Arc};
 use async_trait::async_trait;
 use azure_core::{
     error::ErrorKind,
-    fmt::SafeDebug,
     http::{
         policies::{Policy, PolicyResult},
         Context, Request, StatusCode, Url,
@@ -22,32 +21,14 @@ use azure_core::{
     Error, Result,
 };
 use futures::StreamExt as _;
-use serde::Deserialize;
 
 use crate::{
     cache::{AcquireFn, AutoRefreshingCache, RefreshableValue},
     generated::{
         clients::BlobClient,
-        models::{BlobClientGetLayoutOptions, BlobLayoutEndpoints, BlobLayoutRange},
+        models::{BlobClientGetLayoutOptions, BlobLayout},
     },
 };
-
-// Temporary until generated internal layout models preserve defaults for missing XML elements.
-#[derive(Default, Deserialize, SafeDebug)]
-#[serde(rename = "BlobLayout")]
-pub(crate) struct InternalBlobLayout {
-    #[serde(rename = "Endpoints")]
-    endpoints: Option<BlobLayoutEndpoints>,
-    #[serde(default, rename = "Ranges")]
-    ranges: InternalBlobLayoutRanges,
-}
-
-#[derive(Default, Deserialize, SafeDebug)]
-#[serde(rename = "Ranges")]
-pub(crate) struct InternalBlobLayoutRanges {
-    #[serde(default, rename = "Range")]
-    range: Vec<BlobLayoutRange>,
-}
 
 /// A contiguous byte range of a blob and the endpoint that serves it.
 ///
@@ -81,7 +62,7 @@ impl Layout {
     ///
     /// Endpoint indices are scoped to their page, so each page's `Endpoints` are
     /// mapped independently before its `Ranges` are resolved and appended.
-    pub fn extend_from_page(&mut self, page: &InternalBlobLayout) {
+    pub fn extend_from_page(&mut self, page: &BlobLayout) {
         let ranges = &page.ranges.range;
         if ranges.is_empty() {
             return;
@@ -259,7 +240,7 @@ pub(crate) async fn fetch_layout(
             Ok(response) => response,
             Err(err) => return classify_layout_error(err),
         };
-        let page = response.into_body().xml::<InternalBlobLayout>()?;
+        let page = response.into_body().xml::<BlobLayout>()?;
         layout.extend_from_page(&page);
     }
 
@@ -357,7 +338,12 @@ pub(crate) fn build_layout_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{generated::models::BlobLayoutEndpoint, BlobClientOptions};
+    use crate::{
+        generated::models::{
+            BlobLayoutEndpoint, BlobLayoutEndpoints, BlobLayoutRange, BlobLayoutRanges,
+        },
+        BlobClientOptions,
+    };
     use azure_core::{
         http::{
             headers::Headers, AsyncRawResponse, ClientOptions, Etag, FixedRetryOptions, HttpClient,
@@ -396,15 +382,13 @@ mod tests {
         }
     }
 
-    fn page(
-        endpoints: Vec<BlobLayoutEndpoint>,
-        ranges: Vec<BlobLayoutRange>,
-    ) -> InternalBlobLayout {
-        InternalBlobLayout {
+    fn page(endpoints: Vec<BlobLayoutEndpoint>, ranges: Vec<BlobLayoutRange>) -> BlobLayout {
+        BlobLayout {
             endpoints: Some(BlobLayoutEndpoints {
                 endpoint: Some(endpoints),
             }),
-            ranges: InternalBlobLayoutRanges { range: ranges },
+            ranges: BlobLayoutRanges { range: ranges },
+            ..Default::default()
         }
     }
 
@@ -855,26 +839,28 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_layout_empty_ranges_falls_back() {
-        let mock: Arc<dyn HttpClient> = Arc::new(MockHttpClient::new(|_req| {
-            async move {
-                Ok(AsyncRawResponse::from_bytes(
-                    StatusCode::Ok,
-                    headers_with_etag("etag-1"),
-                    Bytes::from_static(LAYOUT_EMPTY),
-                ))
-            }
-            .boxed()
-        }));
+        for body in [LAYOUT_EMPTY, b"<BlobLayout />".as_slice()] {
+            let mock: Arc<dyn HttpClient> = Arc::new(MockHttpClient::new(move |_req| {
+                async move {
+                    Ok(AsyncRawResponse::from_bytes(
+                        StatusCode::Ok,
+                        headers_with_etag("etag-1"),
+                        Bytes::from_static(body),
+                    ))
+                }
+                .boxed()
+            }));
 
-        let client = layout_client(mock);
-        let result = fetch_layout(
-            &client,
-            &Context::new(),
-            &BlobClientGetLayoutOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert!(result.is_none());
+            let client = layout_client(mock);
+            let result = fetch_layout(
+                &client,
+                &Context::new(),
+                &BlobClientGetLayoutOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_none());
+        }
     }
 
     #[tokio::test]

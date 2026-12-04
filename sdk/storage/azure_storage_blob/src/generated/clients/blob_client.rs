@@ -835,7 +835,7 @@ impl BlobClient {
     /// The returned [`Response`](azure_core::http::Response) implements the [`BlobLayoutHeaders`] trait, which provides
     /// access to response headers. For example:
     ///
-    /// ```ignore
+    /// ```no_run
     /// use azure_core::{Result, http::{Response, XmlFormat}};
     /// use azure_storage_blob::models::{BlobLayout, BlobLayoutHeaders};
     /// async fn example() -> Result<()> {
@@ -907,7 +907,7 @@ impl BlobClient {
     ///
     /// [`BlobLayoutHeaders`]: crate::generated::models::BlobLayoutHeaders
     #[tracing::function("Storage.Blob.BlobClient.getLayout")]
-    pub(crate) fn get_layout(
+    pub fn get_layout(
         &self,
         options: Option<BlobClientGetLayoutOptions<'_>>,
     ) -> Result<PageIterator<Response<BlobLayout, XmlFormat>>> {
@@ -1964,7 +1964,7 @@ impl BlobClient {
 }
 
 /// Default value for [`BlobClientOptions::version`].
-pub(crate) const DEFAULT_VERSION: &str = "2027-03-07";
+pub(crate) const DEFAULT_VERSION: &str = "2027-05-07";
 
 impl Default for BlobClientOptions {
     fn default() -> Self {
