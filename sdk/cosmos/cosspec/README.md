@@ -207,27 +207,23 @@ without recording the secret catalog payload.
 
 ### Run in CI
 
-Only `sdk/cosmos/ci.yml` enables these dedicated jobs. Their matrices are under
-`sdk/cosmos/cosspec/pipelines/`, and all use stable Rust. The offline scenarios
-use `MatrixConfigs`; live uses `FixedAccountMatrixConfigs`. No shared pipeline
-template extensions are needed.
-They appear as standard `Test` jobs with `cosspec_*` in the matrix leg name.
+Only `sdk/cosmos/ci.yml` enables the dedicated live job, using
+`sdk/cosmos/cosspec/pipelines/live-basic-operations-matrix.json` in
+`FixedAccountMatrixConfigs`. No shared pipeline template extensions are needed.
+It appears as a standard `Test` job with `cosspec_live` in the matrix leg name.
+In-memory and emulator CI integration belongs to a separate standard-pass PR;
+this live-test integration does not add dedicated offline jobs.
 
 | Job | Agent | Backend and account | When |
 | --- | --- | --- | --- |
-| `cosspec - inmemory` | Ubuntu | In-memory, all service profiles | Normal Cosmos CI |
-| `cosspec - emulator` | Windows | Public emulator, `SingleRegion` only | Normal Cosmos CI |
-| `cosspec - live - basic operations` | Ubuntu | Existing `session-singlewrite` catalog account, `SingleRegion`, Session, key auth | Internal CI with `RunLiveTests=true`, a scheduled run, or a weekly build |
+| `cosspec - live - basic operations` | Ubuntu, stable Rust | Existing `session-singlewrite` catalog account, `SingleRegion`, Session, key auth | Internal CI with `RunLiveTests=true`, a scheduled run, or a weekly build |
 
-The launcher runs all cosspec unit tests and documentation tests. In-memory
-and public-emulator specs have no group filter. The live basic-operations
-matrix lists `framework,items,query,resilience` in `COSSPEC_TEST_GROUPS`, which
+The launcher runs all cosspec unit tests and documentation tests. The live
+basic-operations matrix lists `framework,items,query,resilience` in
+`COSSPEC_TEST_GROUPS`, which
 the launcher converts to repeated `--group` arguments. This selects every
-current group without a per-test allowlist. Specs run only on the selected backend,
-subject to their profile/capability declarations and known issues. The Windows
-job starts the public emulator, verifies readiness, uses
-`configs/emulator-only.toml`, and stops it afterwards only if that job started
-it. The local `configs/emulator.toml` still enables both emulator backends.
+current group without a per-test allowlist. Specs run only on the live backend,
+subject to their profile/capability declarations and known issues.
 
 The live job uses `configs/live-job.toml` and receives the secret catalog only
 in its pre-test task. Rust resolves the logical selector without the legacy account
@@ -239,14 +235,12 @@ The [live pipeline guide] describes the CI wiring.
 
 The cosspec live job shares the existing live-stage policy: explicit
 `RunLiveTests=true`, scheduled runs, or weekly builds. The standard package-test
-jobs launch cosspec only when the matrix sets `COSSPEC_BACKEND`: offline specs run
-once from Cosmos package setup, while live specs run in fixed-account pre-test
-setup. These new rows also run the normal SDK package checks, without legacy
+job launches cosspec from fixed-account pre-test setup only when the matrix sets
+`COSSPEC_BACKEND=live`. It also runs the normal SDK package checks, without legacy
 account-backed tests. Existing matrix rows never invoke cosspec.
 Adding a compatible registered spec automatically
 includes it in the dedicated suite if its group is selected, independently
-of legacy test inventory. New groups require updating the live matrix;
-the other two jobs include them automatically.
+of legacy test inventory. New groups require updating the live matrix.
 A test failure fails its dedicated job without blocking unrelated legacy jobs.
 CI keeps every run under `target/cosspec-results/<run-id>` without pruning.
 Cosmos test cleanup and the launcher's `finally` block publish each run,
@@ -255,9 +249,10 @@ including failed or partial runs, as
 package cleanups and pipeline tasks.
 
 To run the same launcher locally, use
-`pwsh sdk/cosmos/eng/scripts/Invoke-CosmosSpecTests.ps1 -Backend inmemory`
-from the repository root. The emulator backend requires a running emulator;
-live requires the account-source environment references described above.
+`pwsh sdk/cosmos/eng/scripts/Invoke-CosmosSpecTests.ps1`
+from the repository root with the live account-source environment references
+described above. Local in-memory and emulator runs still use the Cargo commands
+and configurations described earlier.
 
 ## Key concepts
 
