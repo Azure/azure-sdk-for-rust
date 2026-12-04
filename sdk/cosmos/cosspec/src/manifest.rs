@@ -77,6 +77,8 @@ pub(crate) struct BackendEntry {
     name: String,
     kind: &'static str,
     profiles: Vec<&'static str>,
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    accounts: serde_json::Value,
 }
 
 /// Why a planned trial won't run unless ignored trials are selected.
@@ -148,6 +150,10 @@ pub(crate) struct Manifest {
     status: RunStatus,
     args: Vec<String>,
     cleanup: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_error: Option<String>,
     /// The `tracing` filter directives trials were captured with; `None` when
     /// logs weren't captured.
     log_filter: Option<String>,
@@ -178,6 +184,8 @@ impl Manifest {
             status: RunStatus::Running,
             args,
             cleanup,
+            cleanup_error: None,
+            setup_error: None,
             run_logs: log_filter.is_some().then_some(RUN_LOGS_FILE),
             log_filter,
             result_version: RESULT_VERSION,
@@ -193,6 +201,7 @@ impl Manifest {
             name: backend.name().to_owned(),
             kind: backend.kind(),
             profiles: profiles.iter().map(|p| p.name()).collect(),
+            accounts: backend.metadata(),
         });
     }
 
@@ -200,6 +209,12 @@ impl Manifest {
     pub(crate) fn add_trial(&mut self, trial: TrialEntry) -> usize {
         self.trials.push(trial);
         self.trials.len() - 1
+    }
+
+    pub(crate) fn fail_setup(&mut self, dir: &Path, error: String) -> SpecResult {
+        self.setup_error = Some(error);
+        self.complete();
+        self.write(dir)
     }
 
     /// Records the outcome of the trial at `index`.
@@ -294,11 +309,12 @@ pub(crate) fn record(index: usize, result: &Result<(), String>, duration_ms: f64
 }
 
 /// Marks the run completed and rewrites the manifest.
-pub(crate) fn finish() {
+pub(crate) fn finish(cleanup_error: Option<String>) {
     let Some(live) = LIVE.get() else {
         return;
     };
     let mut manifest = live.manifest.lock().unwrap_or_else(|e| e.into_inner());
+    manifest.cleanup_error = cleanup_error;
     manifest.complete();
     if let Err(e) = manifest.write(&live.dir) {
         eprintln!("warning: failed to finish the run manifest: {e}");

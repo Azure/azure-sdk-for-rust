@@ -67,6 +67,7 @@ impl Backend for EmulatorBackend {
             credential: Credential::Key(Secret::new(EMULATOR_KEY)),
             routing: RoutingStrategy::ProximityTo(EMULATOR_REGION),
             emulator_certificates: true,
+            settings: Default::default(),
         }))
     }
 }

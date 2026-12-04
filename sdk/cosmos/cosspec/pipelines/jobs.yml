@@ -1,0 +1,39 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+parameters:
+- name: Backend
+  type: string
+  values:
+  - inmemory
+  - emulator
+  - live
+
+jobs:
+- template: /eng/common/pipelines/templates/jobs/generate-job-matrix.yml
+  parameters:
+    GenerateJobName: generate_cosspec_${{ parameters.Backend }}_matrix
+    JobTemplatePath: /sdk/cosmos/cosspec/pipelines/test-job.yml
+    SparseCheckoutPaths:
+    - /*
+    CloudConfig:
+      Cloud: Public
+    Pools:
+    - ${{ if eq(parameters.Backend, 'emulator') }}:
+      - name: Windows
+        filter: .*Windows.*Pool$
+        os: windows
+    - ${{ else }}:
+      - name: Linux
+        filter: .*Linux.*Pool$
+        os: linux
+    MatrixConfigs:
+    - Name: cosspec_${{ parameters.Backend }}
+      ${{ if eq(parameters.Backend, 'live') }}:
+        Path: sdk/cosmos/cosspec/pipelines/live-basic-operations-matrix.json
+      ${{ else }}:
+        Path: sdk/cosmos/cosspec/pipelines/${{ parameters.Backend }}-matrix.json
+      Selection: all
+      GenerateVMJobs: true
+    AdditionalParameters:
+      Backend: ${{ parameters.Backend }}

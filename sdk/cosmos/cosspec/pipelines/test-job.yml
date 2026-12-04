@@ -1,0 +1,76 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+parameters:
+- name: UsePlatformContainer
+  type: boolean
+- name: OSName
+  type: string
+- name: Matrix
+  type: object
+- name: DependsOn
+  type: string
+- name: CloudConfig
+  type: object
+- name: Backend
+  type: string
+  values:
+  - inmemory
+  - emulator
+  - live
+
+jobs:
+- job:
+  ${{ if eq(parameters.Backend, 'live') }}:
+    displayName: cosspec - live - basic operations
+  ${{ else }}:
+    displayName: cosspec - ${{ parameters.Backend }}
+  dependsOn: ${{ parameters.DependsOn }}
+  condition: and(succeeded(), ne(variables['Skip.Tests'], 'true'), ne(${{ parameters.Matrix }}, '{}'))
+  timeoutInMinutes: 60
+  strategy:
+    matrix: $[ ${{ parameters.Matrix }} ]
+  pool:
+    name: $(Pool)
+    image: $(OSVmImage)
+    os: ${{ parameters.OSName }}
+  ${{ if eq(parameters.Backend, 'emulator') }}:
+    variables:
+      COSSPEC_EMULATOR_STARTED: 'false'
+  steps:
+  - template: /eng/common/pipelines/templates/steps/sparse-checkout.yml
+    parameters:
+      paths:
+      - /*
+  - template: /eng/common/pipelines/templates/steps/verify-agent-os.yml
+    parameters:
+      AgentImage: $(OSVmImage)
+  - template: /eng/pipelines/templates/steps/use-rust.yml
+    parameters:
+      Toolchain: $(RustToolchainName)
+  - template: /eng/pipelines/templates/steps/nuget-config.yml
+  - template: /eng/pipelines/templates/steps/vcpkg.yml
+  - ${{ if eq(parameters.Backend, 'emulator') }}:
+    - task: PowerShell@2
+      displayName: Start Cosmos DB Emulator
+      inputs:
+        pwsh: true
+        filePath: sdk/cosmos/cosspec/pipelines/emulator.ps1
+  - task: PowerShell@2
+    displayName: Run all cosspec tests
+    env:
+      RUST_BACKTRACE: '1'
+      ${{ if eq(parameters.Backend, 'live') }}:
+        COSMOS_TEST_ACCOUNTS_JSON: $(rust-ci)
+    inputs:
+      pwsh: true
+      filePath: sdk/cosmos/eng/scripts/Invoke-CosmosSpecTests.ps1
+      arguments: -Backend ${{ parameters.Backend }}
+  - ${{ if eq(parameters.Backend, 'emulator') }}:
+    - task: PowerShell@2
+      displayName: Stop job-owned Cosmos DB Emulator
+      condition: and(always(), eq(variables['COSSPEC_EMULATOR_STARTED'], 'true'))
+      inputs:
+        pwsh: true
+        filePath: sdk/cosmos/cosspec/pipelines/emulator.ps1
+        arguments: -Stop

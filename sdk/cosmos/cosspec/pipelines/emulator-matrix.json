@@ -1,0 +1,12 @@
+{
+  "displayNames": {},
+  "matrix": {
+    "Agent": {
+      "windows": {
+        "OSVmImage": "env:WINDOWSVMIMAGE",
+        "Pool": "env:WINDOWSPOOL"
+      }
+    },
+    "RustToolchainName": ["stable"]
+  }
+}

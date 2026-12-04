@@ -177,13 +177,21 @@ Diagnostics can supplement this evidence but never replace it.
 - Each backend and service profile pair is a cell. A cell's account and
   database are opened once per run and shared by its trials, along with its
   shared containers.
-- Exclusive resources are deleted when the spec ends, even if it fails. Pass
-  `-- --no-cleanup` to keep everything for debugging.
-- Resource names are UUIDv7s, so leftovers in live accounts can be found and
-  cleaned up by age.
+- Exclusive resources are deleted when the spec ends, even if it fails.
+  Pooled databases are deleted when the run ends.
+- Every backend sweeps only recognized `spec-<UUIDv7>` databases older than
+  24 hours before opening a cell. This recovers leftovers from interrupted
+  runs or failed cleanup. Separate runs share accounts, not databases or
+  containers. Pass `-- --no-cleanup` to skip both the sweep and self-cleaning.
 - Every trial writes a JSON result file with its outcome, resources, and HTTP
   traffic.
-- CI runs the specs on every Cosmos test job and publishes each job's results
+- Cosmos CI runs dedicated Ubuntu in-memory, Windows public-emulator, and
+  Ubuntu live basic-operations jobs, independently of legacy package tests.
+  The live job follows the live-stage policy: `RunLiveTests=true`, scheduled
+  runs, or weekly builds, in internal CI. In-memory and emulator runs have
+  no group filter. The live matrix selects every current group:
+  `framework`, `items`, `query`, and `resilience`. Each job runs its
+  backend's compatible specs in the selected groups and publishes results
   as a `cosspec-results-*` artifact. See
   [Run in CI][cosspec-ci].
 

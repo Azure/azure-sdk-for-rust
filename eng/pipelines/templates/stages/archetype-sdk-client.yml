@@ -67,6 +67,12 @@ parameters:
 - name: PreTestRunSteps
   type: object
   default: []
+- name: AdditionalBuildJobs
+  type: jobList
+  default: []
+- name: AdditionalLiveJobs
+  type: jobList
+  default: []
 - name: AdditionalMatrixConfigs
   type: object
   default: []
@@ -139,6 +145,7 @@ extends:
           - ${{ parameters.AdditionalMatrixConfigs }}
           MatrixFilters: ${{ parameters.MatrixFilters }}
           MatrixReplace: ${{ parameters.MatrixReplace }}
+      - ${{ parameters.AdditionalBuildJobs }}
     # Run live tests for internal only, not public CI builds. This can be triggered manually via an `/azp run` comment.
     - ${{ if and(not(and(eq(parameters.SkipPrValidation, true), eq(variables['Build.Reason'], 'Manual'))), eq(variables['System.TeamProject'], 'internal'), eq(parameters.RunLiveTests, 'true')) }}:
       - ${{ each cloud in parameters.CloudConfig }}:
@@ -217,6 +224,7 @@ extends:
                       SubscriptionConfiguration: ${{ cloud.value.SubscriptionConfiguration }}
                       SubscriptionConfigurations: ${{ cloud.value.SubscriptionConfigurations }}
                       SubscriptionConfigurationFilePaths: ${{ cloud.value.SubscriptionConfigurationFilePaths }}
+              - ${{ parameters.AdditionalLiveJobs }}
 
     # The Prerelease and Release stages are conditioned on:
     # 1. Internal trigger, not Pull Request trigger
