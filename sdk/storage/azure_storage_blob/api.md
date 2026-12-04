@@ -45,11 +45,11 @@ pub mod clients {
     pub struct AppendBlobClient {
     }
     impl AppendBlobClient {
+        pub async fn append_block(&self, body: RequestContent<Bytes, NoFormat>, content_length: u64, options: Option<AppendBlobClientAppendBlockOptions<'_>>) -> Result<Response<AppendBlobClientAppendBlockResult, NoFormat>>;
         pub fn new(blob_url: Url, credential: Option<Arc<dyn TokenCredential>>, options: Option<AppendBlobClientOptions>) -> Result<Self>;
         pub fn url(&self) -> &Url;
     }
     impl AppendBlobClient {
-        pub async fn append_block(&self, body: RequestContent<Bytes, NoFormat>, content_length: u64, options: Option<AppendBlobClientAppendBlockOptions<'_>>) -> Result<Response<AppendBlobClientAppendBlockResult, NoFormat>>;
         pub async fn append_block_from_url(&self, source_url: String, content_length: u64, options: Option<AppendBlobClientAppendBlockFromUrlOptions<'_>>) -> Result<Response<AppendBlobClientAppendBlockFromUrlResult, NoFormat>>;
         pub async fn create(&self, options: Option<AppendBlobClientCreateOptions<'_>>) -> Result<Response<AppendBlobClientCreateResult, NoFormat>>;
         pub async fn seal(&self, options: Option<AppendBlobClientSealOptions<'_>>) -> Result<Response<AppendBlobClientSealResult, NoFormat>>;
@@ -190,6 +190,7 @@ pub mod clients {
     }
     impl PageBlobClient {
         pub fn new(blob_url: Url, credential: Option<Arc<dyn TokenCredential>>, options: Option<PageBlobClientOptions>) -> Result<Self>;
+        pub async fn upload_pages(&self, body: RequestContent<Bytes, NoFormat>, content_length: u64, range: HttpRange, options: Option<PageBlobClientUploadPagesOptions<'_>>) -> Result<Response<PageBlobClientUploadPagesResult, NoFormat>>;
         pub fn url(&self) -> &Url;
     }
     impl PageBlobClient {
@@ -198,7 +199,6 @@ pub mod clients {
         pub fn list_page_ranges(&self, options: Option<PageBlobClientListPageRangesOptions<'_>>) -> Result<PageIterator<Response<PageList, XmlFormat>>>;
         pub async fn resize(&self, size: u64, options: Option<PageBlobClientResizeOptions<'_>>) -> Result<Response<PageBlobClientResizeResult, NoFormat>>;
         pub async fn set_sequence_number(&self, sequence_number_action: SequenceNumberActionType, options: Option<PageBlobClientSetSequenceNumberOptions<'_>>) -> Result<Response<PageBlobClientSetSequenceNumberResult, NoFormat>>;
-        pub async fn upload_pages(&self, body: RequestContent<Bytes, NoFormat>, content_length: u64, range: HttpRange, options: Option<PageBlobClientUploadPagesOptions<'_>>) -> Result<Response<PageBlobClientUploadPagesResult, NoFormat>>;
         pub async fn upload_pages_from_url(&self, source_url: String, source_range: HttpRange, content_length: u64, range: HttpRange, options: Option<PageBlobClientUploadPagesFromUrlOptions<'_>>) -> Result<Response<PageBlobClientUploadPagesFromUrlResult, NoFormat>>;
     }
     #[derive(Clone, Debug)]
@@ -257,15 +257,16 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct AppendBlobClientAppendBlockOptions<'a> {
         pub append_position: Option<i64>,
-        pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
+        pub content_validation: Option<UploadContentValidation>,
+        pub encryption_algorithm: Option<crate::models::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
         pub encryption_scope: Option<String>,
         pub if_match: Option<azure_core::http::Etag>,
-        pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
+        pub if_modified_since: Option<time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_tags: Option<String>,
-        pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
+        pub if_unmodified_since: Option<time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub max_size: Option<i64>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
@@ -1605,18 +1606,19 @@ pub mod models {
     pub struct PageBlobClientUploadPagesFromUrlResult;
     #[derive(Clone, Debug, Default)]
     pub struct PageBlobClientUploadPagesOptions<'a> {
-        pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
+        pub content_validation: Option<UploadContentValidation>,
+        pub encryption_algorithm: Option<crate::models::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
         pub encryption_scope: Option<String>,
         pub if_match: Option<azure_core::http::Etag>,
-        pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
+        pub if_modified_since: Option<time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_sequence_number_equal_to: Option<i64>,
         pub if_sequence_number_less_than: Option<i64>,
         pub if_sequence_number_less_than_or_equal_to: Option<i64>,
         pub if_tags: Option<String>,
-        pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
+        pub if_unmodified_since: Option<time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub timeout: Option<i32>,
@@ -2434,17 +2436,6 @@ pub mod models {
         fn is_server_encrypted(&self) -> Result<Option<bool>>;
         fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
     }
-    pub trait AppendBlobClientAppendBlockResultHeaders: private::Sealed {
-        fn blob_append_offset(&self) -> Result<Option<String>>;
-        fn blob_committed_block_count(&self) -> Result<Option<i32>>;
-        fn content_crc64(&self) -> Result<Option<Vec<u8>>>;
-        fn content_md5(&self) -> Result<Option<Vec<u8>>>;
-        fn encryption_key_sha256(&self) -> Result<Option<String>>;
-        fn encryption_scope(&self) -> Result<Option<String>>;
-        fn etag(&self) -> Result<Option<Etag>>;
-        fn is_server_encrypted(&self) -> Result<Option<bool>>;
-        fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
-    }
     pub trait AppendBlobClientCreateResultHeaders: private::Sealed {
         fn content_md5(&self) -> Result<Option<Vec<u8>>>;
         fn encryption_key_sha256(&self) -> Result<Option<String>>;
@@ -2661,16 +2652,6 @@ pub mod models {
         fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
     }
     pub trait PageBlobClientUploadPagesFromUrlResultHeaders: private::Sealed {
-        fn blob_sequence_number(&self) -> Result<Option<i64>>;
-        fn content_crc64(&self) -> Result<Option<Vec<u8>>>;
-        fn content_md5(&self) -> Result<Option<Vec<u8>>>;
-        fn encryption_key_sha256(&self) -> Result<Option<String>>;
-        fn encryption_scope(&self) -> Result<Option<String>>;
-        fn etag(&self) -> Result<Option<Etag>>;
-        fn is_server_encrypted(&self) -> Result<Option<bool>>;
-        fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
-    }
-    pub trait PageBlobClientUploadPagesResultHeaders: private::Sealed {
         fn blob_sequence_number(&self) -> Result<Option<i64>>;
         fn content_crc64(&self) -> Result<Option<Vec<u8>>>;
         fn content_md5(&self) -> Result<Option<Vec<u8>>>;
