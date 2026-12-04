@@ -14,6 +14,8 @@
 
 ### Bugs Fixed
 
+- Restore `c1.` query cursor checkpoints for compatibility with older readers; resumed `c2.` query checkpoints emit `c1.` at the next checkpoint. Change-feed checkpoints retain `c2.`.
+
 ### Other Changes
 
 ## 0.3.0 (2026-11-11)

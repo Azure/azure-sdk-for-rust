@@ -8,6 +8,8 @@
 
 ### Bugs Fixed
 
+- Restore `c1.` query checkpoints for compatibility with 1.0 readers, including when resuming a `c2.` query checkpoint. Change-feed checkpoints retain `c2.` and both supported formats remain readable.
+
 ### Other Changes
 
 ## 1.1.0 (2026-12-03)
