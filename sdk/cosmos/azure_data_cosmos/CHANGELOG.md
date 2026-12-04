@@ -4,11 +4,21 @@
 
 ### Features Added
 
+- Added `DistributedTransactionResponseMode` and `DistributedTransactionResponse::response_mode()` to report whether the coordinator replied in `Standard` or `FastResponse` mode (`unstable_dtx`). ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- Added `CosmosClientBuilder::with_max_retry_attempts_on_aborted_transactions()` and `with_max_retry_wait_time_on_aborted_transactions()` to configure distributed transaction retries (`unstable_dtx`). ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+
 ### Breaking Changes
 
 ### Bugs Fixed
 
+- An all-not-modified distributed read (`200` with sub-status `5425`) now reports `304 NotModified`. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- A durably aborted distributed write transaction (`452`) is retried under a new idempotency token; other retriable responses reuse the same token. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- Distributed transaction session tokens from `304`, `404`, `409`, and `412` sub-operations are now captured (except sub-status `1002`), and malformed tokens fail under Session consistency before retrying. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- Distributed write retry headers now advance after bodyless HTTP `429` responses, and DTX session-token validation rejects legacy V1 payloads. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+
 ### Other Changes
+
+- Documented that cancellation or network failures do not roll back distributed writes and require reconciliation before a new submission. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 
 ## 1.1.0 (2026-12-03)
 
