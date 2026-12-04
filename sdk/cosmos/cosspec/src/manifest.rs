@@ -308,7 +308,10 @@ pub(crate) fn finish() {
 #[cfg(test)]
 mod tests {
     use super::{Manifest, Planned, Status, TrialEntry, MANIFEST_FILE};
-    use crate::{backend::InMemoryBackend, runner::SpecDescriptor, ServiceProfile, SpecContext};
+    use crate::{
+        backend::InMemoryBackend, config::SpecConfig, results::TrialRecord, runner::SpecDescriptor,
+        ServiceProfile, SpecContext,
+    };
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -328,6 +331,59 @@ mod tests {
 
     fn run_nothing(_: Arc<SpecContext>) -> crate::runner::SpecFuture {
         Box::pin(async { Ok(()) })
+    }
+
+    #[test]
+    fn emulator_results_keep_distinct_backend_identities() {
+        let dir = std::env::temp_dir().join(format!("cosspec-emulators-{}", Uuid::new_v4()));
+        let config = SpecConfig::parse(
+            "[backends.inmemory]\nenabled = false\n\
+             [backends.emulator]\nenabled = true\n\
+             [backends.emulator-vnext]\nenabled = true\n",
+        )
+        .unwrap();
+        let profile = ServiceProfile::SingleRegion;
+        let mut manifest = Manifest::new("run", Vec::new(), true, None);
+        for (backend, expected) in config
+            .backends()
+            .unwrap()
+            .iter()
+            .zip(["emulator", "emulator-vnext"])
+        {
+            manifest.add_backend(backend.as_ref(), &[profile]);
+            let trial = manifest.add_trial(TrialEntry::new(
+                &SPEC,
+                backend.as_ref(),
+                profile,
+                Planned::Run,
+                None,
+            ));
+            let record = TrialRecord::start(&SPEC, profile, backend.as_ref());
+            let path = dir.join(format!("query.split[{expected}.SingleRegion].json"));
+            record.write(&dir).unwrap();
+            manifest.record(trial, &Ok(()), 0.0, &dir);
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(json["backend"], expected);
+            assert_eq!(json["backend_kind"], expected);
+            assert_eq!(
+                json["test_name"],
+                format!("spec::query::split[{expected}.SingleRegion]")
+            );
+            assert_eq!(
+                manifest.trials[trial].result_file.as_deref(),
+                path.file_name().unwrap().to_str()
+            );
+        }
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(
+            json["backends"],
+            serde_json::json!([
+                { "name": "emulator", "kind": "emulator", "profiles": ["SingleRegion"] },
+                { "name": "emulator-vnext", "kind": "emulator-vnext", "profiles": ["SingleRegion"] }
+            ])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

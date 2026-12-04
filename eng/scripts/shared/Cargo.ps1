@@ -73,6 +73,104 @@ function Test-CargoPackagePublishable(
   return $null -eq $Package.publish
 }
 
+function Test-CargoPackageTestOnly(
+  $Package
+) {
+  $metadata = $Package.metadata
+  if (!$metadata -or !$metadata.Contains('azsdk')) {
+    return $false
+  }
+  if ($metadata.azsdk -isnot [System.Collections.IDictionary]) {
+    throw "Package '$($Package.name)' metadata.azsdk must be a table."
+  }
+  if (!$metadata.azsdk.Contains('test-only')) {
+    return $false
+  }
+
+  $testOnly = $metadata.azsdk['test-only']
+  if ($testOnly -isnot [bool]) {
+    throw "Package '$($Package.name)' metadata.azsdk.test-only must be a boolean."
+  }
+  if ($testOnly -and ($null -eq $Package.publish -or @($Package.publish).Count -ne 0)) {
+    throw "Test-only package '$($Package.name)' must set publish = false."
+  }
+
+  return $testOnly
+}
+
+function Get-CargoPackageValidationGraph(
+  $WorkspacePackages
+) {
+  $graph = @{}
+  $nodesByName = @{}
+  foreach ($package in $WorkspacePackages) {
+    $node = @{
+      Package = $package
+      Publishable = Test-CargoPackagePublishable $package
+      TestOnly = Test-CargoPackageTestOnly $package
+      Dependents = [System.Collections.Generic.List[object]]::new()
+    }
+    $graph[[System.IO.Path]::GetFullPath($package.manifest_path)] = $node
+    $nodesByName[$package.name] = $node
+  }
+
+  foreach ($node in $graph.Values) {
+    foreach ($dependency in $node.Package.dependencies) {
+      $isLocal = [bool]$dependency['path']
+      $dependencyNode = if ($isLocal) {
+        $manifest = [System.IO.Path]::GetFullPath(
+          [System.IO.Path]::Combine($dependency['path'], 'Cargo.toml'))
+        $graph[$manifest]
+      }
+      else {
+        $nodesByName[$dependency.name]
+      }
+      if ($dependencyNode) {
+        $dependencyNode.Dependents.Add(@{
+          Node = $node
+          Local = $isLocal
+          Kind = $dependency.kind
+        })
+      }
+    }
+  }
+
+  return $graph
+}
+
+function Get-CargoPackageDependents(
+  [string] $ManifestPath,
+  $Graph,
+  [switch] $TestOnly
+) {
+  $manifest = [System.IO.Path]::GetFullPath($ManifestPath)
+  $visited = [System.Collections.Generic.HashSet[string]]::new()
+  $pending = [System.Collections.Generic.Stack[object]]::new()
+  $pending.Push($Graph[$manifest])
+  $null = $visited.Add($manifest)
+  while ($pending.Count) {
+    foreach ($edge in $pending.Pop().Dependents) {
+      if ($TestOnly) {
+        if (!$edge.Local) {
+          continue
+        }
+      }
+      elseif ($null -ne $edge.Kind -or !$edge.Node.Publishable) {
+        continue
+      }
+      $node = $edge.Node
+      $manifest = [System.IO.Path]::GetFullPath($node.Package.manifest_path)
+      if (!$visited.Add($manifest)) {
+        continue
+      }
+      $pending.Push($node)
+      if (!$TestOnly -or $node.TestOnly) {
+        $node.Package
+      }
+    }
+  }
+}
+
 function Get-PackagesFromPackageInfo($packageInfoDirectory) {
   $packages = @()
   $packageInfoFiles = Get-ChildItem -Path $packageInfoDirectory -Filter '*.json' -File -Recurse
