@@ -1,5 +1,7 @@
 {
-  "displayNames": {},
+  "displayNames": {
+    "emulator": "cosspec_emulator"
+  },
   "matrix": {
     "Agent": {
       "windows": {
@@ -7,6 +9,7 @@
         "Pool": "env:WINDOWSPOOL"
       }
     },
-    "RustToolchainName": ["stable"]
+    "RustToolchainName": ["stable"],
+    "COSSPEC_BACKEND": ["emulator"]
   }
 }

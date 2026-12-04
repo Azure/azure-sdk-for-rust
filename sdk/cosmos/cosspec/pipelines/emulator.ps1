@@ -24,6 +24,7 @@ if ($Stop) {
     throw 'The job-owned Cosmos DB Emulator executable was not found.'
   }
   Invoke-LoggedCommand "& `"$emulator`" /shutdown" -GroupOutput
+  $env:COSSPEC_EMULATOR_STARTED = 'false'
   exit 0
 }
 
@@ -40,7 +41,7 @@ Invoke-LoggedCommand "& `"$emulator`" /getstatus" -GroupOutput `
   -AllowedExitCodes @(1, 2, 3) -DoNotExitOnFailedExitCode
 $status = $LASTEXITCODE
 if ($status -eq 3) {
-  Write-Host '##vso[task.setvariable variable=COSSPEC_EMULATOR_STARTED]true'
+  $env:COSSPEC_EMULATOR_STARTED = 'true'
 }
 elseif ($status -notin @(1, 2)) {
   throw "Cosmos DB Emulator returned unexpected status $status."

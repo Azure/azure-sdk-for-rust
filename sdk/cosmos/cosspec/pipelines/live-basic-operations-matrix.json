@@ -1,5 +1,7 @@
 {
-  "displayNames": {},
+  "displayNames": {
+    "live": "cosspec_live"
+  },
   "matrix": {
     "Agent": {
       "ubuntu": {
@@ -8,6 +10,7 @@
       }
     },
     "RustToolchainName": ["stable"],
+    "COSSPEC_BACKEND": ["live"],
     "Account Settings": {
       "basic operations": {
         "COSSPEC_LIVE_SOURCE": "catalog",

@@ -1,5 +1,7 @@
 {
-  "displayNames": {},
+  "displayNames": {
+    "inmemory": "cosspec_inmemory"
+  },
   "matrix": {
     "Agent": {
       "ubuntu": {
@@ -7,6 +9,7 @@
         "Pool": "env:LINUXPOOL"
       }
     },
-    "RustToolchainName": ["stable"]
+    "RustToolchainName": ["stable"],
+    "COSSPEC_BACKEND": ["inmemory"]
   }
 }

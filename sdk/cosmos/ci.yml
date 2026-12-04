@@ -38,17 +38,6 @@ extends:
     # 150 min waiting for split, ARM merge, and topology convergence after setup.
     TestTimeoutInMinutes: 180
     RunLiveTests: ${{ or(parameters.RunLiveTests, eq(variables['Build.Reason'], 'Schedule'), endsWith(variables['Build.DefinitionName'], '- weekly')) }}
-    AdditionalBuildJobs:
-      - template: /sdk/cosmos/cosspec/pipelines/jobs.yml
-        parameters:
-          Backend: inmemory
-      - template: /sdk/cosmos/cosspec/pipelines/jobs.yml
-        parameters:
-          Backend: emulator
-    AdditionalLiveJobs:
-      - template: /sdk/cosmos/cosspec/pipelines/jobs.yml
-        parameters:
-          Backend: live
     Artifacts:
     - name: azure_data_cosmos_macros
       releaseInBatch: ${{ parameters.release_azure_data_cosmos_macros }}
@@ -100,6 +89,14 @@ extends:
     VariableGroups:
     - 'Test Secrets for Cosmos Live Tests - user administered'
     MatrixConfigs:
+      - Name: Cosmos_cosspec_inmemory
+        Path: sdk/cosmos/cosspec/pipelines/inmemory-matrix.json
+        Selection: all
+        GenerateVMJobs: true
+      - Name: Cosmos_cosspec_emulator
+        Path: sdk/cosmos/cosspec/pipelines/emulator-matrix.json
+        Selection: all
+        GenerateVMJobs: true
       - Name: Cosmos_native
         Path: sdk/cosmos/native-test-matrix.json
         Selection: all
@@ -188,6 +185,10 @@ extends:
     # periodically to sweep them - not wired up here because it needs Contributor
     # access to the sdk-ci subscription, which has no ADO service connection yet.
     FixedAccountMatrixConfigs:
+      - Name: Cosmos_cosspec_live_basic_operations
+        Path: sdk/cosmos/cosspec/pipelines/live-basic-operations-matrix.json
+        Selection: all
+        GenerateVMJobs: true
       - Name: Cosmos_live_test
         Path: sdk/cosmos/live-platform-matrix.json
         Selection: sparse
