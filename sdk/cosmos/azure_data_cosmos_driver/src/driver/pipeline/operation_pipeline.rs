@@ -1084,21 +1084,13 @@ pub(crate) async fn execute_operation_pipeline(
                             secondary_region.as_ref(),
                             last_error,
                         ) {
-                            // Budget exhausted: the race is the terminal
-                            // outcome, so stamp the both-transient result
-                            // before grafting diagnostics onto the error.
-                            // `deadline_elapsed = false`: the budget, not
-                            // the deadline, ended the race.
-                            diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
+                            return Err(both_transient_budget_error(
+                                e,
+                                diagnostics,
                                 strategy_config,
                                 primary_region_for_diag,
                                 secondary_region_for_diag,
-                                false,
                             ));
-                            let diagnostics_ctx = Arc::new(diagnostics.complete());
-                            return Err(crate::error::CosmosErrorBuilder::from_error(e)
-                                .with_diagnostics(diagnostics_ctx)
-                                .build());
                         }
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
                         continue;
@@ -1701,20 +1693,13 @@ pub(crate) async fn execute_operation_pipeline(
                             secondary_region.as_ref(),
                             last_error,
                         ) {
-                            // Budget exhausted: stamp the both-transient
-                            // result before grafting diagnostics onto the
-                            // error (see STAGE 2b). `deadline_elapsed =
-                            // false`: the budget, not the deadline, ended it.
-                            diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
+                            return Err(both_transient_budget_error(
+                                e,
+                                diagnostics,
                                 strategy_config,
                                 primary_region_for_diag,
                                 secondary_region_for_diag,
-                                false,
                             ));
-                            let diagnostics_ctx = Arc::new(diagnostics.complete());
-                            return Err(crate::error::CosmosErrorBuilder::from_error(e)
-                                .with_diagnostics(diagnostics_ctx)
-                                .build());
                         }
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
                         continue;
@@ -3412,14 +3397,12 @@ struct AttemptContext<'a> {
 /// running.
 ///
 /// `Final` carries the [`TransportResult`] that becomes the operation's
-/// outcome (success or final-classified HTTP error). `Transient`
-/// indicates the attempt should be ignored in favor of the other side
-/// (5xx / 429 / 408 / 410 / 404-1002 / 403-with-sub / transport error /
-/// deadline) — when both sides land retriable, the most recent error
-/// is surfaced as the operation error.
+/// outcome (success or final-classified HTTP error). A transient result lets
+/// the partner finish. A stale-name error on a physical query page is retained
+/// for plan recovery if neither leg wins and failover is exhausted.
 enum HedgeClass {
     Final(Box<TransportResult>),
-    Transient,
+    Transient(Option<crate::error::CosmosError>),
 }
 
 #[derive(Clone, Copy)]
@@ -3463,7 +3446,21 @@ impl HedgeRacePolicy {
     fn classify(self, result: crate::error::Result<TransportResult>) -> HedgeClass {
         match result {
             Ok(tr) if self.result_is_final(&tr) => HedgeClass::Final(Box::new(tr)),
-            _ => HedgeClass::Transient,
+            Ok(TransportResult {
+                outcome:
+                    TransportOutcome::HttpError {
+                        status,
+                        cosmos_headers,
+                        body,
+                        ..
+                    },
+                ..
+            }) if matches!(self, Self::RangeQueryPage)
+                && status == crate::error::status_codes::NAME_CACHE_STALE =>
+            {
+                HedgeClass::Transient(Some(build_service_error(&status, &cosmos_headers, &body)))
+            }
+            _ => HedgeClass::Transient(None),
         }
     }
 
@@ -3480,7 +3477,7 @@ impl HedgeRacePolicy {
                 if matches!(self, Self::Metadata)
                     && !matches!(tr.outcome, TransportOutcome::Success { .. }) =>
             {
-                HedgeClass::Transient
+                HedgeClass::Transient(None)
             }
             HedgeClass::Final(tr)
                 if hub_only_read
@@ -3489,7 +3486,7 @@ impl HedgeRacePolicy {
                         TransportOutcome::HttpError { status, .. } if status.is_write_forbidden()
                     ) =>
             {
-                HedgeClass::Transient
+                HedgeClass::Transient(None)
             }
             other => other,
         }
@@ -4829,7 +4826,7 @@ async fn execute_hedged(
                         query_wire_range,
                     ))
                 }
-                HedgeClass::Transient => {
+                HedgeClass::Transient(primary_error) => {
                     // Primary transient — wait for secondary (observing deadline).
                     let Some((secondary_result, secondary_diag)) =
                         await_attempt_or_deadline_harvest(
@@ -4919,7 +4916,7 @@ async fn execute_hedged(
                                 query_wire_range,
                             ))
                         }
-                        HedgeClass::Transient => {
+                        HedgeClass::Transient(secondary_error) => {
                             // Both legs transient. Delegate to the helper
                             // so the diagnostics-attachment + tracing +
                             // outcome classification stay in one place.
@@ -4938,6 +4935,7 @@ async fn execute_hedged(
                                 parent_diagnostics,
                                 captured_pk_range_id,
                                 race_observed_session_unavailable,
+                                primary_error.or(secondary_error),
                             )
                         }
                     }
@@ -5014,7 +5012,7 @@ async fn execute_hedged(
                         query_wire_range,
                     ))
                 }
-                HedgeClass::Transient => {
+                HedgeClass::Transient(secondary_error) => {
                     // Secondary transient — wait for primary (observing deadline).
                     let Some((primary_result, primary_diag)) = await_attempt_or_deadline_harvest(
                         primary_remaining,
@@ -5093,7 +5091,7 @@ async fn execute_hedged(
                                 query_wire_range,
                             ))
                         }
-                        HedgeClass::Transient => {
+                        HedgeClass::Transient(primary_error) => {
                             // Both legs transient. Same loop-fallback
                             // semantics as the symmetric Either::Left arm
                             // — see [`finalize_both_transient`].
@@ -5108,6 +5106,7 @@ async fn execute_hedged(
                                 parent_diagnostics,
                                 captured_pk_range_id,
                                 race_observed_session_unavailable,
+                                primary_error.or(secondary_error),
                             )
                         }
                     }
@@ -5221,11 +5220,7 @@ fn transient_outcome_error(
 /// loop's write-back contract (see the variant docs).
 #[allow(
     clippy::too_many_arguments,
-    reason = "All ten values come from `execute_hedged`'s state and \
-              are passed through to a single helper call site. Bundling \
-              them into a struct would add an indirection without \
-              improving readability — the two-region pairing (raw / \
-              for-diag) is intentional and explicit at the call site."
+    reason = "Both completion orders finalize the same race state and regional diagnostics."
 )]
 fn finalize_both_transient(
     activity_id: &ActivityId,
@@ -5238,6 +5233,7 @@ fn finalize_both_transient(
     mut parent_diagnostics: DiagnosticsContextBuilder,
     partition_key_range_id: Option<PartitionKeyRangeId>,
     observed_session_unavailable: bool,
+    stale_name_error: Option<crate::error::CosmosError>,
 ) -> HedgedRaceResult {
     let deadline_was_elapsed = deadline_elapsed(deadline);
     tracing::warn!(
@@ -5277,7 +5273,9 @@ fn finalize_both_transient(
             "execute_hedged: both legs transient; bubbling up for failover-loop fallback",
         );
         HedgedRaceResult::BothTransient {
-            last_error: transient_outcome_error(primary_region.as_ref(), secondary_region.as_ref()),
+            last_error: stale_name_error.unwrap_or_else(|| {
+                transient_outcome_error(primary_region.as_ref(), secondary_region.as_ref())
+            }),
             primary_region,
             secondary_region,
             strategy_config,
@@ -5288,6 +5286,24 @@ fn finalize_both_transient(
             observed_session_unavailable,
         }
     }
+}
+
+/// The selected error can be from either leg, not necessarily the last recorded attempt.
+fn both_transient_budget_error(
+    error: crate::error::CosmosError,
+    mut diagnostics: DiagnosticsContextBuilder,
+    strategy: HedgingStrategyConfig,
+    primary: Region,
+    secondary: Region,
+) -> crate::error::CosmosError {
+    let status = error.status();
+    diagnostics.set_operation_status(status.status_code(), status.sub_status());
+    diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
+        strategy, primary, secondary, false,
+    ));
+    crate::error::CosmosErrorBuilder::from_error(error)
+        .with_diagnostics(Arc::new(diagnostics.complete()))
+        .build()
 }
 
 /// Handles the [`HedgedRaceResult::BothTransient`] outcome of
@@ -12205,8 +12221,30 @@ mod tests {
         let tr = http_result(503, None);
         assert!(matches!(
             HedgeRacePolicy::Standard.classify(Ok(tr)),
-            super::HedgeClass::Transient
+            super::HedgeClass::Transient(None)
         ));
+    }
+
+    #[test]
+    fn stale_name_is_only_retained_for_physical_query_pages() {
+        for policy in [HedgeRacePolicy::Standard, HedgeRacePolicy::Metadata] {
+            assert!(matches!(
+                policy.classify(Ok(http_result(410, Some(1000)))),
+                super::HedgeClass::Transient(None)
+            ));
+        }
+        for secondary in [false, true] {
+            let result = Ok(http_result(410, Some(1000)));
+            let class = if secondary {
+                HedgeRacePolicy::RangeQueryPage.classify_secondary(result, false)
+            } else {
+                HedgeRacePolicy::RangeQueryPage.classify(result)
+            };
+            let super::HedgeClass::Transient(Some(error)) = class else {
+                panic!("a stale name must leave the partner eligible to win");
+            };
+            assert_eq!(error.status(), crate::error::status_codes::NAME_CACHE_STALE);
+        }
     }
 
     #[test]
@@ -12258,7 +12296,7 @@ mod tests {
                     } else {
                         policy.classify(Ok(transient))
                     };
-                    assert!(matches!(partner, super::HedgeClass::Transient));
+                    assert!(matches!(partner, super::HedgeClass::Transient(_)));
                 }
                 let status = crate::models::CosmosStatus::new(azure_core::http::StatusCode::Gone)
                     .with_sub_status(substatus);
@@ -12298,7 +12336,7 @@ mod tests {
         let tr = http_result(404, None);
         assert!(matches!(
             HedgeRacePolicy::Metadata.classify_secondary(Ok(tr), false),
-            super::HedgeClass::Transient
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -12328,7 +12366,7 @@ mod tests {
         let tr = http_result(503, None);
         assert!(matches!(
             HedgeRacePolicy::Metadata.classify_secondary(Ok(tr), false),
-            super::HedgeClass::Transient
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -12336,7 +12374,7 @@ mod tests {
     fn secondary_write_forbidden_keeps_racing_only_on_hub_only_read() {
         assert!(matches!(
             HedgeRacePolicy::Standard.classify_secondary(Ok(http_result(403, Some(3))), true),
-            super::HedgeClass::Transient
+            super::HedgeClass::Transient(None)
         ));
         assert!(matches!(
             HedgeRacePolicy::Standard.classify_secondary(Ok(http_result(403, Some(3))), false),
@@ -12502,7 +12540,7 @@ mod tests {
         let tr = http_result(404, Some(1002));
         assert!(matches!(
             HedgeRacePolicy::Standard.classify(Ok(tr)),
-            super::HedgeClass::Transient
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -12512,7 +12550,7 @@ mod tests {
             super::TransportResult::deadline_exceeded(crate::diagnostics::RequestSentStatus::Sent);
         assert!(matches!(
             HedgeRacePolicy::Standard.classify(Ok(tr)),
-            super::HedgeClass::Transient
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -12523,7 +12561,7 @@ mod tests {
             .build();
         assert!(matches!(
             HedgeRacePolicy::Standard.classify(Err(err)),
-            super::HedgeClass::Transient
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -13317,13 +13355,15 @@ mod tests {
             test_diagnostics(),
             None,
             false,
+            None,
         );
 
         let super::HedgedRaceResult::BothTransient {
             strategy_config: carried_strategy,
             primary_region_for_diag,
             secondary_region_for_diag,
-            mut diagnostics,
+            diagnostics,
+            last_error,
             ..
         } = race
         else {
@@ -13337,16 +13377,19 @@ mod tests {
         assert_eq!(primary_region_for_diag, primary_for_diag);
         assert_eq!(secondary_region_for_diag, secondary_for_diag);
 
-        // Reproduce the budget-exhausted handler step: stamp the
-        // both-transient hedge result with `deadline_elapsed = false`
-        // (the budget, not the deadline, ended the race).
-        diagnostics.set_hedge_diagnostics(super::HedgeDiagnostics::both_transient(
+        let error = super::both_transient_budget_error(
+            last_error,
+            diagnostics,
             carried_strategy,
             primary_region_for_diag,
             secondary_region_for_diag,
-            false,
-        ));
-        let ctx = diagnostics.complete();
+        );
+        assert_eq!(
+            error.status(),
+            crate::error::status_codes::TRANSPORT_GENERATED_503
+        );
+        let ctx = error.diagnostics().unwrap();
+        assert_eq!(ctx.effective_status(), Some(error.status()));
 
         let hedge = ctx
             .hedge_diagnostics()

@@ -308,6 +308,23 @@ fn is_container_recreation_status(status: &crate::error::CosmosStatus) -> bool {
         || status.is_read_session_not_available()
 }
 
+fn with_recovery_diagnostics(
+    error: crate::error::CosmosError,
+    prior: Option<&Arc<DiagnosticsContext>>,
+) -> crate::error::CosmosError {
+    let Some(prior) = prior else { return error };
+    let combined = match error.diagnostics() {
+        Some(current) => {
+            DiagnosticsContext::aggregate_sub_operations(&[Arc::clone(prior), current])
+                .expect("two diagnostic contexts are nonempty")
+        }
+        None => prior.clone_with_status(error.status()),
+    };
+    crate::error::CosmosErrorBuilder::from_error(error)
+        .with_diagnostics(Arc::new(combined))
+        .build()
+}
+
 fn container_recreation_recovery_eligible(
     operation: &CosmosOperation,
     options: &OperationOptions,
@@ -3489,59 +3506,49 @@ impl CosmosDriver {
             }
             plan.container_recreation_recovery_attempted = true;
 
-            let mut operation = plan.operation.as_ref().clone();
+            let prior_diagnostics = error.diagnostics();
+            let recovery_error = |err| with_recovery_diagnostics(err, prior_diagnostics.as_ref());
+            let mut operation = plan.operation.as_ref().clone().with_absolute_deadline(absolute_deadline);
             let recovered = match recovery_outcome {
-                ContainerRecreationRecoveryOutcome::NotAttempted => {
-                    container_recreation_recovery_eligible(&operation, &options)
-                        && self
-                            .try_recover_recreated_container(&mut operation, &options)
-                            .await?
+                ContainerRecreationRecoveryOutcome::NotAttempted if container_recreation_recovery_eligible(&operation, &options) => {
+                    // A concurrent refresh may belong to a caller with a longer deadline.
+                    let refresh = self.try_recover_recreated_container(&mut operation, &options);
+                    await_planning_or_deadline(refresh, absolute_deadline).await.unwrap_or_else(|| {
+                        Err(crate::error::CosmosError::builder()
+                            .with_status(crate::error::CosmosStatus::from_parts(
+                                azure_core::http::StatusCode::RequestTimeout,
+                                Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
+                            ))
+                            .with_message("end-to-end operation timeout exceeded while refreshing the query plan's container")
+                            .build())
+                    }).map_err(recovery_error)?
                 }
                 ContainerRecreationRecoveryOutcome::PlanRebuildRequired => {
-                    self.canonicalize_operation_container(&mut operation).await?
+                    self.canonicalize_operation_container(&mut operation).await.map_err(recovery_error)?
                 }
-                ContainerRecreationRecoveryOutcome::Attempted => false,
+                ContainerRecreationRecoveryOutcome::NotAttempted | ContainerRecreationRecoveryOutcome::Attempted => false,
             };
             if !recovered {
                 return Err(error);
             }
 
-            let prior_diagnostics = error.diagnostics();
             let replacement_container = operation.container().cloned();
             let plan_options = plan.plan_options.clone();
             let persistent_deadline = plan.operation.absolute_deadline();
-            let operation = operation.with_absolute_deadline(absolute_deadline);
             *plan = self
                 .plan_operation_resolved(operation, &options, None, &plan_options, None)
-                .await?;
+                .await.map_err(recovery_error)?;
             plan.reset_replan_deadlines(persistent_deadline);
             plan.container_recreation_recovery_attempted = true;
             let (retry_result, retry_successes, _) = self
                 .execute_plan_once(plan, replacement_container, &options, absolute_deadline)
                 .await;
-            let retry_result = match retry_result {
-                Ok(Some(response)) => Ok(Some(match prior_diagnostics {
+            let retry_result = retry_result.map_err(recovery_error).map(|response| {
+                response.map(|response| match prior_diagnostics {
                     Some(prior) => response.with_aggregated_prior_diagnostics(&[prior]),
                     None => response,
-                })),
-                Ok(None) => Ok(None),
-                Err(retry_error) => {
-                    let combined = match (prior_diagnostics, retry_error.diagnostics()) {
-                        (Some(prior), Some(current)) => {
-                            DiagnosticsContext::aggregate_sub_operations(&[prior, current])
-                                .map(Arc::new)
-                        }
-                        (Some(prior), None) => Some(prior),
-                        (None, Some(current)) => Some(current),
-                        (None, None) => None,
-                    };
-                    let mut builder = crate::error::CosmosErrorBuilder::from_error(retry_error);
-                    if let Some(diagnostics) = combined {
-                        builder = builder.with_diagnostics(diagnostics);
-                    }
-                    Err(builder.build())
-                }
-            };
+                })
+            });
             if retry_successes > 0 || matches!(&retry_result, Ok(Some(_))) {
                 plan.has_progressed = true;
             }
@@ -3974,15 +3981,8 @@ impl CosmosDriver {
             .diagnostics()
             .is_some_and(|diagnostics| diagnostics.hedge_diagnostics().is_some());
         let recreation_signal = is_container_recreation_status(&error.status());
-        if hedged
-            && recreation_signal
-            && overrides.requires_plan_rebuild_after_container_recreation()
-        {
-            if let Some(tracker) = &overrides.container_recreation_recovery_tracker {
-                tracker.mark_plan_rebuild_required();
-            }
-            return Err(error);
-        }
+        // A routed leaf cannot replay in place. Leave its tracker unchanged: the plan
+        // coordinator must refresh by name unless a replacement was already verified.
         if !hedged
             || !recreation_signal
             || !hedged_container_recreation_recovery_eligible(&operation, &overrides, options)
