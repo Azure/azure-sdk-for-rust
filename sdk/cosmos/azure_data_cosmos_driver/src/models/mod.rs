@@ -50,7 +50,7 @@ pub use activity_id::ActivityId;
 pub use connection_string::ConnectionString;
 pub(crate) use consistency_level::DefaultConsistencyLevel;
 #[cfg(test)]
-pub(crate) use continuation_token::legacy_v1;
+pub(crate) use continuation_token::query_token_compatibility;
 pub use continuation_token::ContinuationToken;
 pub(crate) use continuation_token::ResolvedToken;
 pub use cosmos_headers::{

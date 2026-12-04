@@ -38,9 +38,10 @@ use crate::{
     diagnostics::DiagnosticsContextBuilder,
     error::Result,
     models::{
-        effective_partition_key::EffectivePartitionKey, legacy_v1, AccountReference, ActivityId,
-        ContainerProperties, ContainerReference, ContinuationToken, CosmosOperation,
-        CosmosResponseHeaders, CosmosStatus, FeedRange, ResolvedToken, SystemProperties,
+        effective_partition_key::EffectivePartitionKey, query_token_compatibility,
+        AccountReference, ActivityId, ContainerProperties, ContainerReference, ContinuationToken,
+        CosmosOperation, CosmosResponseHeaders, CosmosStatus, FeedRange, ResolvedToken,
+        SystemProperties,
     },
     options::DiagnosticsOptions,
 };
@@ -169,7 +170,10 @@ async fn drain_pages(
 fn round_trip_state(state: PipelineNodeState, op: &CosmosOperation) -> PipelineNodeState {
     let token = ContinuationToken::encode(op, &state).expect("encode succeeds");
     assert!(token.as_str().starts_with("c1."));
-    assert_eq!(legacy_v1::read_query(token.as_str(), "coll_rid"), state);
+    assert_eq!(
+        query_token_compatibility::read_query(token.as_str(), "coll_rid"),
+        state
+    );
     let resolved = token.resolve().expect("decode succeeds");
     match resolved {
         ResolvedToken::Client(token_state) => {
@@ -209,7 +213,7 @@ async fn rolling_query_checkpoints_cross_the_released_v1_codec_without_replay() 
             assert_eq!(executor.continuation_calls, vec![expected_request]);
             let snapshot = pipeline.snapshot_state()?;
             if session == 0 {
-                let c1 = legacy_v1::write_query(&snapshot, "coll_rid");
+                let c1 = query_token_compatibility::write_query(&snapshot, "coll_rid");
                 let wire = if seed_v2 {
                     format!("c2.{}", c1.strip_prefix("c1.").unwrap())
                 } else {
@@ -225,7 +229,10 @@ async fn rolling_query_checkpoints_cross_the_released_v1_codec_without_replay() 
             } else {
                 let token = ContinuationToken::encode(&operation, &snapshot)?;
                 assert!(token.as_str().starts_with("c1."));
-                state = Some(legacy_v1::read_query(token.as_str(), "coll_rid"));
+                state = Some(query_token_compatibility::read_query(
+                    token.as_str(),
+                    "coll_rid",
+                ));
             }
         }
         assert_eq!(
