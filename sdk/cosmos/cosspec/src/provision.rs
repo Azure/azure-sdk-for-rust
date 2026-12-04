@@ -5,7 +5,7 @@
 //!
 //! [`ControlPlaneProvisioner`] uses the SDK's `control_plane` APIs and therefore
 //! needs key-based auth. Entra ID-only accounts need a provisioner backed by Azure
-//! Resource Manager; that is a planned addition behind the same trait.
+//! Resource Manager, supplied by the live backend behind the same trait.
 //!
 //! Every method takes the harness client to provision through, so the requests
 //! are recorded with the spec that caused them. Provisioners that don't use the

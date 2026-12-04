@@ -17,6 +17,8 @@ pub(crate) struct HarnessArgs {
     pub results_dir: Option<PathBuf>,
     /// `--config <path>`: the TOML run configuration.
     pub config: Option<PathBuf>,
+    /// `--group <name>` replaces configured groups; `--all` selects every group.
+    pub groups: Option<Vec<String>>,
     /// `--no-cleanup`: keep every database and container the run creates.
     pub no_cleanup: bool,
     /// `--no-prune`: keep every earlier run's results.
@@ -39,6 +41,35 @@ impl HarnessArgs {
             }
             if text == NO_PRUNE_ARG {
                 parsed.no_prune = true;
+                continue;
+            }
+            if text == "--all" {
+                if parsed
+                    .groups
+                    .as_ref()
+                    .is_some_and(|groups| !groups.is_empty())
+                {
+                    return Err("--all cannot be combined with --group".into());
+                }
+                parsed.groups = Some(Vec::new());
+                continue;
+            }
+            if text == "--group" || text.starts_with("--group=") {
+                let group = if text == "--group" {
+                    args.next()
+                        .ok_or("--group needs a group name")?
+                        .into_string()
+                        .map_err(|_| "--group needs a UTF-8 group name")?
+                } else {
+                    text["--group=".len()..].to_owned()
+                };
+                if group.is_empty() || group.starts_with('-') {
+                    return Err("--group needs a group name".into());
+                }
+                if parsed.groups.as_ref().is_some_and(Vec::is_empty) {
+                    return Err("--all cannot be combined with --group".into());
+                }
+                parsed.groups.get_or_insert_with(Vec::new).push(group);
                 continue;
             }
             let mut matched = false;
@@ -114,8 +145,40 @@ mod tests {
         let parsed = HarnessArgs::parse(args(&["spec", "--list"])).unwrap();
         assert_eq!(parsed.results_dir, None);
         assert_eq!(parsed.config, None);
+        assert_eq!(parsed.groups, None);
         assert!(!parsed.no_cleanup);
         assert!(!parsed.no_prune);
         assert_eq!(parsed.libtest, args(&["spec", "--list"]));
+    }
+
+    #[test]
+    fn groups_repeat_and_accept_equals_without_becoming_libtest_filters() {
+        let parsed = HarnessArgs::parse(args(&[
+            "spec",
+            "--group",
+            "items",
+            "--group=query",
+            "--list",
+            "continuation",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.groups, Some(vec!["items".into(), "query".into()]));
+        assert_eq!(parsed.libtest, args(&["spec", "--list", "continuation"]));
+        let all = HarnessArgs::parse(args(&["spec", "--all", "--list"])).unwrap();
+        assert_eq!(all.groups, Some(Vec::new()));
+        assert_eq!(all.libtest, args(&["spec", "--list"]));
+    }
+
+    #[test]
+    fn groups_reject_missing_values_and_conflicting_selection() {
+        for list in [
+            vec!["spec", "--group"],
+            vec!["spec", "--group="],
+            vec!["spec", "--group", "--list"],
+            vec!["spec", "--all", "--group", "items"],
+            vec!["spec", "--group=items", "--all"],
+        ] {
+            assert!(HarnessArgs::parse(args(&list)).is_err(), "{list:?}");
+        }
     }
 }

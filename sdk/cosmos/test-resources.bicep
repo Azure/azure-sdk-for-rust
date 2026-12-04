@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
 param baseName string
 
 @description('Flag to enable or disable automatic failover on CosmosDB Account')
@@ -151,4 +154,8 @@ output DATABASE_NAME string = databaseName
 output AZURE_COSMOS_CONNECTION_STRING string = disableLocalAuth ? '' : 'AccountEndpoint=${reference(resourceId, apiVersion).documentEndpoint};AccountKey=${listKeys(resourceId, apiVersion).primaryMasterKey};'
 output ACCOUNT_HOST string = reference(resourceId, apiVersion).documentEndpoint
 output COSMOS_ACCOUNT_NAME string = cosmosAccount.name
+output COSMOS_SUBSCRIPTION_ID string = subscription().subscriptionId
+output COSMOS_RESOURCE_GROUP string = resourceGroup().name
+output COSMOS_LOCATION string = location
+output AZURE_COSMOS_ACCOUNT_REGIONS string = join(map(locationsConfiguration, region => region.locationName), ';')
 output AZURE_COSMOS_DEFAULT_CONSISTENCY string = defaultConsistencyLevel

@@ -11,7 +11,7 @@ use crate::{
     context::{ParamKind, SpecContext},
     logging,
     manifest::{self, Manifest, Planned, TrialEntry},
-    pool,
+    pool::Pool,
     profiles::ContainerProfile,
     results::{self, TrialRecord},
     Capability, ServiceProfile, SpecResult,
@@ -154,6 +154,10 @@ fn selected_profiles() -> Option<Vec<ServiceProfile>> {
 ///
 /// * `--config <path>`: the TOML [`SpecConfig`] naming the backends and service
 ///   profiles to run. Defaults to [`SpecConfig::default`].
+/// * `--group <name>`: run only specs whose ID starts with `<name>.`. Repeat to
+///   select several groups, replacing the configuration's group list.
+/// * `--all`: run every group, replacing the configuration's group list.
+///   Cannot be combined with `--group`. Other libtest filters still apply.
 /// * `--no-cleanup`: keep every database and container the run creates, and
 ///   skip deleting leftovers from earlier runs.
 /// * `--results-dir <dir>`: the directory to write one result file per executed
@@ -163,6 +167,11 @@ fn selected_profiles() -> Option<Vec<ServiceProfile>> {
 ///   A custom `--results-dir` is never pruned.
 ///
 /// Results print as a tree: backend, then spec, then service profile.
+///
+/// Before creating a cell database, each backend sweeps cosspec databases older
+/// than 24 hours. Exclusive resources are deleted after each spec and pooled
+/// databases at the end of the run, including after spec failures.
+/// `--no-cleanup` disables both the sweep and the run's own cleanup.
 ///
 /// Each trial's `tracing` events and spans are captured into its result file.
 /// `RUST_LOG` sets the filter; it defaults to debug output from the SDK and
@@ -178,28 +187,43 @@ pub fn main() {
         Some(path) => SpecConfig::load(path).unwrap_or_else(|e| exit(&e)),
         None => SpecConfig::default(),
     };
+    let groups = harness.groups.as_ref().unwrap_or(&config.groups);
     let backends = config.backends().unwrap_or_else(|e| exit(&e));
     let args = Arguments::from_iter(harness.libtest);
+    let current_job = config.backends.live.enabled && config.backends.live.current_job;
+    if current_job && backends.len() != 1 {
+        exit(&"current-job mode requires live to be the only enabled backend");
+    }
+    if current_job
+        && (std::env::var_os(PROFILES_ENV).is_some()
+            || !args.filter.as_ref().is_none_or(String::is_empty)
+            || !args.skip.is_empty()
+            || args.ignored
+            || args.include_ignored)
+    {
+        exit(&"current-job live runs cannot override profile, spec, or ignored-test selection");
+    }
     let prune_root =
         (harness.results_dir.is_none() && !harness.no_prune).then(results::default_root);
+    let pool = Arc::new(Pool::new(!harness.no_cleanup));
     let results_dir = harness
         .results_dir
-        .unwrap_or_else(|| results::default_dir(pool::run_id()));
+        .unwrap_or_else(|| results::default_dir(pool.run_id()));
     results::set_dir(results_dir);
-    if harness.no_cleanup {
-        pool::disable_cleanup();
-    }
     results::install_panic_hook();
     let log_filter = logging::install().map(|(_, directives)| directives.clone());
     let strict = std::env::var(STRICT_ENV).as_deref() == Ok("1");
     let only = selected_profiles();
 
-    let specs = specs();
+    let specs: Vec<_> = specs()
+        .into_iter()
+        .filter(|spec| group_selected(&spec.id(), groups))
+        .collect();
     let mut jobs = Vec::new();
     let mut manifest = Manifest::new(
-        pool::run_id(),
+        pool.run_id(),
         std::env::args().skip(1).collect(),
-        pool::cleanup(),
+        pool.cleanup(),
         log_filter,
     );
     for backend in &backends {
@@ -208,13 +232,23 @@ pub fn main() {
             .into_iter()
             .filter(|profile| only.as_ref().is_none_or(|only| only.contains(profile)))
             .collect();
+        if !args.list {
+            if let Err(error) = runtime().block_on(backend.prepare(&profiles)) {
+                if let Some(dir) = results::dir() {
+                    if let Err(write_error) = manifest.fail_setup(dir, error.to_string()) {
+                        eprintln!("error: failed to record setup failure: {write_error}");
+                    }
+                }
+                exit(&error);
+            }
+        }
         manifest.add_backend(backend.as_ref(), &profiles);
         for &spec in &specs {
             for &profile in profiles
                 .iter()
                 .filter(|profile| spec.service_profiles.contains(profile))
             {
-                let (job, entry) = job(backend, spec, profile, strict);
+                let (job, entry) = job(&pool, backend, spec, profile, strict);
                 jobs.push((job, entry));
             }
         }
@@ -238,9 +272,12 @@ pub fn main() {
         }
         tracked
     };
-    let passed = console::run(&args, jobs);
-    manifest::finish();
-    match runtime().block_on(pool::close_all()) {
+    if current_job && !args.list && !jobs.iter().any(|job| job.ignore.is_none()) {
+        exit(&"current-job live cell has no runnable specs");
+    }
+    let mut passed = console::run(&args, jobs);
+    let mut cleanup_error = None;
+    match runtime().block_on(pool.close_all()) {
         Ok(kept) if !kept.is_empty() && !list_only => {
             eprintln!(
                 "--no-cleanup: kept the pooled databases below; result files list every resource."
@@ -250,8 +287,13 @@ pub fn main() {
             }
         }
         Ok(_) => {}
-        Err(e) => eprintln!("warning: failed to delete pooled spec databases: {e}"),
+        Err(e) => {
+            passed = false;
+            eprintln!("error: failed to delete pooled spec databases: {e}");
+            cleanup_error = Some(e.to_string());
+        }
     }
+    manifest::finish(cleanup_error);
     if let (Some(dir), Some(capture)) = (results::dir(), logging::capture()) {
         if !list_only {
             if let Err(e) = results::write_run_logs(dir, capture.take_run_logs()) {
@@ -268,6 +310,11 @@ pub fn main() {
         }
     }
     std::process::exit(if passed { 0 } else { 101 });
+}
+
+fn group_selected(id: &str, groups: &[String]) -> bool {
+    let group = id.split_once('.').map_or(id, |(group, _)| group);
+    groups.is_empty() || groups.iter().any(|selected| selected == group)
 }
 
 /// Wraps `job` so its outcome is recorded in the run manifest.
@@ -291,6 +338,7 @@ fn track(job: Job, index: usize) -> Job {
 }
 
 fn job(
+    pool: &Arc<Pool>,
     backend: &Arc<dyn Backend>,
     spec: &'static SpecDescriptor,
     profile: ServiceProfile,
@@ -319,6 +367,7 @@ fn job(
             Some(reason.clone()),
         );
         let backend = backend.clone();
+        let pool = pool.clone();
         let message = format!("skipped: {reason}");
         return (
             Job {
@@ -326,7 +375,8 @@ fn job(
                 place,
                 ignore: (!strict).then_some(Ignore::Skip(reason)),
                 run: Box::new(move || {
-                    let mut record = TrialRecord::start(spec, profile, backend.as_ref());
+                    let mut record =
+                        TrialRecord::start(spec, profile, backend.as_ref(), pool.cleanup());
                     record.error = Some(message.into());
                     finish_trial(record)
                 }),
@@ -351,11 +401,14 @@ fn job(
         known_issue.map(|issue| issue.reason.to_owned()),
     );
     let backend = backend.clone();
+    let pool = pool.clone();
     let job = Job {
         name,
         place,
         ignore: known_issue.is_some().then_some(Ignore::KnownIssue),
-        run: Box::new(move || finish_trial(runtime().block_on(run_spec(backend, spec, profile)))),
+        run: Box::new(move || {
+            finish_trial(runtime().block_on(run_spec(pool, backend, spec, profile)))
+        }),
     };
     (job, entry)
 }
@@ -372,16 +425,17 @@ fn finish_trial(record: TrialRecord) -> Result<(), Failed> {
 }
 
 async fn run_spec(
+    pool: Arc<Pool>,
     backend: Arc<dyn Backend>,
     spec: &'static SpecDescriptor,
     profile: ServiceProfile,
 ) -> TrialRecord {
-    let record = TrialRecord::start(spec, profile, backend.as_ref());
+    let record = TrialRecord::start(spec, profile, backend.as_ref(), pool.cleanup());
     let Some(capture) = logging::capture() else {
-        return run_trial(record, backend, spec, profile).await;
+        return run_trial(record, pool, backend, spec, profile).await;
     };
     let (trace, span) = capture.begin(record.file_name(), record.started);
-    let mut record = run_trial(record, backend, spec, profile)
+    let mut record = run_trial(record, pool, backend, spec, profile)
         .instrument(span)
         .await;
     record.trace = trace.finish();
@@ -390,11 +444,12 @@ async fn run_spec(
 
 async fn run_trial(
     mut record: TrialRecord,
+    pool: Arc<Pool>,
     backend: Arc<dyn Backend>,
     spec: &'static SpecDescriptor,
     profile: ServiceProfile,
 ) -> TrialRecord {
-    let cell = pool::cell(&backend, profile).await;
+    let cell = pool.open_cell(&backend, profile).await;
     record.phase("pool", record.started);
     let cell = match cell {
         Ok(cell) => cell,
@@ -403,7 +458,7 @@ async fn run_trial(
             return record;
         }
     };
-    let ctx = Arc::new(SpecContext::new(cell, spec, profile));
+    let ctx = Arc::new(SpecContext::new(pool, cell, spec, profile));
     results::take_panic();
     let body = Instant::now();
     let outcome = AssertUnwindSafe((spec.run)(ctx.clone()))
@@ -436,4 +491,21 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .cloned()
         .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
         .unwrap_or_else(|| "spec panicked".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_selected;
+
+    #[test]
+    fn groups_match_the_first_id_component_exactly() {
+        let groups = vec!["items".into(), "query".into()];
+        for id in ["items.read", "query.paging.resume", "query"] {
+            assert!(group_selected(id, &groups), "{id}");
+        }
+        for id in ["items_extra.read", "queries.read", "resilience.query"] {
+            assert!(!group_selected(id, &groups), "{id}");
+            assert!(group_selected(id, &[]), "{id}");
+        }
+    }
 }

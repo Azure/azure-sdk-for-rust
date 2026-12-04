@@ -13,6 +13,8 @@ rust-version.workspace = true
 async-trait.workspace = true
 azure_core = { workspace = true, default-features = false }
 azure_identity.workspace = true
+azure_security_keyvault_secrets.workspace = true
+azure_data_cosmos_test = { path = "../azure_data_cosmos_test" }
 azure_data_cosmos = { path = "../azure_data_cosmos", features = [
   "__internal_in_memory_emulator",
   "__internal_transport_observer",
@@ -33,6 +35,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "registry"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 uuid = { workspace = true, features = ["v4", "v7", "fast-rng"] }
+url.workspace = true
 
 [[test]]
 name = "spec"

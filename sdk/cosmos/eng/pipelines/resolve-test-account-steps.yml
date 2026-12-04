@@ -1,8 +1,9 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 #
-# Reusable pre-test step that resolves one fixed Cosmos live-test account from the
-# single JSON secret and exports AZURE_COSMOS_CONNECTION_STRING (+ ACCOUNT_HOST,
+# Reusable pre-test step. Cosspec rows consume the secret catalog in Rust;
+# legacy rows resolve one fixed account and export its connection metadata.
+# The legacy resolver exports AZURE_COSMOS_CONNECTION_STRING (+ ACCOUNT_HOST,
 # DATABASE_NAME, AZURE_COSMOS_DEFAULT_CONSISTENCY, COSMOS_RUSTFLAGS, and optionally
 # AZURE_COSMOS_SECONDARY_KEY) for the test run. Drop this into a live-test stage's
 # PreTestRunSteps (see eng/pipelines/templates/jobs/live.tests.yml), used together with
@@ -24,10 +25,18 @@ parameters:
 
 steps:
   - task: Powershell@2
-    displayName: 'Resolve fixed Cosmos test account (${{ parameters.AccountSelector }})'
+    displayName: Prepare fixed Cosmos tests
     inputs:
       pwsh: true
-      filePath: $(Build.SourcesDirectory)/sdk/cosmos/eng/pipelines/resolve-cosmos-test-account.ps1
+      targetType: inline
+      script: |
+        if ($env:COSSPEC_BACKEND -eq 'live') {
+          & ./sdk/cosmos/eng/scripts/Invoke-CosmosSpecTests.ps1
+        }
+        else {
+          & ./sdk/cosmos/eng/pipelines/resolve-cosmos-test-account.ps1
+        }
+      workingDirectory: $(Build.SourcesDirectory)
     env:
       COSMOS_TEST_ACCOUNTS_JSON: $(${{ parameters.AccountsJsonVar }})
       COSMOS_ACCOUNT_SELECTOR: ${{ parameters.AccountSelector }}
