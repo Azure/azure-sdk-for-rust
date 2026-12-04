@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Run configuration: which backends to run, and which service profiles on each.
+//! Run configuration: test groups, backends, and service profiles.
 //!
 //! A run reads its configuration from the TOML file passed with `--config <path>`,
 //! or from the file named by `COSSPEC_CONFIG` when the option isn't supplied.
@@ -28,25 +28,21 @@
 //! [backends.live]
 //! enabled = true
 //!
-//! [backends.live.profiles.SingleRegion]
-//! endpoint = "https://my-single-region.documents.azure.com:443/"
-//! auth = { kind = "key", key_env = "COSSPEC_SINGLE_REGION_KEY" }
-//! regions = { PrimaryReadWrite = "East US 2" }
+//! [backends.live.catalog]
+//! environment = "COSMOS_TEST_ACCOUNTS_JSON"
+//! key_vault_secret_uri_env = "COSSPEC_LIVE_ACCOUNTS_SECRET_URI"
 //!
-//! [backends.live.profiles.MultiWrite]
-//! endpoint = "https://my-multi-write.documents.azure.com:443/"
-//! auth = { kind = "entra" }
-//! regions = { PrimaryReadWrite = "UK South", SecondaryReadWrite = "UK West" }
+//! [backends.live.profiles.SingleRegion]
+//! selector = "session-singlewrite"
 //! ```
 
 use crate::{
     backend::{Backend, EmulatorBackend, InMemoryBackend, LiveBackend},
     RegionAlias, RegionMap, ServiceProfile, SpecResult,
 };
-use azure_core::credentials::Secret;
 use azure_data_cosmos::options::Region;
 use serde::Deserialize;
-use std::{collections::BTreeMap, ffi::OsStr, fmt, path::Path, sync::Arc};
+use std::{collections::BTreeMap, ffi::OsStr, path::Path, sync::Arc};
 
 pub(crate) const CONFIG_ENV: &str = "COSSPEC_CONFIG";
 
@@ -64,6 +60,11 @@ fn enabled() -> bool {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SpecConfig {
+    /// Test groups to run, matched against the part of a spec ID before the first `.`.
+    ///
+    /// Empty or omitted means no filter is applied and every group is run.
+    #[serde(default)]
+    pub groups: Vec<String>,
     /// One table per backend.
     #[serde(default)]
     pub backends: BackendsConfig,
@@ -90,7 +91,9 @@ impl SpecConfig {
 
     /// Parses and validates a TOML configuration.
     pub fn parse(text: &str) -> SpecResult<Self> {
-        let config: SpecConfig = toml::from_str(text)?;
+        let config: SpecConfig = toml::from_str(text).map_err(|error: toml::de::Error| {
+            format!("invalid TOML configuration: {}", error.message())
+        })?;
         config.validate()?;
         Ok(config)
     }
@@ -128,7 +131,7 @@ impl SpecConfig {
             backends.push(Arc::new(EmulatorBackend::new_vnext(&config.emulator_vnext)));
         }
         if config.live.enabled {
-            backends.push(Arc::new(LiveBackend::new(&config.live)));
+            backends.push(Arc::new(LiveBackend::new(&config.live)?));
         }
         Ok(backends)
     }
@@ -266,6 +269,12 @@ pub struct LiveConfig {
     /// Whether the backend runs. Defaults to `false`.
     #[serde(default)]
     pub enabled: bool,
+    /// Resolve only the account assigned to the current pipeline worker.
+    #[serde(default)]
+    pub current_job: bool,
+    /// References to the existing secret account catalog.
+    #[serde(default)]
+    pub catalog: CatalogConfig,
     /// The account for each service profile.
     #[serde(default)]
     pub profiles: BTreeMap<ServiceProfile, LiveAccountConfig>,
@@ -282,18 +291,40 @@ impl LiveConfig {
     }
 
     fn validate(&self) -> SpecResult {
+        if self.current_job && !self.profiles.is_empty() {
+            return Err("current_job cannot be combined with live profile tables".into());
+        }
         for (profile, account) in &self.profiles {
             account
                 .validate(*profile)
                 .map_err(|e| format!("[backends.live.profiles.{profile}]: {e}"))?;
         }
-        if self.enabled && self.accounts().is_empty() {
+        if self.enabled && !self.current_job && self.accounts().is_empty() {
             return Err(
                 "the live backend is enabled but has no enabled [backends.live.profiles.<Profile>] table"
                     .into(),
             );
         }
         Ok(())
+    }
+}
+
+/// Where to obtain the account catalog, without storing its contents.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CatalogConfig {
+    /// Environment variable containing the secret JSON in CI.
+    pub environment: String,
+    /// Environment variable containing a Key Vault secret URI for local runs.
+    pub key_vault_secret_uri_env: String,
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            environment: "COSMOS_TEST_ACCOUNTS_JSON".into(),
+            key_vault_secret_uri_env: "COSSPEC_LIVE_ACCOUNTS_SECRET_URI".into(),
+        }
     }
 }
 
@@ -305,16 +336,32 @@ pub struct LiveAccountConfig {
     #[serde(default = "enabled")]
     pub enabled: bool,
     /// The account endpoint, for example `https://my-account.documents.azure.com:443/`.
-    pub endpoint: String,
+    pub endpoint: Option<String>,
+    /// Environment variable containing the account endpoint.
+    pub endpoint_env: Option<String>,
+    /// Logical selector in the existing secret account catalog.
+    pub selector: Option<String>,
     /// How to authenticate.
-    pub auth: LiveAuth,
+    pub auth: Option<LiveAuth>,
     /// The real region behind each of the profile's region aliases, for
     /// example `{ PrimaryReadWrite = "East US 2", SecondaryReadOnly = "West US 3" }`.
+    #[serde(default)]
     pub regions: BTreeMap<RegionAlias, Region>,
 }
 
 impl LiveAccountConfig {
     fn validate(&self, profile: ServiceProfile) -> SpecResult {
+        if let Some(selector) = &self.selector {
+            if selector.trim().is_empty()
+                || self.endpoint.is_some()
+                || self.endpoint_env.is_some()
+                || self.auth.is_some()
+                || !self.regions.is_empty()
+            {
+                return Err("a catalog selector must be nonempty and cannot include endpoint, auth, or regions".into());
+            }
+            return Ok(());
+        }
         if let Some(extra) = self
             .regions
             .keys()
@@ -324,47 +371,39 @@ impl LiveAccountConfig {
         }
         RegionMap::new(profile, |alias| self.regions.get(&alias).cloned())
             .map_err(|e| format!("regions: {e}"))?;
-        if self
-            .endpoint
-            .parse::<azure_data_cosmos::AccountEndpoint>()
-            .is_err()
-        {
-            return Err(format!("'{}' is not a valid account endpoint", self.endpoint).into());
+        if self.endpoint.is_some() == self.endpoint_env.is_some() {
+            return Err("configure exactly one of endpoint or endpoint_env".into());
         }
-        if let LiveAuth::Key { key, key_env } = &self.auth {
-            if key.is_some() == key_env.is_some() {
-                return Err("key auth needs exactly one of `key` or `key_env`".into());
+        if let Some(endpoint) = &self.endpoint {
+            if endpoint
+                .parse::<azure_data_cosmos::AccountEndpoint>()
+                .is_err()
+            {
+                return Err("invalid account endpoint".into());
             }
+        }
+        match &self.auth {
+            Some(LiveAuth::Key { key_env }) if key_env.trim().is_empty() => {
+                return Err("key auth needs exactly one nonempty key_env reference".into())
+            }
+            None => return Err("an explicit endpoint needs auth".into()),
+            _ => {}
         }
         Ok(())
     }
 }
 
 /// How to authenticate to a live account. The `kind` key selects the variant.
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum LiveAuth {
-    /// An account key. Prefer `key_env`, so the key stays out of the file.
+    /// An account key read from the environment, never from configuration.
     Key {
-        /// The key itself.
-        key: Option<Secret>,
         /// The environment variable holding the key.
-        key_env: Option<String>,
+        key_env: String,
     },
-    /// Microsoft Entra ID, using the developer's Azure CLI or Azure Developer CLI sign-in.
+    /// Microsoft Entra ID, using developer tools locally or pipeline federation in CI.
     Entra,
-}
-
-impl fmt::Debug for LiveAuth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LiveAuth::Key { key_env, .. } => f
-                .debug_struct("Key")
-                .field("key_env", key_env)
-                .finish_non_exhaustive(),
-            LiveAuth::Entra => f.write_str("Entra"),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -423,6 +462,19 @@ mod tests {
     }
 
     #[test]
+    fn parses_optional_group_selection() {
+        assert!(SpecConfig::parse("").unwrap().groups.is_empty());
+        assert!(SpecConfig::parse("groups = []").unwrap().groups.is_empty());
+        assert_eq!(
+            SpecConfig::parse(r#"groups = ["items", "query"]"#)
+                .unwrap()
+                .groups,
+            ["items", "query"]
+        );
+        assert!(SpecConfig::parse(r#"groups = "items""#).is_err());
+    }
+
+    #[test]
     fn parses_every_backend() {
         let config = SpecConfig::parse(
             r#"
@@ -467,7 +519,7 @@ mod tests {
         );
         assert_eq!(
             config.backends.live.profiles[&ServiceProfile::MultiRead].auth,
-            LiveAuth::Entra
+            Some(LiveAuth::Entra)
         );
     }
 
@@ -539,7 +591,7 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("exactly one"));
+        assert!(error.to_string().contains("key_env"));
     }
 
     #[test]
@@ -597,7 +649,7 @@ mod tests {
             regions = { PrimaryReadWrite = "East US" }
             "#,
         )
-        .unwrap();
-        assert!(!format!("{config:?}").contains("super-secret"));
+        .unwrap_err();
+        assert!(config.to_string().contains("unknown field"));
     }
 }

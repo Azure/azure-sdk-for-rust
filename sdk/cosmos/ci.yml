@@ -38,6 +38,17 @@ extends:
     # 150 min waiting for split, ARM merge, and topology convergence after setup.
     TestTimeoutInMinutes: 180
     RunLiveTests: ${{ or(parameters.RunLiveTests, eq(variables['Build.Reason'], 'Schedule'), endsWith(variables['Build.DefinitionName'], '- weekly')) }}
+    AdditionalBuildJobs:
+      - template: /sdk/cosmos/cosspec/pipelines/jobs.yml
+        parameters:
+          Backend: inmemory
+      - template: /sdk/cosmos/cosspec/pipelines/jobs.yml
+        parameters:
+          Backend: emulator
+    AdditionalLiveJobs:
+      - template: /sdk/cosmos/cosspec/pipelines/jobs.yml
+        parameters:
+          Backend: live
     Artifacts:
     - name: azure_data_cosmos_macros
       releaseInBatch: ${{ parameters.release_azure_data_cosmos_macros }}

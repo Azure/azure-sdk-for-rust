@@ -13,6 +13,8 @@
 mod emulator;
 mod in_memory;
 mod live;
+mod live_resources;
+mod live_source;
 mod remote;
 
 pub use emulator::EmulatorBackend;
@@ -43,6 +45,15 @@ pub struct ClientOptions {
 /// A place specs can run: the in-memory emulator, the Azure Cosmos DB Emulator, or live accounts.
 #[async_trait]
 pub trait Backend: Send + Sync + Debug {
+    /// Validates selected accounts before capability planning. Listing does not call this.
+    async fn prepare(&self, _profiles: &[ServiceProfile]) -> SpecResult {
+        Ok(())
+    }
+
+    /// Non-secret account-cell metadata for the run manifest.
+    fn metadata(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
     /// The backend's key under `[backends]` in the run configuration, such as `inmemory`.
     fn kind(&self) -> &'static str;
 
@@ -70,6 +81,16 @@ pub trait Backend: Send + Sync + Debug {
 /// An account opened by a [`Backend`].
 #[async_trait]
 pub trait BackendAccount: Send + Sync + Debug {
+    /// Waits for seeded data to be usable before the framework hands it to a spec.
+    async fn ready(
+        &self,
+        _options: ClientOptions,
+        _database: &str,
+        _container: &str,
+        _dataset: &crate::testdata::Dataset,
+    ) -> SpecResult {
+        Ok(())
+    }
     /// The account's service profile.
     fn profile(&self) -> ServiceProfile;
 

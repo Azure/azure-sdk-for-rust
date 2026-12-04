@@ -84,6 +84,70 @@ their existing configuration.
    `resolve-test-account-steps.yml`, while the AAD matrices remain on
    `LiveTestMatrixConfigs`.
 
+## Dedicated cosspec jobs
+
+Only `sdk/cosmos/ci.yml` opts into the shared stage template's default-empty
+`AdditionalBuildJobs` and `AdditionalLiveJobs` lists. It adds dedicated cosspec
+jobs without changing the existing SDK jobs, legacy matrix membership, or
+account deployment/resolver behavior. Package setup hooks and legacy live
+workers do not run cosspec.
+
+All three matrices live under `sdk/cosmos/cosspec/pipelines/`:
+
+| Matrix | Job | Agent | Configuration |
+| --- | --- | --- | --- |
+| `inmemory-matrix.json` | `cosspec - inmemory` | Ubuntu, stable Rust | Default in-memory backend, all service profiles |
+| `emulator-matrix.json` | `cosspec - emulator` | Windows, stable Rust | `configs/emulator-only.toml`, public emulator only |
+| `live-basic-operations-matrix.json` | `cosspec - live - basic operations` | Ubuntu, stable Rust | `configs/live-job.toml`, catalog `session-singlewrite`, `SingleRegion`, Session, key auth |
+
+The first two jobs run in the Build stage. The live job shares the legacy
+live-stage policy: the internal Public stage runs when `RunLiveTests` is true,
+the run is scheduled, or the build definition name ends with `- weekly`.
+
+The cosspec job template uses the existing matrix generator and Rust/agent
+setup, then invokes `Invoke-CosmosSpecTests.ps1 -Backend <backend>`. It does
+not invoke `Test-Packages.ps1`, enumerate legacy targets, or read E2E scenario
+catalogs. The launcher runs all cosspec unit and documentation tests.
+In-memory and public-emulator specs are unfiltered. The live matrix sets
+`COSSPEC_TEST_GROUPS` to `framework,items,query,resilience`; the launcher
+passes one `--group` per comma-separated name. These are all current groups,
+not a per-test allowlist. New groups must be added to this live matrix;
+new specs in selected groups are included automatically.
+The launcher propagates failure to its own job. Results
+publish from a `finally` path, including after spec failures, with a unique
+`cosspec-results-<job>-<attempt>` artifact name.
+
+Windows setup reuses the existing public-emulator discovery and installation
+helpers, checks startup and HTTP readiness, and stops only an emulator started
+by that job, including after failure. The emulator-only configuration prevents
+another in-memory run in the Windows job.
+
+Only the live cosspec test task receives
+`COSMOS_TEST_ACCOUNTS_JSON: $(rust-ci)`. The secret is not forwarded to offline
+jobs, written to configuration, or passed as a command argument. Rust selects
+the logical account and verifies observed topology/consistency. No service
+connection, ARM deployment, or PowerShell account resolver is needed for this
+key-authenticated job.
+
+Each selected backend runs every compatible registered spec in its selected
+groups (all groups when none are specified). Config files accept a top-level
+`groups = ["items", "query"]`; repeated `--group` options replace it, and
+`--all` removes the group filter. Current-job live
+mode rejects profile/name/skip/ignored filters and fails if no specs are runnable.
+The current basic-operations live account has six runnable prototype specs.
+Unsupported capabilities and known issues remain visible rather than being
+silently removed. Multi-region, Entra, Gateway V2, and live split/merge scenarios
+need future dedicated jobs; they are not added to legacy workers. Scenario
+migration and that broader live qualification remain separate work.
+
+For local catalog retrieval, configuration, cleanup, and supported capabilities,
+see the [cosspec guide](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/cosspec/README.md#reuse-existing-live-accounts).
+Runs delete their own exclusive resources after each spec and pooled databases
+at the end, even after spec failures. Every backend sweeps only recognized
+`spec-<UUIDv7>` databases older than 24 hours before opening a cell, recovering
+leftovers from interrupted runs or failed cleanup. Younger and unrelated
+databases are untouched. `--no-cleanup` disables both kinds of cleanup.
+
 ## Local testing
 
 Run the resolver's local test suite (no ADO, no Azure access required):

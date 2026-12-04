@@ -7,7 +7,7 @@
 use crate::{
     backend::{BackendAccount, ClientOptions},
     http_tap::{self, HttpRecord},
-    pool::Cell,
+    pool::{Cell, Pool},
     profiles::{self, ContainerProfile},
     results::{Origin, ResourceKind, ResourceRecord},
     runner::SpecDescriptor,
@@ -80,6 +80,7 @@ enum Cleanup {
 /// The running spec's state.
 #[derive(Debug)]
 pub struct SpecContext {
+    pool: Arc<Pool>,
     pub(crate) cell: Arc<Cell>,
     pub(crate) descriptor: &'static SpecDescriptor,
     pub(crate) service_profile: ServiceProfile,
@@ -94,6 +95,7 @@ pub struct SpecContext {
 
 impl SpecContext {
     pub(crate) fn new(
+        pool: Arc<Pool>,
         cell: Arc<Cell>,
         descriptor: &'static SpecDescriptor,
         service_profile: ServiceProfile,
@@ -108,6 +110,7 @@ impl SpecContext {
         Self {
             tap: HttpTap::with_region_aliases(aliases()),
             recording: HttpTap::with_region_aliases(aliases()),
+            pool,
             cell,
             descriptor,
             service_profile,
@@ -184,12 +187,14 @@ impl SpecContext {
         &self,
         account: &dyn BackendAccount,
     ) -> SpecResult<CosmosClient> {
-        account
-            .client(ClientOptions {
-                observer: Some(self.recording.labeled_observer(HARNESS_LABEL)),
-                faults: Vec::new(),
-            })
-            .await
+        account.client(self.harness_options()).await
+    }
+
+    pub(crate) fn harness_options(&self) -> ClientOptions {
+        ClientOptions {
+            observer: Some(self.recording.labeled_observer(HARNESS_LABEL)),
+            faults: Vec::new(),
+        }
     }
 
     /// The framework client for the pooled account, built on first use.
@@ -307,7 +312,7 @@ impl SpecContext {
         }))
         .await;
         let mut cleanups = std::mem::take(&mut *self.cleanups.lock().unwrap());
-        if !crate::pool::cleanup() {
+        if !self.pool.cleanup() {
             cleanups.clear();
         }
         let deleted =

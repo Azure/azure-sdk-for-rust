@@ -309,8 +309,9 @@ Each backend account resolves aliases to real regions with a `RegionMap`:
 - The in-memory emulator uses fixed virtual regions (East US and West US).
 - The Azure Cosmos DB Emulator maps `PrimaryReadWrite` to the region it
   reports (South Central US).
-- Live accounts map aliases in each profile's `regions` table, which must
-  name exactly the profile's aliases, each in a different region.
+- Live accounts discover ordered regions from the service and validate them
+  against their catalog/deployment metadata and exact profile. Explicit
+  environment-backed profiles can supply a `regions` map.
 
 Faults, `ExclusiveAccount::take_region_offline`, and `assert_http_regions!`
 take aliases. `HttpTap` stamps every record with its `region_alias`, and
@@ -359,9 +360,10 @@ Dedicated account (in-memory only)
   cleanup straightforward in durable environments such as pre-configured
   live accounts. The result file maps each name to its role.
 
-- **Pooling.** One cell per backend and service profile, created lazily through a global
-  `OnceCell`. Concurrent trials share creation of the account, the cell
-  database, and each shared container.
+- **Pooling.** A run-owned `Pool` holds one cell per backend and service profile.
+  Each cell is initialized lazily through a `OnceCell`. Concurrent trials in
+  the same run share creation of the account, cell database, and shared
+  containers. Separate runs share only the account.
 - **Cleanup.**
   - Exclusive resources are deleted when their spec ends, even if the spec
     panicked.
@@ -369,9 +371,11 @@ Dedicated account (in-memory only)
   - `--no-cleanup` turns all of this off, and the sweep below, so every
     resource survives for inspection. The run prints the kept cell databases
     when it ends, and result files record `"cleanup": false`.
-- **Sweep.** When a cell opens, it deletes `spec-<UUIDv7>` databases whose
-  UUID timestamp is more than two hours old. This cleans up after crashed
-  runs on long-lived accounts. Databases with other names are never touched.
+- **Sweep.** Before creating a cell database, every backend automatically
+  deletes only recognized `spec-<UUIDv7>` databases older than 24 hours.
+  This is recovery for interrupted runs or failed self-cleaning; younger and
+  unrelated databases are untouched. Pooled cleanup failures fail the run
+  and appear in additive manifest metadata.
 
 ## Provisioning
 
@@ -380,18 +384,19 @@ databases and containers, and list databases for the sweep. Every method
 takes the client to provision through. For a spec's resources, that's a
 harness client, so provisioning requests appear in the spec's result file.
 
-- **Now.** `ControlPlaneProvisioner` uses the SDK `control_plane` APIs with
+- **Key authentication.** `ControlPlaneProvisioner` uses the SDK `control_plane` APIs with
   key authentication. It treats 409 Conflict on create and 404 Not Found on
   delete as success. It sets throughput only when a profile asks for more
   than one physical partition. The in-memory backend overrides container
-  creation so it can pin the exact partition count. The emulator and live
-  backends use it unchanged.
-- **Soon.** Entra ID–only accounts disable data-plane control operations.
-  Planned options for them:
-  - an `ArmProvisioner` using the management plane with Entra ID
-    credentials; or
-  - a provisioner built on the existing `ResourceManager` and
-    `AzCliResourceManager` helpers in `azure_data_cosmos_test`.
+  creation so it can pin the exact partition count.
+- **Entra authentication.** The live backend adapts the existing typed
+  `ResourceManager` helper in `azure_data_cosmos_test`. It uses Azure CLI REST
+  with developer or pipeline federation credentials and preserves existing
+  operation polling. No process-global environment mutation selects accounts.
+- **Readiness.** Live fixtures wait for data-plane visibility and seeded data
+  in every promised region. Clean clients constrain routing, disable hedging,
+  and verify target-region transport evidence. Setup polling is bounded;
+  unrelated failures propagate and entire specs are never replayed.
 
   Data-plane clients would use Entra ID credentials in that mode. Specs are
   unaffected.
@@ -443,7 +448,7 @@ both operations on `TopologyControl`.
 | --- | --- | --- | --- |
 | In-memory emulator (`inmemory`) | All | `TopologyControl`, `SimpleSplitMerge`, `RegionControl`, `AccountIsolation` | A new in-process emulator per cell and per `ExclusiveAccount` |
 | Azure Cosmos DB Emulator (`emulator`) | `SingleRegion` only | None | An already running emulator, Windows or Linux |
-| Live (`live`) | The configured ones | None | Existing accounts, one per configured profile |
+| Live (`live`) | Configured profiles or the current CI cell | Verified `SimpleSplitMerge` where supported | Existing catalog/deployment/Gateway V2 accounts |
 | Hosted in-memory emulator | Planned | Same as in-memory | A new hosted instance |
 
 - **Emulator.** The emulator is a single region, so configuring any other
@@ -453,18 +458,18 @@ both operations on `TopologyControl`.
   example at a container.
 - **Live.** The run never creates or deletes accounts, only databases and
   containers in them. Each account must match its profile: one region per
-  region alias, in order, with the profile's write regions. Its `regions`
-  table maps each alias to the real region. `cosspec/infra/main.bicep` deploys
-  one account per profile. Specs that need `TopologyControl`,
-  `SimpleSplitMerge`, `RegionControl`, or `AccountIsolation` are skipped. A
-  future change can add `SimpleSplitMerge` by raising throughput to split and
-  using partition merge.
-- **Authentication.** Live accounts use an account key, from the config or
-  preferably from an environment variable, or Microsoft Entra ID through the
-  developer's Azure CLI or Azure Developer CLI sign-in. Provisioning still
-  uses control-plane operations on the data-plane endpoint (see
-  [Provisioning](#provisioning)). Those operations need key authentication,
-  so Entra ID works only where the identity may create databases.
+  region alias, in order, with the profile's write regions. Catalog selectors
+  are the normal local configuration; existing account tooling owns deployment
+  and rotation rather than a separate cosspec fleet. Shared accounts do not provide
+  `TopologyControl`, `RegionControl`, or `AccountIsolation`. The verified
+  federated merge account provides `SimpleSplitMerge` using dedicated
+  throughput and preview ARM partition merge, with exact one-to-two-to-one
+  topology checks.
+- **Authentication.** Live keys come only from environment references or the
+  secret account catalog. Rust retrieves the catalog from Key Vault locally
+  using the published secrets client; fixed CI jobs inject it directly.
+  Entra uses developer-tool credentials locally and Azure Pipelines federation
+  in CI, with Resource Manager provisioning. Inline keys are rejected.
 
 ### Run configuration
 
@@ -475,8 +480,14 @@ Unknown keys, unknown backends, unknown profiles, and profiles a backend
 can't provide are rejected when the file is read, before any trial runs.
 Disabled backends are validated too.
 
-The backends are well known, so each has a fixed table under `[backends]`,
-and every setting is per backend:
+The optional top-level `groups` array selects test groups by the part of each
+spec ID before its first `.`. Matching is exact; `items` does not select
+`items_extra`. Omitted or empty means no group filter. Repeated
+`--group <name>` arguments replace the configured list; `--all` replaces it
+with no filter. `--all` and `--group` cannot be combined. Libtest filters
+apply within the selected groups, including for `--list`.
+
+The backends are well known, so each has a fixed table under `[backends]`:
 
 - `backends.<backend>.enabled` turns the backend on or off. Only `inmemory`
   is on by default, so a file enables the others explicitly and can turn
@@ -485,8 +496,8 @@ and every setting is per backend:
   that backend. Each profile table also takes `enabled` (default `true`).
 - `inmemory` runs every profile unless a profile table disables it.
   `emulator` runs `SingleRegion`; any other profile table is an error. `live`
-  runs only the profiles that have an account table, and enabling `live`
-  without one is an error.
+  runs only profiles with an account table, unless `current_job = true`
+  selects the single profile declared by its CI cell.
 
 ```toml
 [backends.inmemory.profiles.MultiRead]
@@ -500,19 +511,31 @@ enabled = true                              # SingleRegion only
 enabled = true
 
 [backends.live.profiles.SingleRegion]
-endpoint = "https://my-single-region.documents.azure.com:443/"
-auth = { kind = "key", key_env = "COSSPEC_SINGLE_REGION_KEY" }
-regions = { PrimaryReadWrite = "East US 2" }
+selector = "session-singlewrite"
 
 [backends.live.profiles.MultiWrite]
-endpoint = "https://my-multi-write.documents.azure.com:443/"
-auth = { kind = "entra" }
-regions = { PrimaryReadWrite = "UK South", SecondaryReadWrite = "UK West" }
+selector = "session-multiwrite"
 ```
 
 Enabled backends run in a fixed order: `inmemory`, `emulator`, then `live`.
 The backend key appears in trial names and result files. `cosspec/configs/`
 has example files.
+
+Only `sdk/cosmos/ci.yml` enables dedicated cosspec jobs: Ubuntu in-memory
+across all profiles, Windows public emulator on `SingleRegion`, and Ubuntu
+live basic operations on the existing Session `session-singlewrite` catalog
+account. Their matrices live in `cosspec/pipelines/`. The first two run in
+Build; live shares the existing internal live-stage policy: `RunLiveTests`,
+scheduled runs, or build definition names ending with `- weekly`.
+The jobs run all unit and documentation tests. In-memory and emulator specs
+are unfiltered. The live matrix's comma-separated `COSSPEC_TEST_GROUPS`
+selects `framework,items,query,resilience`, covering every current group.
+The launcher translates these into repeated `--group` arguments; it does not
+enumerate individual tests. Capability and known-issue handling is unchanged.
+They do not load legacy package-test targets or E2E catalogs. Each failure
+affects its dedicated job, not execution of legacy workers.
+See `eng/pipelines/README.md` for job wiring and `cosspec/README.md` for
+runtime references and local setup.
 
 ## HTTP evidence: `HttpTap`
 
@@ -749,6 +772,153 @@ The prototype ports the core of three 0028 scenarios: query pagination resume,
 cross-region hedging, and the in-memory partition split test. It also adds
 CRUD, throttling, region-failover, and framework self-tests.
 
+## Live-test migration plan
+
+The objective is to let the live backend host every public SDK behavior
+currently checked against real accounts, without coupling its scheduling to
+legacy tests. Infrastructure readiness is not scenario parity. This change
+adds no specs, deletes no legacy tests, and leaves prototype spec bodies and
+assertions unchanged. Other workstreams own the scenario migrations below.
+
+### Foundation and evidence boundaries
+
+The prototype foundation implements reference-only account configuration,
+catalog retrieval from the environment or Key Vault, pipeline/developer
+credentials, observed account preflight, Resource Manager provisioning,
+regional fixture readiness, bounded split/merge, owned-resource cleanup, and
+independent invocation in dedicated cosspec CI jobs. Public Key Vault access
+uses the registry crate, not the repository's local Key Vault crate.
+
+The initial live CI job covers only Session key-authenticated basic operations
+on `SingleRegion`. References to other existing account cells in the inventory
+below identify the account shapes needed for future dedicated cosspec scenarios,
+not work added to the legacy live passes. Do not retire a legacy scenario until
+its replacement has equivalent coverage in the dedicated jobs.
+
+The existing prototype can express CRUD, point reads, query continuation,
+throttling, cross-region hedging, and simple partition split/merge. Its
+framework checks additionally verify undeclared-capability and shared-write
+rejection. Real-outage and arbitrary-topology specs remain unsupported on
+shared live accounts. Their in-memory results do not prove live coverage.
+
+Offline checks establish compilation and harness behavior, not service
+compatibility. Until account-backed runs supply evidence, catalog retrieval
+through Key Vault, Entra-only provisioning, Gateway V2 fixture contracts,
+regional readiness, and exact live split/merge remain unvalidated against
+Azure. Missing references are setup failures, not successful skipped runs.
+
+### Legacy functionality inventory and proposed destinations
+
+Paths below are relative to `sdk/cosmos`. They identify the existing scenario
+sources to inventory during each migration, not code to import into specs.
+Unqualified `tests/` paths refer to `azure_data_cosmos`; driver suites are
+identified explicitly.
+Proposed spec families are destinations, not tests added by this change.
+Unless stated otherwise, use the existing topology profiles and basic
+capabilities; add narrowly scoped fixture properties only alongside the first
+spec that needs them.
+
+| Existing functionality and inventory | Proposed cosspec coverage | Rust setup or backend work still needed | Required cells and acceptance evidence |
+| --- | --- | --- | --- |
+| Database/container lifecycle, replacement, recreation, RID addressing, offers, and throughput: `azure_data_cosmos/tests/emulator_tests/cosmos_databases.rs`, `cosmos_containers.rs`, `cosmos_container_recreation.rs`, `cosmos_rid_addressing.rs`, `cosmos_offers.rs`; `tests/e2e_test_cases/management_resource_lifecycle.rs` | `resources.*` for create/read/replace/delete, recreation identity, and manual/autoscale contracts | Extend `ContainerProfile` only for needed policies; adapt the existing manager's throughput read/replace methods; keep key data-plane and Entra ARM lifecycle paths separate | Key and local-auth-disabled Entra cells; verify resource properties and lifecycle outcomes, including cleanup after partial setup |
+| Item lifecycle, conflict/not-found, ETags, response content, scalar/numeric/UTF-8 keys: `tests/emulator_tests/cosmos_items.rs`, `cosmos_partition_key_types.rs`, `cosmos_response_metadata.rs`; item and numeric-key modules in `tests/e2e_test_cases` | Extend `items.*` beyond the existing CRUD/point-read prototypes, preserving status, body, ETag, and partition-key assertions | Reuse exclusive fixtures; add deterministic datasets for each key/body shape; no new account capability | Every compatible consistency/auth cell; compare exact public responses, stored state, and transport requests |
+| Patch and transactional batch: `tests/emulator_tests/cosmos_patch.rs`, `cosmos_batch.rs`; `tests/e2e_test_cases/item_patch_state.rs`, `transactional_batch_atomicity.rs` | `patch.*` and `batch.*`, including atomic rollback, conditional failures, and retry-observable behavior | Add only needed item/batch datasets; do not mistake implementation-specific PATCH Read+Replace traffic for logical retries | Existing key/Entra cells; verify final state, per-operation statuses, and public wire-level evidence |
+| HPK and quoted partition-key paths: `tests/emulator_tests/cosmos_hpk.rs`; `tests/e2e_test_cases/item_hierarchical_partition_key.rs`, `quoted_partition_key_paths.rs` | `partition_keys.*` for complete/prefix keys, routing, and invalid inputs | Let container profiles carry actual SDK partition-key definitions instead of only a single path; seed keys spanning relevant ranges | Ordinary cells for single-range contracts; dedicated multi-range fixtures only where a scenario requires them |
+| General queries, parameters, aggregates, errors, feed ranges, and continuation: `tests/emulator_tests/cosmos_query.rs`, `cosmos_query_features.rs`, `cosmos_feed_ranges.rs`; query modules in `tests/e2e_test_cases` | Extend `query.*` with exact membership/order, no loss/duplication, error contracts, and checkpoint/resume | Reuse query APIs and datasets; add scoped query options rather than a second query DSL | All compatible cells; retain assertions for result order, page boundaries, continuation validity, and routing |
+| DISTINCT, ORDER BY, JOIN, mixed types, and global skip/take windows: `tests/live_tests/cosmos_query.rs`, `binary_order_by.rs`; driver DISTINCT/skip-take/streaming-order catalogs | `query.distinct_*`, `query.order_by_*`, and `query.skip_take_*` public behavior families | Reuse catalog datasets where appropriate without importing driver harnesses; express supported plan/encoding choices through public options | Text/binary and relevant range shapes; prove exact global results and continuation semantics, not just successful query completion |
+| Vector, full-text, ranked/hybrid search: `tests/emulator_tests/cosmos_vector_query.rs`; ranked-search cases in `tests/live_tests/cosmos_query.rs` | `search.*` for ranking, filtering, policy validation, and paged results | Add the specific vector/full-text/index policies and deterministic search datasets; validate account feature prerequisites when required | Only positively qualified accounts; verify ranking and payloads against the existing expectations; missing required setup fails |
+| Incremental/full-fidelity change feed, starts, idle checkpoints, HPK prefixes, and resumes: `tests/emulator_tests/cosmos_change_feed.rs`, `tests/live_tests/cosmos_change_feed.rs`; change-feed E2E modules | `change_feed.*`, preserving start mode, checkpoint precedence, ordering, resume, and deletes | Add feed-mode/container-policy fixture settings and narrowly scoped propagation/age barriers; preserve fail-closed full-fidelity metadata | Compatible key cells, plus explicitly qualified full-fidelity accounts; validate exact changes/checkpoints across page and process-reader recreation boundaries |
+| Query/feed/session survival across service split: every module in `tests/split_tests` except the merge module | Extend existing split prototype into query snapshot, DISTINCT, ORDER BY, skip/take, feed, and session families | Reuse throughput/topology polling; add a separate split-only capability only when migrating a scenario to the fixed split account | Fixed split account for split-only contracts; verified merge cell for combined `SimpleSplitMerge`; preserve exact range and checkpoint assertions |
+| Partition merge: `tests/split_tests/cosmos_partition_merge.rs` | Extend existing merge prototype with routing, queries, and point-in-time feed continuity | Reuse the preview ARM merge path and dedicated-throughput adapter; add only scenario-specific fixture metadata | Existing federated merge account; prove exactly two starting ranges and one final range, with preserved data/continuation behavior |
+| Regional routing, retry eligibility, throttling, write timeout ambiguity, and exclusions: `tests/multi_write_tests`; SDK fault-injection modules; driver multi-write/multi-region failover cases | `resilience.*` and `routing.*` public contracts, retaining operation-specific retry/no-retry distinctions | Reuse client fault injection and transport observation; add specific public client/operation options where needed; never replay the whole spec | Existing `MultiRead`/`MultiWrite` cells; assert contacted regions, attempt order/count, terminal response, and final item state |
+| Hedging, deadlines, failback, and topology refresh on service substatus: driver `tests/multi_region_tests`, `hub_region_caching.rs`; resilience E2E modules | `resilience.hedge_*`, deadline/failback, and publicly observable refresh/recovery families | Reuse regional readiness and clean clients; add fault sequences and bounded scenario synchronization without hidden spec retries | Existing multi-region cells; prove overlapping or suppressed requests, cancellation/deadline behavior, and recovery through `HttpTap` |
+| Account consistency and explicit sessions: E2E consistency modules; `tests/split_tests/cosmos_session_split.rs`; live-capable session comparisons | `consistency.*` for account defaults, request overrides, token scope, and feed/session semantics | Treat consistency as validated account metadata, not a topology profile; add only session-specific fixture/options helpers | Existing Eventual/Session/Strong cells; qualify live comparison cases by actual supported account behavior, not emulator-only deterministic replication controls |
+| Entra, key variants, and local-auth-disabled behavior: `tests/emulator_tests/cosmos_aad.rs`; fixed catalog secondary-key metadata; existing AAD matrices | `authentication.*` public data-access and management contracts | Add per-spec credential selection only when migrating a variant; retain keys as secrets in memory; no `listKeys` or key fallback for Entra | Existing federated cells and explicitly selected fixed key variants; prove successful access with the intended auth path and expected rejections |
+| Binary encoding and Gateway V2: `tests/binary_encoding_tests`, `binary_roundtrip_fuzzer.rs`, `tests/gateway_v2_tests/gateway_v2_e2e.rs`; driver Gateway V2 pipeline tests | `encoding.*` and `transport.*` deterministic normative cases; retain fuzzing as a complementary tool | Extend public encoding overrides/evidence as needed; borrow exact external HPK prefix-feed fixtures through environment references, never delete them | Existing binary and both Gateway V2 cells; verify actual negotiated transport/encoding and wide-number fidelity, not client configuration alone |
+| Backup endpoints, bootstrap, proxies, telemetry/handlers, and response/error diagnostics: SDK emulator modules and E2E bootstrap/diagnostic modules | `bootstrap.*`, `telemetry.*`, and public response/error contracts | Add public option/handler injection only where required; isolate proxy setup in backend infrastructure if Rust cannot own it | Suitable existing cells; assert public outcomes and HTTP evidence; diagnostic assertions may supplement but never replace that evidence |
+| Partition-key delete: `tests/live_tests/cosmos_items.rs` | `items.delete_partition_*` with acceptance, readiness, and unknown-outcome contracts | Add an observed prerequisite and fixture-age/readiness contract alongside the migration; do not blanket-sleep every container or replay ambiguous deletes | Explicitly enabled fixed account only; preserve five-minute readiness and bounded feature-disabled retry semantics from the existing case |
+| DTX local live comparisons: `tests/in_memory_emulator_tests/dtx_live_comparison.rs` | Future public DTX behavior specs once an eligible live account exists | External provisioning/allowlisting must first supply a front door serving `/operations/dtc`; then add reference-based selection and required fixtures | No existing CI cell claims this coverage; require a real eligible account and explicit parity evidence before scheduling |
+| Real region outages, replication pause, arbitrary split points, and account mutation in topology E2E/parity cases | Keep deterministic emulator specs; plan live-specific coverage only where the service can satisfy the same contract | A separate dedicated-account/control-plane design is required; shared accounts must not advertise `RegionControl`, arbitrary `TopologyControl`, or `AccountIsolation` | Explicitly unsupported on current shared live accounts; never weaken assertions or substitute client-side errors for an actual outage |
+| Driver-only cache, planner, codec, and internal-state assertions across driver integration suites | Retain internal checks in their current crates; migrate only separately identified public behavior | No driver-harness imports or SDK-internal assertions in normative spec bodies; retain codec fuzz/scenario catalogs where they test implementation internals | Record these as intentionally retained, not silently counted as migrated or as live-backend capability gaps |
+
+### Setup ownership and scripts that remain
+
+Rust under `cosspec/src/backend` owns account references, secret retrieval,
+credential selection, metadata validation, lifecycle adaptation, readiness,
+and supported split/merge orchestration. Future fixture extensions belong
+there or in existing fixture/profile modules, not inside individual specs.
+Continue using the unpublished `azure_data_cosmos_test` manager rather than
+creating another ARM implementation.
+
+The following script responsibilities remain deliberately outside Rust:
+
+- Existing Bicep/resource deployment and account rotation create or qualify
+  accounts and assign permissions. They are not invoked by cosspec.
+- `eng/pipelines/account-provisioning` maintains fixed accounts and the shared
+  Key Vault catalog. Existing deployment/rotation credentials remain separate
+  from fixed key-authenticated test workers.
+- `eng/pipelines/resolve-cosmos-test-account.ps1` remains for legacy consumers.
+  Remove it only after its final legacy consumer is retired; cosspec does not
+  call it or depend on its synthesized connection string.
+- `eng/scripts/Invoke-CosmosSpecTests.ps1` remains thin backend-selection,
+  exit-status, and artifact glue. Dedicated job templates under
+  `cosspec/pipelines` own invocation, independent of package tests. Windows
+  installation, startup/readiness, and guarded emulator shutdown remain
+  PowerShell using existing emulator tooling.
+- Azure CLI remains the transport used by the shared Resource Manager helper.
+  Replacing it is a separate engineering choice, not a prerequisite for
+  scenario migration.
+
+No script writes secrets into TOML, generated configuration, command arguments,
+or artifacts. Fixed workers consume the secret catalog in their test
+environment; local Rust reads its Key Vault reference. Federated workers use
+their deployment identity and never silently substitute an available key.
+
+### Phased milestones and acceptance
+
+| Milestone | Work and dependencies | Exit criteria |
+| --- | --- | --- |
+| Foundation | The prototype infrastructure described above; retain every existing test and legacy matrix cell; add three independent cosspec scenarios | Offline build/tests/lints/docs pass; configs reject inline keys; malformed sources fail without payload disclosure; legacy matrices retain original axes and selection; dedicated matrices select only their intended OS/backend |
+| Live qualification | First qualify basic operations using catalog/Key Vault access; then add dedicated scenarios for required auth, transport, consistency, and topology coverage | Basic-operations job executes its six eligible SingleRegion prototype trials; later scenarios prove all 16 baseline trials across three Session profiles, both split/merge trials in a verified merge cell, ARM provisioning without keys, and actual Gateway V2 traffic before claiming that broader parity |
+| Lifecycle and item parity | Depends on live qualification; begin with resource, item, patch, batch, and HPK rows | Each migrated legacy case maps to explicit specs, equivalent assertions/datasets, and the same compatible account cells; partial failure and cleanup paths are evidenced |
+| Query and feed parity | Depends on required lifecycle/profile extensions; can proceed independently from resilience migrations | General, ranked, DISTINCT/order/skip-take, and feed contracts retain exact result/checkpoint behavior; split/merge cases preserve topology and continuation evidence |
+| Auth, transport, and resilience parity | Depends on qualified dedicated auth/topology scenarios and required public option hooks | Retry/no-retry, hedging/deadline, consistency/session, Entra/key, and binary/Gateway V2 contracts have transport-backed evidence in every required dedicated scenario |
+| Qualified preview scenarios | Depends on explicit external account features and the earlier fixture work | Full-fidelity and partition-key-delete prerequisites fail closed; borrowed fixtures remain unchanged outside owned data; DTX and real-outage coverage are not claimed without their separate prerequisites |
+| Retirement by area | Depends on the relevant parity milestone, reviewed case mappings, dedicated scenario scheduling, and live manifests | Separate reviewed changes may remove superseded legacy cases only after equivalent dedicated coverage exists; removing them cannot remove cosspec invocation or reduce required account-cell coverage |
+
+Each migration PR should include a small case ledger: legacy target/case,
+destination spec IDs, preserved assertions, dataset/fixture requirements,
+required profile/capabilities/consistency/auth/transport, retained internal-only
+checks, and manifest evidence. Inventory the actual per-case cfg gates and
+feature requirements; an integration target named `emulator` is not proof
+that all its cases are emulator-only. Conversely, an in-memory comparison
+module is not proof that its optional live path runs in CI.
+
+For CI acceptance, inspect the three dedicated scenarios and their generated
+workers. In-memory runs every profile only on Ubuntu; the public emulator runs
+only on Windows, with no additional in-memory trials. Live basic operations
+runs only on Ubuntu in internal CI and only against its assigned Session
+`SingleRegion` binding, with six runnable prototype trials. Verify that
+`RunLiveTests=true`, scheduled runs, and weekly builds each enable the live
+cosspec job independently. An ordinary run with the flag false must omit it.
+Other services and all legacy workers must not invoke cosspec.
+Future registered specs enter compatible dedicated scenarios automatically
+when their group is selected. New groups enter the unfiltered in-memory and
+emulator runs automatically and require updating the live matrix.
+Preserve visible capability skips and known issues; do not globally enable
+strict capability mode to conceal unsupported shared-account controls.
+A configured live cell executing zero eligible specs fails.
+
+Capture a separate manifest/artifact per worker and attempt, including after
+spec failures. Require no secrets in configuration, commands, manifests, or
+logs, no unexpected backend/profile selection, and correct cleanup or explicit
+`--no-cleanup`. A cosspec failure must fail its own job without preventing
+unrelated legacy jobs. Verify the launcher does not inspect legacy targets or
+E2E scenario catalogs. Live setup and cleanup failures are failed validation,
+not scenario parity. The planning milestone can be complete while account-backed
+qualification remains blocked by missing access; broader auth/topology coverage
+requires additional dedicated jobs before the corresponding legacy retirement.
+
 ## Open questions
 
 - Should strict mode be a single environment variable or a per-cell allow
@@ -757,8 +927,6 @@ CRUD, throttling, region-failover, and framework self-tests.
   dataset fingerprint, to save seeding time?
 - Should write failover and replication pause be backend demands or
   account-level operations?
-- Should a live backend provide `SimpleSplitMerge` by raising throughput, given
-  the time and cost of a live split?
 - Should spec IDs be frozen in a lock file so that renames require explicit
   acknowledgement?
 - How should compile-fail tests for `#[spec_test]` diagnostics be added
