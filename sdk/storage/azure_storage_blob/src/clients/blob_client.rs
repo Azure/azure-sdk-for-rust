@@ -230,7 +230,7 @@ impl BlobClient {
     ///
     /// This operation performs a managed (multi-part) download, splitting the blob into
     /// parallel range requests for better performance on large blobs. The downloaded bytes are
-    /// written directly into the provided `buffer`.
+    /// written into the provided `buffer`.
     ///
     /// # Arguments
     ///
@@ -290,26 +290,12 @@ impl BlobClient {
     /// This is the unsafe counterpart of [`BlobClient::download_into()`]. It performs the
     /// same managed (multi-part) download with the same options, but each of up to
     /// `parallel` workers copies the HTTP body directly at its range offset in the
-    /// destination, instead of one task copying everything. The HTTP transport still
-    /// buffers response bodies, so this isn't zero-copy.
-    /// Network reads and copies to disjoint destination regions can run concurrently.
-    /// In parallel mode, a response body that exceeds its assigned range is rejected
-    /// before it can overwrite another range, even if the destination has spare capacity.
+    /// destination.
     ///
-    /// When the first response supplies range and total-length metadata, capacity is checked
-    /// before any destination byte is written. Otherwise, its body is copied as a single
-    /// download, and insufficient capacity can be detected after partial writes.
-    /// Later range requests use the first response's ETag when available; an ETag isn't
-    /// required. Conditions in `options` apply to the first request. The result's `len` is
-    /// the number of bytes written, and its properties and headers come from the first response.
-    ///
-    /// An error can be returned while other HTTP reads are still running.
-    /// Errors and cancellation can leave the destination partially
-    /// written, without reporting which bytes changed.
-    ///
-    /// Dropping the returned future stops all writes before the destructor returns, and
-    /// **can block** briefly while a copy that's already in progress finishes. Background
-    /// HTTP reads can continue after that, but they can't touch the destination again.
+    /// Errors or dropping the future cancel background HTTP reads and may leave the
+    /// destination partially written, without reporting which bytes changed.
+    /// Dropping the future **can block** briefly until in-progress copies finish.
+    /// No writes occur after drop returns, even if HTTP cancellation is still pending.
     ///
     /// # Arguments
     ///
@@ -317,26 +303,12 @@ impl BlobClient {
     /// * `capacity` - Number of bytes available at `destination`.
     /// * `options` - Optional configuration for the request.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if `destination` is null, `capacity` is larger than [`isize::MAX`],
-    /// the range is empty, the data is larger than `capacity`, a parallel response body exceeds its range,
-    /// the download is incomplete, or a request or worker fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if computing the range's exclusive end overflows `usize` while arithmetic
-    /// overflow checks are enabled.
-    ///
     /// # Safety
     ///
-    /// * `destination` must be valid for writes of `capacity` bytes within a single live
-    ///   allocation. Byte alignment is enough, and the memory can be uninitialized.
-    ///   `destination` must be non-null even when `capacity` is zero.
-    /// * The allocation must stay at the same address, and nothing else may read or write
-    ///   the `capacity` bytes, from this call until the returned future completes or is
-    ///   dropped. That includes device access.
-    /// * After that, you can reuse or free the memory immediately.
+    /// * `destination` must be non-null and writable for `capacity` bytes in a single
+    ///   allocation.
+    /// * Keep the allocation live and at the same address, with no other access to those
+    ///   bytes, until the returned future completes or is dropped.
     ///
     /// Prefer [`BlobClient::download_into()`] if you have a mutable slice.
     ///

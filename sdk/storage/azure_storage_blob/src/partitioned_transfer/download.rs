@@ -6,10 +6,12 @@ use std::{
     collections::VecDeque,
     future::Future,
     ops::Range,
+    pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    task::{Context, Poll},
 };
 
 use crate::models::{drains::SequentialBoundedDrain, http_ranges::ContentRange, HttpRange};
@@ -70,14 +72,15 @@ where
     let max_buffers = parallel * 2;
     let partition_size = partition_size.get();
 
-    let (initial_response, stats) =
-        get_initial_response_and_analyze(range, partition_size, client.clone()).await?;
+    let InitialDownload {
+        initial_response,
+        status,
+        headers,
+        etag_lock,
+        response_analysis,
+    } = get_initial_response_and_analyze(range, partition_size, client.clone()).await?;
 
-    let status = initial_response.status();
-    let headers = initial_response.headers().clone();
-    let etag_lock = headers.get_optional_str(&"etag".into()).map(Etag::from);
-
-    let mut remaining_ranges = stats
+    let mut remaining_ranges = response_analysis
         .map(|s| s.remaining_download_ranges)
         .unwrap_or_default();
     if remaining_ranges.is_empty() {
@@ -159,26 +162,17 @@ pub(crate) async fn download_into<Behavior>(
 where
     Behavior: PartitionedDownloadBehavior + Send + Sync + 'static,
 {
-    let insufficient_buffer_err =
-        || Error::with_message(ErrorKind::Io, "Insufficient buffer length.");
-
-    let missing_bytes_err = |expected: usize, actual: usize| {
-        Error::with_message(
-            ErrorKind::Other,
-            format!("Download incomplete. Expected to read {expected} bytes, but read {actual} bytes. Bytes may not have been written to buffer in the correct positions."),
-        )
-    };
-
     let range = download_range(range);
     let parallel = parallel.get();
     let partition_size = partition_size.get();
 
-    let (initial_response, response_analysis) =
-        get_initial_response_and_analyze(range, partition_size, client.clone()).await?;
-
-    let status = initial_response.status();
-    let headers = initial_response.headers().clone();
-    let etag_lock = headers.get_optional_str(&"etag".into()).map(Etag::from);
+    let InitialDownload {
+        initial_response,
+        status,
+        headers,
+        etag_lock,
+        response_analysis,
+    } = get_initial_response_and_analyze(range, partition_size, client.clone()).await?;
 
     // if no response analysis, no subsequent gets, therefore just copy to buffer and return
     let Some(mut response_analysis) = response_analysis else {
@@ -191,7 +185,7 @@ where
 
     // fail fast for buffer overflow
     if response_analysis.overall_download_range.len() > buffer.len() {
-        return Err(insufficient_buffer_err());
+        return Err(insufficient_buffer_error());
     }
 
     client.prepare(&headers, etag_lock.as_ref()).await?;
@@ -207,10 +201,7 @@ where
                 .collect_into(&mut buffer[total_read..])
                 .await?;
         }
-        let expected_total_read = response_analysis.overall_download_range.len();
-        if expected_total_read != total_read {
-            return Err(missing_bytes_err(expected_total_read, total_read));
-        }
+        validate_download_length(response_analysis.overall_download_range.len(), total_read)?;
         return Ok((status, headers, total_read));
     }
 
@@ -258,19 +249,16 @@ where
         let (write_offset, bytes) = msg?;
         if write_offset
             .checked_add(bytes.len())
-            .ok_or_else(insufficient_buffer_err)?
+            .ok_or_else(insufficient_buffer_error)?
             > buffer.len()
         {
-            return Err(insufficient_buffer_err());
+            return Err(insufficient_buffer_error());
         }
         buffer[write_offset..write_offset + bytes.len()].copy_from_slice(&bytes);
         total_read += bytes.len();
     }
 
-    let expected_total_read = response_analysis.overall_download_range.len();
-    if expected_total_read != total_read {
-        return Err(missing_bytes_err(expected_total_read, total_read));
-    }
+    validate_download_length(response_analysis.overall_download_range.len(), total_read)?;
     downloads_manager_handle
         .await
         .map_err(map_spawned_task_error)?;
@@ -286,10 +274,9 @@ where
 /// supplies the blob's size and ETag. Otherwise its body is copied as a single download,
 /// as in the safe path. HTTP reads and destination copies can run concurrently.
 ///
-/// Parallel workers are spawned, and aborting or dropping a spawned task does not join it,
-/// so a [`CopyFence`] guards the destination instead: dropping
-/// this future synchronously revokes every worker's access, waiting for any copy in progress.
-/// HTTP reads may outlive the future, but their later copies fail without touching the destination.
+/// Dropping this future cancels the manager and its workers. Cancellation does not join
+/// spawned tasks, so a [`CopyFence`] also synchronously revokes every worker's access,
+/// waiting for any copy in progress before the destination can be reused.
 ///
 /// On error or cancellation the destination may be partially written.
 pub(crate) async fn download_into_raw<Behavior>(
@@ -302,27 +289,18 @@ pub(crate) async fn download_into_raw<Behavior>(
 where
     Behavior: PartitionedDownloadBehavior + Send + Sync + 'static,
 {
-    let insufficient_buffer_err =
-        || Error::with_message(ErrorKind::Io, "Insufficient buffer length.");
-
-    let missing_bytes_err = |expected: usize, actual: usize| {
-        Error::with_message(
-            ErrorKind::Other,
-            format!("Download incomplete. Expected to read {expected} bytes, but read {actual} bytes. Bytes may not have been written to buffer in the correct positions."),
-        )
-    };
-
     destination.validate()?;
     let range = download_range(range);
     let parallel = parallel.get();
     let partition_size = partition_size.get();
 
-    let (initial_response, response_analysis) =
-        get_initial_response_and_analyze(range, partition_size, client.clone()).await?;
-
-    let status = initial_response.status();
-    let headers = initial_response.headers().clone();
-    let etag_lock = headers.get_optional_str(&"etag".into()).map(Etag::from);
+    let InitialDownload {
+        initial_response,
+        status,
+        headers,
+        etag_lock,
+        response_analysis,
+    } = get_initial_response_and_analyze(range, partition_size, client.clone()).await?;
 
     // Match the safe path's single-response fallback when range metadata is unavailable.
     let Some(mut response_analysis) = response_analysis else {
@@ -339,7 +317,7 @@ where
 
     // fail fast for buffer overflow
     if response_analysis.overall_download_range.len() > destination.capacity() {
-        return Err(insufficient_buffer_err());
+        return Err(insufficient_buffer_error());
     }
     client.prepare(&headers, etag_lock.as_ref()).await?;
 
@@ -365,10 +343,7 @@ where
             )
             .await?;
         }
-        let expected_total_read = response_analysis.overall_download_range.len();
-        if expected_total_read != total_read {
-            return Err(missing_bytes_err(expected_total_read, total_read));
-        }
+        validate_download_length(response_analysis.overall_download_range.len(), total_read)?;
         return Ok((status, headers, total_read));
     }
 
@@ -381,7 +356,7 @@ where
     let fence = CopyFence::new(destination, worker_count);
     let mut available_gates = fence.gates();
     let (mut tx, mut rx) = mpsc::unbounded();
-    let downloads_manager_handle = get_async_runtime().spawn(Box::pin(async move {
+    let downloads_manager_handle = CancelOnDropTask::spawn(async move {
         // the starting offset of the overall download range
         // bytes at this position are written to position 0 of `buffer`
         let src_offset = response_analysis.overall_download_range.start;
@@ -419,21 +394,50 @@ where
         if let Err(error) = future::try_join_all(download_workers).await {
             _ = tx.send(Err(map_spawned_task_error(error))).await;
         }
-    }));
+    });
 
     let mut total_read = 0;
     while let Ok(msg) = rx.recv().await {
         total_read += msg?;
     }
 
-    let expected_total_read = response_analysis.overall_download_range.len();
-    if expected_total_read != total_read {
-        return Err(missing_bytes_err(expected_total_read, total_read));
-    }
+    validate_download_length(response_analysis.overall_download_range.len(), total_read)?;
     downloads_manager_handle
         .await
         .map_err(map_spawned_task_error)?;
     Ok((status, headers, total_read))
+}
+
+/// Cancels the spawned future on drop, including on runtimes whose task handles only detach.
+struct CancelOnDropTask {
+    task: SpawnedTask,
+    abort_handle: future::AbortHandle,
+}
+
+impl CancelOnDropTask {
+    fn spawn(task: impl Future<Output = ()> + Send + 'static) -> Self {
+        let (task, abort_handle) = future::abortable(task);
+        Self {
+            task: get_async_runtime().spawn(Box::pin(async move {
+                let _ = task.await;
+            })),
+            abort_handle,
+        }
+    }
+}
+
+impl Future for CancelOnDropTask {
+    type Output = std::result::Result<(), Box<dyn std::error::Error + Send>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.task.as_mut().poll(cx)
+    }
+}
+
+impl Drop for CancelOnDropTask {
+    fn drop(&mut self) {
+        self.abort_handle.abort();
+    }
 }
 
 /// Spawns a worker to copy an existing response into the destination.
@@ -442,8 +446,8 @@ fn start_initial_download_task_raw(
     destination_offset: usize,
     gate: CopyGate,
     mut sender: UnboundedSender<AzureResult<usize>>,
-) -> SpawnedTask {
-    get_async_runtime().spawn(Box::pin(async move {
+) -> CancelOnDropTask {
+    CancelOnDropTask::spawn(async move {
         let result = copy_body_into_gate(
             initial_response.into_body(),
             &gate,
@@ -452,7 +456,7 @@ fn start_initial_download_task_raw(
         )
         .await;
         _ = sender.send(result).await;
-    }))
+    })
 }
 
 /// Spawns a worker to request a range and copy its body into the destination.
@@ -463,8 +467,8 @@ fn start_download_task_raw<Behavior: PartitionedDownloadBehavior + Send + Sync +
     etag_lock: Option<Etag>,
     gate: CopyGate,
     mut sender: UnboundedSender<AzureResult<usize>>,
-) -> SpawnedTask {
-    get_async_runtime().spawn(Box::pin(async move {
+) -> CancelOnDropTask {
+    CancelOnDropTask::spawn(async move {
         let result = match client.transfer_range(Some(range), etag_lock).await {
             Ok(response) => {
                 copy_body_into_gate(
@@ -478,7 +482,7 @@ fn start_download_task_raw<Behavior: PartitionedDownloadBehavior + Send + Sync +
             Err(error) => Err(error),
         };
         _ = sender.send(result).await;
-    }))
+    })
 }
 
 /// Streams a response body into the destination.
@@ -504,11 +508,33 @@ async fn copy_body_into_gate(
     Ok(written)
 }
 
+fn insufficient_buffer_error() -> Error {
+    Error::with_message(ErrorKind::Io, "Insufficient buffer length.")
+}
+
+fn validate_download_length(expected: usize, actual: usize) -> AzureResult<()> {
+    if expected != actual {
+        return Err(Error::with_message(
+            ErrorKind::Other,
+            format!("Download incomplete. Expected to read {expected} bytes, but read {actual} bytes. Bytes may not have been written to buffer in the correct positions."),
+        ));
+    }
+    Ok(())
+}
+
+struct InitialDownload {
+    initial_response: AsyncRawResponse,
+    status: StatusCode,
+    headers: Headers,
+    etag_lock: Option<Etag>,
+    response_analysis: Option<InitialResponseAnalysis>,
+}
+
 async fn get_initial_response_and_analyze<Behavior>(
     range: Option<Range<usize>>,
     partition_size: usize,
     client: Arc<Behavior>,
-) -> AzureResult<(AsyncRawResponse, Option<InitialResponseAnalysis>)>
+) -> AzureResult<InitialDownload>
 where
     Behavior: PartitionedDownloadBehavior + Send + Sync + 'static,
 {
@@ -533,10 +559,19 @@ where
     )
     .await?;
 
-    let stats =
+    let response_analysis =
         analyze_initial_response(&initial_response, partition_size, max_download_range.end)?;
+    let status = initial_response.status();
+    let headers = initial_response.headers().clone();
+    let etag_lock = headers.get_optional_str(&"etag".into()).map(Etag::from);
 
-    Ok((initial_response, stats))
+    Ok(InitialDownload {
+        initial_response,
+        status,
+        headers,
+        etag_lock,
+        response_analysis,
+    })
 }
 
 /// Race awaiting a message vs checking if tasks have completed successfully,
@@ -845,7 +880,7 @@ mod tests {
         /// Makes the response for one range invalid.
         fault: Option<MockFault>,
 
-        /// Holds response bodies back until `MockStats::release()`.
+        /// Holds requests or response bodies back until `MockStats::release()`.
         pause: Option<MockPause>,
     }
 
@@ -880,6 +915,7 @@ mod tests {
     enum MockPause {
         All,
         Start(usize),
+        Requests,
     }
 
     /// Observes requests and bodies that are still in flight.
@@ -970,6 +1006,17 @@ mod tests {
             }
 
             let active_guard = ActiveGuard::new(self.stats.clone());
+            if matches!(self.pause, Some(MockPause::Requests))
+                && requested_range
+                    .as_ref()
+                    .is_some_and(|range| range.start != 0)
+            {
+                let (sender, receiver) = oneshot::channel();
+                self.stats.paused.lock().unwrap().push(sender);
+                receiver
+                    .await
+                    .map_err(|_| Error::with_message(ErrorKind::Other, "Pause dropped"))?;
+            }
             if let Some(delay_millis_range) = self.delay_millis.clone() {
                 let millis = rand::random_range(delay_millis_range);
                 sleep(Duration::from_millis(millis)).await
@@ -1068,7 +1115,7 @@ mod tests {
                     let pause = match self.pause {
                         Some(MockPause::All) => true,
                         Some(MockPause::Start(start)) => start == requested_start,
-                        None => false,
+                        Some(MockPause::Requests) | None => false,
                     }
                     .then(|| {
                         let (sender, receiver) = oneshot::channel();
@@ -2409,14 +2456,13 @@ mod tests {
         assert_eq!(mock.stats.paused_count(), 1);
         buffer.fill(99);
 
-        mock.stats.release();
         tokio::time::timeout(Duration::from_secs(5), async {
             while mock.stats.active.load(Ordering::SeqCst) != 0 {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("Background workers did not finish.");
+        .expect("Background workers were not cancelled.");
         assert_eq!(buffer, vec![99; GUARD_LEN + DATA_LEN + GUARD_LEN]);
     }
 
@@ -2490,48 +2536,47 @@ mod tests {
     async fn download_into_raw_cancellation_prevents_late_writes() -> AzureResult<()> {
         const DATA_LEN: usize = 30;
         const PARTITION_LEN: usize = 7;
-        for _ in 0..10 {
-            let mock = Arc::new(MockPartitionedDownloadBehavior::new(
-                get_random_data(DATA_LEN),
-                Some(MockOptions {
-                    etag: Some(Etag::from("some_etag")),
-                    pause: Some(MockPause::All),
-                    ..Default::default()
-                }),
-            ));
-            let mut buffer = guarded(DATA_LEN);
+        for (pause, expected_requests) in [(MockPause::All, 2), (MockPause::Requests, 3)] {
+            for _ in 0..10 {
+                let mock = Arc::new(MockPartitionedDownloadBehavior::new(
+                    get_random_data(DATA_LEN),
+                    Some(MockOptions {
+                        etag: Some(Etag::from("some_etag")),
+                        pause: Some(pause),
+                        ..Default::default()
+                    }),
+                ));
+                let mut buffer = guarded(DATA_LEN);
 
-            let mut download = Box::pin(download_raw(
-                &mut buffer[GUARD_LEN..GUARD_LEN + DATA_LEN],
-                None,
-                2,
-                PARTITION_LEN,
-                mock.clone(),
-            ));
-            // Both workers are now waiting for their response bodies.
-            tokio::select! {
-                _ = &mut download => panic!("The download finished while bodies were paused."),
-                _ = async { while mock.stats.paused_count() < 2 { tokio::task::yield_now().await } } => {}
-            }
-
-            // Destroy the future, then immediately reuse the destination while the HTTP
-            // bodies are still pending.
-            drop(download);
-            buffer.fill(99);
-
-            // The detached workers now read their bodies, and must not write them.
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let mut released = 0;
-                while released < DATA_LEN.div_ceil(PARTITION_LEN)
-                    || mock.stats.active.load(Ordering::SeqCst) != 0
-                {
-                    released += mock.stats.release();
-                    tokio::task::yield_now().await;
+                let mut download = Box::pin(download_raw(
+                    &mut buffer[GUARD_LEN..GUARD_LEN + DATA_LEN],
+                    None,
+                    2,
+                    PARTITION_LEN,
+                    mock.clone(),
+                ));
+                // Both workers are now waiting for response headers or bodies.
+                tokio::select! {
+                    _ = &mut download => panic!("The download finished while bodies were paused."),
+                    _ = async { while mock.stats.paused_count() < 2 { tokio::task::yield_now().await } } => {}
                 }
-            })
-            .await
-            .expect("Detached workers did not finish.");
-            assert_eq!(buffer, vec![99; GUARD_LEN + DATA_LEN + GUARD_LEN]);
+
+                // Destroy the future, then immediately reuse the destination while the HTTP
+                // bodies are still pending.
+                drop(download);
+                buffer.fill(99);
+
+                // Pending requests and bodies must be dropped without being released.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while mock.stats.active.load(Ordering::SeqCst) != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("Background workers were not cancelled.");
+                assert_eq!(mock.invocations.lock().await.len(), expected_requests);
+                assert_eq!(buffer, vec![99; GUARD_LEN + DATA_LEN + GUARD_LEN]);
+            }
         }
 
         Ok(())
