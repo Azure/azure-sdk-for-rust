@@ -6,7 +6,7 @@
 use crate::{
     args::HarnessArgs,
     backend::Backend,
-    config::SpecConfig,
+    config::{SpecConfig, CONFIG_ENV},
     console::{self, Ignore, Job, Place},
     context::{ParamKind, SpecContext},
     logging,
@@ -153,7 +153,9 @@ fn selected_profiles() -> Option<Vec<ServiceProfile>> {
 /// Accepts the usual libtest arguments plus:
 ///
 /// * `--config <path>`: the TOML [`SpecConfig`] naming the backends and service
-///   profiles to run. Defaults to [`SpecConfig::default`].
+///   profiles to run. Overrides the `COSSPEC_CONFIG` environment variable.
+///   Without either, uses [`SpecConfig::default()`]. An unreadable or invalid
+///   configured file fails the run.
 /// * `--no-cleanup`: keep every database and container the run creates, and
 ///   skip deleting leftovers from earlier runs.
 /// * `--results-dir <dir>`: the directory to write one result file per executed
@@ -174,10 +176,11 @@ pub fn main() {
         std::process::exit(2);
     };
     let harness = HarnessArgs::parse(std::env::args_os()).unwrap_or_else(|e| exit(&e));
-    let config = match &harness.config {
-        Some(path) => SpecConfig::load(path).unwrap_or_else(|e| exit(&e)),
-        None => SpecConfig::default(),
-    };
+    let config = SpecConfig::load_selected(
+        harness.config.as_deref(),
+        std::env::var_os(CONFIG_ENV).as_deref(),
+    )
+    .unwrap_or_else(|e| exit(&e));
     let backends = config.backends().unwrap_or_else(|e| exit(&e));
     let args = Arguments::from_iter(harness.libtest);
     let prune_root =

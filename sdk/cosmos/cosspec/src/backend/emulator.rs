@@ -27,6 +27,7 @@ const EMULATOR_REGION: Region = Region::SOUTH_CENTRAL_US;
 /// `PrimaryReadWrite` is the region the emulator reports, South Central US.
 #[derive(Debug)]
 pub struct EmulatorBackend {
+    kind: &'static str,
     endpoint: String,
     profiles: Vec<ServiceProfile>,
 }
@@ -35,8 +36,17 @@ impl EmulatorBackend {
     /// Creates a backend from its configuration.
     pub fn new(config: &EmulatorConfig) -> Self {
         Self {
+            kind: "emulator",
             endpoint: config.endpoint().to_owned(),
             profiles: config.profiles(),
+        }
+    }
+
+    /// Creates a vNext emulator backend from its configuration.
+    pub fn new_vnext(config: &EmulatorConfig) -> Self {
+        Self {
+            kind: "emulator-vnext",
+            ..Self::new(config)
         }
     }
 }
@@ -44,7 +54,7 @@ impl EmulatorBackend {
 #[async_trait]
 impl Backend for EmulatorBackend {
     fn kind(&self) -> &'static str {
-        "emulator"
+        self.kind
     }
 
     fn profiles(&self) -> Vec<ServiceProfile> {
