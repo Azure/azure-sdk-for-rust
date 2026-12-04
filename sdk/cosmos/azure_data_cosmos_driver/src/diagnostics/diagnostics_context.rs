@@ -3292,6 +3292,17 @@ impl DiagnosticsContext {
         context
     }
 
+    /// Includes a caller's wait that produced no request diagnostics of its own.
+    pub(crate) fn clone_with_status_after_wait(
+        &self,
+        status: CosmosStatus,
+        wait: Duration,
+    ) -> Self {
+        let mut context = self.clone_with_status(status);
+        context.duration = context.duration.saturating_add(wait);
+        context
+    }
+
     pub(crate) fn mark_invalid_utf8_recovered(&mut self) {
         self.invalid_utf8_was_recovered = true;
         self.cached_json_detailed = OnceLock::new();
@@ -4559,6 +4570,37 @@ mod tests {
             total,
             "the verbatim sources' attempts must appear in the rollup"
         );
+    }
+
+    #[test]
+    fn status_after_wait_adds_only_elapsed_time() {
+        let stale = crate::error::status_codes::NAME_CACHE_STALE;
+        let timeout = CosmosStatus::from_parts(
+            StatusCode::RequestTimeout,
+            Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
+        );
+        let mut prior = make_context_with(ActivityId::new_uuid(), |builder| {
+            record_run(
+                builder,
+                ExecutionContext::Initial,
+                "East US",
+                "https://east/",
+                stale,
+                2.5,
+                2,
+            );
+            builder.set_operation_status(stale.status_code(), stale.sub_status());
+        });
+        prior.duration = Duration::from_millis(17);
+
+        let timed_out = prior.clone_with_status_after_wait(timeout, Duration::from_millis(83));
+        assert_eq!(timed_out.duration(), Duration::from_millis(100));
+        assert_eq!(timed_out.status(), Some(&timeout));
+        assert_eq!(timed_out.request_count(), 2);
+        assert_eq!(timed_out.total_request_charge(), RequestCharge::new(5.0));
+        assert_eq!(timed_out.requests(), prior.requests());
+        assert_eq!(prior.duration(), Duration::from_millis(17));
+        assert_eq!(prior.status(), Some(&stale));
     }
 
     #[test]

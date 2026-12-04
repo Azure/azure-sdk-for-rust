@@ -325,6 +325,25 @@ fn with_recovery_diagnostics(
         .build()
 }
 
+fn container_refresh_timeout_error(
+    prior: Option<&DiagnosticsContext>,
+    wait: Duration,
+) -> crate::error::CosmosError {
+    let status = crate::error::CosmosStatus::from_parts(
+        azure_core::http::StatusCode::RequestTimeout,
+        Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
+    );
+    let mut error = crate::error::CosmosError::builder()
+        .with_status(status)
+        .with_message(
+            "end-to-end operation timeout exceeded while refreshing the query plan's container",
+        );
+    if let Some(prior) = prior {
+        error = error.with_diagnostics(Arc::new(prior.clone_with_status_after_wait(status, wait)));
+    }
+    error.build()
+}
+
 fn container_recreation_recovery_eligible(
     operation: &CosmosOperation,
     options: &OperationOptions,
@@ -3513,15 +3532,15 @@ impl CosmosDriver {
                 ContainerRecreationRecoveryOutcome::NotAttempted if container_recreation_recovery_eligible(&operation, &options) => {
                     // A concurrent refresh may belong to a caller with a longer deadline.
                     let refresh = self.try_recover_recreated_container(&mut operation, &options);
-                    await_planning_or_deadline(refresh, absolute_deadline).await.unwrap_or_else(|| {
-                        Err(crate::error::CosmosError::builder()
-                            .with_status(crate::error::CosmosStatus::from_parts(
-                                azure_core::http::StatusCode::RequestTimeout,
-                                Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
-                            ))
-                            .with_message("end-to-end operation timeout exceeded while refreshing the query plan's container")
-                            .build())
-                    }).map_err(recovery_error)?
+                    let wait_started = Instant::now();
+                    let Some(result) = await_planning_or_deadline(refresh, absolute_deadline).await
+                    else {
+                        return Err(container_refresh_timeout_error(
+                            prior_diagnostics.as_deref(),
+                            wait_started.elapsed(),
+                        ));
+                    };
+                    result.map_err(recovery_error)?
                 }
                 ContainerRecreationRecoveryOutcome::PlanRebuildRequired => {
                     self.canonicalize_operation_container(&mut operation).await.map_err(recovery_error)?

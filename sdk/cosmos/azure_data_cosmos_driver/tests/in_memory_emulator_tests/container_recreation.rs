@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::{
+    error::Error,
     fmt,
     num::NonZeroU32,
     sync::{
@@ -13,7 +14,7 @@ use std::{
 
 use azure_core::http::{Method, Request, StatusCode, Url};
 use azure_data_cosmos_driver::{
-    diagnostics::{DiagnosticsContext, HedgeTerminalState},
+    diagnostics::{DiagnosticsContext, ExecutionContext, HedgeTerminalState, ThresholdBreach},
     error::{
         status_codes::{self, substatus},
         CosmosError, SubStatusCode,
@@ -32,8 +33,9 @@ use azure_data_cosmos_driver::{
         ItemReference, MaxItemCountHint, PartitionKey, SessionToken,
     },
     options::{
-        AvailabilityStrategy, DriverOptions, EndToEndOperationLatencyPolicy, ExcludedRegions,
-        OperationOptions, OperationOptionsBuilder, PlanOptions, QueryPlanMode, Region,
+        AvailabilityStrategy, DiagnosticsThresholds, DriverOptions, EndToEndOperationLatencyPolicy,
+        ExcludedRegions, OperationOptions, OperationOptionsBuilder, PlanOptions, QueryPlanMode,
+        Region,
     },
     CosmosDriver, OperationPlan,
 };
@@ -547,6 +549,16 @@ impl HedgedQuery {
         status: StatusCode,
         sub_status: SubStatusCode,
         region: Option<Region>,
+        rules: Vec<Arc<FaultInjectionRule>>,
+    ) -> Self {
+        let rule =
+            FaultInjectionRuleBuilder::new("stale-query-page", stale_response(status, sub_status));
+        Self::with_query_fault(rule, region, rules).await
+    }
+
+    async fn with_query_fault(
+        rule: FaultInjectionRuleBuilder,
+        region: Option<Region>,
         mut rules: Vec<Arc<FaultInjectionRule>>,
     ) -> Self {
         let mut condition = FaultInjectionConditionBuilder::new()
@@ -554,11 +566,7 @@ impl HedgedQuery {
         if let Some(region) = region {
             condition = condition.with_region(region);
         }
-        let rule = Arc::new(
-            FaultInjectionRuleBuilder::new("stale-query-page", stale_response(status, sub_status))
-                .with_condition(condition.build())
-                .build(),
-        );
+        let rule = Arc::new(rule.with_condition(condition.build()).build());
         rule.disable();
         let fault = Arc::new(StaleQueryFault {
             rule: rule.clone(),
@@ -630,6 +638,28 @@ impl HedgedQuery {
         }
         assert_eq!(ids, [expected_id]);
         diagnostics
+    }
+
+    fn assert_session_failures(&self, page: &DiagnosticsContext, hedged: bool, retries: usize) {
+        let requests = page.requests();
+        let failures: Vec<_> = requests
+            .iter()
+            .filter(|r| r.status() == &status_codes::READ_SESSION_NOT_AVAILABLE)
+            .map(|r| (r.execution_context(), r.region()))
+            .collect();
+        assert_eq!(failures.len(), self.fault.rule.hit_count() as usize);
+        assert_eq!(failures.len(), 1 + usize::from(hedged) + retries);
+        assert!(failures.contains(&(ExecutionContext::Initial, Some(&Region::EAST_US))));
+        if hedged {
+            assert!(failures.contains(&(ExecutionContext::Hedging, Some(&Region::WEST_US))));
+        }
+        assert_eq!(
+            failures
+                .iter()
+                .filter(|(context, _)| *context == ExecutionContext::OperationRetry)
+                .count(),
+            retries
+        );
     }
 
     async fn reject_after_recreation(
@@ -748,12 +778,23 @@ async fn first_hedged_page_times_out_waiting_for_another_callers_refresh() {
     let waiter = fixture.driver.execute_plan(&mut plan, None, options);
     tokio::pin!(waiter);
     let half_budget = Duration::from_millis(500);
+    let page_started = std::time::Instant::now();
     assert!(timeout(half_budget, &mut waiter).await.is_err());
     assert_eq!(fixture.fault.rule.hit_count(), 2);
+
+    // Both query legs finished. Let a measurable part of just the shared wait elapse
+    // on the diagnostics clock; keep the deadline and the owner's longer GET virtual.
+    tokio::time::resume();
+    let waiting = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let observed_wait = waiting.elapsed();
+    tokio::time::pause();
+
     let error = timeout(Duration::from_millis(600), waiter)
         .await
         .expect("the query must finish without waiting for the owner's GET")
         .unwrap_err();
+    let page_elapsed = page_started.elapsed();
     assert!(futures::poll!(&mut owner).is_pending());
     assert_eq!(error.status().status_code(), StatusCode::RequestTimeout);
     assert_eq!(
@@ -761,9 +802,23 @@ async fn first_hedged_page_times_out_waiting_for_another_callers_refresh() {
         Some(substatus::CLIENT_OPERATION_TIMEOUT)
     );
     let diagnostics = error.diagnostics().expect("timed-out page diagnostics");
+    assert_eq!(diagnostics.status(), Some(&error.status()));
+    let reported = diagnostics.duration();
+    assert!(
+        (observed_wait..=page_elapsed).contains(&reported),
+        "reported {reported:?}, spent at least {observed_wait:?} waiting in a {page_elapsed:?} page"
+    );
+    let thresholds =
+        DiagnosticsThresholds::default().with_non_point_operation_latency(observed_wait / 2);
+    assert_eq!(
+        diagnostics.threshold_breach_for(&thresholds, None),
+        Some(ThresholdBreach::NonPointLatency)
+    );
     assert!(diagnostics.hedging_started());
     let attempts = diagnostics.requests();
     assert_eq!(attempts.len(), 2);
+    assert_eq!(diagnostics.request_count(), 2);
+    assert_eq!(diagnostics.total_request_charge().value(), 0.0);
     for region in [Region::EAST_US, Region::WEST_US] {
         assert!(attempts
             .iter()
@@ -777,14 +832,62 @@ async fn first_hedged_page_times_out_waiting_for_another_callers_refresh() {
 }
 
 #[tokio::test]
-async fn stale_name_on_primary_yields_to_healthy_query_partner_without_refresh() {
-    const HEALTHY_ID: &str = "original-item";
-    let fixture = HedgedQuery::new(
-        StatusCode::Gone,
-        substatus::NAME_CACHE_STALE,
-        Some(Region::EAST_US),
+async fn first_query_page_exhausts_session_retries_before_refreshing_by_name() {
+    // The single-write default allows two sequential retries. The alternate is
+    // an extra request in the initial race, not a second session retry.
+    for (hedged, budget, retries) in [(false, None, 2), (true, None, 2), (true, Some(0), 0)] {
+        let fixture = HedgedQuery::new(
+            StatusCode::NotFound,
+            substatus::READ_SESSION_NOT_AVAILABLE,
+            None,
+        )
+        .await;
+        let mut options = one_failover_retry();
+        options.max_session_retry_count = budget;
+        if !hedged {
+            options.availability_strategy = Some(AvailabilityStrategy::Disabled);
+        }
+        let plan = fixture.plan(fixture.query(), &options, None).await;
+        recreate_and_seed(&fixture.emulator).await;
+        fixture.fault.arm();
+
+        // Only a named container GET disarms this fault, so every failed
+        // attempt on the first page necessarily preceded the refresh.
+        let pages = fixture.assert_seeded_pages(plan, &options, ITEM_ID).await;
+        fixture.assert_session_failures(&pages[0], hedged, retries);
+        assert_eq!(fixture.fault.container_gets.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn hedged_query_session_retry_can_return_the_original_row_without_refresh() {
+    const ORIGINAL_ID: &str = "original-item";
+    // Both legs and the first sequential retry see lag; the next retry succeeds.
+    let rule = FaultInjectionRuleBuilder::new(
+        "temporary-session-lag",
+        stale_response(StatusCode::NotFound, substatus::READ_SESSION_NOT_AVAILABLE),
     )
-    .await;
+    .with_hit_limit(3);
+    let fixture = HedgedQuery::with_query_fault(rule, None, Vec::new()).await;
+    seed_at(&fixture.emulator, GATEWAY_URL, ORIGINAL_ID).await;
+    let options = one_failover_retry();
+    let plan = fixture.plan(fixture.query(), &options, None).await;
+    fixture.fault.arm();
+
+    let pages = fixture
+        .assert_seeded_pages(plan, &options, ORIGINAL_ID)
+        .await;
+    let first = &pages[0];
+    fixture.assert_session_failures(first, true, 1);
+    assert!(first.requests().iter().any(|r| {
+        r.execution_context() == ExecutionContext::OperationRetry && r.status().is_success()
+    }));
+    assert_eq!(fixture.fault.container_gets.load(Ordering::SeqCst), 0);
+}
+
+async fn assert_healthy_query_partner_wins(status: StatusCode, sub_status: SubStatusCode) {
+    const HEALTHY_ID: &str = "original-item";
+    let fixture = HedgedQuery::new(status, sub_status, Some(Region::EAST_US)).await;
     seed_at(&fixture.emulator, GATEWAY_URL, HEALTHY_ID).await;
     let options = OperationOptions::default();
     // Gateway-only planning makes an otherwise invisible rebuild observable.
@@ -805,12 +908,28 @@ async fn stale_name_on_primary_yields_to_healthy_query_partner_without_refresh()
     assert_eq!(fixture.fault.rule.hit_count() as usize, pages.len());
     for page in pages {
         assert_eq!(page.request_count(), 2);
+        assert!(page.requests().iter().any(|r| {
+            r.region() == Some(&Region::EAST_US)
+                && r.status().status_code() == status
+                && r.status().sub_status() == Some(sub_status)
+        }));
         let hedge = page
             .hedge_diagnostics()
             .expect("query page should race two regions");
         assert_eq!(hedge.terminal_state(), HedgeTerminalState::AlternateWon);
         assert_eq!(hedge.response_region(), Some(&Region::WEST_US));
     }
+}
+
+#[tokio::test]
+async fn stale_name_on_primary_yields_to_healthy_query_partner_without_refresh() {
+    assert_healthy_query_partner_wins(StatusCode::Gone, substatus::NAME_CACHE_STALE).await;
+}
+
+#[tokio::test]
+async fn lagging_primary_yields_to_healthy_query_partner_without_refresh() {
+    assert_healthy_query_partner_wins(StatusCode::NotFound, substatus::READ_SESSION_NOT_AVAILABLE)
+        .await;
 }
 
 #[tokio::test]
@@ -821,11 +940,8 @@ async fn fresh_hedged_query_with_explicit_session_token_cannot_replan() {
         None,
     )
     .await;
-    let token = seed_at(&fixture.emulator, GATEWAY_URL, "old-session").await;
     let options = OperationOptions::default();
-    let plan = fixture
-        .plan(fixture.query().with_session_token(token), &options, None)
-        .await;
+    let plan = generation_bound_plan(&fixture, &options, PlanGuard::ExplicitSessionToken).await;
     let error = fixture.reject_after_recreation(plan, options).await;
     assert_eq!(error.status().status_code(), StatusCode::BadRequest);
     assert_eq!(
@@ -836,16 +952,30 @@ async fn fresh_hedged_query_with_explicit_session_token_cannot_replan() {
     assert_eq!(fixture.fault.rule.hit_count(), 1);
 }
 
-async fn assert_paged_query_stays_pinned(resume: bool) {
-    let fixture = HedgedQuery::new(StatusCode::Gone, substatus::NAME_CACHE_STALE, None).await;
+enum PlanGuard {
+    ExplicitSessionToken,
+    Progressed,
+    Resumed,
+}
+
+async fn generation_bound_plan(
+    fixture: &HedgedQuery,
+    options: &OperationOptions,
+    guard: PlanGuard,
+) -> OperationPlan {
+    if matches!(guard, PlanGuard::ExplicitSessionToken) {
+        let token = seed_at(&fixture.emulator, GATEWAY_URL, "old-session").await;
+        return fixture
+            .plan(fixture.query().with_session_token(token), options, None)
+            .await;
+    }
     for id in ["old-a", "old-b"] {
         seed_at(&fixture.emulator, GATEWAY_URL, id).await;
     }
     let query = fixture
         .query()
         .with_max_item_count(MaxItemCountHint::Limit(NonZeroU32::MIN));
-    let options = one_failover_retry();
-    let mut plan = fixture.plan(query.clone(), &options, None).await;
+    let mut plan = fixture.plan(query.clone(), options, None).await;
     // Both rows share a partition. Stop on its first row, not on an empty range page.
     loop {
         let page = fixture
@@ -863,10 +993,17 @@ async fn assert_paged_query_stays_pinned(resume: bool) {
             break;
         }
     }
-    if resume {
+    if matches!(guard, PlanGuard::Resumed) {
         let token = plan.to_continuation_token().unwrap();
-        plan = fixture.plan(query, &options, Some(&token)).await;
+        plan = fixture.plan(query, options, Some(&token)).await;
     }
+    plan
+}
+
+async fn assert_paged_query_stays_pinned(guard: PlanGuard) {
+    let fixture = HedgedQuery::new(StatusCode::Gone, substatus::NAME_CACHE_STALE, None).await;
+    let options = one_failover_retry();
+    let plan = generation_bound_plan(&fixture, &options, guard).await;
     let error = fixture.reject_after_recreation(plan, options).await;
     assert_eq!(error.status(), status_codes::NAME_CACHE_STALE);
     assert!(error.diagnostics().unwrap().hedging_started());
@@ -875,10 +1012,43 @@ async fn assert_paged_query_stays_pinned(resume: bool) {
 
 #[tokio::test]
 async fn resumed_hedged_query_cannot_replan_on_its_first_execution() {
-    assert_paged_query_stays_pinned(true).await;
+    assert_paged_query_stays_pinned(PlanGuard::Resumed).await;
 }
 
 #[tokio::test]
 async fn hedged_query_cannot_replan_after_returning_a_page() {
-    assert_paged_query_stays_pinned(false).await;
+    assert_paged_query_stays_pinned(PlanGuard::Progressed).await;
+}
+
+#[tokio::test]
+async fn exhausted_session_errors_cannot_restart_a_generation_bound_hedged_query() {
+    for guard in [
+        PlanGuard::ExplicitSessionToken,
+        PlanGuard::Progressed,
+        PlanGuard::Resumed,
+    ] {
+        let fixture = HedgedQuery::new(
+            StatusCode::NotFound,
+            substatus::READ_SESSION_NOT_AVAILABLE,
+            None,
+        )
+        .await;
+        let mut options = one_failover_retry();
+        options.max_session_retry_count = Some(0);
+        let plan = generation_bound_plan(&fixture, &options, guard).await;
+        let error = fixture.reject_after_recreation(plan, options).await;
+
+        assert_eq!(
+            error.status(),
+            status_codes::CLIENT_READ_SESSION_NOT_AVAILABLE
+        );
+        let source = error
+            .source()
+            .unwrap()
+            .downcast_ref::<CosmosError>()
+            .unwrap();
+        assert_eq!(source.status(), status_codes::READ_SESSION_NOT_AVAILABLE);
+        assert!(source.is_from_wire());
+        fixture.assert_session_failures(&error.diagnostics().unwrap(), true, 0);
+    }
 }
