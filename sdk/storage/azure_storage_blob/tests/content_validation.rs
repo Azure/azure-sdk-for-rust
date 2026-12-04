@@ -7,7 +7,7 @@ use std::sync::{mpsc::TryRecvError, Arc};
 
 use azure_core::{
     base64,
-    http::{policies::Policy, Body},
+    http::{policies::Policy, Body, Request},
     stream::BytesStream,
     Result,
 };
@@ -21,9 +21,14 @@ use crc_fast::{CrcAlgorithm, Digest};
 
 use crate::common::{get_blob_name, get_container_client, StorageAccount, TestPolicy};
 
-#[recorded::test]
-async fn test_stage_block_no_options_validates(ctx: TestContext) -> Result<()> {
-    let (tx, requests_rx) = std::sync::mpsc::channel();
+async fn setup_with_capture(
+    ctx: &TestContext,
+) -> Result<(
+    azure_storage_blob::BlobContainerClient,
+    Arc<TestPolicy>,
+    std::sync::mpsc::Receiver<Request>,
+)> {
+    let (tx, rx) = std::sync::mpsc::channel();
     let test_policy = Arc::new(TestPolicy::capture(Some(tx)));
 
     let recording = ctx.recording();
@@ -33,9 +38,17 @@ async fn test_stage_block_no_options_validates(ctx: TestContext) -> Result<()> {
         StorageAccount::Standard,
         Some(options_with_policies(vec![test_policy.clone()], vec![])),
     )
-    .await?
-    .blob_client(&get_blob_name(recording))
-    .block_blob_client();
+    .await?;
+
+    Ok((client, test_policy, rx))
+}
+
+#[recorded::test]
+async fn test_stage_block_no_options_validates(ctx: TestContext) -> Result<()> {
+    let (container, test_policy, requests_rx) = setup_with_capture(&ctx).await?;
+    let client = container
+        .blob_client(&get_blob_name(ctx.recording()))
+        .block_blob_client();
 
     let content = Bytes::from("Hello, world!");
     let content_crc = crc_inline(&content).to_le_bytes();
@@ -63,19 +76,10 @@ async fn test_stage_block_no_options_validates(ctx: TestContext) -> Result<()> {
 
 #[recorded::test]
 async fn test_stage_block_no_validation_options_validates(ctx: TestContext) -> Result<()> {
-    let (tx, requests_rx) = std::sync::mpsc::channel();
-    let test_policy = Arc::new(TestPolicy::capture(Some(tx)));
-
-    let recording = ctx.recording();
-    let client = get_container_client(
-        recording,
-        true,
-        StorageAccount::Standard,
-        Some(options_with_policies(vec![test_policy.clone()], vec![])),
-    )
-    .await?
-    .blob_client(&get_blob_name(recording))
-    .block_blob_client();
+    let (container, test_policy, requests_rx) = setup_with_capture(&ctx).await?;
+    let client = container
+        .blob_client(&get_blob_name(ctx.recording()))
+        .block_blob_client();
 
     let content = Bytes::from("Hello, world!");
     let content_crc = crc_inline(&content).to_le_bytes();
@@ -106,19 +110,10 @@ async fn test_stage_block_no_validation_options_validates(ctx: TestContext) -> R
 
 #[recorded::test]
 async fn test_stage_block_disable_validation(ctx: TestContext) -> Result<()> {
-    let (tx, requests_rx) = std::sync::mpsc::channel();
-    let test_policy = Arc::new(TestPolicy::capture(Some(tx)));
-
-    let recording = ctx.recording();
-    let client = get_container_client(
-        recording,
-        true,
-        StorageAccount::Standard,
-        Some(options_with_policies(vec![test_policy.clone()], vec![])),
-    )
-    .await?
-    .blob_client(&get_blob_name(recording))
-    .block_blob_client();
+    let (container, test_policy, requests_rx) = setup_with_capture(&ctx).await?;
+    let client = container
+        .blob_client(&get_blob_name(ctx.recording()))
+        .block_blob_client();
 
     let content = Bytes::from("Hello, world!");
     {
@@ -149,19 +144,10 @@ async fn test_stage_block_disable_validation(ctx: TestContext) -> Result<()> {
 
 #[recorded::test]
 async fn test_stage_block_precalculated_crc(ctx: TestContext) -> Result<()> {
-    let (tx, requests_rx) = std::sync::mpsc::channel();
-    let test_policy = Arc::new(TestPolicy::capture(Some(tx)));
-
-    let recording = ctx.recording();
-    let client = get_container_client(
-        recording,
-        true,
-        StorageAccount::Standard,
-        Some(options_with_policies(vec![test_policy.clone()], vec![])),
-    )
-    .await?
-    .blob_client(&get_blob_name(recording))
-    .block_blob_client();
+    let (container, test_policy, requests_rx) = setup_with_capture(&ctx).await?;
+    let client = container
+        .blob_client(&get_blob_name(ctx.recording()))
+        .block_blob_client();
 
     let content = Bytes::from("Hello, world!");
     // use a wrong crc to ensure that's what is passed and not an sdk-calculated one
@@ -198,19 +184,10 @@ async fn test_stage_block_precalculated_crc(ctx: TestContext) -> Result<()> {
 
 #[recorded::test]
 async fn test_stage_block_streaming(ctx: TestContext) -> Result<()> {
-    let (tx, requests_rx) = std::sync::mpsc::channel();
-    let test_policy = Arc::new(TestPolicy::capture(Some(tx)));
-
-    let recording = ctx.recording();
-    let client = get_container_client(
-        recording,
-        true,
-        StorageAccount::Standard,
-        Some(options_with_policies(vec![test_policy.clone()], vec![])),
-    )
-    .await?
-    .blob_client(&get_blob_name(recording))
-    .block_blob_client();
+    let (container, test_policy, requests_rx) = setup_with_capture(&ctx).await?;
+    let client = container
+        .blob_client(&get_blob_name(ctx.recording()))
+        .block_blob_client();
 
     let data = "Hello, world!";
     let content = Body::SeekableStream(Box::new(BytesStream::from(Bytes::from(data))));
