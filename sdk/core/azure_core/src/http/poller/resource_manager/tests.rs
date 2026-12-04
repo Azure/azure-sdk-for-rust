@@ -1284,60 +1284,137 @@ async fn initial_operation_location_missing_status_keeps_polling() {
 }
 
 #[tokio::test]
-async fn initial_async_post_uses_provisioning_state() {
+async fn initial_async_post_provisioning_state_does_not_complete_action() {
     for initial_status in [StatusCode::Ok, StatusCode::Accepted] {
-        for provisioning_state in ["Succeeded", "Failed", "Canceled", "Creating"] {
-            let mut headers = Headers::new();
-            headers.insert(AZURE_ASYNC_OPERATION, POLLING_URL);
-            headers.insert(LOCATION, LOCATION_URL);
-            headers.insert(RETRY_AFTER_MS, "0");
-            let body = format!(
-                r#"{{"properties":{{"provisioningState":"{provisioning_state}"}},"error":{{"code":"ActionError","message":"action failed"}}}}"#,
-            );
-            let mut responses = vec![(
-                Method::Post,
-                RESOURCE_URL,
-                AsyncRawResponse::from_bytes(initial_status, headers, body),
-            )];
-            if provisioning_state == "Creating" {
-                responses.push((
-                    Method::Get,
-                    POLLING_URL,
-                    monitor_response(br#"{"status":"Succeeded"}"#),
-                ));
-            }
-            if matches!(provisioning_state, "Succeeded" | "Creating") {
-                responses.push((
-                    Method::Get,
-                    LOCATION_URL,
-                    monitor_response(br#"{"id":"stopped"}"#),
-                ));
-            }
-            let (pipeline, pending) = scripted_pipeline(responses);
-            let poller: Poller<ArmOperationStatus> = new_poller(
-                pipeline,
-                Request::new(RESOURCE_URL.parse().unwrap(), Method::Post),
-                None,
-                None,
-            );
-            let result = poller.await;
-            if matches!(provisioning_state, "Succeeded" | "Creating") {
-                assert_eq!(result.unwrap().into_model().unwrap().id, "stopped");
-            } else {
-                let error = result.unwrap_err();
-                if provisioning_state == "Failed" {
-                    assert_eq!(error.to_string(), "action failed");
-                    assert!(matches!(
-                        error.kind(),
-                        ErrorKind::HttpResponse { error_code: Some(code), .. } if code == "ActionError",
+        for provisioning_state in ["Succeeded", "Failed", "Canceled", "Completed", "Creating"] {
+            for terminal_status in ["Succeeded", "Failed", "Canceled"] {
+                let mut headers = Headers::new();
+                headers.insert(AZURE_ASYNC_OPERATION, POLLING_URL);
+                headers.insert(LOCATION, LOCATION_URL);
+                headers.insert(RETRY_AFTER_MS, "0");
+                // CDN stop returns a provisioned resource while the action is still running.
+                let body = format!(
+                    r#"{{"properties":{{"provisioningState":"{provisioning_state}","resourceState":"Stopping"}}}}"#,
+                );
+                let terminal = format!(
+                    r#"{{"status":"{terminal_status}","error":{{"code":"ActionError","message":"action failed"}}}}"#,
+                );
+                let mut terminal_headers = Headers::new();
+                terminal_headers.insert("x-ms-request-id", "action-terminal");
+                let mut responses = vec![
+                    (
+                        Method::Post,
+                        RESOURCE_URL,
+                        AsyncRawResponse::from_bytes(initial_status, headers, body),
+                    ),
+                    (
+                        Method::Get,
+                        POLLING_URL,
+                        monitor_response(br#"{"status":"InProgress"}"#),
+                    ),
+                    (
+                        Method::Get,
+                        POLLING_URL,
+                        AsyncRawResponse::from_bytes(
+                            StatusCode::Ok,
+                            terminal_headers.clone(),
+                            terminal.clone(),
+                        ),
+                    ),
+                ];
+                if terminal_status == "Succeeded" {
+                    responses.push((
+                        Method::Get,
+                        LOCATION_URL,
+                        monitor_response(br#"{"id":"stopped"}"#),
                     ));
-                } else {
-                    assert!(error.to_string().contains("canceled"));
                 }
+                let (pipeline, pending) = scripted_pipeline(responses);
+                let poller: Poller<ArmOperationStatus> = new_poller(
+                    pipeline,
+                    Request::new(RESOURCE_URL.parse().unwrap(), Method::Post),
+                    None,
+                    None,
+                );
+                let result = poller.await;
+                if terminal_status == "Succeeded" {
+                    assert_eq!(result.unwrap().into_model().unwrap().id, "stopped");
+                } else {
+                    let error = result.unwrap_err();
+                    if terminal_status == "Failed" {
+                        assert_eq!(error.to_string(), "action failed");
+                        match error.kind() {
+                            ErrorKind::HttpResponse {
+                                status,
+                                error_code,
+                                raw_response,
+                            } => {
+                                assert_eq!(*status, StatusCode::Ok);
+                                assert_eq!(error_code.as_deref(), Some("ActionError"));
+                                let response = raw_response.as_ref().unwrap();
+                                assert_eq!(response.headers(), &terminal_headers);
+                                assert_eq!(response.body().as_ref(), terminal.as_bytes());
+                            }
+                            kind => panic!("expected response error, got {kind:?}"),
+                        }
+                    } else {
+                        assert!(error.to_string().contains("canceled"));
+                    }
+                }
+                assert!(pending.lock().unwrap().is_empty());
             }
-            assert!(pending.lock().unwrap().is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn initial_async_post_does_not_hide_monitor_read_error() {
+    let mut headers = Headers::new();
+    headers.insert(AZURE_ASYNC_OPERATION, POLLING_URL);
+    headers.insert(LOCATION, LOCATION_URL);
+    headers.insert(RETRY_AFTER_MS, "0");
+    let body = r#"{"error":{"code":"StatusUnavailable","message":"cannot read action status"}}"#;
+    let mut error_headers = Headers::new();
+    error_headers.insert("x-ms-request-id", "monitor-read-error");
+    let (pipeline, pending) = scripted_pipeline(vec![
+        (
+            Method::Post,
+            RESOURCE_URL,
+            AsyncRawResponse::from_bytes(
+                StatusCode::Accepted,
+                headers,
+                r#"{"properties":{"provisioningState":"Succeeded","resourceState":"Stopping"}}"#,
+            ),
+        ),
+        (
+            Method::Get,
+            POLLING_URL,
+            AsyncRawResponse::from_bytes(StatusCode::NotFound, error_headers.clone(), body),
+        ),
+    ]);
+    let poller: Poller<ArmOperationStatus> = new_poller(
+        pipeline,
+        Request::new(RESOURCE_URL.parse().unwrap(), Method::Post),
+        None,
+        None,
+    );
+    let error = poller.await.unwrap_err();
+    assert_eq!(error.to_string(), "cannot read action status");
+    match error.kind() {
+        ErrorKind::HttpResponse {
+            status,
+            error_code,
+            raw_response,
+        } => {
+            assert_eq!(*status, StatusCode::NotFound);
+            assert_eq!(error_code.as_deref(), Some("StatusUnavailable"));
+            let response = raw_response.as_ref().unwrap();
+            assert_eq!(response.headers(), &error_headers);
+            assert_eq!(response.body().as_ref(), body.as_bytes());
+        }
+        kind => panic!("expected response error, got {kind:?}"),
+    }
+    assert!(pending.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2062,10 +2139,22 @@ async fn location_polling_returns_empty_unit_result() {
 #[tokio::test]
 async fn operation_polling_fetches_empty_unit_result() {
     for header in [AZURE_ASYNC_OPERATION, OPERATION_LOCATION] {
+        let mut initial_headers = Headers::new();
+        initial_headers.insert(header, POLLING_URL);
+        initial_headers.insert(LOCATION, LOCATION_URL);
+        initial_headers.insert(RETRY_AFTER_MS, "0");
         let mut final_headers = Headers::new();
         final_headers.insert("x-ms-request-id", "empty-result");
         let (pipeline, pending) = scripted_pipeline(vec![
-            (Method::Post, RESOURCE_URL, operation_response(header, true)),
+            (
+                Method::Post,
+                RESOURCE_URL,
+                AsyncRawResponse::from_bytes(
+                    StatusCode::Accepted,
+                    initial_headers,
+                    r#"{"properties":{"provisioningState":"Succeeded"}}"#,
+                ),
+            ),
             (
                 Method::Get,
                 POLLING_URL,
@@ -2590,7 +2679,7 @@ fn status_uses_the_polling_protocol_and_phase() {
             Method::Post,
             true,
             CONFLICTING,
-            PollerStatus::Failed,
+            PollerStatus::InProgress,
         ),
         (
             PollingMethod::AzureAsyncOperation,

@@ -198,7 +198,8 @@ impl<M: StatusMonitor> Copy for FinalStateVia<M> {}
 /// the polling protocol in this order:
 ///
 /// 1. `azure-asyncoperation`: GET the header's URL, reading top-level `status` from subsequent
-///    responses. The initial response uses `properties.provisioningState`.
+///    responses. For POST, the initial response always starts polling; other methods use
+///    `properties.provisioningState` from the initial response.
 /// 2. `operation-location`: GET the header's URL, reading top-level `status` from both the
 ///    initial response and subsequent responses.
 /// 3. `location`: GET the header's URL, following updated `location` headers. A supplied
@@ -213,7 +214,7 @@ impl<M: StatusMonitor> Copy for FinalStateVia<M> {}
 /// Other methods without polling headers complete with the initial response, except that
 /// POST and DELETE returning HTTP 202 fail because no polling URL is available.
 /// `Completed` also indicates success. An unknown nonempty state continues polling.
-/// A terminal initial state skips monitor GETs.
+/// A terminal initial state skips monitor GETs, except for POST with `azure-asyncoperation`.
 /// Operation-monitor responses after the initial response require a nonempty `status`,
 /// including when the HTTP status code is 204.
 ///
@@ -509,6 +510,13 @@ impl PollingInfo {
         }
         if self.method == PollingMethod::Body && response.status() == StatusCode::NoContent {
             return Ok(PollerStatus::Succeeded);
+        }
+        if initial
+            && self.method == PollingMethod::AzureAsyncOperation
+            && original_method == Method::Post
+        {
+            // A resource's provisioning state does not describe the POST action's progress.
+            return Ok(PollerStatus::InProgress);
         }
 
         #[derive(serde::Deserialize)]
