@@ -203,78 +203,78 @@ pub struct BlobItem {
 #[derive(Clone, Default, Deserialize, SafeDebug, Serialize)]
 #[non_exhaustive]
 #[serde(rename = "BlobLayout")]
-pub(crate) struct BlobLayout {
+pub struct BlobLayout {
     /// The endpoints that serve the ranges of the blob.
     #[serde(rename = "Endpoints", skip_serializing_if = "Option::is_none")]
-    pub(crate) endpoints: Option<BlobLayoutEndpoints>,
+    pub endpoints: Option<BlobLayoutEndpoints>,
 
     /// The continuation marker used for this request.
     #[serde(rename = "Marker", skip_serializing_if = "Option::is_none")]
-    pub(crate) marker: Option<String>,
+    pub marker: Option<String>,
 
     /// The maximum number of ranges to return per request.
     #[serde(rename = "MaxResults", skip_serializing_if = "Option::is_none")]
-    pub(crate) max_results: Option<i32>,
+    pub max_results: Option<i32>,
 
     /// If the number of ranges exceeds MaxResults, a NextMarker is returned for use in subsequent requests to continue listing.
     #[serde(rename = "NextMarker", skip_serializing_if = "Option::is_none")]
-    pub(crate) next_marker: Option<String>,
+    pub next_marker: Option<String>,
 
     /// The ranges that make up the blob.
-    #[serde(rename = "Ranges")]
-    pub(crate) ranges: BlobLayoutRanges,
+    #[serde(default, rename = "Ranges")]
+    pub ranges: BlobLayoutRanges,
 }
 
 /// An endpoint that serves ranges of a blob.
 #[derive(Clone, Default, Deserialize, SafeDebug, Serialize)]
 #[non_exhaustive]
 #[serde(rename = "Endpoint")]
-pub(crate) struct BlobLayoutEndpoint {
+pub struct BlobLayoutEndpoint {
     /// The index of the endpoint, referenced by Range elements.
     #[serde(rename = "@Index", skip_serializing_if = "Option::is_none")]
-    pub(crate) index: Option<i32>,
+    pub index: Option<i32>,
 
     /// The host:port of the endpoint.
     #[serde(rename = "@Value", skip_serializing_if = "Option::is_none")]
-    pub(crate) value: Option<String>,
+    pub value: Option<String>,
 }
 
 /// The endpoints that serve the ranges of a blob.
 #[derive(Clone, Default, Deserialize, SafeDebug, Serialize)]
 #[non_exhaustive]
 #[serde(rename = "Endpoints")]
-pub(crate) struct BlobLayoutEndpoints {
+pub struct BlobLayoutEndpoints {
     /// The list of endpoints.
     #[serde(rename = "Endpoint", skip_serializing_if = "Option::is_none")]
-    pub(crate) endpoint: Option<Vec<BlobLayoutEndpoint>>,
+    pub endpoint: Option<Vec<BlobLayoutEndpoint>>,
 }
 
 /// A range of a blob, and the endpoint that serves it.
 #[derive(Clone, Default, Deserialize, SafeDebug, Serialize)]
 #[non_exhaustive]
 #[serde(rename = "Range")]
-pub(crate) struct BlobLayoutRange {
+pub struct BlobLayoutRange {
     /// The end byte offset of the range.
     #[serde(rename = "@End", skip_serializing_if = "Option::is_none")]
-    pub(crate) end: Option<i64>,
+    pub end: Option<i64>,
 
     /// Index into the Endpoints array indicating which endpoint serves this range.
     #[serde(rename = "@EndpointIndex", skip_serializing_if = "Option::is_none")]
-    pub(crate) endpoint_index: Option<i32>,
+    pub endpoint_index: Option<i32>,
 
     /// The start byte offset of the range.
     #[serde(rename = "@Start", skip_serializing_if = "Option::is_none")]
-    pub(crate) start: Option<i64>,
+    pub start: Option<i64>,
 }
 
 /// The ranges that make up a blob.
 #[derive(Clone, Default, Deserialize, SafeDebug, Serialize)]
 #[non_exhaustive]
 #[serde(rename = "Ranges")]
-pub(crate) struct BlobLayoutRanges {
+pub struct BlobLayoutRanges {
     /// The list of ranges.
-    #[serde(rename = "Range")]
-    pub(crate) range: Vec<BlobLayoutRange>,
+    #[serde(default, rename = "Range")]
+    pub range: Vec<BlobLayoutRange>,
 }
 
 /// Represents a blob name.

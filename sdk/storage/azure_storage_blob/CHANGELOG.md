@@ -4,11 +4,8 @@
 
 ### Features Added
 
-### Breaking Changes
-
-### Bugs Fixed
-
-### Other Changes
+- Added `BlobClient::get_layout()` and associated public types to retrieve blob layout information.
+- Added `BlobClientDownloadOptions::layout_endpoint` to route `download()` and `download_into()` requests to an explicit endpoint, taking precedence over automatic layout-aware routing.
 
 ## 1.2.0-beta.1 (2026-11-09)
 

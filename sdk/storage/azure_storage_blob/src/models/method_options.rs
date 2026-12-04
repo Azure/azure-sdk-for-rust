@@ -9,6 +9,7 @@ use azure_core::{
 };
 use time::OffsetDateTime;
 
+use crate::blob_layout::LayoutEndpoint;
 use crate::models::{
     AccessTier, BlobClientDownloadInternalOptions,
     BlobContainerClientListBlobsHierarchicalInternalOptions,
@@ -24,10 +25,12 @@ use crate::models::{
 /// [`LayoutAwareRouting::Enabled`] to fetch the blob's layout and send each range request
 /// to the endpoint that serves it, falling back to the client's configured endpoint when no
 /// layout is available.
+///
+/// An explicit [`BlobClientDownloadOptions::layout_endpoint`] takes precedence over this mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LayoutAwareRouting {
-    /// Never route range requests based on the blob's layout. All requests are sent
-    /// to the client's configured endpoint.
+    /// Never fetch the blob's layout for routing. Requests use the client's configured
+    /// endpoint unless an explicit layout endpoint is provided.
     #[default]
     Disabled,
 
@@ -36,7 +39,8 @@ pub enum LayoutAwareRouting {
     Enabled,
 }
 
-/// Options to be passed to `BlobClient::download()`
+/// Options for [`BlobClient::download()`](crate::BlobClient::download) and
+/// [`BlobClient::download_into()`](crate::BlobClient::download_into).
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientDownloadOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
@@ -72,6 +76,19 @@ pub struct BlobClientDownloadOptions<'a> {
     ///
     /// Defaults to [`LayoutAwareRouting::Disabled`].
     pub layout_aware_routing: LayoutAwareRouting,
+
+    /// Routes every data request, including the initial request, to this layout endpoint.
+    ///
+    /// Accepts a `host:port` value returned by
+    /// [`BlobLayoutEndpoint::value`](crate::models::BlobLayoutEndpoint::value), or an absolute URL.
+    /// Only the destination host and port are used; the client's scheme, path, query,
+    /// and original account `Host` header are preserved.
+    ///
+    /// The caller must select an endpoint appropriate for the entire requested range.
+    /// When set, this takes precedence over [`Self::layout_aware_routing`] and skips
+    /// automatic layout discovery. Defaults to `None`, which does not override routing.
+    /// An invalid endpoint causes the download to fail.
+    pub layout_endpoint: Option<String>,
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
@@ -112,6 +129,10 @@ pub struct BlobClientDownloadOptions<'a> {
 
 impl<'a> From<BlobClientDownloadOptions<'a>> for BlobClientDownloadInternalOptions<'_> {
     fn from(value: BlobClientDownloadOptions) -> Self {
+        let mut context = value.method_options.context.into_owned();
+        if let Some(endpoint) = value.layout_endpoint {
+            context = context.with_value(LayoutEndpoint(endpoint));
+        }
         // Construct exhaustively to catch new options.
         Self {
             encryption_algorithm: value.encryption_algorithm,
@@ -123,10 +144,7 @@ impl<'a> From<BlobClientDownloadOptions<'a>> for BlobClientDownloadInternalOptio
             if_tags: value.if_tags,
             if_unmodified_since: value.if_unmodified_since,
             lease_id: value.lease_id,
-            // requires into_owned due to BlobClientDownloadBehavior w/ 'static Behavior
-            method_options: ClientMethodOptions {
-                context: value.method_options.context.into_owned(),
-            },
+            method_options: ClientMethodOptions { context },
             range: None,
             range_get_content_crc64: value.range_get_content_crc64,
             range_get_content_md5: value.range_get_content_md5,

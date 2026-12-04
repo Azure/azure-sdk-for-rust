@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Data-locality tests: the SDK's automatic layout-aware routing of managed downloads,
+//! Data-locality tests: explicit and automatic layout-aware routing of managed downloads,
 //! including routing combined with session authentication.
 //!
 //! The file has three sections: routing against a mock transport, sessions with routing
@@ -603,6 +603,104 @@ async fn download_into_layout_aware_routing_routes_chunks() -> Result<(), Box<dy
             other => panic!("unexpected data range: {other:?}"),
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_explicit_layout_endpoint_routes_all_chunks() -> Result<(), Box<dyn Error>> {
+    for (mode, hint) in [
+        (LayoutAwareRouting::Disabled, LayoutHint::Absent),
+        (LayoutAwareRouting::Enabled, LayoutHint::Advertised),
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::<ObservedRequest>::new()));
+        let client = blob_client_with(
+            layout_mock_transport(seen.clone(), LAYOUT, hint),
+            "https://acct.blob.core.windows.net/container/blob?versionid=v1",
+        )?;
+        let body = client
+            .download(Some(BlobClientDownloadOptions {
+                layout_endpoint: Some("selected.storage.local:8443".into()),
+                layout_aware_routing: mode,
+                partition_size: Some(NonZero::new(4).unwrap()),
+                parallel: Some(NonZero::new(2).unwrap()),
+                ..Default::default()
+            }))
+            .await?
+            .body
+            .collect()
+            .await?;
+
+        assert_eq!(&body[..], &BLOB_DATA);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].range.as_deref(), Some("bytes=0-3"));
+        for request in seen.iter() {
+            assert!(!request.is_layout);
+            assert_eq!(request.url.host_str(), Some("selected.storage.local"));
+            assert_eq!(request.url.port(), Some(8443));
+            assert_eq!(request.url.scheme(), "https");
+            assert_eq!(request.url.path(), "/container/blob");
+            assert_eq!(request.url.query(), Some("versionid=v1"));
+            assert_eq!(request.original_host.as_deref(), Some(ACCOUNT_HOST));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_into_explicit_layout_endpoint_routes_all_chunks() -> Result<(), Box<dyn Error>> {
+    let seen = Arc::new(Mutex::new(Vec::<ObservedRequest>::new()));
+    let client = blob_client_with(
+        layout_mock_transport(seen.clone(), EMULATOR_LAYOUT, LayoutHint::Advertised),
+        "http://127.0.0.1:10000/acct/container/blob",
+    )?;
+    let mut buffer = vec![0; BLOB_DATA.len()];
+    client
+        .download_into(
+            &mut buffer,
+            Some(BlobClientDownloadOptions {
+                layout_endpoint: Some("https://selected.storage.local:20000".into()),
+                layout_aware_routing: LayoutAwareRouting::Enabled,
+                partition_size: Some(NonZero::new(4).unwrap()),
+                parallel: Some(NonZero::new(2).unwrap()),
+                ..Default::default()
+            }),
+        )
+        .await?;
+
+    assert_eq!(buffer, BLOB_DATA);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].range.as_deref(), Some("bytes=0-3"));
+    for request in seen.iter() {
+        assert!(!request.is_layout);
+        assert_eq!(request.url.host_str(), Some("selected.storage.local"));
+        assert_eq!(request.url.port(), Some(20000));
+        assert_eq!(request.url.scheme(), "http");
+        assert_eq!(request.url.path(), "/acct/container/blob");
+        assert_eq!(request.original_host.as_deref(), Some("127.0.0.1:10000"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_explicit_layout_endpoint_rejects_invalid_endpoint() -> Result<(), Box<dyn Error>>
+{
+    let seen = Arc::new(Mutex::new(Vec::<ObservedRequest>::new()));
+    let client = blob_client_with(
+        layout_mock_transport(seen.clone(), LAYOUT, LayoutHint::Advertised),
+        "https://acct.blob.core.windows.net/container/blob",
+    )?;
+    let error = client
+        .download(Some(BlobClientDownloadOptions {
+            layout_endpoint: Some(String::new()),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("an invalid endpoint must fail before sending a request");
+
+    assert!(error.to_string().contains("invalid layout endpoint"));
+    assert!(seen.lock().unwrap().is_empty());
     Ok(())
 }
 
