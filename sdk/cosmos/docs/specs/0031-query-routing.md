@@ -439,7 +439,11 @@ below can use this omission exception; other routing metadata remains required:
 - **Partial HPK query:** send backend `PartialPartitionKey` and PKRID with
    backend full-prefix start/end and range key type. Use physical-leaf
    `StartEpkHash`/`EndEpkHash` for proxy dispatch, independently of that fallback.
-   Only a necessary stricter execution slice narrows the backend range.
+   Only a necessary stricter execution slice narrows the backend range. For
+   explicit PPK data queries, this rule supersedes the range-only projection in
+   `0011-gateway-v2.md`, including on Gateway V1 fallback, retries, and resumed
+   pages. SQL-derived prefix ranges alone do not add PPK or its compatibility
+   fallback.
    Change feed currently uses EPK-R instead of `PartialPartitionKey`.
 - **Whole physical partition:** send PKRID and proxy `StartEpkHash`/
    `EndEpkHash`, without backend start/end.
