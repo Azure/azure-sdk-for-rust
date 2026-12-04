@@ -130,13 +130,20 @@ pub struct QueryOptions {
     /// [`FullTextScoreScope::Global`]. Does not change the result scope.
     pub full_text_score_scope: FullTextScoreScope,
 
-    /// Maximum global OFFSET plus effective take for client-buffered queries.
+    /// Maximum client-side buffering for cross-partition query operations that need it.
     ///
-    /// Requires a finite TOP or LIMIT; when both exist, the smaller is used.
+    /// The unit depends on the operation, so treat this as a relative scale rather
+    /// than a byte count. Window-gated shapes (unordered DISTINCT, non-streaming
+    /// ORDER BY, and buffered hybrid search) use the global OFFSET plus effective
+    /// take; cross-partition GROUP BY uses the number of unique groups.
+    ///
+    /// Streaming query shapes, such as streaming ORDER BY and simple unordered
+    /// queries, are not affected. This limit helps prevent unexpectedly high memory
+    /// use from buffered queries. Use TOP or LIMIT to constrain returned rows where
+    /// supported; these clauses do not reduce the groups retained by GROUP BY.
+    ///
+    /// Window-gated queries require a finite TOP or LIMIT. GROUP BY does not.
     /// Defaults to 1000. Zero is a valid limit.
-    ///
-    /// This is not a byte-level memory budget. GROUP BY and distinct-count queries
-    /// retain state for every group or distinct value and are not bounded by this setting.
     pub max_buffered_query_window: u64,
 
     /// Query-plan provider selection for this query.
@@ -188,7 +195,10 @@ impl QueryOptions {
         self
     }
 
-    /// Sets the maximum global OFFSET plus effective take for client-buffered queries.
+    /// Sets the maximum client-buffered query window and retained GROUP BY
+    /// group count.
+    ///
+    /// GROUP BY fails if it would retain more unique groups than this value.
     pub fn with_max_buffered_query_window(mut self, max_buffered_query_window: u64) -> Self {
         self.max_buffered_query_window = max_buffered_query_window;
         self

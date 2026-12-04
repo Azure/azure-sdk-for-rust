@@ -22,7 +22,6 @@ static int test_lifecycle_null_safe(void)
     cosmos_completion_queue_free(NULL);
     cosmos_completion_queue_free_completions(NULL, 0);
     cosmos_container_ref_free(NULL);
-    cosmos_feed_range_free(NULL);
     ASSERT(1, "_free entry points NULL-safe");
     return result;
 }
@@ -70,32 +69,10 @@ cleanup:
 // Section 3 — feed range builders
 // ─────────────────────────────────────────────────────────────────────
 
-static int test_feed_range_full_roundtrip(void)
-{
-    int result = TEST_PASS;
-    cosmos_feed_range_t *fr = NULL;
-    int32_t rc = cosmos_feed_range_full(&fr);
-    ASSERT(rc == COSMOS_STATUS_SUCCESS, "full (rc=%d)", rc);
-    REQUIRE(fr != NULL, "full produced non-NULL");
-
-cleanup:
-    cosmos_feed_range_free(fr);
-    return result;
-}
-
-static int test_feed_range_full_rejects_null_out(void)
-{
-    int result = TEST_PASS;
-    int32_t rc = cosmos_feed_range_full(NULL);
-    ASSERT(COSMOS_STATUS_SUB(rc) == COSMOS_SUB_STATUS_CLIENT_FFI_NULL_ARGUMENT,
-           "full(NULL) rejected (rc=%d)", rc);
-    return result;
-}
-
 static int test_feed_range_for_pk_rejects_nulls(void)
 {
     int result = TEST_PASS;
-    cosmos_feed_range_t *fr = NULL;
+    cosmos_feed_range_owned_t fr = {0};
     int32_t rc = cosmos_feed_range_for_partition_key(NULL, NULL, &fr);
     ASSERT(COSMOS_STATUS_SUB(rc) == COSMOS_SUB_STATUS_CLIENT_FFI_NULL_ARGUMENT, "rejects NULL inputs (rc=%d)", rc);
     rc = cosmos_feed_range_for_partition_key(NULL, NULL, NULL);
@@ -197,8 +174,6 @@ TEST_SUITE_BEGIN("Submit + Completion Queue + Container + Feed Range")
 TEST_REGISTER(lifecycle_null_safe)
 TEST_REGISTER(completion_queue_wait_handles_null)
 TEST_REGISTER(header_name_mapping)
-TEST_REGISTER(feed_range_full_roundtrip)
-TEST_REGISTER(feed_range_full_rejects_null_out)
 TEST_REGISTER(feed_range_for_pk_rejects_nulls)
 TEST_REGISTER(resolve_container_blocking_rejects_nulls)
 TEST_REGISTER(execute_operation_submit_rejects_null_driver)

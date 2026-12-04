@@ -344,16 +344,7 @@ async fn build_sequential_drain_inner(
     // applies uniformly to every pipeline shape and is not duplicated here.
 
     if request_nodes.is_empty() {
-        // Resumed past every range that still has work: the pipeline is
-        // fully drained. Otherwise the plan / topology yielded nothing to
-        // query — that's a service contract violation.
-        if saved_snapshot.is_some() {
-            return Ok(Pipeline::new(Box::new(DrainedLeaf)));
-        }
-        return Err(crate::error::CosmosError::builder()
-            .with_status(crate::error::status_codes::CLIENT_QUERY_PLAN_PRODUCED_EMPTY_RANGES)
-            .with_message("query plan produced no partition ranges to query")
-            .build());
+        return Ok(Pipeline::new(Box::new(DrainedLeaf)));
     }
 
     // Even when there's only one request node, we still need to wrap it in
@@ -467,14 +458,7 @@ pub(crate) async fn build_hybrid_search(
     } else {
         resolve_fresh_targets(query_plan, topology_provider, operation, operation.target()).await?
     };
-    if target_ranges.is_empty() {
-        return Err(crate::error::CosmosError::builder()
-            .with_status(crate::error::status_codes::CLIENT_QUERY_PLAN_PRODUCED_EMPTY_RANGES)
-            .with_message("hybrid search query plan produced no partition ranges to query")
-            .build());
-    }
-
-    let statistics_ranges = if hybrid.requires_global_statistics {
+    let statistics_ranges = if hybrid.requires_global_statistics && !target_ranges.is_empty() {
         match scope {
             FullTextScoreScope::Global => {
                 let full_plan = QueryPlan {
@@ -493,13 +477,6 @@ pub(crate) async fn build_hybrid_search(
     } else {
         Vec::new()
     };
-    if hybrid.requires_global_statistics && statistics_ranges.is_empty() {
-        return Err(crate::error::CosmosError::builder()
-            .with_status(crate::error::status_codes::CLIENT_QUERY_PLAN_PRODUCED_EMPTY_RANGES)
-            .with_message("hybrid search statistics produced no partition ranges to query")
-            .build());
-    }
-
     let node = HybridSearch::new(
         Arc::clone(operation),
         hybrid,
@@ -512,12 +489,12 @@ pub(crate) async fn build_hybrid_search(
     Ok(Pipeline::new(Box::new(node)))
 }
 
-/// Composes aggregate, grouped, and distinct-count execution above the merge source.
-pub(crate) async fn build_advanced_query_pipeline(
+pub(crate) async fn build_advanced_query_pipeline_with_max_buffered_query_window(
     query_plan: &QueryPlan,
     topology_provider: &mut dyn TopologyProvider,
     operation: &Arc<CosmosOperation>,
     resume: Option<PipelineNodeState>,
+    max_buffered_query_window: u64,
 ) -> crate::error::Result<Pipeline> {
     let info = query_plan
         .query_info
@@ -607,11 +584,12 @@ pub(crate) async fn build_advanced_query_pipeline(
         root
     };
     let root: Box<dyn PipelineNode> = if info.has_group_by() {
-        Box::new(GroupBy::new(
+        Box::new(GroupBy::new_with_max_group_count(
             root,
             info,
             operation.request_headers().max_item_count,
             operation.emits_binary_payload(),
+            max_buffered_query_window,
         )?)
     } else {
         root
@@ -748,12 +726,6 @@ pub(crate) async fn build_non_streaming_ordered_merge(
 
     let effective_operation = rewritten_operation(operation, query_plan)?;
     let request_nodes = plan_fresh(query_plan, topology_provider, &effective_operation).await?;
-    if request_nodes.is_empty() {
-        return Err(crate::error::CosmosError::builder()
-            .with_status(crate::error::status_codes::CLIENT_QUERY_PLAN_PRODUCED_EMPTY_RANGES)
-            .with_message("query plan produced no partition ranges to query")
-            .build());
-    }
 
     let fanout: Box<dyn PipelineNode> = Box::new(SequentialDrain::new(request_nodes));
     let root = Box::new(NonStreamingOrderedMerge::new(
@@ -864,11 +836,8 @@ async fn build_streaming_ordered_merge_inner(
     let plain_body = query_response::rewrite_query_body(operation.body(), &query_from_beginning)?;
     let plain_operation = Arc::new((**operation).clone().with_body(plain_body));
 
-    let is_resume = resume.is_some();
-    // The feed scope is folded into the fingerprint (see
-    // `streaming_ordered_merge::query_fingerprint`) because nothing else binds
-    // a token to it: a resumed node treats its saved ranges as authoritative,
-    // and `is_valid_for_operation` checks only the operation kind and RID.
+    // The fingerprint binds the scope because resumed nodes trust their saved ranges;
+    // TokenState::is_valid_for_operation does not validate query text or scope.
     let scope_range = operation.target();
     let query_fingerprint =
         streaming_ordered_merge::query_fingerprint(operation.body(), scope_range);
@@ -939,19 +908,7 @@ async fn build_streaming_ordered_merge_inner(
             children.append(&mut range_children);
         }
     } else {
-        // See `plan_fresh` for rationale on intersecting with the operation scope.
-        let normalized_len = operation
-            .container()
-            .and_then(|c| normalized_epk_len(c.partition_key_definition()));
-        for query_range in &query_plan.query_ranges {
-            let plan_range = query_range_to_feed_range(query_range, normalized_len)?;
-            let feed_range = match scope_range {
-                Some(scope) => match intersect_feed_ranges(scope, &plan_range) {
-                    Some(r) => r,
-                    None => continue,
-                },
-                None => plan_range,
-            };
+        for feed_range in scoped_query_ranges(query_plan, operation, scope_range)? {
             let resolved = topology_provider
                 .resolve_ranges(&feed_range, PartitionRoutingRefresh::UseCached)
                 .await?;
@@ -968,13 +925,7 @@ async fn build_streaming_ordered_merge_inner(
     }
 
     if children.is_empty() {
-        if is_resume {
-            return Ok(Pipeline::new(Box::new(DrainedLeaf)));
-        }
-        return Err(crate::error::CosmosError::builder()
-            .with_status(crate::error::status_codes::CLIENT_QUERY_PLAN_PRODUCED_EMPTY_RANGES)
-            .with_message("query plan produced no partition ranges to query")
-            .build());
+        return Ok(Pipeline::new(Box::new(DrainedLeaf)));
     }
 
     let emit_binary = plain_operation.emits_binary_payload();
@@ -1388,6 +1339,43 @@ async fn plan_fresh(
         .collect())
 }
 
+fn empty_query_ranges() -> crate::error::CosmosError {
+    crate::error::CosmosError::builder()
+        .with_status(crate::error::status_codes::CLIENT_QUERY_PLAN_PRODUCED_EMPTY_RANGES)
+        .with_message("query plan produced no partition ranges to query")
+        .build()
+}
+
+/// An empty result means valid plan ranges were all outside a nonempty caller scope.
+fn scoped_query_ranges(
+    query_plan: &QueryPlan,
+    operation: &CosmosOperation,
+    scope_range: Option<&FeedRange>,
+) -> crate::error::Result<Vec<FeedRange>> {
+    let invalid_interval = |range: &FeedRange| {
+        range.min_inclusive() >= range.max_exclusive()
+            || range.max_exclusive() > &EffectivePartitionKey::MAX
+    };
+    if query_plan.query_ranges.is_empty() || scope_range.is_some_and(invalid_interval) {
+        return Err(empty_query_ranges());
+    }
+    let normalized_len = operation
+        .container()
+        .and_then(|c| normalized_epk_len(c.partition_key_definition()));
+    let mut ranges = Vec::new();
+    for query_range in &query_plan.query_ranges {
+        let plan_range = query_range_to_feed_range(query_range, normalized_len)?;
+        if invalid_interval(&plan_range) {
+            return Err(empty_query_ranges());
+        }
+        match scope_range {
+            Some(scope) => ranges.extend(intersect_feed_ranges(scope, &plan_range)),
+            None => ranges.push(plan_range),
+        }
+    }
+    Ok(ranges)
+}
+
 async fn resolve_fresh_targets(
     query_plan: &QueryPlan,
     topology_provider: &mut dyn TopologyProvider,
@@ -1395,32 +1383,13 @@ async fn resolve_fresh_targets(
     scope_range: Option<&FeedRange>,
 ) -> crate::error::Result<Vec<RequestTarget>> {
     let mut targets = Vec::new();
-    // Clip each server-supplied query range to the operation scope (e.g.
-    // `FeedScope::partition(partial_hpk)`), which bounds the partition-key
-    // prefix. The `query_ranges` always cover the full container, so we
-    // intersect to keep the fan-out (and per-pkrange wire EPK bounds) scoped.
-    //
-    // An equality / `IN` predicate yields a point plan range `[X, X]`, which
-    // `query_range_to_feed_range` normalizes to the half-open window
-    // `[X, successor(X))` so it routes like any other range (#4574 / #4638).
-    // Full EPK width for this container, used to zero-extend a closed range's
-    // (or point's) inclusive upper bound to full width before making it
-    // exclusive (#4574).
-    let normalized_len = operation
-        .container()
-        .and_then(|c| normalized_epk_len(c.partition_key_definition()));
-    for query_range in &query_plan.query_ranges {
-        let plan_range = query_range_to_feed_range(query_range, normalized_len)?;
-        let feed_range = match scope_range {
-            Some(scope) => match intersect_feed_ranges(scope, &plan_range) {
-                Some(r) => r,
-                None => continue,
-            },
-            None => plan_range,
-        };
+    for feed_range in scoped_query_ranges(query_plan, operation, scope_range)? {
         let resolved = topology_provider
             .resolve_ranges(&feed_range, PartitionRoutingRefresh::UseCached)
             .await?;
+        if resolved.is_empty() {
+            return Err(empty_query_ranges());
+        }
         for resolved_range in resolved {
             // Clip the resolved partition to the query range (for an equality
             // point this is the narrow `[X, successor(X))` window, emitted as a
@@ -1470,27 +1439,13 @@ async fn plan_resume_from_saved_snapshot(
 ) -> crate::error::Result<Vec<Box<dyn PipelineNode>>> {
     let mut nodes: Vec<Box<dyn PipelineNode>> = Vec::new();
     let mut coverage: Vec<Vec<FeedRange>> = vec![Vec::new(); saved.active_tokens.len()];
-    // See `plan_fresh` for the scope-clip rationale. Equality / `IN` points are
-    // normalized to `[X, successor(X))` windows by `query_range_to_feed_range`,
-    // so they resume through the same half-open path as any other range.
-    let scope_range = operation.target();
-    // Full EPK width for this container (see `plan_fresh`).
-    let normalized_len = operation
-        .container()
-        .and_then(|c| normalized_epk_len(c.partition_key_definition()));
-
-    for query_range in &query_plan.query_ranges {
-        let plan_range = query_range_to_feed_range(query_range, normalized_len)?;
-        let feed_range = match scope_range {
-            Some(scope) => match intersect_feed_ranges(scope, &plan_range) {
-                Some(r) => r,
-                None => continue,
-            },
-            None => plan_range,
-        };
+    for feed_range in scoped_query_ranges(query_plan, operation, operation.target())? {
         let resolved = topology_provider
             .resolve_ranges(&feed_range, PartitionRoutingRefresh::UseCached)
             .await?;
+        if resolved.is_empty() {
+            return Err(empty_query_ranges());
+        }
 
         for resolved_range in resolved {
             // Clip the resolved partition to the query range.
@@ -1680,7 +1635,7 @@ fn query_range_to_feed_range(
     // Only a closed *point* `[X, X]` (equality / `IN`, min == max) is
     // transformed — into the non-empty half-open window `[X, successor(X))`.
     // Every other range is left as-is (upstream behavior).
-    let max = if query_range.is_max_inclusive && min == max {
+    let max = if query_range.is_min_inclusive && query_range.is_max_inclusive && min == max {
         match normalized_len {
             // Full key: normalize to full EPK width before incrementing
             // (Option B, #4574 / #4638), matching .NET's HPK normalization.
@@ -3522,8 +3477,14 @@ mod tests {
             );
             let mut topology =
                 MockTopologyProvider::new(vec![Ok(vec![rr("", "80", "0")?, rr("80", "FF", "1")?])]);
-            let mut pipeline =
-                build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
+            let mut pipeline = build_advanced_query_pipeline_with_max_buffered_query_window(
+                &plan,
+                &mut topology,
+                &operation,
+                None,
+                crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+            )
+            .await?;
             let mut executor = MockRequestExecutor::new(pages.into_iter().map(Ok).collect());
             let mut context = PipelineContext::new(&mut executor, Some(&mut topology));
             let page = pipeline
@@ -3568,23 +3529,29 @@ mod tests {
             ..plan_with_ranges(vec![qr("", "FF")])
         };
         let operation = Arc::new(cross_partition_query_operation());
-        let error =
-            build_advanced_query_pipeline(&plan, &mut NoopTopologyProvider, &operation, None)
-                .await
-                .unwrap_err();
+        let error = build_advanced_query_pipeline_with_max_buffered_query_window(
+            &plan,
+            &mut NoopTopologyProvider,
+            &operation,
+            None,
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error.status(),
             crate::error::status_codes::SERIALIZATION_RESPONSE_BODY_INVALID
         );
         plan.query_info.as_mut().unwrap().rewritten_query =
             Some("SELECT VALUE [{\"item\":COUNT(1)}] FROM c".into());
-        let error = build_advanced_query_pipeline(
+        let error = build_advanced_query_pipeline_with_max_buffered_query_window(
             &plan,
             &mut NoopTopologyProvider,
             &operation,
             Some(PipelineNodeState::Request {
                 server_continuation: Some("partial".into()),
             }),
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
         )
         .await
         .unwrap_err();
@@ -3611,11 +3578,12 @@ mod tests {
                     query_info: Some(info),
                     ..plan_with_ranges(vec![qr("", "FF")])
                 };
-                let error = build_advanced_query_pipeline(
+                let error = build_advanced_query_pipeline_with_max_buffered_query_window(
                     &plan,
                     &mut NoopTopologyProvider,
                     &Arc::new(cross_partition_query_operation()),
                     None,
+                    crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
                 )
                 .await
                 .unwrap_err();
@@ -3656,7 +3624,12 @@ mod tests {
     #[tokio::test]
     async fn group_by_pipeline_applies_top_after_combining_partition_partials(
     ) -> crate::error::Result<()> {
-        for distinct_type in [DistinctType::None, DistinctType::Unordered] {
+        for (distinct_type, group_limit) in [
+            (DistinctType::None, 1),
+            (DistinctType::None, 2),
+            (DistinctType::Unordered, 1),
+            (DistinctType::Unordered, 2),
+        ] {
             let plan = QueryPlan {
                 query_info: Some(QueryInfo {
                     distinct_type,
@@ -3677,14 +3650,28 @@ mod tests {
             let operation = Arc::new(cross_partition_query_operation());
             let mut topology =
                 MockTopologyProvider::new(vec![Ok(vec![rr("", "80", "0")?, rr("80", "FF", "1")?])]);
-            let mut pipeline =
-                build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
+            let mut pipeline = build_advanced_query_pipeline_with_max_buffered_query_window(
+                &plan,
+                &mut topology,
+                &operation,
+                None,
+                group_limit,
+            )
+            .await?;
             let mut executor = MockRequestExecutor::new(vec![
             Ok(response(br#"{"Documents":[{"groupByItems":[{"item":"a"}],"payload":{"kind":"a","total":{"item":1}}}]}"#)),
             Ok(response(br#"{"Documents":[{"groupByItems":[{"item":"a"}],"payload":{"kind":"a","total":{"item":1}}},{"groupByItems":[{"item":"b"}],"payload":{"kind":"b","total":{"item":4}}}]}"#)),
         ]);
             let mut context = PipelineContext::new(&mut executor, Some(&mut topology));
-            let page = pipeline.next_page(&mut context).await?.unwrap();
+            let first_page = pipeline.next_page(&mut context).await;
+            if group_limit == 1 {
+                assert_eq!(
+                    first_page.unwrap_err().status(),
+                    crate::error::status_codes::CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED
+                );
+                continue;
+            }
+            let page = first_page?.expect("grouped TOP 1 result");
             let PipelineBody::Items(items) = page.body() else {
                 panic!("expected reduced items");
             };
@@ -3731,8 +3718,14 @@ mod tests {
                     rr("", "80", "0")?,
                     rr("80", "FF", "1")?,
                 ])]);
-                let mut pipeline =
-                    build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
+                let mut pipeline = build_advanced_query_pipeline_with_max_buffered_query_window(
+                    &plan,
+                    &mut topology,
+                    &operation,
+                    None,
+                    crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+                )
+                .await?;
                 let partial = |key, count| {
                     let cell = serde_json::json!({"item": count});
                     let payload = if select_value {
@@ -3797,17 +3790,25 @@ mod tests {
             ),
         );
         let mut topology = MockTopologyProvider::new(vec![Ok(vec![rr("", "FF", "0")?])]);
-        let fresh = build_advanced_query_pipeline(&plan, &mut topology, &operation, None).await?;
+        let fresh = build_advanced_query_pipeline_with_max_buffered_query_window(
+            &plan,
+            &mut topology,
+            &operation,
+            None,
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+        )
+        .await?;
         let snapshot = fresh.snapshot_state()?;
         assert!(matches!(snapshot, PipelineNodeState::Distinct { .. }));
         let changed_operation = Arc::new((*operation).clone().with_body(
             br#"{"query":"SELECT VALUE COUNT(1) FROM (SELECT DISTINCT VALUE c.other FROM c ORDER BY c.other) AS t"}"#.to_vec(),
         ));
-        let error = build_advanced_query_pipeline(
+        let error = build_advanced_query_pipeline_with_max_buffered_query_window(
             &plan,
             &mut NoopTopologyProvider,
             &changed_operation,
             Some(snapshot.clone()),
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
         )
         .await
         .unwrap_err();
@@ -3817,8 +3818,14 @@ mod tests {
         );
         assert!(error.to_string().contains("different query"));
         let mut topology = MockTopologyProvider::new(vec![Ok(vec![rr("", "FF", "0")?])]);
-        let mut resumed =
-            build_advanced_query_pipeline(&plan, &mut topology, &operation, Some(snapshot)).await?;
+        let mut resumed = build_advanced_query_pipeline_with_max_buffered_query_window(
+            &plan,
+            &mut topology,
+            &operation,
+            Some(snapshot),
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
+        )
+        .await?;
         let mut executor = MockRequestExecutor::new(vec![Ok(response(
             br#"{"Documents":[{"_rid":"AQIDBAUGBwg0=","orderByItems":[{"item":"a"}],"payload":"a"},{"_rid":"AQIDBAUGBwg1=","orderByItems":[{"item":"a"}],"payload":"a"},{"_rid":"AQIDBAUGBwg2=","orderByItems":[{"item":"b"}],"payload":"b"}]}"#,
         ))]);
@@ -3834,11 +3841,12 @@ mod tests {
         );
         let completed = resumed.snapshot_state()?;
         assert_eq!(completed, PipelineNodeState::Drained);
-        let mut terminal = build_advanced_query_pipeline(
+        let mut terminal = build_advanced_query_pipeline_with_max_buffered_query_window(
             &plan,
             &mut NoopTopologyProvider,
             &operation,
             Some(completed),
+            crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
         )
         .await?;
         assert!(terminal.next_page(&mut context).await?.is_none());
@@ -3922,24 +3930,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_target_disjoint_from_query_ranges() -> crate::error::Result<()> {
-        // A target that shares no EPKs with any query-plan range clips every
-        // range away, leaving zero request leaves. On the fresh path this is
-        // reported as the same hard error as an empty query plan — the clip
-        // does not silently swallow the query. `NoopTopologyProvider` asserts
-        // no partition is ever resolved (the clip skips before resolution).
+    async fn disjoint_query_ranges_are_drained_without_topology() -> crate::error::Result<()> {
         let plan = plan_with_ranges(vec![qr("80", "FF")]);
         let op = query_operation_with_target("00", "40")?;
         let mut topology = NoopTopologyProvider;
 
-        let err = build_sequential_drain(&plan, &mut topology, &Arc::new(op), None)
-            .await
-            .unwrap_err();
-        let rendered = err.to_string();
-        assert!(
-            rendered.ends_with("query plan produced no partition ranges to query"),
-            "unexpected: {rendered}"
-        );
+        let plan = build_sequential_drain(&plan, &mut topology, &Arc::new(op), None).await?;
+        assert_eq!(plan.snapshot_state()?, PipelineNodeState::Drained);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clipping_does_not_hide_invalid_ranges_or_missing_topology() -> crate::error::Result<()>
+    {
+        for (min, max, range) in [
+            ("10", "20", qr("80", "80")),
+            ("10", "20", qr("FF01", "FF02")),
+            ("FF01", "FF02", qr("10", "20")),
+            ("10", "20", qr("10", "20")),
+        ] {
+            let op = Arc::new(query_operation_with_target(min, max)?);
+            let plan = plan_with_ranges(vec![qr("40", "60"), range]);
+            let mut topology = MockTopologyProvider::new(vec![Ok(vec![])]);
+            let error = build_sequential_drain(&plan, &mut topology, &op, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.status(),
+                crate::error::status_codes::CLIENT_QUERY_PLAN_PRODUCED_EMPTY_RANGES
+            );
+        }
         Ok(())
     }
 
@@ -5740,10 +5760,7 @@ mod tests {
     }
 
     /// A token minted under one feed scope must not resume under another.
-    /// Nothing else binds the two: the resumed node treats its saved ranges as
-    /// authoritative, and `is_valid_for_operation` checks only the operation
-    /// kind and container RID, so without the scope in the fingerprint the
-    /// query would read outside the caller's scope.
+    /// The fingerprint binds them because the resumed node trusts its saved ranges.
     #[tokio::test]
     async fn build_streaming_ordered_merge_rejects_token_from_a_different_feed_scope(
     ) -> crate::error::Result<()> {

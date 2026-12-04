@@ -27,7 +27,6 @@ fn test_update_ownership() {
         consumer_group: "consumer_group".to_string(),
         partition_id: "partition_id".to_string(),
         owner_id: Some("owner_id".to_string()),
-        etag: Some("etag".into()),
         ..Default::default()
     };
     let result = store.update_ownership(&ownership);
@@ -48,6 +47,32 @@ fn test_update_ownership_invalid() {
     let result = store.update_ownership(&ownership);
     assert!(result.is_err());
     assert_eq!(*result.unwrap_err().kind(), AzureErrorKind::Other);
+}
+
+/// An ownership that carries an ETag makes a statement about a record that
+/// exists. A store that holds no record for the key must reject the claim.
+/// This is the same outcome as an ETag mismatch on a held record.
+#[test]
+fn test_update_ownership_absent_key_with_etag_fails() {
+    common::setup();
+    let store = InMemoryCheckpointStore::new();
+    let ownership = Ownership {
+        fully_qualified_namespace: "ns.servicebus.windows.net".to_string(),
+        event_hub_name: "event_hub".to_string(),
+        consumer_group: "consumer_group".to_string(),
+        partition_id: "partition_id".to_string(),
+        owner_id: Some("owner_id".to_string()),
+        etag: Some("stale-etag".into()),
+        ..Default::default()
+    };
+    let result = store.update_ownership(&ownership);
+    assert!(result.is_err());
+    let err = result.unwrap_err();
+    assert_eq!(*err.kind(), AzureErrorKind::Other);
+    assert!(
+        err.to_string().contains("ETag mismatch"),
+        "the error message must match the ETag mismatch shape, got: {err}"
+    );
 }
 
 /// A renewed ownership gets a new ETag and a fresh `last_modified_time`, and the

@@ -28,8 +28,11 @@ use azure_data_cosmos_driver::{
     CosmosDriverRuntime, DriverOptions,
 };
 use framework::get_effective_hub_endpoint;
+#[cfg(feature = "unstable_delete_by_partition_key")]
+use framework::test_client::{partition_delete_skip_reason, AuthMode};
 use framework::TestRunContext;
 use framework::{TestClient, TestOptions};
+#[cfg(feature = "unstable_delete_by_partition_key")]
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
@@ -388,6 +391,13 @@ pub async fn item_crud() -> Result<(), Box<dyn Error>> {
 )]
 #[cfg(feature = "unstable_delete_by_partition_key")]
 async fn begin_delete_by_partition_key() -> Result<(), Box<dyn Error>> {
+    let emulator = framework::targets_emulator();
+    if !emulator {
+        let reason = partition_delete_skip_reason(AuthMode::from_env(), emulator)
+            .unwrap_or("emulator-category test requires an emulator");
+        eprintln!("SKIP begin_delete_by_partition_key: {reason}");
+        return Ok(());
+    }
     TestClient::run_with_shared_db(
         async |run_context, _db_client| {
             let container = create_container(run_context).await?;

@@ -107,6 +107,10 @@ fn generate_c_header() {
         ("CosmosCursorRequest".into(), "cursor_request_t".into()),
         ("CosmosFeedOptions".into(), "feed_options_t".into()),
         (
+            "CosmosThroughputOptions".into(),
+            "throughput_options_t".into(),
+        ),
+        (
             "CosmosCursorCompletion".into(),
             "cursor_completion_t".into(),
         ),
@@ -146,7 +150,9 @@ fn generate_c_header() {
             "operation_options_builder_t".into(),
         ),
         ("FeedRange".into(), "feed_range_t".into()),
-        ("FeedRangeHandle".into(), "feed_range_t".into()),
+        ("CosmosFeedRange".into(), "feed_range_t".into()),
+        ("CosmosFeedRangeList".into(), "feed_range_list_t".into()),
+        ("CosmosFeedRangeOwned".into(), "feed_range_owned_t".into()),
         ("DiagnosticsContext".into(), "diagnostics_t".into()),
         ("CosmosDiagnostics".into(), "diagnostics_t".into()),
         (
