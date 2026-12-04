@@ -532,7 +532,12 @@ are unfiltered. The live matrix's comma-separated `COSSPEC_TEST_GROUPS`
 selects `framework,items,query,resilience`, covering every current group.
 The launcher translates these into repeated `--group` arguments; it does not
 enumerate individual tests. Capability and known-issue handling is unchanged.
-They do not load legacy package-test targets or E2E catalogs. Each failure
+The new matrices use the existing build and fixed-account matrix-config lists
+without shared-template extensions. `COSSPEC_BACKEND` gates offline invocation
+once from Cosmos package setup, or live invocation from the secret-scoped
+fixed-account pre-test step. The new jobs also run standard SDK package checks,
+with account-backed legacy tests disabled. The launcher does not enumerate
+legacy targets or E2E catalogs. Each failure
 affects its dedicated job, not execution of legacy workers.
 See `eng/pipelines/README.md` for job wiring and `cosspec/README.md` for
 runtime references and local setup.
@@ -861,8 +866,10 @@ The following script responsibilities remain deliberately outside Rust:
   Remove it only after its final legacy consumer is retired; cosspec does not
   call it or depend on its synthesized connection string.
 - `eng/scripts/Invoke-CosmosSpecTests.ps1` remains thin backend-selection,
-  exit-status, and artifact glue. Dedicated job templates under
-  `cosspec/pipelines` own invocation, independent of package tests. Windows
+  exit-status, and artifact glue. The matrices under `cosspec/pipelines`
+  select dedicated rows in the existing package-test jobs. Matrix-gated Cosmos
+  setup hooks launch offline specs once; fixed-account pre-test setup launches
+  live specs without depending on the legacy test inventory. Windows
   installation, startup/readiness, and guarded emulator shutdown remain
   PowerShell using existing emulator tooling.
 - Azure CLI remains the transport used by the shared Resource Manager helper.
@@ -910,7 +917,10 @@ strict capability mode to conceal unsupported shared-account controls.
 A configured live cell executing zero eligible specs fails.
 
 Capture a separate manifest/artifact per worker and attempt, including after
-spec failures. Require no secrets in configuration, commands, manifests, or
+spec failures. CI keeps every run in `target/cosspec-results/<run-id>` without
+pruning. Cosmos package cleanup and the launcher failure path publish each run
+once, including partial results, with job/attempt/run-specific artifact names.
+Require no secrets in configuration, commands, manifests, or
 logs, no unexpected backend/profile selection, and correct cleanup or explicit
 `--no-cleanup`. A cosspec failure must fail its own job without preventing
 unrelated legacy jobs. Verify the launcher does not inspect legacy targets or

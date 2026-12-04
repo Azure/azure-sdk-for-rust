@@ -86,11 +86,11 @@ their existing configuration.
 
 ## Dedicated cosspec jobs
 
-Only `sdk/cosmos/ci.yml` opts into the shared stage template's default-empty
-`AdditionalBuildJobs` and `AdditionalLiveJobs` lists. It adds dedicated cosspec
-jobs without changing the existing SDK jobs, legacy matrix membership, or
-account deployment/resolver behavior. Package setup hooks and legacy live
-workers do not run cosspec.
+Only `sdk/cosmos/ci.yml` adds the dedicated cosspec matrices to the existing
+`MatrixConfigs` and `FixedAccountMatrixConfigs` lists. The shared stage and job
+templates are unchanged, as are existing matrix membership and account setup.
+The new rows set `COSSPEC_BACKEND`; existing rows do not run cosspec.
+The standard `Test` jobs identify these scenarios with `cosspec_*` matrix names.
 
 All three matrices live under `sdk/cosmos/cosspec/pipelines/`:
 
@@ -104,26 +104,35 @@ The first two jobs run in the Build stage. The live job shares the legacy
 live-stage policy: the internal Public stage runs when `RunLiveTests` is true,
 the run is scheduled, or the build definition name ends with `- weekly`.
 
-The cosspec job template uses the existing matrix generator and Rust/agent
-setup, then invokes `Invoke-CosmosSpecTests.ps1 -Backend <backend>`. It does
-not invoke `Test-Packages.ps1`, enumerate legacy targets, or read E2E scenario
-catalogs. The launcher runs all cosspec unit and documentation tests.
+The existing matrix generator creates standard package-test jobs. On the new
+offline rows, Cosmos package setup invokes
+`Invoke-CosmosSpecTests.ps1 -Backend <backend>` once per job. On the new live row,
+the fixed-account pre-test step invokes it instead of the legacy account
+resolver, in the task that receives the secret catalog. Standard SDK package
+checks still run on these rows, but account-backed legacy tests stay disabled.
+The launcher itself does not enumerate legacy targets or read E2E scenario
+catalogs. It runs all cosspec unit and documentation tests.
 In-memory and public-emulator specs are unfiltered. The live matrix sets
 `COSSPEC_TEST_GROUPS` to `framework,items,query,resilience`; the launcher
 passes one `--group` per comma-separated name. These are all current groups,
 not a per-test allowlist. New groups must be added to this live matrix;
 new specs in selected groups are included automatically.
-The launcher propagates failure to its own job. Results
-publish from a `finally` path, including after spec failures, with a unique
-`cosspec-results-<job>-<attempt>` artifact name.
+The launcher propagates failure to its own job. Every CI backend keeps its
+results in `target/cosspec-results/<run-id>`, with pruning disabled.
+`Invoke-CosmosTestCleanup.ps1` publishes the runs before its cosspec early
+return. The launcher also publishes from `finally`, including after spec
+failures, because failed setup can prevent package cleanup from running.
+Each run gets a unique `cosspec-results-<job>-<attempt>-<run-id>` artifact;
+the shared publisher avoids duplicate uploads across packages and tasks.
 
 Windows setup reuses the existing public-emulator discovery and installation
 helpers, checks startup and HTTP readiness, and stops only an emulator started
 by that job, including after failure. The emulator-only configuration prevents
 another in-memory run in the Windows job.
 
-Only the live cosspec test task receives
-`COSMOS_TEST_ACCOUNTS_JSON: $(rust-ci)`. The secret is not forwarded to offline
+The fixed-account pre-test task receives
+`COSMOS_TEST_ACCOUNTS_JSON: $(rust-ci)` and dispatches to cosspec only on the new
+live row; existing rows keep using the legacy resolver. The secret is not forwarded to offline
 jobs, written to configuration, or passed as a command argument. Rust selects
 the logical account and verifies observed topology/consistency. No service
 connection, ARM deployment, or PowerShell account resolver is needed for this

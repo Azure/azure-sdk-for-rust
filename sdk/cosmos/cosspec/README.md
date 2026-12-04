@@ -208,7 +208,10 @@ without recording the secret catalog payload.
 ### Run in CI
 
 Only `sdk/cosmos/ci.yml` enables these dedicated jobs. Their matrices are under
-`sdk/cosmos/cosspec/pipelines/`, and all use stable Rust:
+`sdk/cosmos/cosspec/pipelines/`, and all use stable Rust. The offline scenarios
+use `MatrixConfigs`; live uses `FixedAccountMatrixConfigs`. No shared pipeline
+template extensions are needed.
+They appear as standard `Test` jobs with `cosspec_*` in the matrix leg name.
 
 | Job | Agent | Backend and account | When |
 | --- | --- | --- | --- |
@@ -227,7 +230,7 @@ job starts the public emulator, verifies readiness, uses
 it. The local `configs/emulator.toml` still enables both emulator backends.
 
 The live job uses `configs/live-job.toml` and receives the secret catalog only
-in its test task. Rust resolves the logical selector without the legacy account
+in its pre-test task. Rust resolves the logical selector without the legacy account
 resolver, an Azure deployment, or a service connection. Current-job mode rejects
 profile/name/skip/ignored filters, and zero runnable specs fails the run.
 Unsupported capabilities remain visible skips; split/merge, multi-region,
@@ -235,13 +238,21 @@ Entra, and Gateway V2 live coverage require additional dedicated scenarios.
 The [live pipeline guide] describes the CI wiring.
 
 The cosspec live job shares the existing live-stage policy: explicit
-`RunLiveTests=true`, scheduled runs, or weekly builds. Legacy package setup and live-test
-workers never invoke cosspec. Adding a compatible registered spec automatically
+`RunLiveTests=true`, scheduled runs, or weekly builds. The standard package-test
+jobs launch cosspec only when the matrix sets `COSSPEC_BACKEND`: offline specs run
+once from Cosmos package setup, while live specs run in fixed-account pre-test
+setup. These new rows also run the normal SDK package checks, without legacy
+account-backed tests. Existing matrix rows never invoke cosspec.
+Adding a compatible registered spec automatically
 includes it in the dedicated suite if its group is selected, independently
 of legacy test inventory. New groups require updating the live matrix;
 the other two jobs include them automatically.
 A test failure fails its dedicated job without blocking unrelated legacy jobs.
-Results publish on success or failure as `cosspec-results-<job>-<attempt>`.
+CI keeps every run under `target/cosspec-results/<run-id>` without pruning.
+Cosmos test cleanup and the launcher's `finally` block publish each run,
+including failed or partial runs, as
+`cosspec-results-<job>-<attempt>-<run-id>`. Publication is deduplicated across
+package cleanups and pipeline tasks.
 
 To run the same launcher locally, use
 `pwsh sdk/cosmos/eng/scripts/Invoke-CosmosSpecTests.ps1 -Backend inmemory`

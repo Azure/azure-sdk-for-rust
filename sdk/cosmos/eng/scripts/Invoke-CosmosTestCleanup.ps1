@@ -5,6 +5,12 @@
 # Load common ES scripts
 . "$PSScriptRoot\..\..\..\..\eng\common\scripts\common.ps1"
 
+& ([System.IO.Path]::Combine($PSScriptRoot, 'Publish-CosmosSpecResults.ps1'))
+
+if ($env:COSSPEC_BACKEND) {
+    return
+}
+
 $ShutdownTimeout = 30
 
 if ($env:AZURE_COSMOS_EMULATOR_FLAVOR -in @('inmemory-v1', 'inmemory-v2')) {
