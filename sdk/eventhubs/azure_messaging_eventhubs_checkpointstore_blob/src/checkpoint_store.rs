@@ -6,7 +6,7 @@
 use azure_core::{
     error::ErrorKind,
     http::{
-        headers::{ETAG, LAST_MODIFIED},
+        headers::{ERROR_CODE, ETAG, LAST_MODIFIED},
         Etag, NoFormat, RequestContent, StatusCode,
     },
     time::parse_rfc7231,
@@ -19,7 +19,7 @@ use azure_messaging_eventhubs::{
 use azure_storage_blob::{
     models::{
         BlobClientSetMetadataOptions, BlobContainerClientListBlobsOptions,
-        BlockBlobClientUploadOptions, ListBlobsIncludeItem, StorageErrorCode,
+        BlockBlobClientUploadOptions, Error as BlobError, ListBlobsIncludeItem, StorageErrorCode,
     },
     BlobContainerClient,
 };
@@ -141,11 +141,26 @@ impl BlobCheckpointStore {
 }
 
 fn is_storage_error(error: &Error, status: StatusCode, code: StorageErrorCode) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::HttpResponse { status: actual_status, error_code: Some(actual_code), .. }
-            if *actual_status == status && actual_code == code.as_ref()
-    )
+    let ErrorKind::HttpResponse {
+        status: actual_status,
+        error_code,
+        raw_response,
+    } = error.kind()
+    else {
+        return false;
+    };
+    if *actual_status != status {
+        return false;
+    }
+    if error_code.as_deref() == Some(code.as_ref()) {
+        return true;
+    }
+    // Blob service versions before 2017-07-29 return the code only in the XML body.
+    raw_response.as_ref().is_some_and(|response| {
+        response.headers().get_optional_str(&ERROR_CODE).is_none()
+            && azure_core::xml::from_xml::<_, BlobError>(response.body())
+                .is_ok_and(|error| error.code == Some(code))
+    })
 }
 
 #[async_trait::async_trait]
@@ -481,6 +496,7 @@ mod tests {
         for (status, error_code, is_contention) in [
             (StatusCode::Conflict, "BlobAlreadyExists", true),
             (StatusCode::Conflict, "InvalidBlobType", false),
+            (StatusCode::PreconditionFailed, "ConditionNotMet", true),
             (StatusCode::PreconditionFailed, "LeaseIdMissing", false),
         ] {
             let store = mock_store(Arc::new(MockHttpClient::new(move |_| {
@@ -553,11 +569,11 @@ mod tests {
                     assert_eq!(request.headers().get_optional_str(&owner_header), owner);
                     if request_count == 5 {
                         // The service rejects a release carrying the previous owner's ETag.
-                        headers.insert("x-ms-error-code", "ConditionNotMet");
+                        // Older service versions return the error code only in the XML body.
                         AsyncRawResponse::from_bytes(
                             StatusCode::PreconditionFailed,
                             headers,
-                            Bytes::new(),
+                            Bytes::from_static(b"<Error><Code>ConditionNotMet</Code></Error>"),
                         )
                     } else {
                         headers.insert(
