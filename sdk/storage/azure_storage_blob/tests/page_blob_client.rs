@@ -453,6 +453,7 @@ async fn test_upload_pages_transactional_checksums(ctx: TestContext) -> Result<(
             512,
             HttpRange::new(0, 512),
             Some(PageBlobClientUploadPagesOptions {
+                #[allow(deprecated)]
                 transactional_content_md5: Some(vec![0u8; 16]),
                 ..Default::default()
             }),
@@ -470,6 +471,7 @@ async fn test_upload_pages_transactional_checksums(ctx: TestContext) -> Result<(
             512,
             HttpRange::new(0, 512),
             Some(PageBlobClientUploadPagesOptions {
+                #[allow(deprecated)]
                 transactional_content_md5: Some(correct_md5),
                 ..Default::default()
             }),
@@ -483,6 +485,7 @@ async fn test_upload_pages_transactional_checksums(ctx: TestContext) -> Result<(
             512,
             HttpRange::new(0, 512),
             Some(PageBlobClientUploadPagesOptions {
+                #[allow(deprecated)]
                 transactional_content_crc64: Some(vec![0u8; 8]),
                 ..Default::default()
             }),
@@ -500,6 +503,7 @@ async fn test_upload_pages_transactional_checksums(ctx: TestContext) -> Result<(
             512,
             HttpRange::new(0, 512),
             Some(PageBlobClientUploadPagesOptions {
+                #[allow(deprecated)]
                 transactional_content_crc64: Some(correct_crc64),
                 ..Default::default()
             }),
