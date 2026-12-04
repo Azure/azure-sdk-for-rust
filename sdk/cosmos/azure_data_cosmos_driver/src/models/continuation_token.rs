@@ -42,7 +42,7 @@ const SDK_V1_PREFIX: &str = "c1.";
 const SDK_V2_PREFIX: &str = "c2.";
 
 #[cfg(test)]
-pub(crate) mod legacy_v1;
+pub(crate) mod query_token_compatibility;
 
 /// Opaque continuation token for resuming a paginated Cosmos DB operation.
 ///
@@ -801,7 +801,7 @@ mod tests {
     #[test]
     fn frozen_released_query_token_preserves_its_exact_wire_representation() {
         let wire = "c1.eyJvcCI6IlF1ZXJ5IiwicmlkIjoiY29sbF9yaWQiLCJyb290Ijp7ImtpbmQiOiJyZXF1ZXN0Iiwic2VydmVyX2NvbnRpbnVhdGlvbiI6InNlcnZlci10b2tlbiJ9fQ";
-        let root = legacy_v1::read_query(wire, "coll_rid");
+        let root = query_token_compatibility::read_query(wire, "coll_rid");
         let ResolvedToken::Client(decoded) = ContinuationToken::from_string(wire.into())
             .resolve()
             .unwrap()
@@ -840,11 +840,11 @@ mod tests {
                 assert!(current.as_str().starts_with("c1."));
                 assert_eq!(decode_payload(&current), json);
                 assert_eq!(
-                    legacy_v1::read_query(current.as_str(), "coll_rid"),
+                    query_token_compatibility::read_query(current.as_str(), "coll_rid"),
                     input_state.root,
                 );
                 assert_eq!(
-                    legacy_v1::write_query(&input_state.root, "coll_rid"),
+                    query_token_compatibility::write_query(&input_state.root, "coll_rid"),
                     current.as_str(),
                 );
                 let ResolvedToken::Client(current_state) = current.resolve().unwrap() else {
