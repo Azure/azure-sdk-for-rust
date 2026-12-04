@@ -4,13 +4,13 @@
 
 ### Features Added
 
-- Added `ContinuationTokenVersion` and query/change-feed option setters to explicitly select the emitted continuation-token format.
+- Added `ContinuationTokenVersion` and query/change-feed option setters to explicitly select the emitted continuation-token format. ([#5714](https://github.com/Azure/azure-sdk-for-rust/pull/5714))
 
 ### Breaking Changes
 
 ### Bugs Fixed
 
-- Restored legacy continuation-token emission by default for queries and change feeds to support rolling upgrades and rollbacks; both existing token formats remain readable, while newer change-feed checkpoint state requires explicit opt-in.
+- Restored legacy continuation-token emission by default for queries and change feeds to support rolling upgrades and rollbacks; both existing token formats remain readable, while newer change-feed checkpoint state requires explicit opt-in. ([#5714](https://github.com/Azure/azure-sdk-for-rust/pull/5714))
 
 ### Other Changes
 
