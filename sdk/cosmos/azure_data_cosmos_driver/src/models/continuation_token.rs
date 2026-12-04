@@ -12,9 +12,10 @@
 //! # Token format
 //!
 //! SDK-issued tokens start with a version prefix `c<N>.` followed by a
-//! base64url-no-pad encoded JSON document. New query and change-feed checkpoints
-//! use `c2.`. Supported legacy `c1.` checkpoints remain readable, but SDKs that
-//! only support `c1.` reject `c2.` checkpoints.
+//! base64url-no-pad encoded JSON document. Query checkpoints use `c1.` so
+//! SDKs that only support `c1.` can resume them. Change-feed checkpoints use
+//! `c2.`. Both versions remain readable; a query resumed from `c2.` emits
+//! `c1.` at its next checkpoint.
 //! Unsupported versions are rejected with a clear error.
 //!
 //! Resume with the same container, query, and feed scope. Client tokens validate
@@ -40,6 +41,9 @@ use crate::{
 const SDK_V1_PREFIX: &str = "c1.";
 const SDK_V2_PREFIX: &str = "c2.";
 
+#[cfg(test)]
+pub(crate) mod legacy_v1;
+
 /// Opaque continuation token for resuming a paginated Cosmos DB operation.
 ///
 /// Construct one from a string returned by an earlier query (either the
@@ -63,7 +67,7 @@ impl ContinuationToken {
         &self.0
     }
 
-    /// Encodes query or change-feed state as `c2.`.
+    /// Encodes query state as `c1.` and change-feed state as `c2.`.
     pub(crate) fn encode(
         operation: &CosmosOperation,
         root_state: &PipelineNodeState,
@@ -115,7 +119,10 @@ impl ContinuationToken {
                 .build()
         })?;
         let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
-        let prefix = SDK_V2_PREFIX;
+        let prefix = match token_operation {
+            TokenOperation::Query => SDK_V1_PREFIX,
+            TokenOperation::ChangeFeed => SDK_V2_PREFIX,
+        };
         let mut out = String::with_capacity(prefix.len() + body.len());
         out.push_str(prefix);
         out.push_str(&body);
@@ -458,7 +465,7 @@ mod tests {
     // ── Serialization ───────────────────────────────────────────────────
 
     #[test]
-    fn encode_v2_drained_state() {
+    fn encode_query_drained_state() {
         let token = ContinuationToken::encode(&query_op(), &PipelineNodeState::Drained).unwrap();
         assert_eq!(
             decode_payload(&token),
@@ -467,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_v2_request_state_omits_absent_server_continuation() {
+    fn encode_query_request_state_omits_absent_server_continuation() {
         let token = ContinuationToken::encode(
             &query_op(),
             &PipelineNodeState::Request {
@@ -482,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_v2_request_state_includes_server_continuation() {
+    fn encode_query_request_state_includes_server_continuation() {
         let token = ContinuationToken::encode(
             &query_op(),
             &PipelineNodeState::Request {
@@ -497,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_v2_sequential_drain_state() {
+    fn encode_query_sequential_drain_state() {
         let token = ContinuationToken::encode(
             &query_op(),
             &PipelineNodeState::SequentialDrain {
@@ -517,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_v2_sequential_drain_state_omits_empty_active_tokens() {
+    fn encode_query_sequential_drain_state_omits_empty_active_tokens() {
         // Common fast-path: every range below the cursor is drained and
         // no range above it owes a server continuation. The wire form
         // must omit `active_tokens` entirely (sparse encoding) so the
@@ -537,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_v2_includes_rid_regardless_of_query_body() {
+    fn encode_query_includes_rid_regardless_of_query_body() {
         // The token only identifies the container by rid; the query text
         // itself is not hashed into the token.
         let token = ContinuationToken::encode(
@@ -571,6 +578,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(token.as_str().starts_with("c2."));
         assert_eq!(
             decode_payload(&token),
             r#"{"op":"ChangeFeed","rid":"coll_rid","root":{"kind":"request","server_continuation":"\"etag-1\""},"cfs":{"kind":"beginning"}}"#,
@@ -742,7 +750,7 @@ mod tests {
             next_poll_min_epk: Some(String::new()),
         };
         let token = ContinuationToken::encode(&operation, &root).unwrap();
-        assert!(token.as_str().starts_with(SDK_V2_PREFIX));
+        assert!(token.as_str().starts_with("c2."));
         let payload: serde_json::Value = serde_json::from_str(&decode_payload(&token)).unwrap();
         assert_eq!(
             payload,
@@ -791,7 +799,26 @@ mod tests {
     }
 
     #[test]
-    fn legacy_query_checkpoints_reemit_as_v2_without_changing_payloads() {
+    fn frozen_released_query_token_preserves_its_exact_wire_representation() {
+        let wire = "c1.eyJvcCI6IlF1ZXJ5IiwicmlkIjoiY29sbF9yaWQiLCJyb290Ijp7ImtpbmQiOiJyZXF1ZXN0Iiwic2VydmVyX2NvbnRpbnVhdGlvbiI6InNlcnZlci10b2tlbiJ9fQ";
+        let root = legacy_v1::read_query(wire, "coll_rid");
+        let ResolvedToken::Client(decoded) = ContinuationToken::from_string(wire.into())
+            .resolve()
+            .unwrap()
+        else {
+            panic!("released query token");
+        };
+        assert_eq!(decoded.root, root);
+        assert_eq!(
+            ContinuationToken::encode(&query_op(), &root)
+                .unwrap()
+                .as_str(),
+            wire,
+        );
+    }
+
+    #[test]
+    fn query_checkpoints_from_both_versions_reemit_as_v1_without_changing_payloads() {
         let operation = query_op();
         for json in [
             r#"{"op":"Query","rid":"coll_rid","root":{"kind":"drained"}}"#,
@@ -799,23 +826,36 @@ mod tests {
             r#"{"op":"Query","rid":"coll_rid","root":{"kind":"request","server_continuation":"server-token"}}"#,
             r#"{"op":"Query","rid":"coll_rid","root":{"kind":"sequential_drain","left_most_undrained_epk":"80","active_tokens":[{"min_epk":"80","max_epk":"FF","server_continuation":"server-token"}]}}"#,
             r#"{"op":"Query","rid":"coll_rid","root":{"kind":"skip_take","remaining_skip":2,"remaining_take":5,"child":{"kind":"request","server_continuation":"server-token"}}}"#,
+            r#"{"op":"Query","rid":"coll_rid","root":{"kind":"streaming_ordered_merge","directions":["Ascending"],"ranges":[{"min_epk":"","max_epk":"FF","boundary":{"resume_values":[{"type":"number","value":42}],"last_rid":"row-42","skip_count":2}}]}}"#,
+            r#"{"op":"Query","rid":"coll_rid","root":{"kind":"distinct","distinct_type":"Ordered","last_hash":"00000000000000000000000000000001","child":{"kind":"streaming_ordered_merge","directions":["Descending"],"query_fingerprint":"saved-query","ranges":[{"min_epk":"","max_epk":"FF","server_continuation":"server-token"}]}}}"#,
         ] {
-            let legacy = encode_v1_payload(json);
-            let ResolvedToken::Client(legacy_state) = legacy.resolve().unwrap() else {
-                panic!("legacy query checkpoint");
-            };
-            legacy_state.is_valid_for_operation(&operation).unwrap();
-            let current = ContinuationToken::encode(&operation, &legacy_state.root).unwrap();
-            assert!(current.as_str().starts_with(SDK_V2_PREFIX));
-            assert_eq!(decode_payload(&current), json);
-            let ResolvedToken::Client(current_state) = current.resolve().unwrap() else {
-                panic!("current query checkpoint");
-            };
-            assert_eq!(current_state, legacy_state);
-            current_state.is_valid_for_operation(&operation).unwrap();
-            assert!(current_state
-                .is_valid_for_operation(&change_feed_op())
-                .is_err());
+            for prefix in ["c1.", "c2."] {
+                let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+                let input = ContinuationToken::from_string(format!("{prefix}{body}"));
+                let ResolvedToken::Client(input_state) = input.resolve().unwrap() else {
+                    panic!("query checkpoint");
+                };
+                input_state.is_valid_for_operation(&operation).unwrap();
+                let current = ContinuationToken::encode(&operation, &input_state.root).unwrap();
+                assert!(current.as_str().starts_with("c1."));
+                assert_eq!(decode_payload(&current), json);
+                assert_eq!(
+                    legacy_v1::read_query(current.as_str(), "coll_rid"),
+                    input_state.root,
+                );
+                assert_eq!(
+                    legacy_v1::write_query(&input_state.root, "coll_rid"),
+                    current.as_str(),
+                );
+                let ResolvedToken::Client(current_state) = current.resolve().unwrap() else {
+                    panic!("current query checkpoint");
+                };
+                assert_eq!(current_state, input_state);
+                current_state.is_valid_for_operation(&operation).unwrap();
+                assert!(current_state
+                    .is_valid_for_operation(&change_feed_op())
+                    .is_err());
+            }
         }
     }
 

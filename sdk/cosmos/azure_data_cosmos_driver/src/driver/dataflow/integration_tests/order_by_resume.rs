@@ -27,7 +27,7 @@ use super::super::{
 use crate::{
     diagnostics::DiagnosticsContextBuilder,
     models::{
-        effective_partition_key::EffectivePartitionKey, AccountReference, ActivityId,
+        effective_partition_key::EffectivePartitionKey, legacy_v1, AccountReference, ActivityId,
         ContainerProperties, ContainerReference, ContinuationToken, CosmosOperation,
         CosmosResponseHeaders, CosmosStatus, FeedRange, MaxItemCountHint, ResolvedToken,
         SystemProperties,
@@ -453,6 +453,8 @@ async fn drain_one(pipeline: &mut Pipeline, executor: &mut MockRequestExecutor) 
 
 fn round_trip_state(state: PipelineNodeState, op: &CosmosOperation) -> PipelineNodeState {
     let token = ContinuationToken::encode(op, &state).expect("encode succeeds");
+    assert!(token.as_str().starts_with("c1."));
+    assert_eq!(legacy_v1::read_query(token.as_str(), "coll_rid"), state);
     let resolved = token.resolve().expect("decode succeeds");
     match resolved {
         ResolvedToken::Client(token_state) => {
