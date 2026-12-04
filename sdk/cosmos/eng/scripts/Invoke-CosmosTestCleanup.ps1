@@ -8,7 +8,7 @@
 
 & ([System.IO.Path]::Combine($PSScriptRoot, 'Publish-CosmosSpecResults.ps1'))
 
-if ($env:COSSPEC_BACKEND) {
+if ($env:COSSPEC_BACKEND -eq 'live') {
     return
 }
 

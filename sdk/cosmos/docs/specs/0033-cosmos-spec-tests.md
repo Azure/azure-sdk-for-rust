@@ -521,24 +521,24 @@ Enabled backends run in a fixed order: `inmemory`, `emulator`, then `live`.
 The backend key appears in trial names and result files. `cosspec/configs/`
 has example files.
 
-Only `sdk/cosmos/ci.yml` enables dedicated cosspec jobs: Ubuntu in-memory
-across all profiles, Windows public emulator on `SingleRegion`, and Ubuntu
-live basic operations on the existing Session `session-singlewrite` catalog
-account. Their matrices live in `cosspec/pipelines/`. The first two run in
-Build; live shares the existing internal live-stage policy: `RunLiveTests`,
+Only `sdk/cosmos/ci.yml` enables the dedicated Ubuntu live basic-operations
+job on the existing Session `session-singlewrite` catalog account.
+Its matrix lives in `cosspec/pipelines/`. It shares the existing internal
+live-stage policy: `RunLiveTests`,
 scheduled runs, or build definition names ending with `- weekly`.
-The jobs run all unit and documentation tests. In-memory and emulator specs
-are unfiltered. The live matrix's comma-separated `COSSPEC_TEST_GROUPS`
-selects `framework,items,query,resilience`, covering every current group.
+The job runs all unit and documentation tests. The live matrix's comma-separated
+`COSSPEC_TEST_GROUPS` selects `framework,items,query,resilience`, covering every
+current group.
 The launcher translates these into repeated `--group` arguments; it does not
 enumerate individual tests. Capability and known-issue handling is unchanged.
-The new matrices use the existing build and fixed-account matrix-config lists
-without shared-template extensions. `COSSPEC_BACKEND` gates offline invocation
-once from Cosmos package setup, or live invocation from the secret-scoped
-fixed-account pre-test step. The new jobs also run standard SDK package checks,
-with account-backed legacy tests disabled. The launcher does not enumerate
+The matrix uses the existing fixed-account matrix-config list without
+shared-template extensions. `COSSPEC_BACKEND=live` gates invocation from the
+secret-scoped fixed-account pre-test step. The job also runs standard SDK package
+checks, with account-backed legacy tests disabled. The launcher does not enumerate
 legacy targets or E2E catalogs. Each failure
 affects its dedicated job, not execution of legacy workers.
+In-memory and emulator standard-pass CI integration belongs to a separate PR;
+this live-test integration adds no dedicated offline jobs.
 See `eng/pipelines/README.md` for job wiring and `cosspec/README.md` for
 runtime references and local setup.
 
@@ -865,13 +865,10 @@ The following script responsibilities remain deliberately outside Rust:
 - `eng/pipelines/resolve-cosmos-test-account.ps1` remains for legacy consumers.
   Remove it only after its final legacy consumer is retired; cosspec does not
   call it or depend on its synthesized connection string.
-- `eng/scripts/Invoke-CosmosSpecTests.ps1` remains thin backend-selection,
-  exit-status, and artifact glue. The matrices under `cosspec/pipelines`
-  select dedicated rows in the existing package-test jobs. Matrix-gated Cosmos
-  setup hooks launch offline specs once; fixed-account pre-test setup launches
-  live specs without depending on the legacy test inventory. Windows
-  installation, startup/readiness, and guarded emulator shutdown remain
-  PowerShell using existing emulator tooling.
+- `eng/scripts/Invoke-CosmosSpecTests.ps1` remains thin live-configuration,
+  exit-status, and artifact glue. The matrix under `cosspec/pipelines`
+  selects a dedicated row in the existing package-test jobs. Fixed-account
+  pre-test setup launches live specs without depending on the legacy test inventory.
 - Azure CLI remains the transport used by the shared Resource Manager helper.
   Replacing it is a separate engineering choice, not a prerequisite for
   scenario migration.
@@ -885,7 +882,7 @@ their deployment identity and never silently substitute an available key.
 
 | Milestone | Work and dependencies | Exit criteria |
 | --- | --- | --- |
-| Foundation | The prototype infrastructure described above; retain every existing test and legacy matrix cell; add three independent cosspec scenarios | Offline build/tests/lints/docs pass; configs reject inline keys; malformed sources fail without payload disclosure; legacy matrices retain original axes and selection; dedicated matrices select only their intended OS/backend |
+| Foundation | The prototype infrastructure described above; retain existing spec bodies and legacy live coverage; add a dedicated basic-operations live scenario; defer offline standard-pass integration to a separate PR | Offline build/tests/lints/docs pass; configs reject inline keys; malformed sources fail without payload disclosure; legacy live matrices retain original axes and selection; the dedicated matrix selects only its intended OS/backend |
 | Live qualification | First qualify basic operations using catalog/Key Vault access; then add dedicated scenarios for required auth, transport, consistency, and topology coverage | Basic-operations job executes its six eligible SingleRegion prototype trials; later scenarios prove all 16 baseline trials across three Session profiles, both split/merge trials in a verified merge cell, ARM provisioning without keys, and actual Gateway V2 traffic before claiming that broader parity |
 | Lifecycle and item parity | Depends on live qualification; begin with resource, item, patch, batch, and HPK rows | Each migrated legacy case maps to explicit specs, equivalent assertions/datasets, and the same compatible account cells; partial failure and cleanup paths are evidenced |
 | Query and feed parity | Depends on required lifecycle/profile extensions; can proceed independently from resilience migrations | General, ranked, DISTINCT/order/skip-take, and feed contracts retain exact result/checkpoint behavior; split/merge cases preserve topology and continuation evidence |
@@ -901,17 +898,14 @@ feature requirements; an integration target named `emulator` is not proof
 that all its cases are emulator-only. Conversely, an in-memory comparison
 module is not proof that its optional live path runs in CI.
 
-For CI acceptance, inspect the three dedicated scenarios and their generated
-workers. In-memory runs every profile only on Ubuntu; the public emulator runs
-only on Windows, with no additional in-memory trials. Live basic operations
+For CI acceptance, inspect the dedicated live basic-operations scenario. It
 runs only on Ubuntu in internal CI and only against its assigned Session
 `SingleRegion` binding, with six runnable prototype trials. Verify that
 `RunLiveTests=true`, scheduled runs, and weekly builds each enable the live
 cosspec job independently. An ordinary run with the flag false must omit it.
 Other services and all legacy workers must not invoke cosspec.
-Future registered specs enter compatible dedicated scenarios automatically
-when their group is selected. New groups enter the unfiltered in-memory and
-emulator runs automatically and require updating the live matrix.
+Future registered specs enter compatible dedicated live scenarios automatically
+when their group is selected. New groups require updating the live matrix.
 Preserve visible capability skips and known issues; do not globally enable
 strict capability mode to conceal unsupported shared-account controls.
 A configured live cell executing zero eligible specs fails.

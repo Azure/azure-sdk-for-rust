@@ -185,13 +185,13 @@ Diagnostics can supplement this evidence but never replace it.
   containers. Pass `-- --no-cleanup` to skip both the sweep and self-cleaning.
 - Every trial writes a JSON result file with its outcome, resources, and HTTP
   traffic.
-- Cosmos CI runs dedicated Ubuntu in-memory, Windows public-emulator, and
-  Ubuntu live basic-operations jobs, independently of legacy package tests.
+- Cosmos CI runs a dedicated Ubuntu live basic-operations job, independently
+  of the legacy test inventory. In-memory and emulator standard-pass integration
+  belongs to a separate PR.
   The live job follows the live-stage policy: `RunLiveTests=true`, scheduled
-  runs, or weekly builds, in internal CI. In-memory and emulator runs have
-  no group filter. The live matrix selects every current group:
-  `framework`, `items`, `query`, and `resilience`. Each job runs its
-  backend's compatible specs in the selected groups and publishes results
+  runs, or weekly builds, in internal CI. The live matrix selects every current
+  group: `framework`, `items`, `query`, and `resilience`. The job runs the live
+  backend's compatible specs in these groups and publishes results
   as a `cosspec-results-*` artifact. See
   [Run in CI][cosspec-ci].
 

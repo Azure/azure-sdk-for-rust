@@ -31,7 +31,7 @@ steps:
       targetType: inline
       script: |
         if ($env:COSSPEC_BACKEND -eq 'live') {
-          & ./sdk/cosmos/eng/scripts/Invoke-CosmosSpecTests.ps1 -Backend live
+          & ./sdk/cosmos/eng/scripts/Invoke-CosmosSpecTests.ps1
         }
         else {
           & ./sdk/cosmos/eng/pipelines/resolve-cosmos-test-account.ps1

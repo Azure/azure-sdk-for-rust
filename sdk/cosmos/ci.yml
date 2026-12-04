@@ -89,14 +89,6 @@ extends:
     VariableGroups:
     - 'Test Secrets for Cosmos Live Tests - user administered'
     MatrixConfigs:
-      - Name: Cosmos_cosspec_inmemory
-        Path: sdk/cosmos/cosspec/pipelines/inmemory-matrix.json
-        Selection: all
-        GenerateVMJobs: true
-      - Name: Cosmos_cosspec_emulator
-        Path: sdk/cosmos/cosspec/pipelines/emulator-matrix.json
-        Selection: all
-        GenerateVMJobs: true
       - Name: Cosmos_native
         Path: sdk/cosmos/native-test-matrix.json
         Selection: all
@@ -127,12 +119,6 @@ extends:
       - Name: Cosmos_vnext_emulator
         # Four blocking transport/encoding cells; V2 requires real proxy traffic.
         Path: sdk/cosmos/vnext-emulator-matrix.json
-        Selection: all
-        GenerateVMJobs: true
-      - Name: Cosmos_inmemory_emulator
-        # Both blocking jobs use port-zero host configs. Test setup parses the
-        # ready record and exports the OS-assigned account and management URLs.
-        Path: sdk/cosmos/inmemory-emulator-matrix.json
         Selection: all
         GenerateVMJobs: true
       # Public Rust SDK core-operation contracts run independently from the
