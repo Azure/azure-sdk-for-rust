@@ -14,6 +14,27 @@ pub const DEFAULT_MAX_FAN_OUT: u32 = 100;
 /// Default maximum for client-buffered query windows and retained GROUP BY groups.
 pub const DEFAULT_MAX_BUFFERED_QUERY_WINDOW: u64 = 1000;
 
+/// Format used when emitting SDK continuation tokens.
+///
+/// This setting does not restrict which supported formats can be read.
+/// It does not make newly supported operation shapes, such as hierarchical-prefix
+/// change feeds, resumable in SDKs that do not support them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContinuationTokenVersion {
+    /// Emit tokens readable by SDKs that only support the original format.
+    ///
+    /// Change-feed tokens omit the next partition to poll and the start
+    /// position for single-partition feeds, retaining legacy resume behavior.
+    V1,
+    /// Emit tokens that retain change-feed starts and polling progress.
+    ///
+    /// Older SDKs that only support the original format cannot read these
+    /// tokens. This is the driver default; the Rust SDK selects its own default.
+    #[default]
+    V2,
+}
+
 /// Options that shape how an operation is planned into a dataflow pipeline.
 ///
 /// Unlike [`OperationOptions`](crate::options::OperationOptions), which controls
@@ -23,6 +44,13 @@ pub const DEFAULT_MAX_BUFFERED_QUERY_WINDOW: u64 = 1000;
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PlanOptions {
+    /// Format to emit when capturing a continuation token.
+    ///
+    /// Defaults to [`ContinuationTokenVersion::V2`]. Select
+    /// [`ContinuationTokenVersion::V1`] when tokens must be read by older SDKs.
+    /// Both supported formats remain readable regardless of this setting.
+    pub continuation_token_version: ContinuationTokenVersion,
+
     /// Partitions used to calculate ranked full-text statistics.
     ///
     /// Defaults to [`FullTextScoreScope::Global`].
@@ -66,6 +94,7 @@ pub struct PlanOptions {
 impl Default for PlanOptions {
     fn default() -> Self {
         Self {
+            continuation_token_version: ContinuationTokenVersion::V2,
             full_text_score_scope: FullTextScoreScope::default(),
             max_buffered_query_window: DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
             query_plan_mode: QueryPlanMode::LocalPreferred,
@@ -75,6 +104,12 @@ impl Default for PlanOptions {
 }
 
 impl PlanOptions {
+    /// Sets the format used when capturing a continuation token.
+    pub fn with_continuation_token_version(mut self, version: ContinuationTokenVersion) -> Self {
+        self.continuation_token_version = version;
+        self
+    }
+
     /// Sets the partitions used to calculate ranked full-text statistics.
     pub fn with_full_text_score_scope(mut self, scope: FullTextScoreScope) -> Self {
         self.full_text_score_scope = scope;

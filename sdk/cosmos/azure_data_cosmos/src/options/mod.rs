@@ -40,7 +40,7 @@ pub use container::{
 pub use database::{
     CreateDatabaseOptions, DeleteDatabaseOptions, QueryDatabasesOptions, ReadDatabaseOptions,
 };
-pub use feed::{FeedOptions, QueryOptions};
+pub use feed::{ContinuationTokenVersion, FeedOptions, QueryOptions};
 pub use feed_ranges::ReadFeedRangesOptions;
 #[cfg(feature = "unstable_patch")]
 pub use item::PatchItemOptions;

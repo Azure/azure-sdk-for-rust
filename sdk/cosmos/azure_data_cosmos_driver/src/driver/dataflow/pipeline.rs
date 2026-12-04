@@ -193,6 +193,8 @@ impl OperationPlan {
     /// each node's progress. The result can be passed back to
     /// [`CosmosDriver::plan_operation`](crate::driver::CosmosDriver::plan_operation)
     /// (with the same operation) to resume where this plan left off.
+    /// The plan's [`PlanOptions::continuation_token_version`](crate::options::PlanOptions::continuation_token_version)
+    /// selects the emitted format independently of the token used to create it.
     ///
     /// # Errors
     ///
@@ -236,7 +238,11 @@ impl OperationPlan {
                 )
                 .build());
         }
-        ContinuationToken::encode(&self.operation, &self.pipeline.snapshot_state()?)
+        ContinuationToken::encode_with_version(
+            &self.operation,
+            &self.pipeline.snapshot_state()?,
+            self.plan_options.continuation_token_version,
+        )
     }
 
     /// Whether the driver must transcode each page's body back to text before

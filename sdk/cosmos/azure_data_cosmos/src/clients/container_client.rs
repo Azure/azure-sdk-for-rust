@@ -1275,7 +1275,7 @@ impl ContainerClient {
     ///   range, with each request bounded to the prefix.
     /// * `start_from` - Where to begin reading when no continuation token is
     ///   provided. A checkpoint's saved start takes precedence over this value,
-    ///   and saved per-range ETags take precedence over the start. Older
+    ///   and saved per-range ETags take precedence over the start. Legacy
     ///   single-request checkpoints don't record the original start; supply the
     ///   same `start_from` when resuming those checkpoints before the first poll.
     /// * `options` - Optional parameters controlling mode, session token, and paging.
@@ -1287,8 +1287,12 @@ impl ContainerClient {
     /// Older prefix checkpoints that contain a single request's ETag cannot
     /// safely reconstruct per-range positions and are rejected. Unpolled prefix
     /// checkpoints can resume with the original `start_from`.
-    /// New query and change-feed checkpoints use `c2.` and are rejected by
-    /// older SDKs that only support `c1.`.
+    /// Query and change-feed checkpoints use the original format by default.
+    /// Select [`ContinuationTokenVersion::V2`](crate::options::ContinuationTokenVersion::V2)
+    /// through [`ChangeFeedOptions::with_continuation_token_version()`](crate::options::ChangeFeedOptions::with_continuation_token_version)
+    /// only after all token readers have been upgraded. The newer format saves
+    /// the original start for single-partition feeds and the next partition to
+    /// poll; the original format retains legacy checkpoint behavior.
     ///
     /// # AllVersionsAndDeletes limitations
     ///

@@ -2910,12 +2910,14 @@ pub mod options {
     #[derive(Clone, Debug)]
     #[non_exhaustive]
     pub struct PlanOptions {
+        pub continuation_token_version: ContinuationTokenVersion,
         pub full_text_score_scope: crate::options::FullTextScoreScope,
         pub max_buffered_query_window: u64,
         pub query_plan_mode: crate::options::QueryPlanMode,
         pub max_fan_out: u32,
     }
     impl PlanOptions {
+        pub fn with_continuation_token_version(self, version: ContinuationTokenVersion) -> Self;
         pub fn with_full_text_score_scope(self, scope: FullTextScoreScope) -> Self;
         pub fn with_max_buffered_query_window(self, max_buffered_query_window: u64) -> Self;
         pub fn with_max_fan_out(self, max_fan_out: u32) -> Self;
@@ -3191,6 +3193,13 @@ pub mod options {
     impl FromStr for ContentResponseOnWrite {
         type Err = CosmosError;
         fn from_str(s: &str) -> Result<Self, <Self as >::Err>;
+    }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum ContinuationTokenVersion {
+        V1,
+        #[default]
+        V2,
     }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     #[non_exhaustive]

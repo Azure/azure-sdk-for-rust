@@ -4,9 +4,13 @@
 
 ### Features Added
 
+- Added `ContinuationTokenVersion` and query/change-feed option setters to explicitly select the emitted continuation-token format.
+
 ### Breaking Changes
 
 ### Bugs Fixed
+
+- Restored legacy continuation-token emission by default for queries and change feeds to support rolling upgrades and rollbacks; both existing token formats remain readable, while newer change-feed checkpoint state requires explicit opt-in.
 
 ### Other Changes
 

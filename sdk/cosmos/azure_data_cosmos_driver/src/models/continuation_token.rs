@@ -12,9 +12,10 @@
 //! # Token format
 //!
 //! SDK-issued tokens start with a version prefix `c<N>.` followed by a
-//! base64url-no-pad encoded JSON document. New query and change-feed checkpoints
-//! use `c2.`. Supported legacy `c1.` checkpoints remain readable, but SDKs that
-//! only support `c1.` reject `c2.` checkpoints.
+//! base64url-no-pad encoded JSON document. The emission format is selected by
+//! [`PlanOptions::continuation_token_version`](crate::options::PlanOptions::continuation_token_version).
+//! Both supported formats remain readable, but older SDKs that only support
+//! the original format reject newer tokens.
 //! Unsupported versions are rejected with a clear error.
 //!
 //! Resume with the same container, query, and feed scope. Client tokens validate
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     driver::dataflow::PipelineNodeState,
     models::{CosmosOperation, OperationType},
+    options::ContinuationTokenVersion,
 };
 
 const SDK_V1_PREFIX: &str = "c1.";
@@ -64,9 +66,18 @@ impl ContinuationToken {
     }
 
     /// Encodes query or change-feed state as `c2.`.
+    #[cfg(test)]
     pub(crate) fn encode(
         operation: &CosmosOperation,
         root_state: &PipelineNodeState,
+    ) -> crate::error::Result<Self> {
+        Self::encode_with_version(operation, root_state, ContinuationTokenVersion::V2)
+    }
+
+    pub(crate) fn encode_with_version(
+        operation: &CosmosOperation,
+        root_state: &PipelineNodeState,
+        version: ContinuationTokenVersion,
     ) -> crate::error::Result<Self> {
         let token_operation = TokenOperation::for_operation(operation)?;
         let container = operation.container().ok_or_else(|| {
@@ -82,7 +93,7 @@ impl ContinuationToken {
             .is_change_feed()
             .then(|| operation.request_headers().full_fidelity_feed)
             .filter(|&full_fidelity| full_fidelity);
-        let state = TokenState {
+        let mut state = TokenState {
             operation: token_operation,
             rid: container.rid().to_string(),
             root: root_state.clone(),
@@ -107,6 +118,14 @@ impl ContinuationToken {
             next_change_feed_range: None,
         };
 
+        let prefix = match version {
+            ContinuationTokenVersion::V1 => {
+                state.change_feed_start = None;
+                retain_legacy_checkpoint_state(&mut state.root);
+                SDK_V1_PREFIX
+            }
+            ContinuationTokenVersion::V2 => SDK_V2_PREFIX,
+        };
         let json = serde_json::to_vec(&state).map_err(|e| {
             crate::error::CosmosError::builder()
                 .with_status(crate::error::status_codes::SERIALIZATION_RESPONSE_BODY_INVALID)
@@ -115,7 +134,6 @@ impl ContinuationToken {
                 .build()
         })?;
         let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
-        let prefix = SDK_V2_PREFIX;
         let mut out = String::with_capacity(prefix.len() + body.len());
         out.push_str(prefix);
         out.push_str(&body);
@@ -184,6 +202,41 @@ impl ContinuationToken {
 
         // No client-version prefix: treat as an opaque server-issued token.
         Ok(ResolvedToken::ServerOpaque(self.0.clone()))
+    }
+}
+
+fn retain_legacy_checkpoint_state(root: &mut PipelineNodeState) {
+    // Keep field patterns exhaustive so snapshot schema changes require an
+    // explicit legacy-format compatibility decision, even for nested nodes.
+    match root {
+        PipelineNodeState::Drained
+        | PipelineNodeState::Request {
+            server_continuation: _,
+        }
+        | PipelineNodeState::SequentialDrain {
+            left_most_undrained_epk: _,
+            active_tokens: _,
+        }
+        | PipelineNodeState::StreamingOrderedMerge {
+            directions: _,
+            query_fingerprint: _,
+            ranges: _,
+        } => {}
+        PipelineNodeState::UnorderedMerge {
+            active_tokens: _,
+            start_from: _,
+            next_poll_min_epk,
+        } => *next_poll_min_epk = None,
+        PipelineNodeState::SkipTake {
+            remaining_skip: _,
+            remaining_take: _,
+            child,
+        }
+        | PipelineNodeState::Distinct {
+            distinct_type: _,
+            last_hash: _,
+            child,
+        } => retain_legacy_checkpoint_state(child),
     }
 }
 
@@ -388,8 +441,8 @@ mod tests {
     use super::*;
     use crate::driver::dataflow::RangedToken;
     use crate::models::{
-        AccountReference, ContainerProperties, ContainerReference, FeedRange, ItemReference,
-        PartitionKey, PartitionKeyDefinition, SystemProperties,
+        AccountReference, ChangeFeedStartFrom, ContainerProperties, ContainerReference, FeedRange,
+        ItemReference, PartitionKey, PartitionKeyDefinition, SystemProperties,
     };
 
     use url::Url;
@@ -816,6 +869,112 @@ mod tests {
             assert!(current_state
                 .is_valid_for_operation(&change_feed_op())
                 .is_err());
+        }
+    }
+
+    // Frozen pre-c2 wire shapes (62192bf69dac1a3384505971d7deef19eb8282df).
+    // Compare exact payloads, not just a round trip through today's decoder:
+    // adding a correctness-critical field under the old prefix must fail here.
+    #[test]
+    fn legacy_emission_preserves_pre_c2_wire_shapes() {
+        for (operation, json) in [
+            (
+                query_op(),
+                r#"{"op":"Query","rid":"coll_rid","root":{"kind":"drained"}}"#,
+            ),
+            (
+                query_op(),
+                r#"{"op":"Query","rid":"coll_rid","root":{"kind":"request","server_continuation":"server-token"}}"#,
+            ),
+            (
+                query_op(),
+                r#"{"op":"Query","rid":"coll_rid","root":{"kind":"sequential_drain","left_most_undrained_epk":"80","active_tokens":[{"min_epk":"80","max_epk":"FF","server_continuation":"server-token"}]}}"#,
+            ),
+            (
+                query_op(),
+                r#"{"op":"Query","rid":"coll_rid","root":{"kind":"skip_take","remaining_skip":2,"remaining_take":5,"child":{"kind":"request","server_continuation":"server-token"}}}"#,
+            ),
+            (
+                query_op(),
+                r#"{"op":"Query","rid":"coll_rid","root":{"kind":"streaming_ordered_merge","directions":["Ascending"],"query_fingerprint":"fingerprint","ranges":[{"min_epk":"","max_epk":"FF","server_continuation":"server-token","boundary":{"resume_values":[{"type":"string","value":"key"}],"last_rid":"item-rid","skip_count":2}}]}}"#,
+            ),
+            (
+                query_op(),
+                r#"{"op":"Query","rid":"coll_rid","root":{"kind":"distinct","distinct_type":"Ordered","last_hash":"00000000000000000000000000000001","child":{"kind":"request","server_continuation":"server-token"}}}"#,
+            ),
+            (
+                change_feed_op(),
+                r#"{"op":"ChangeFeed","rid":"coll_rid","root":{"kind":"request"}}"#,
+            ),
+            (
+                change_feed_op(),
+                r#"{"op":"ChangeFeed","rid":"coll_rid","root":{"kind":"request","server_continuation":"etag"}}"#,
+            ),
+            (
+                change_feed_avad_op(),
+                r#"{"op":"ChangeFeed","rid":"coll_rid","root":{"kind":"request","server_continuation":"etag"},"cfm":true}"#,
+            ),
+            (
+                change_feed_op(),
+                r#"{"op":"ChangeFeed","rid":"coll_rid","root":{"kind":"unordered_merge","active_tokens":[{"min_epk":"","max_epk":"80","server_continuation":"etag"}],"start_from":{"kind":"beginning"}}}"#,
+            ),
+        ] {
+            let ResolvedToken::Client(state) = encode_v1_payload(json).resolve().unwrap() else {
+                panic!("legacy client token");
+            };
+            let mut root = state.into_root_node_state();
+            if let PipelineNodeState::UnorderedMerge {
+                next_poll_min_epk, ..
+            } = &mut root
+            {
+                *next_poll_min_epk = Some("80".into());
+            }
+            let operation = if operation.is_change_feed() {
+                operation.with_change_feed_start(crate::models::ChangeFeedStartFrom::Beginning)
+            } else {
+                operation
+            };
+            let token = ContinuationToken::encode_with_version(
+                &operation,
+                &root,
+                ContinuationTokenVersion::V1,
+            )
+            .unwrap();
+            assert_eq!(token, encode_v1_payload(json));
+            let ResolvedToken::Client(decoded) = token.resolve().unwrap() else {
+                panic!("legacy client token");
+            };
+            decoded.is_valid_for_operation(&operation).unwrap();
+        }
+    }
+
+    #[test]
+    fn emitted_version_does_not_limit_reading_or_follow_the_input_version() {
+        let operation = change_feed_op().with_change_feed_start(ChangeFeedStartFrom::Now);
+        let root = PipelineNodeState::Request {
+            server_continuation: None,
+        };
+        let issued = ContinuationToken::encode(&operation, &root).unwrap();
+        assert!(issued.as_str().starts_with("c2."));
+        let ResolvedToken::Client(state) = issued.resolve().unwrap() else {
+            panic!("already-issued c2 checkpoint");
+        };
+        assert_eq!(state.change_feed_start(), Some(&ChangeFeedStartFrom::Now));
+        for (version, prefix, saved_start) in [
+            (ContinuationTokenVersion::V1, "c1.", None),
+            (
+                ContinuationTokenVersion::V2,
+                "c2.",
+                Some(&ChangeFeedStartFrom::Now),
+            ),
+        ] {
+            let token =
+                ContinuationToken::encode_with_version(&operation, &state.root, version).unwrap();
+            assert!(token.as_str().starts_with(prefix));
+            let ResolvedToken::Client(decoded) = token.resolve().unwrap() else {
+                panic!("supported client token");
+            };
+            assert_eq!(decoded.change_feed_start(), saved_start);
         }
     }
 
