@@ -15,6 +15,7 @@
 - A durably aborted distributed write transaction (`452`) is retried under a new idempotency token. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 - Distributed transaction session tokens are captured from eligible non-success sub-operations, and malformed tokens, including non-string values, fail under Session consistency before retrying while preserving response diagnostics. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 - Distributed write retry headers now advance after bodyless HTTP `429` responses without counting socket resends; DTX token validation rejects legacy V1 payloads without changing ordinary session-token support. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- The in-memory emulator now negotiates binary responses when the `CosmosBinary` format token carries `+feature` suffixes, such as `CosmosBinary+Base64Strings+NumberArrays+UInt64`. ([#5717](https://github.com/Azure/azure-sdk-for-rust/pull/5717))
 
 ### Other Changes
 

@@ -101,9 +101,9 @@ pub enum FinalStateVia<M: StatusMonitor> {
     Location,
     /// Uses the original request URL for `azure-asyncoperation` POST, PUT, and PATCH operations.
     ///
-    /// With `operation-location`, PUT and PATCH operations fetch the original resource unless
-    /// the terminal response contains `resourceLocation`. POST operations use `resourceLocation`,
-    /// `location`, or the terminal response instead.
+    /// With `operation-location`, this selector does not override `resourceLocation` or the
+    /// method-based defaults: PUT and PATCH fetch the original resource, and POST uses
+    /// `location` when available.
     OriginalUrl,
     /// Extracts a result from the terminal `operation-location` response.
     ///
@@ -192,54 +192,62 @@ impl<M: StatusMonitor> Clone for FinalStateVia<M> {
 
 impl<M: StatusMonitor> Copy for FinalStateVia<M> {}
 
-/// Creates a poller that supports the following Azure Resource Manager polling modes,
-/// applied in priority order:
+/// Creates a poller for an Azure Resource Manager long-running operation.
 ///
-/// 1. `azure-asyncoperation` header: Polls the operation URL from the
-///    `azure-asyncoperation` response header.
-/// 2. `operation-location` header: Polls the operation URL from the
-///    `operation-location` response header.
-/// 3. `location` header: Polls the URL from the `location` response header,
-///    which doubles as the final resource URL once polling completes.
-/// 4. Response body fallback: PUT and PATCH operations poll the original resource URL, reading
-///    operation status from the response body's `properties.provisioningState` field. A missing
-///    provisioning state indicates success.
+/// The request is sent when the poller is first polled or awaited. The initial response selects
+/// the polling protocol in this order:
 ///
-/// Other operations without polling headers complete with their initial response, unless that
-/// response is HTTP 202, which requires a polling URL. The initial request is sent only when the
-/// poller is first polled or awaited. Synchronous completion and successful body or location
-/// polling return the response already received without an additional GET.
+/// 1. `azure-asyncoperation`: GET the header's URL, reading top-level `status` from subsequent
+///    responses. For POST, the initial response always starts polling; other methods use
+///    `properties.provisioningState` from the initial response.
+/// 2. `operation-location`: GET the header's URL, reading top-level `status` from both the
+///    initial response and subsequent responses.
+/// 3. `location`: GET the header's URL, following updated `location` headers. A supplied
+///    `properties.provisioningState` determines completion; otherwise, subsequent HTTP 202
+///    responses continue polling and other successful responses complete the operation.
+/// 4. Without these headers, PUT and PATCH poll the original URL using
+///    `properties.provisioningState`. An initial HTTP 200 without a state or HTTP 204 completes
+///    immediately. HTTP 201 uses a supplied state, or continues polling if absent. HTTP 202
+///    continues polling regardless of its state. Subsequent responses without a state succeed;
+///    an empty subsequent body is an error unless the response is HTTP 204.
 ///
-/// Polling and final GET requests use the original request's `api-version` query parameter,
-/// replacing any version supplied by the service and adding it when absent.
+/// Other methods without polling headers complete with the initial response, except that
+/// POST and DELETE returning HTTP 202 fail because no polling URL is available.
+/// `Completed` also indicates success. An unknown nonempty state continues polling.
+/// A terminal initial state skips monitor GETs, except for POST with `azure-asyncoperation`.
+/// Operation-monitor responses after the initial response require a nonempty `status`,
+/// including when the HTTP status code is 204.
 ///
-/// With `azure-asyncoperation`, the initial response uses `properties.provisioningState`,
-/// except for POST actions, whose initial resource state does not determine action completion.
-/// Subsequent monitor responses use top-level `status`. With `operation-location`, both initial
-/// and subsequent responses use top-level `status`; a terminal initial status skips monitor GETs.
-/// Other resource responses use only `properties.provisioningState`; unrelated resource `status`
-/// fields are ignored.
+/// Awaiting the poller returns the final response typed as [`StatusMonitor::Output`].
+/// Set `final_state_via` from the operation's definition; it affects result retrieval, not
+/// polling protocol selection:
 ///
-/// Location polling continues after HTTP 408, 429, 500, 502, 503, or 504 responses, even after
-/// the pipeline's retries are exhausted, and honors retry delays from those responses.
+/// - With `azure-asyncoperation`, PUT and PATCH fetch the original URL. POST uses the original
+///   URL for [`FinalStateVia::OriginalUrl`], the terminal monitor for
+///   [`FinalStateVia::AzureAsyncOperation`], or the initial `location` header when available.
+///   Other methods use the terminal response. A terminal HTTP 204 skips the final GET.
+/// - With `operation-location`, [`FinalStateVia::Location`] uses the initial `location` header
+///   when available. Otherwise, the terminal body's `resourceLocation` takes precedence,
+///   followed by the original URL for PUT or PATCH and the initial `location` header for POST.
+///   If no link applies, [`FinalStateVia::OperationLocation`] extracts the inline result;
+///   without an extractor, the terminal body supplies the result.
+/// - Body and location polling reuse the terminal response without an additional GET.
 ///
-/// Set `final_state_via` from the operation's definition to customize final-response selection.
-/// Passing `None` follows the polling protocol's method- and response-based rules; it does not
-/// select [`FinalStateVia::Location`]. For `azure-asyncoperation`, PUT and PATCH fetch the original
-/// resource, POST uses `location` when available, and otherwise the terminal response supplies the
-/// result. For `operation-location`, `resourceLocation` takes precedence over those fallbacks.
+/// Pass `None` when no selector is specified to use these method- and response-based defaults.
+/// Operations with no result use `()` as [`StatusMonitor::Output`]. The stream exposes
+/// unmodified polling responses separately from the awaited final result.
 ///
-/// Explicit strategies also follow the original request method:
-/// `azure-asyncoperation` PUT and PATCH operations fetch the original resource; POST operations
-/// can use the terminal response, the original URL, or `location`. For `operation-location`,
-/// [`FinalStateVia::Location`] takes precedence when available, followed by the terminal body's
-/// `resourceLocation`, the original URL for PUT or PATCH, and `location` for POST. Otherwise,
-/// the terminal response supplies the result.
+/// Polling and final GET requests preserve the original `accept` header and use the original
+/// `api-version` query parameter, replacing a service-supplied version when necessary.
+/// Location polling continues after HTTP 408, 429, 500, 502, 503, or 504 even after pipeline
+/// retries are exhausted. Polling honors retry-delay headers, otherwise using
+/// [`PollerOptions::frequency`].
 ///
-/// Final GET requests preserve the original request's `accept` header, if present.
+/// # Errors
 ///
-/// The stream yields unmodified monitor responses. Awaiting the poller returns the final resource
-/// response or the response selected by [`FinalStateVia::OperationLocation`].
+/// Errors are returned when the poller is polled or awaited. They include request failures,
+/// invalid polling URLs or response bodies, missing required polling headers or monitor
+/// status, failed or canceled operations, and errors from an inline result extractor.
 ///
 /// # Panics
 ///
@@ -318,7 +326,7 @@ where
                         break if location_poll {
                             check_success(response, None).await?
                         } else {
-                            response
+                            check_lro_response(response)?
                         };
                     }
                     let retry_after = crate::http::poller::get_retry_after(
@@ -422,8 +430,9 @@ where
                                     if let Some(accept) = accept {
                                         request.insert_header(ACCEPT, accept);
                                     }
-                                    let response =
-                                        pipeline.send(&context, &mut request, None).await?;
+                                    let response = check_lro_response(
+                                        pipeline.send(&context, &mut request, None).await?,
+                                    )?;
                                     let (status, headers, body) = response.deconstruct();
                                     Ok(RawResponse::from_bytes(status, headers, body).into())
                                 })
@@ -488,7 +497,9 @@ impl PollingInfo {
         original_method: Method,
     ) -> crate::Result<PollerStatus> {
         if self.method == PollingMethod::Nop {
-            return if response.status() == StatusCode::Accepted {
+            return if response.status() == StatusCode::Accepted
+                && matches!(original_method, Method::Post | Method::Delete)
+            {
                 Err(crate::Error::new(
                     ErrorKind::DataConversion,
                     "Resource Manager long-running operation response is missing a polling URL",
@@ -497,15 +508,14 @@ impl PollingInfo {
                 Ok(PollerStatus::Succeeded)
             };
         }
-        if response.status() == StatusCode::NoContent {
+        if self.method == PollingMethod::Body && response.status() == StatusCode::NoContent {
             return Ok(PollerStatus::Succeeded);
         }
-        // A POST action can return an existing resource whose provisioning state
-        // does not describe the action.
         if initial
             && self.method == PollingMethod::AzureAsyncOperation
             && original_method == Method::Post
         {
+            // A resource's provisioning state does not describe the POST action's progress.
             return Ok(PollerStatus::InProgress);
         }
 
@@ -538,8 +548,19 @@ impl PollingInfo {
             let monitor: Monitor = json::from_json(response.body())?;
             monitor.properties.and_then(|p| p.provisioning_state)
         };
-        if let Some(status) = status.filter(|status| !status.is_empty()) {
+        let status = status.filter(|status| !status.is_empty());
+        if initial && self.method == PollingMethod::Body {
+            match response.status() {
+                StatusCode::Accepted => return Ok(PollerStatus::InProgress),
+                StatusCode::Created if status.is_none() => return Ok(PollerStatus::InProgress),
+                _ => {}
+            }
+        }
+        if let Some(status) = status {
             return Ok(match PollerStatus::from(status.as_str()) {
+                PollerStatus::UnknownValue(value) if value.eq_ignore_ascii_case("completed") => {
+                    PollerStatus::Succeeded
+                }
                 PollerStatus::UnknownValue(_) => PollerStatus::InProgress,
                 status => status,
             });
@@ -606,16 +627,17 @@ impl PollingInfo {
         response: &Response<M>,
         response_url: &Url,
     ) -> crate::Result<Option<Url>> {
-        if response.status() == StatusCode::NoContent
-            || !matches!(
-                self.method,
-                PollingMethod::AzureAsyncOperation | PollingMethod::OperationLocation
-            )
-        {
+        if !matches!(
+            self.method,
+            PollingMethod::AzureAsyncOperation | PollingMethod::OperationLocation
+        ) {
             return Ok(None);
         }
 
         if self.method == PollingMethod::AzureAsyncOperation {
+            if response.status() == StatusCode::NoContent {
+                return Ok(None);
+            }
             return Ok(match original_method {
                 Method::Put | Method::Patch => Some(resource_url.clone()),
                 Method::Post => match final_state_via {
@@ -655,6 +677,17 @@ impl PollingInfo {
             Method::Post => self.location.clone(),
             _ => None,
         })
+    }
+}
+
+fn check_lro_response(response: RawResponse) -> crate::Result<RawResponse> {
+    if matches!(
+        response.status(),
+        StatusCode::Ok | StatusCode::Created | StatusCode::Accepted | StatusCode::NoContent
+    ) {
+        Ok(response)
+    } else {
+        Err(error_from_response(response))
     }
 }
 
