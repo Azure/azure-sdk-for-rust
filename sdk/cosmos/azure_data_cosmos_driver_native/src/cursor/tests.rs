@@ -8,34 +8,1010 @@ use super::{
     cosmos_cursor_status, fixture, CosmosCursorCompletion, CursorHandle, ResultData,
 };
 use crate::{
+    account_ref::{cosmos_account_ref_free, cosmos_account_ref_with_master_key},
+    bytes::cosmos_bytes_free,
     completion::{
         cosmos_completion_queue_create, cosmos_completion_queue_free,
-        cosmos_completion_queue_shutdown, cosmos_completion_queue_wait,
-        cosmos_operation_handle_free, cosmos_operation_handle_state,
+        cosmos_completion_queue_free_completions, cosmos_completion_queue_shutdown,
+        cosmos_completion_queue_wait, cosmos_operation_handle_free, cosmos_operation_handle_state,
         cosmos_operation_handle_status, CompletionQueue, CosmosCompletion,
         CosmosOperationHandleState, OperationHandle,
     },
     container_ref::{cosmos_container_ref_free, ContainerRefHandle},
     cursor_request::{build_cursor_request, cosmos_cursor_request_init, CosmosCursorRequest},
+    database_ref::{cosmos_database_ref_create, cosmos_database_ref_free},
     diagnostics::{
         cosmos_diagnostics_is_completed, cosmos_diagnostics_is_failure,
         cosmos_diagnostics_request_count, cosmos_diagnostics_to_json, CosmosDiagnosticsVerbosity,
     },
     driver::{cosmos_driver_free, DriverHandle},
     error::{CosmosErrorCode, COSMOS_STATUS_SUCCESS},
-    feed_range::{cosmos_feed_range_for_partition_key, cosmos_feed_range_free},
-    op_request::cosmos_operation_options_default,
-    partition_key::{cosmos_partition_key_free, PartitionKeyHandle},
+    feed_range::{cosmos_feed_range_for_partition_key, CosmosFeedRange, CosmosFeedRangeOwned},
+    op_request::{cosmos_operation_options_default, CosmosHeaderKv, CosmosOperationRequest},
+    options_snapshot::{
+        cosmos_operation_options_snapshot_create, cosmos_operation_options_snapshot_free,
+        cosmos_runtime_set_operation_options,
+    },
+    partition_key::{
+        cosmos_partition_key_free, CosmosPartitionKeyComponent, CosmosPartitionKeyComponentValue,
+        PartitionKeyHandle,
+    },
+    read_many::{
+        cosmos_read_many_open_submit, cosmos_read_many_request_init, CosmosReadManyIdentity,
+        CosmosReadManyParameter, CosmosReadManyRequest,
+    },
+    response_header::{CosmosHeaderId, CosmosValueKind},
     runtime::{cosmos_runtime_free, RuntimeContext},
-    string::view,
+    string::{copy_utf8, view},
+    submit::{
+        cosmos_submit_singleton_operation, cosmos_submit_singleton_operation_with_throughput_submit,
+    },
+    throughput::CosmosThroughputOptions,
 };
 use azure_data_cosmos_driver::options::OperationOptions;
 use std::{
     mem::MaybeUninit,
-    ptr,
+    ops::Deref,
+    ptr::{self, NonNull},
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
+
+#[test]
+fn discovery_force_refresh_and_borrowed_list_lifetimes() {
+    use crate::completion::cosmos_completion_feed_ranges;
+    use crate::submit::cosmos_container_read_feed_ranges_submit;
+    let gate = Arc::new(fixture::Gate::default());
+    let fixture = Fixture::from_handles(fixture::scripted_gated(true, Some(Arc::clone(&gate))), 2);
+    let queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+    let mut rejected = COSMOS_STATUS_SUCCESS;
+    assert!(cosmos_container_read_feed_ranges_submit(
+        fixture.driver,
+        fixture.container,
+        0,
+        fixture.queue,
+        42,
+        &mut rejected,
+    )
+    .is_null());
+    assert_eq!(
+        rejected,
+        CosmosErrorCode::CosmosErrorCodeQueueFormat.as_status_code()
+    );
+    let initial = gate.routing_reads.load(Ordering::SeqCst);
+    for refresh in [0, 1] {
+        let mut status = COSMOS_STATUS_SUCCESS;
+        let op = cosmos_container_read_feed_ranges_submit(
+            fixture.driver,
+            fixture.container,
+            refresh,
+            queue,
+            42,
+            &mut status,
+        );
+        assert_eq!(status, COSMOS_STATUS_SUCCESS);
+        fixture.drive(op);
+        let mut completion = MaybeUninit::<CosmosCompletion>::uninit();
+        assert_eq!(
+            cosmos_completion_queue_wait(queue, completion.as_mut_ptr(), 1, 0),
+            1
+        );
+        // SAFETY: wait returned one initialized completion.
+        let mut completion = unsafe { completion.assume_init() };
+        assert_eq!(completion.user_data, 42);
+        assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
+        let list = cosmos_completion_feed_ranges(&completion);
+        assert_eq!(cosmos_completion_feed_ranges(&completion), list);
+        assert!(!list.is_null());
+        // SAFETY: completion owns the entries; copy before freeing it.
+        let copied = unsafe {
+            assert_eq!((*list).count, 2);
+            let ranges = std::slice::from_raw_parts((*list).ranges, (*list).count);
+            (
+                copy_utf8(ranges[1].min_inclusive).unwrap(),
+                copy_utf8(ranges[1].max_exclusive).unwrap(),
+            )
+        };
+        completion.free_inner();
+        cosmos_operation_handle_free(op);
+        assert_eq!(copied, ("80".to_owned(), "FF".to_owned()));
+        assert!(cosmos_completion_feed_ranges(&completion).is_null());
+        assert_eq!(
+            gate.routing_reads.load(Ordering::SeqCst),
+            initial + refresh as usize
+        );
+    }
+    gate.routing_failure.store(true, Ordering::Release);
+    let op = cosmos_container_read_feed_ranges_submit(
+        fixture.driver,
+        fixture.container,
+        1,
+        queue,
+        42,
+        ptr::null_mut(),
+    );
+    fixture.drive(op);
+    let mut completion = MaybeUninit::<CosmosCompletion>::uninit();
+    assert_eq!(
+        cosmos_completion_queue_wait(queue, completion.as_mut_ptr(), 1, 0),
+        1
+    );
+    // SAFETY: wait returned one initialized completion.
+    let mut completion = unsafe { completion.assume_init() };
+    assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
+    let list = cosmos_completion_feed_ranges(&completion);
+    assert!(!list.is_null());
+    // SAFETY: completion still owns the list.
+    assert_eq!(unsafe { (*list).count }, 2);
+    completion.free_inner();
+    cosmos_operation_handle_free(op);
+    cosmos_completion_queue_free(queue);
+}
+
+#[test]
+fn discovery_without_resolvable_topology_fails_with_topology_substatus() {
+    use crate::completion::cosmos_completion_feed_ranges;
+    use crate::submit::cosmos_container_read_feed_ranges_submit;
+    let warm = Fixture::scripted();
+    let container = ContainerRefHandle::from_ptr(warm.container)
+        .unwrap()
+        .inner
+        .clone();
+    // A second driver has a cold routing cache; its transport serves no ranges.
+    let gate = Arc::new(fixture::Gate::default());
+    gate.empty_routing.store(true, Ordering::Release);
+    let (runtime, driver) = fixture::scripted_gated(true, Some(Arc::clone(&gate)));
+    let cold = Fixture {
+        runtime,
+        driver,
+        container: ContainerRefHandle::into_raw(container),
+        queue: cosmos_completion_queue_create(runtime, ptr::null()),
+        partition_key: Box::into_raw(Box::new(PartitionKeyHandle {
+            inner: azure_data_cosmos_driver::models::PartitionKey::from("pk-0"),
+        })),
+    };
+    let op = cosmos_container_read_feed_ranges_submit(
+        cold.driver,
+        cold.container,
+        0,
+        cold.queue,
+        7,
+        ptr::null_mut(),
+    );
+    cold.drive(op);
+    let mut completion = MaybeUninit::<CosmosCompletion>::uninit();
+    assert_eq!(
+        cosmos_completion_queue_wait(cold.queue, completion.as_mut_ptr(), 1, 0),
+        1
+    );
+    // SAFETY: wait returned one initialized completion.
+    let mut completion = unsafe { completion.assume_init() };
+    assert_eq!(completion.user_data, 7);
+    assert_eq!(completion.status.0 >> 16, 503);
+    assert_eq!(completion.status.0 & 0xffff, 20305);
+    assert!(gate.routing_reads.load(Ordering::SeqCst) > 0);
+    assert!(cosmos_completion_feed_ranges(&completion).is_null());
+    completion.free_inner();
+    cosmos_operation_handle_free(op);
+}
+
+#[test]
+fn epk_scopes_keep_exact_bounds_and_rejections_never_widen_including_points() {
+    for (min, max) in [("10", "20"), ("10", "10")] {
+        for mode in [0, 1, 2] {
+            let gate = Arc::new(fixture::Gate::default());
+            *gate.expected_scope.lock().unwrap() = Some((min.to_owned(), max.to_owned()));
+            let fixture =
+                Fixture::from_handles(fixture::scripted_gated(true, Some(Arc::clone(&gate))), 2);
+            let range = CosmosFeedRange {
+                min_inclusive: view(min.as_bytes()),
+                max_exclusive: view(max.as_bytes()),
+            };
+            let mut request = fixture.request();
+            request.operation.partition_key = ptr::null();
+            request.operation.feed_range = &range;
+            request.change_feed_mode = mode;
+            request.operation.kind = if mode == 0 { 17 } else { 0 };
+            request.start_from = u32::from(mode != 0);
+            let body = br#"{"query":"SELECT TOP 6 * FROM c ORDER BY c.rank"}"#;
+            let mut options = cosmos_operation_options_default();
+            options.query_plan_mode = 2;
+            request.operation.options = &options;
+            if mode == 0 {
+                request.operation.body = body.as_ptr();
+                request.operation.body_len = body.len();
+            }
+            let opened = fixture.receive(cosmos_cursor_open_submit(
+                fixture.driver,
+                &request,
+                fixture.queue,
+                0,
+                ptr::null_mut(),
+            ));
+            // SAFETY: receive transfers ownership of a completion allocated by the queue.
+            let status = unsafe { opened.as_ref() }
+                .expect("scoped cursor open returned a null completion")
+                .common
+                .status;
+            if min == max {
+                assert_eq!(status.0 & 0xffff, if mode == 0 { 20302 } else { 20305 });
+                assert_eq!(gate.scoped_reads.load(Ordering::SeqCst), 0);
+                cosmos_cursor_completion_free(opened);
+                continue;
+            }
+            // SAFETY: this test owns the completion until after diagnostics are read.
+            let message = unsafe { opened.as_ref() }
+                .expect("scoped cursor open returned a null completion")
+                .common
+                .message;
+            let message = (!message.is_null()).then(|| {
+                // SAFETY: a non-null message is NUL-terminated and owned by the live completion.
+                unsafe { std::ffi::CStr::from_ptr(message) }
+            });
+            assert_eq!(
+                status, COSMOS_STATUS_SUCCESS,
+                "min={min} max={max} mode={mode}: {message:?}",
+            );
+            let cursor = cosmos_cursor_completion_take_cursor(opened);
+            cosmos_cursor_completion_free(opened);
+            let page = fixture.receive(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
+            // SAFETY: this test owns the live completion until it is freed below.
+            let completion =
+                unsafe { page.as_ref() }.expect("scoped cursor next returned a null completion");
+            if mode == 0 {
+                assert_eq!(completion.common.status, COSMOS_STATUS_SUCCESS);
+            } else {
+                assert_eq!(completion.common.http_status_code, 400);
+                assert_eq!(completion.common.status.0 & 0xffff, 1001);
+                assert_eq!(completion.common.is_from_wire, 1);
+            }
+            assert!(gate.scoped_reads.load(Ordering::SeqCst) >= 1);
+            if mode != 0 {
+                assert_eq!(gate.scoped_reads.load(Ordering::SeqCst), 1);
+            }
+            cosmos_cursor_completion_free(page);
+            cosmos_cursor_free(cursor);
+        }
+    }
+}
+
+#[test]
+fn disjoint_partition_equality_opens_and_resumes_at_end() {
+    let fixture = Fixture::new(2);
+    // Hash V2 keys (including the fixture's pk-0) are below 40.
+    let range = CosmosFeedRange {
+        min_inclusive: view(b"80"),
+        max_exclusive: view(b"C0"),
+    };
+    let query = br#"{"query":"SELECT * FROM c WHERE c.pk = 'pk-0'"}"#;
+    let mut request = fixture.request();
+    request.operation.feed_range = &range;
+    request.operation.body = query.as_ptr();
+    request.operation.body_len = query.len();
+    let cursor = fixture.open(&request);
+    let end = fixture.receive_owned(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
+    assert_eq!(end.common.status, COSMOS_STATUS_SUCCESS);
+    assert_eq!(end.result_kind, 4);
+    let checkpoint =
+        fixture.receive_owned(cosmos_cursor_checkpoint_submit(cursor, 0, ptr::null_mut()));
+    assert_eq!(checkpoint.common.status, COSMOS_STATUS_SUCCESS);
+    assert_ne!(checkpoint.checkpoint.len, 0);
+    cosmos_cursor_free(cursor);
+    request.operation.continuation_token = checkpoint.checkpoint;
+    let resumed = fixture.open(&request);
+    let end = fixture.receive_owned(cosmos_cursor_next_submit(resumed, 0, ptr::null_mut()));
+    assert_eq!(end.common.status, COSMOS_STATUS_SUCCESS);
+    assert_eq!(end.result_kind, 4);
+    cosmos_cursor_free(resumed);
+}
+
+#[test]
+fn change_feed_resumes_only_remaining_changes_in_explicit_bounds() {
+    let fixture = Fixture::scripted();
+    let range = CosmosFeedRange {
+        min_inclusive: view(b"10"),
+        max_exclusive: view(b"20"),
+    };
+    let mut request = fixture.request();
+    request.operation.kind = 0;
+    request.operation.feed_range = &range;
+    request.change_feed_mode = 1;
+    request.start_from = 1;
+    let cursor = fixture.open(&request);
+    let next =
+        |cursor| fixture.receive_owned(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
+    let first = next(cursor);
+    assert_eq!(
+        documents(first.as_ptr()),
+        [serde_json::json!({"id":"first"})]
+    );
+    let checkpoint =
+        fixture.receive_owned(cosmos_cursor_checkpoint_submit(cursor, 0, ptr::null_mut()));
+    assert_eq!(checkpoint.common.status, COSMOS_STATUS_SUCCESS);
+    assert_ne!(checkpoint.checkpoint.len, 0);
+    cosmos_cursor_free(cursor);
+    request.operation.continuation_token = checkpoint.checkpoint;
+    request.start_from = 0;
+    let resumed = fixture.open(&request);
+    let second = next(resumed);
+    assert_eq!(
+        documents(second.as_ptr()),
+        [serde_json::json!({"id":"second"})]
+    );
+    let idle = next(resumed);
+    assert_eq!(idle.common.http_status_code, 304);
+    assert!(documents(idle.as_ptr()).is_empty());
+    cosmos_cursor_free(resumed);
+}
+
+#[test]
+fn too_many_partition_key_components_clear_native_bounds() {
+    let fixture = Fixture::scripted();
+    let key = PartitionKeyHandle {
+        inner: ("tenant", "user").into(),
+    };
+    let mut out = CosmosFeedRangeOwned::default();
+    out.range.min_inclusive = view(b"10");
+    out.range.max_exclusive = view(b"20");
+    out.storage.len = 1;
+    let status = cosmos_feed_range_for_partition_key(fixture.container, &key, &mut out);
+    assert_eq!((status.0 >> 16, status.0 & 0xffff), (400, 20101));
+    assert!(out.range.min_inclusive.is_unset());
+    assert!(out.range.max_exclusive.is_unset());
+    assert!(out.storage.ptr.is_null());
+    assert_eq!(out.storage.len, 0);
+}
+
+#[test]
+fn logical_scope_is_carried_by_key_not_bounds_in_queries_and_change_feeds() {
+    let fixture = Fixture::from_handles(fixture::scripted_hpk(true), 2);
+    let ordinary_queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+    for mode in [0, 1, 2] {
+        for levels in 1..=3 {
+            let components = ["tenant", "user", "device"]
+                .iter()
+                .map(|s| CosmosPartitionKeyComponent {
+                    kind: 0,
+                    value: CosmosPartitionKeyComponentValue {
+                        string_value: view(s.as_bytes()),
+                    },
+                })
+                .collect::<Vec<_>>();
+            // SAFETY: components are initialized and live.
+            let pk = unsafe {
+                crate::partition_key::partition_key_from_components(components.as_ptr(), levels)
+            }
+            .unwrap();
+            let key = Box::new(PartitionKeyHandle { inner: pk.clone() });
+            let mut output = CosmosFeedRangeOwned::default();
+            assert_eq!(
+                cosmos_feed_range_for_partition_key(fixture.container, &*key, &mut output),
+                COSMOS_STATUS_SUCCESS
+            );
+            let mut request = fixture.request();
+            request.change_feed_mode = mode;
+            request.operation.kind = if mode == 0 { 17 } else { 0 };
+            request.start_from = u32::from(mode != 0);
+            request.operation.feed_range = &output.range;
+            // SAFETY: the initialized request and bound storage are live.
+            let bounds_only = unsafe { build_cursor_request(&request) }.unwrap();
+            assert!(bounds_only.operation.partition_key().is_none());
+            assert!(!bounds_only
+                .operation
+                .target()
+                .unwrap()
+                .is_logical_partition());
+            for inline in [false, true] {
+                request.operation.partition_key = if inline { ptr::null() } else { &*key };
+                request.operation.partition_key_components = if inline {
+                    components.as_ptr()
+                } else {
+                    ptr::null()
+                };
+                request.operation.partition_key_len = if inline { levels } else { 0 };
+                // SAFETY: computed views stay live until output.storage is freed.
+                let min = unsafe { copy_utf8(output.range.min_inclusive) }.unwrap();
+                // SAFETY: same output lifetime.
+                let max = unsafe { copy_utf8(output.range.max_exclusive) }.unwrap();
+                for (lowercase, padding) in [(false, ""), (true, ""), (true, "00")] {
+                    let min = format!(
+                        "{}{padding}",
+                        if lowercase {
+                            min.to_lowercase()
+                        } else {
+                            min.clone()
+                        }
+                    );
+                    let max = format!(
+                        "{}{padding}",
+                        if lowercase {
+                            max.to_lowercase()
+                        } else {
+                            max.clone()
+                        }
+                    );
+                    let equivalent = CosmosFeedRange {
+                        min_inclusive: view(min.as_bytes()),
+                        max_exclusive: view(max.as_bytes()),
+                    };
+                    request.operation.feed_range = &equivalent;
+                    let mut status = COSMOS_STATUS_SUCCESS;
+                    assert!(cosmos_cursor_open_submit(
+                        fixture.driver,
+                        &request,
+                        fixture.queue,
+                        0,
+                        &mut status,
+                    )
+                    .is_null());
+                    assert_eq!(
+                        status,
+                        CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+                    );
+                    if mode == 0 {
+                        for submit in [
+                            crate::submit::cosmos_submit_operation,
+                            crate::submit::cosmos_submit_singleton_operation,
+                        ] {
+                            assert!(submit(
+                                fixture.driver,
+                                &request.operation,
+                                ordinary_queue,
+                                0,
+                                &mut status
+                            )
+                            .is_null());
+                            assert_eq!(
+                                status,
+                                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+                            );
+                        }
+                    }
+                }
+                request.operation.feed_range = ptr::null();
+                // SAFETY: the initialized request, bound storage, and key are live.
+                let built = unsafe { build_cursor_request(&request) }.unwrap();
+                assert_eq!(built.operation.partition_key(), Some(&pk));
+                assert!(built.operation.target().unwrap().is_logical_partition());
+                assert_eq!(
+                    built.operation.target().unwrap().min_inclusive(),
+                    bounds_only.operation.target().unwrap().min_inclusive()
+                );
+                if mode == 0 {
+                    // SAFETY: the same inputs also exercise the non-cursor query submit conversion.
+                    let direct =
+                        unsafe { crate::op_request::build_request(&request.operation) }.unwrap();
+                    assert_eq!(direct.operation.partition_key(), Some(&pk));
+                }
+                // SAFETY: key-only input is live.
+                assert_eq!(
+                    unsafe { build_cursor_request(&request) }
+                        .unwrap()
+                        .operation
+                        .partition_key(),
+                    Some(&pk)
+                );
+            }
+            // SAFETY: all inputs remain live until this final conversion.
+            let retained = unsafe { build_cursor_request(&request) }.unwrap();
+            cosmos_bytes_free(output.storage);
+            drop(key);
+            drop(components);
+            assert!(!bounds_only
+                .operation
+                .target()
+                .unwrap()
+                .is_logical_partition());
+            assert_eq!(retained.operation.partition_key(), Some(&pk));
+        }
+    }
+    cosmos_completion_queue_free(ordinary_queue);
+}
+
+#[test]
+fn invalid_bounds_or_combined_selectors_fail_synchronously_without_execution() {
+    let fixture = Fixture::scripted();
+    for mode in [0, 1, 2] {
+        for (min, max, with_key) in [
+            ("80", "10", false),
+            ("0", "FF", false),
+            ("GG", "FF", false),
+            ("", "FF", true),
+            ("10", "20", true),
+        ] {
+            let range = CosmosFeedRange {
+                min_inclusive: view(min.as_bytes()),
+                max_exclusive: view(max.as_bytes()),
+            };
+            let mut request = fixture.request();
+            request.operation.kind = if mode == 0 { 17 } else { 0 };
+            request.change_feed_mode = mode;
+            request.start_from = u32::from(mode != 0);
+            request.operation.feed_range = &range;
+            request.operation.partition_key = if with_key {
+                fixture.partition_key
+            } else {
+                ptr::null()
+            };
+            let mut status = COSMOS_STATUS_SUCCESS;
+            assert!(cosmos_cursor_open_submit(
+                fixture.driver,
+                &request,
+                fixture.queue,
+                0,
+                &mut status
+            )
+            .is_null());
+            assert_eq!(
+                status,
+                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+            );
+            if mode == 0 {
+                // SAFETY: same invalid inputs are checked by the non-cursor path.
+                assert!(unsafe { crate::op_request::build_request(&request.operation) }.is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn range_and_key_inputs_are_owned_after_request_conversion() {
+    let fixture = Fixture::scripted();
+    for mode in [0, 1, 2] {
+        let mut min = b"10".to_vec();
+        let mut max = b"20".to_vec();
+        let range = CosmosFeedRange {
+            min_inclusive: view(&min),
+            max_exclusive: view(&max),
+        };
+        let mut request = fixture.request();
+        request.operation.kind = if mode == 0 { 17 } else { 0 };
+        request.change_feed_mode = mode;
+        request.start_from = u32::from(mode != 0);
+        request.operation.feed_range = &range;
+        // SAFETY: host-owned bounds are live during conversion.
+        let built = unsafe { build_cursor_request(&request) }.unwrap();
+        min.fill(b'X');
+        max.fill(b'X');
+        assert_eq!(
+            built.operation.target().unwrap().min_inclusive().to_hex(),
+            "10"
+        );
+        assert_eq!(
+            built.operation.target().unwrap().max_exclusive().to_hex(),
+            "20"
+        );
+    }
+}
+
+#[test]
+fn typed_creation_throughput_preserves_native_header_inheritance_and_copies_input() {
+    let fixture = Fixture::scripted();
+    let queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+    let mut account = ptr::null_mut();
+    let mut database = ptr::null_mut();
+    assert_eq!(
+        cosmos_account_ref_with_master_key(
+            view(b"https://eastus.emulator.local"),
+            view(b"ZW11bGF0b3Ita2V5"),
+            &mut account,
+            ptr::null_mut()
+        ),
+        COSMOS_STATUS_SUCCESS
+    );
+    assert_eq!(
+        cosmos_database_ref_create(account, view(b"testdb"), &mut database),
+        COSMOS_STATUS_SUCCESS
+    );
+    let mut runtime_headers = [
+        CosmosHeaderKv {
+            name: view(b"x-test-inherited"),
+            value: view(b"runtime"),
+        },
+        CosmosHeaderKv {
+            name: view(b"x-ms-offer-throughput"),
+            value: view(b"111"),
+        },
+    ];
+    let mut client_headers = [
+        CosmosHeaderKv {
+            name: view(b"x-test-inherited"),
+            value: view(b"client"),
+        },
+        CosmosHeaderKv {
+            name: view(b"x-ms-offer-throughput"),
+            value: view(b"222"),
+        },
+    ];
+    let mut runtime_options = cosmos_operation_options_default();
+    runtime_options.binary_encoding_enabled = 1;
+    runtime_options.custom_headers = runtime_headers.as_ptr();
+    runtime_options.custom_headers_len = runtime_headers.len();
+    // SAFETY: fixture runtime and borrowed header views remain live.
+    assert_eq!(
+        unsafe { cosmos_runtime_set_operation_options(fixture.runtime, &runtime_options) },
+        COSMOS_STATUS_SUCCESS
+    );
+    let mut client = cosmos_operation_options_default();
+    client.custom_headers = client_headers.as_ptr();
+    client.custom_headers_len = client_headers.len();
+    for use_client in [false, true] {
+        for kind in [1, 9] {
+            for mode in 0..=8 {
+                let inherited_autoscale = (2..=4).contains(&mode) || mode == 7;
+                runtime_headers[1] = CosmosHeaderKv {
+                    name: view(if inherited_autoscale {
+                        b"x-ms-cosmos-offer-autopilot-settings"
+                    } else {
+                        b"x-ms-offer-throughput"
+                    }),
+                    value: view(if inherited_autoscale {
+                        b"{\"maxThroughput\":1111}"
+                    } else {
+                        b"111"
+                    }),
+                };
+                client_headers[1] = CosmosHeaderKv {
+                    name: runtime_headers[1].name,
+                    value: view(if inherited_autoscale {
+                        b"{\"maxThroughput\":2222}"
+                    } else {
+                        b"222"
+                    }),
+                };
+                // SAFETY: the live arrays are copied by this runtime-defaults call.
+                assert_eq!(
+                    unsafe {
+                        cosmos_runtime_set_operation_options(fixture.runtime, &runtime_options)
+                    },
+                    COSMOS_STATUS_SUCCESS
+                );
+                let mut snapshot = ptr::null_mut();
+                let mut timeout = -2;
+                // SAFETY: live fixture and header views; output slots are writable.
+                assert_eq!(
+                    unsafe {
+                        cosmos_operation_options_snapshot_create(
+                            fixture.runtime,
+                            if use_client { &client } else { ptr::null() },
+                            ptr::null(),
+                            &mut snapshot,
+                            &mut timeout,
+                        )
+                    },
+                    COSMOS_STATUS_SUCCESS
+                );
+                let mut request = fixture.request().operation;
+                request.kind = kind;
+                request.account = account;
+                request.database = database;
+                request.container = ptr::null();
+                request.partition_key = ptr::null();
+                request.options_snapshot = snapshot;
+                if mode == 1 && !use_client {
+                    request.options_snapshot = ptr::null();
+                }
+                request.precondition_kind = 1;
+                request.precondition_etag = view(b"typed-etag");
+                let body = creation_body(kind);
+                request.body = body.as_ptr();
+                request.body_len = body.len();
+                let mut throughput = unset_throughput();
+                if mode == 1 || mode == 7 {
+                    throughput.throughput_kind = 1;
+                    throughput.manual_throughput = 400;
+                } else if (2..=4).contains(&mode) || mode == 8 {
+                    throughput.throughput_kind = 2;
+                    throughput.autoscale_max_throughput = 4000;
+                    throughput.has_auto_upgrade_policy = u8::from(mode >= 3);
+                    throughput.has_throughput_policy = u8::from(mode == 4);
+                    throughput.increment_percent = if mode == 4 { 25 } else { 0 };
+                }
+                let mut status = COSMOS_STATUS_SUCCESS;
+                let op = if mode == 5 {
+                    cosmos_submit_singleton_operation(
+                        fixture.driver,
+                        &request,
+                        queue,
+                        42,
+                        &mut status,
+                    )
+                } else {
+                    cosmos_submit_singleton_operation_with_throughput_submit(
+                        fixture.driver,
+                        &request,
+                        if mode == 0 { ptr::null() } else { &throughput },
+                        queue,
+                        42,
+                        &mut status,
+                    )
+                };
+                if mode >= 7 {
+                    assert!(op.is_null());
+                    assert_eq!(
+                        status,
+                        CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+                    );
+                    assert_no_completion(queue);
+                    // SAFETY: failed submit did not take ownership of this snapshot.
+                    unsafe { cosmos_operation_options_snapshot_free(snapshot) };
+                    continue;
+                }
+                assert!(!op.is_null());
+                assert_eq!(status, COSMOS_STATUS_SUCCESS);
+                if mode == 1 && !use_client {
+                    runtime_headers[1] = CosmosHeaderKv {
+                        name: view(b"x-ms-cosmos-offer-autopilot-settings"),
+                        value: view(b"{\"maxThroughput\":1111}"),
+                    };
+                    // SAFETY: typed submit already captured its configuration.
+                    assert_eq!(
+                        unsafe {
+                            cosmos_runtime_set_operation_options(fixture.runtime, &runtime_options)
+                        },
+                        COSMOS_STATUS_SUCCESS
+                    );
+                }
+                *std::hint::black_box(&mut throughput) = unset_throughput();
+                // SAFETY: submit copied the snapshot; caller releases its owned handle.
+                unsafe { cosmos_operation_options_snapshot_free(snapshot) };
+                fixture.drive(op);
+                let mut completion = MaybeUninit::<CosmosCompletion>::uninit();
+                assert_eq!(
+                    cosmos_completion_queue_wait(queue, completion.as_mut_ptr(), 1, 1000),
+                    1
+                );
+                // SAFETY: queue initialized the completion and owns its live body bytes.
+                let mut completion = unsafe { completion.assume_init() };
+                assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
+                assert_eq!(completion.http_status_code, 201);
+                // SAFETY: the completion retains its body allocation until freed below.
+                let echoed: serde_json::Value = serde_json::from_slice(unsafe {
+                    std::slice::from_raw_parts(completion.body, completion.body_len)
+                })
+                .unwrap();
+                assert_eq!(
+                    echoed["inherited"],
+                    if use_client { "client" } else { "runtime" }
+                );
+                assert_eq!(echoed["ifMatch"], "typed-etag");
+                if mode == 1 {
+                    assert_eq!(echoed["throughput"], "400");
+                    assert!(echoed["autoscale"].is_null());
+                } else if (2..=4).contains(&mode) {
+                    assert!(echoed["throughput"].is_null());
+                    let expected = match mode {
+                        2 => serde_json::json!({"maxThroughput":4000}),
+                        3 => serde_json::json!({"maxThroughput":4000,"autoUpgradePolicy":{}}),
+                        _ => {
+                            serde_json::json!({"maxThroughput":4000,"autoUpgradePolicy":{"throughputPolicy":{"incrementPercent":25}}})
+                        }
+                    };
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(
+                            echoed["autoscale"].as_str().unwrap()
+                        )
+                        .unwrap(),
+                        expected
+                    );
+                } else {
+                    assert_eq!(echoed["throughput"], if use_client { "222" } else { "111" });
+                }
+                cosmos_completion_queue_free_completions(&mut completion, 1);
+                cosmos_operation_handle_free(op);
+            }
+        }
+    }
+    runtime_options.custom_headers_len = 1;
+    // SAFETY: the live array is copied by this runtime-defaults call.
+    assert_eq!(
+        unsafe { cosmos_runtime_set_operation_options(fixture.runtime, &runtime_options) },
+        COSMOS_STATUS_SUCCESS
+    );
+    let mut throughput = unset_throughput();
+    throughput.throughput_kind = 1;
+    throughput.manual_throughput = 400;
+    let body = creation_body(9);
+    let mut request = fixture.request().operation;
+    request.account = account;
+    request.database = database;
+    request.container = ptr::null();
+    request.partition_key = ptr::null();
+    request.options_snapshot = ptr::null();
+    request.body = body.as_ptr();
+    request.body_len = body.len();
+    let mut request_headers = [
+        CosmosHeaderKv {
+            name: view(b"x-test-inherited"),
+            value: view(b"request"),
+        },
+        CosmosHeaderKv {
+            name: view(b"x-ms-cosmos-offer-autopilot-settings"),
+            value: view(b"{\"maxThroughput\":3333}"),
+        },
+    ];
+    let mut request_options = cosmos_operation_options_default();
+    request_options.custom_headers = request_headers.as_ptr();
+    request_options.custom_headers_len = request_headers.len();
+    request.options = &request_options;
+    let rejected = |request: &CosmosOperationRequest, out_pre_error: bool| {
+        let mut status = COSMOS_STATUS_SUCCESS;
+        assert!(cosmos_submit_singleton_operation_with_throughput_submit(
+            fixture.driver,
+            request,
+            &throughput,
+            queue,
+            0,
+            if out_pre_error {
+                &mut status
+            } else {
+                ptr::null_mut()
+            }
+        )
+        .is_null());
+        if out_pre_error {
+            assert_eq!(
+                status,
+                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+            );
+        }
+        assert_no_completion(queue);
+    };
+    // Per-request opposite-mode headers conflict like inherited ones.
+    for kind in [1, 9] {
+        request.kind = kind;
+        let body = creation_body(kind);
+        request.body = body.as_ptr();
+        request.body_len = body.len();
+        rejected(&request, true);
+        rejected(&request, false);
+    }
+    // Kinds adjacent to CreateContainer and feed kinds stay unsupported.
+    request_options.custom_headers_len = 1;
+    request.options = &request_options;
+    for kind in [8, 10] {
+        request.kind = kind;
+        rejected(&request, true);
+    }
+    rejected(&fixture.request().operation, true);
+    request.kind = 9;
+    request_headers[1] = CosmosHeaderKv {
+        name: view(b"x-ms-offer-throughput"),
+        value: view(b"333"),
+    };
+    request_options.custom_headers = request_headers.as_ptr();
+    request_options.custom_headers_len = request_headers.len();
+    request.options = &request_options;
+    let mut status = COSMOS_STATUS_SUCCESS;
+    let op = cosmos_submit_singleton_operation_with_throughput_submit(
+        fixture.driver,
+        &request,
+        &throughput,
+        queue,
+        0,
+        &mut status,
+    );
+    assert!(!op.is_null());
+    assert_eq!(status, COSMOS_STATUS_SUCCESS);
+    fixture.drive(op);
+    let mut completion = MaybeUninit::<CosmosCompletion>::uninit();
+    assert_eq!(
+        cosmos_completion_queue_wait(queue, completion.as_mut_ptr(), 1, 1000),
+        1
+    );
+    // SAFETY: queue initialized the completion and owns its live body bytes.
+    let mut completion = unsafe { completion.assume_init() };
+    assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
+    assert_eq!(completion.http_status_code, 201);
+    // SAFETY: the completion retains its body allocation until freed below.
+    let echoed: serde_json::Value = serde_json::from_slice(unsafe {
+        std::slice::from_raw_parts(completion.body, completion.body_len)
+    })
+    .unwrap();
+    assert_eq!(echoed["inherited"], "request");
+    assert_eq!(echoed["throughput"], "400");
+    assert!(echoed["autoscale"].is_null());
+    cosmos_completion_queue_free_completions(&mut completion, 1);
+    cosmos_operation_handle_free(op);
+    cosmos_completion_queue_free(queue);
+    cosmos_database_ref_free(database);
+    cosmos_account_ref_free(account);
+}
+
+#[test]
+fn typed_throughput_rejects_unsupported_kind_before_reading_body() {
+    let fixture = Fixture::scripted();
+    let queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+    let unset = unset_throughput();
+    let mut throughput = unset_throughput();
+    throughput.throughput_kind = 1;
+    throughput.manual_throughput = 400;
+    for kind in [10, 17] {
+        let mut request = fixture.request().operation;
+        request.kind = kind;
+        request.body = ptr::null();
+        request.body_len = 1;
+        for (options, expected) in [
+            (ptr::null(), CosmosErrorCode::CosmosErrorCodeInvalidArgument),
+            (
+                &unset as *const _,
+                CosmosErrorCode::CosmosErrorCodeInvalidArgument,
+            ),
+            (
+                &throughput as *const _,
+                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue,
+            ),
+        ] {
+            let mut status = COSMOS_STATUS_SUCCESS;
+            let op = cosmos_submit_singleton_operation_with_throughput_submit(
+                fixture.driver,
+                &request,
+                options,
+                queue,
+                0,
+                &mut status,
+            );
+            assert!(op.is_null());
+            assert_eq!(status, expected.as_status_code());
+            assert_no_completion(queue);
+        }
+    }
+    cosmos_completion_queue_free(queue);
+}
+
+#[test]
+fn typed_throughput_rejects_null_request() {
+    let fixture = Fixture::scripted();
+    let queue = cosmos_completion_queue_create(fixture.runtime, ptr::null());
+    let mut throughput = unset_throughput();
+    throughput.throughput_kind = 1;
+    throughput.manual_throughput = 400;
+    let mut status = COSMOS_STATUS_SUCCESS;
+    let op = cosmos_submit_singleton_operation_with_throughput_submit(
+        fixture.driver,
+        ptr::null(),
+        &throughput,
+        queue,
+        0,
+        &mut status,
+    );
+    assert!(op.is_null());
+    assert_eq!(
+        status,
+        CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code()
+    );
+    assert_no_completion(queue);
+    cosmos_completion_queue_free(queue);
+}
+
+fn creation_body(kind: i32) -> &'static [u8] {
+    match kind {
+        1 => br#"{"id":"created"}"#,
+        9 => br#"{"id":"created","partitionKey":{"paths":["/pk"],"kind":"Hash","version":2}}"#,
+        _ => unreachable!("unsupported create kind"),
+    }
+}
+
+fn unset_throughput() -> CosmosThroughputOptions {
+    CosmosThroughputOptions {
+        struct_size_bytes: std::mem::size_of::<CosmosThroughputOptions>() as u32,
+        abi_version: 1,
+        throughput_kind: 0,
+        manual_throughput: 0,
+        autoscale_max_throughput: 0,
+        has_auto_upgrade_policy: 0,
+        has_throughput_policy: 0,
+        increment_percent: 0,
+    }
+}
+
+fn assert_no_completion(queue: *mut CompletionQueue) {
+    let mut completion = MaybeUninit::<CosmosCompletion>::uninit();
+    assert_eq!(
+        cosmos_completion_queue_wait(queue, completion.as_mut_ptr(), 1, 0),
+        0
+    );
+}
 
 #[tokio::test]
 async fn wrapped_faults_survive_cursor_error_delivery() {
@@ -76,6 +1052,102 @@ async fn wrapped_faults_survive_cursor_error_delivery() {
 }
 
 #[test]
+fn read_many_cursor_selection_filter_and_owned_results() {
+    for kind in [1, 2] {
+        let fixture = Fixture::new(2);
+        let mut options = cosmos_operation_options_default();
+        options.binary_encoding_enabled = 1;
+        let mut status = COSMOS_STATUS_SUCCESS;
+        let op = {
+            let keys = ["pk-0".to_string(), "pk-1".to_string(), "pk-2".to_string()];
+            let ids = ["d0".to_string(), "d1".to_string(), "d2".to_string()];
+            let components = keys
+                .iter()
+                .map(|key| CosmosPartitionKeyComponent {
+                    kind: 0,
+                    value: CosmosPartitionKeyComponentValue {
+                        string_value: view(key.as_bytes()),
+                    },
+                })
+                .collect::<Vec<_>>();
+            let identities = components
+                .iter()
+                .enumerate()
+                .map(|(i, component)| CosmosReadManyIdentity {
+                    partition_key: component,
+                    partition_key_len: 1,
+                    item_id: if kind == 1 {
+                        view(ids[i].as_bytes())
+                    } else {
+                        Default::default()
+                    },
+                })
+                .collect::<Vec<_>>();
+            let parameters = [CosmosReadManyParameter {
+                name: view(b"@min"),
+                json_value: view(b"1"),
+            }];
+            let mut request = MaybeUninit::<CosmosReadManyRequest>::uninit();
+            // SAFETY: full initialized output storage and live nested input arrays.
+            unsafe {
+                cosmos_read_many_request_init(request.as_mut_ptr());
+                let mut request = request.assume_init();
+                request.operation.container = fixture.container;
+                request.operation.options = &options;
+                request.operation.max_item_count = 1;
+                request.selection_kind = kind;
+                request.identities = identities.as_ptr();
+                request.identities_len = identities.len();
+                request.filter = view(b"c.rank >= @min");
+                request.parameters = parameters.as_ptr();
+                request.parameters_len = parameters.len();
+                cosmos_read_many_open_submit(
+                    fixture.driver,
+                    &request,
+                    fixture.queue,
+                    88,
+                    &mut status,
+                )
+            }
+        };
+        assert_eq!(status, COSMOS_STATUS_SUCCESS);
+        let opened = fixture.receive(op);
+        // SAFETY: completion is live.
+        assert_eq!(unsafe { (*opened).common.status }, COSMOS_STATUS_SUCCESS);
+        let cursor = cosmos_cursor_completion_take_cursor(opened);
+        assert!(!cursor.is_null());
+        cosmos_cursor_completion_free(opened);
+        let checkpoint =
+            fixture.receive(cosmos_cursor_checkpoint_submit(cursor, 0, ptr::null_mut()));
+        // SAFETY: checkpoint is live and owned.
+        assert_eq!(unsafe { (*checkpoint).common.status.0 & 0xffff }, 20124);
+        cosmos_cursor_completion_free(checkpoint);
+        let mut held = Vec::new();
+        let mut ranks = Vec::new();
+        loop {
+            let page = fixture.receive(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
+            // SAFETY: page is a live owned completion.
+            if unsafe { (*page).result_kind } == 4 {
+                cosmos_cursor_completion_free(page);
+                break;
+            }
+            ranks.extend(documents(page).iter().map(|d| d["rank"].as_i64().unwrap()));
+            held.push(page);
+        }
+        cosmos_cursor_free(cursor);
+        let mut retained = Vec::new();
+        for page in held {
+            retained.extend(documents(page).iter().map(|d| d["rank"].as_i64().unwrap()));
+            cosmos_cursor_completion_free(page);
+        }
+        ranks.sort();
+        retained.sort();
+        assert_eq!(ranks, vec![1, 2]);
+        assert_eq!(retained, ranks);
+    }
+}
+
+#[test]
 fn only_legacy_representation_errors_recommend_cursor_migration() {
     for code in [
         CosmosErrorCode::CosmosErrorCodeRepresentationUnsupported,
@@ -99,12 +1171,315 @@ fn only_legacy_representation_errors_recommend_cursor_migration() {
     }
 }
 
+#[test]
+fn read_many_rejects_invalid_inputs_without_admitting_work() {
+    let fixture = Fixture::new(1);
+    let component = CosmosPartitionKeyComponent {
+        kind: 0,
+        value: CosmosPartitionKeyComponentValue {
+            string_value: view(b"pk-0"),
+        },
+    };
+    let invalid = CosmosErrorCode::CosmosErrorCodeInvalidOptionValue;
+    let argument = CosmosErrorCode::CosmosErrorCodeInvalidArgument;
+    let cases = [
+        ("short prefix", invalid),
+        ("short record", invalid),
+        ("unknown version", invalid),
+        ("reserved", invalid),
+        ("selection kind", invalid),
+        ("resume", invalid),
+        ("identities null count", argument),
+        ("identities overflow", argument),
+        ("parameters null count", argument),
+        ("parameters overflow", argument),
+        ("key null count", argument),
+        (
+            "key too long",
+            CosmosErrorCode::CosmosErrorCodeTooManyPartitionKeyComponents,
+        ),
+        ("missing item id", argument),
+        ("partition with item id", invalid),
+        (
+            "invalid filter UTF-8",
+            CosmosErrorCode::CosmosErrorCodeInvalidUtf8,
+        ),
+        ("invalid predicate", invalid),
+        ("parameters without filter", invalid),
+        ("invalid parameter JSON", invalid),
+        ("duplicate parameter", invalid),
+        ("unused parameter", invalid),
+        ("mixed selection fields", invalid),
+    ];
+    for (case, expected) in cases {
+        let mut identity = CosmosReadManyIdentity {
+            partition_key: &component,
+            partition_key_len: 1,
+            item_id: view(b"d0"),
+        };
+        let mut parameters = [
+            CosmosReadManyParameter {
+                name: view(b"@min"),
+                json_value: view(b"1"),
+            },
+            CosmosReadManyParameter {
+                name: view(b"@min"),
+                json_value: view(b"2"),
+            },
+        ];
+        let mut storage = MaybeUninit::<CosmosReadManyRequest>::uninit();
+        // SAFETY: init receives writable storage for the complete record.
+        unsafe {
+            cosmos_read_many_request_init(storage.as_mut_ptr());
+        }
+        // SAFETY: init initialized every field.
+        let mut request = unsafe { storage.assume_init() };
+        request.operation.container = fixture.container;
+        request.selection_kind = 1;
+        request.identities = &identity;
+        request.identities_len = 1;
+        request.filter = view(b"c.rank >= @min");
+        request.parameters = parameters.as_ptr();
+        request.parameters_len = 1;
+        match case {
+            "short prefix" => request.struct_size_bytes = 4,
+            "short record" => request.struct_size_bytes -= 1,
+            "unknown version" => request.abi_version = 2,
+            "reserved" => request.reserved[0] = 1,
+            "selection kind" => request.selection_kind = 3,
+            "resume" => request.operation.continuation_token = view(b"token"),
+            "identities null count" => request.identities = ptr::null(),
+            "identities overflow" => request.identities_len = usize::MAX,
+            "parameters null count" => request.parameters = ptr::null(),
+            "parameters overflow" => request.parameters_len = usize::MAX,
+            "key null count" => identity.partition_key = ptr::null(),
+            "key too long" => identity.partition_key_len = 4,
+            "missing item id" => identity.item_id = Default::default(),
+            "partition with item id" => request.selection_kind = 2,
+            "invalid filter UTF-8" => request.filter = view(b"\xff"),
+            "invalid predicate" => request.filter = view(b"true) OR true"),
+            "parameters without filter" => request.filter = Default::default(),
+            "invalid parameter JSON" => parameters[0].json_value = view(b"{"),
+            "duplicate parameter" => request.parameters_len = 2,
+            "unused parameter" => parameters[0].name = view(b"@unused"),
+            "mixed selection fields" => request.operation.item_id = view(b"d0"),
+            _ => unreachable!(),
+        }
+        // Keep pointers tied to the final mutated input records.
+        if !matches!(case, "identities null count") {
+            request.identities = &identity;
+        }
+        if case != "parameters null count" {
+            request.parameters = parameters.as_ptr();
+        }
+        let mut status = COSMOS_STATUS_SUCCESS;
+        // SAFETY: all readable inputs are live; invalid counts must be rejected before access.
+        let operation = unsafe {
+            cosmos_read_many_open_submit(fixture.driver, &request, fixture.queue, 0, &mut status)
+        };
+        assert!(operation.is_null(), "{case} was admitted");
+        assert_eq!(status, expected.as_status_code(), "{case}");
+        let mut result = ptr::null_mut();
+        let mut count = 0;
+        assert_eq!(
+            cosmos_cursor_queue_wait(fixture.queue, &mut result, 1, 0, &mut count),
+            COSMOS_STATUS_SUCCESS
+        );
+        assert_eq!(count, 0, "{case} queued a completion");
+    }
+    // A valid open still fits the one-slot queue after all rejected submissions.
+    let mut request = fixture.request();
+    let body = br#"{"query":"SELECT * FROM c"}"#;
+    request.operation.body = body.as_ptr();
+    request.operation.body_len = body.len();
+    let cursor = fixture.open(&request);
+    cosmos_cursor_free(cursor);
+}
+
+#[test]
+fn read_many_versioned_extension_requires_zero_bytes() {
+    #[repr(C)]
+    struct Extended {
+        request: CosmosReadManyRequest,
+        extension: [u8; 8],
+    }
+    let fixture = Fixture::new(1);
+    for extension in [[1; 8], [0; 8]] {
+        let mut storage = MaybeUninit::<CosmosReadManyRequest>::uninit();
+        // SAFETY: output storage is full-size and writable.
+        unsafe {
+            cosmos_read_many_request_init(storage.as_mut_ptr());
+        }
+        // SAFETY: request is completely initialized.
+        let mut input = Extended {
+            request: unsafe { storage.assume_init() },
+            extension,
+        };
+        input.request.struct_size_bytes = std::mem::size_of::<Extended>() as u32;
+        input.request.operation.container = fixture.container;
+        input.request.selection_kind = 2;
+        let mut status = COSMOS_STATUS_SUCCESS;
+        // SAFETY: Extended backs every declared byte; no nested input arrays.
+        let operation = unsafe {
+            cosmos_read_many_open_submit(
+                fixture.driver,
+                &input.request,
+                fixture.queue,
+                0,
+                &mut status,
+            )
+        };
+        if extension[0] != 0 {
+            assert!(operation.is_null());
+            assert_eq!(
+                status,
+                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
+            );
+        } else {
+            assert_eq!(status, COSMOS_STATUS_SUCCESS);
+            let opened = fixture.receive(operation);
+            // SAFETY: opened is an owned live completion.
+            assert_eq!(unsafe { (*opened).common.status }, COSMOS_STATUS_SUCCESS);
+            let cursor = cosmos_cursor_completion_take_cursor(opened);
+            cosmos_cursor_completion_free(opened);
+            let end = fixture.receive(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
+            // SAFETY: end is an owned live completion.
+            assert_eq!(unsafe { (*end).result_kind }, 4);
+            cosmos_cursor_completion_free(end);
+            cosmos_cursor_free(cursor);
+        }
+    }
+}
+
+#[test]
+fn read_many_native_prefixes_return_all_matching_identities() {
+    let fixture = Fixture::from_handles(fixture::create_with_hpk(true, true).unwrap(), 2);
+    let components = [
+        CosmosPartitionKeyComponent {
+            kind: 0,
+            value: CosmosPartitionKeyComponentValue {
+                string_value: view(b"tenant"),
+            },
+        },
+        CosmosPartitionKeyComponent {
+            kind: 0,
+            value: CosmosPartitionKeyComponentValue {
+                string_value: view(b"pk-5"),
+            },
+        },
+    ];
+    for kind in [1, 2] {
+        for filtered in [false, true] {
+            let id = if kind == 1 {
+                view(b"shared")
+            } else {
+                Default::default()
+            };
+            let identities = [
+                CosmosReadManyIdentity {
+                    partition_key: components.as_ptr(),
+                    partition_key_len: 2,
+                    item_id: id,
+                },
+                CosmosReadManyIdentity {
+                    partition_key: components.as_ptr(),
+                    partition_key_len: 1,
+                    item_id: id,
+                },
+            ];
+            let mut storage = MaybeUninit::<CosmosReadManyRequest>::uninit();
+            // SAFETY: storage is writable for the complete initialized request.
+            unsafe {
+                cosmos_read_many_request_init(storage.as_mut_ptr());
+            }
+            // SAFETY: init wrote every field.
+            let mut request = unsafe { storage.assume_init() };
+            request.operation.container = fixture.container;
+            request.operation.max_item_count = 1;
+            let mut options = cosmos_operation_options_default();
+            options.binary_encoding_enabled = 1;
+            request.operation.options = &options;
+            request.selection_kind = kind;
+            request.identities = identities.as_ptr();
+            request.identities_len = identities.len();
+            if filtered {
+                request.filter = view(b"c.rank >= 3");
+            }
+            let mut status = COSMOS_STATUS_SUCCESS;
+            // SAFETY: fixture handles and input arrays remain live throughout submission.
+            let operation = unsafe {
+                cosmos_read_many_open_submit(
+                    fixture.driver,
+                    &request,
+                    fixture.queue,
+                    0,
+                    &mut status,
+                )
+            };
+            assert_eq!(status, COSMOS_STATUS_SUCCESS);
+            let opened = fixture.receive(operation);
+            // SAFETY: opened is an owned completion.
+            assert_eq!(unsafe { (*opened).common.status }, COSMOS_STATUS_SUCCESS);
+            let cursor = cosmos_cursor_completion_take_cursor(opened);
+            cosmos_cursor_completion_free(opened);
+            let mut ranks = Vec::new();
+            loop {
+                let page = fixture.receive(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
+                // SAFETY: page is an owned completion.
+                if unsafe { (*page).result_kind } == 4 {
+                    cosmos_cursor_completion_free(page);
+                    break;
+                }
+                ranks.extend(
+                    documents(page)
+                        .iter()
+                        .map(|doc| doc["rank"].as_i64().unwrap()),
+                );
+                cosmos_cursor_completion_free(page);
+            }
+            cosmos_cursor_free(cursor);
+            ranks.sort();
+            assert_eq!(
+                ranks,
+                if filtered {
+                    vec![3, 4, 5]
+                } else {
+                    vec![0, 1, 2, 3, 4, 5]
+                }
+            );
+        }
+    }
+}
+
 struct Fixture {
     runtime: *mut RuntimeContext,
     driver: *mut DriverHandle,
     container: *mut ContainerRefHandle,
     queue: *mut CompletionQueue,
     partition_key: *mut PartitionKeyHandle,
+}
+
+struct OwnedCompletion(NonNull<CosmosCursorCompletion>);
+
+impl OwnedCompletion {
+    fn as_ptr(&self) -> *mut CosmosCursorCompletion {
+        self.0.as_ptr()
+    }
+}
+
+impl Deref for OwnedCompletion {
+    type Target = CosmosCursorCompletion;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: this owner retains the transferred completion until Drop.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for OwnedCompletion {
+    fn drop(&mut self) {
+        cosmos_cursor_completion_free(self.as_ptr());
+    }
 }
 
 impl Fixture {
@@ -195,20 +1570,11 @@ fn change_feed_checkpoint_before_next_preserves_start() {
             }
             for logical in [false, true] {
                 let fixture = Fixture::scripted();
-                let mut range = ptr::null_mut();
-                if logical {
-                    assert_eq!(
-                        cosmos_feed_range_for_partition_key(
-                            fixture.container,
-                            fixture.partition_key,
-                            &mut range,
-                        ),
-                        COSMOS_STATUS_SUCCESS
-                    );
-                }
                 let mut request = fixture.request();
                 request.operation.kind = 0;
-                request.operation.feed_range = range;
+                if logical {
+                    request.operation.partition_key = fixture.partition_key;
+                }
                 request.change_feed_mode = mode;
                 request.start_from = start;
                 if start == 3 {
@@ -247,7 +1613,6 @@ fn change_feed_checkpoint_before_next_preserves_start() {
                     cosmos_cursor_free(resumed);
                 }
                 cosmos_cursor_free(cursor);
-                cosmos_feed_range_free(range);
             }
         }
     }
@@ -275,14 +1640,9 @@ fn hierarchical_prefix_cursor_checkpoints_traverse_both_overlapping_ranges() {
     ] {
         let fixture = Fixture::from_handles(fixture::scripted_hpk(true), 2);
         let key = Box::into_raw(Box::new(PartitionKeyHandle { inner: key }));
-        let mut range = ptr::null_mut();
-        assert_eq!(
-            cosmos_feed_range_for_partition_key(fixture.container, key, &mut range),
-            COSMOS_STATUS_SUCCESS
-        );
         let mut request = fixture.request();
         request.operation.kind = 0;
-        request.operation.feed_range = range;
+        request.operation.partition_key = key;
         request.change_feed_mode = mode;
         request.start_from = if mode == 2 { 2 } else { 1 };
         let mut cursor = fixture.open(&request);
@@ -315,7 +1675,6 @@ fn hierarchical_prefix_cursor_checkpoints_traverse_both_overlapping_ranges() {
         ids.sort();
         assert_eq!(ids, ["0d0", "0d1", "1d0", "1d1"]);
         cosmos_cursor_free(cursor);
-        cosmos_feed_range_free(range);
         cosmos_partition_key_free(key);
     }
 }
@@ -398,7 +1757,6 @@ impl Fixture {
         request.operation.kind = 17;
         request.operation.container = self.container;
         request.operation.max_item_count = 1;
-        request.operation.partition_key = self.partition_key;
         request
     }
 
@@ -427,9 +1785,18 @@ impl Fixture {
             COSMOS_STATUS_SUCCESS
         );
         assert_eq!(count, 1);
+        assert!(
+            !completion.is_null(),
+            "delivered completion must be non-null"
+        );
         cosmos_operation_handle_free(op);
-        assert!(!completion.is_null());
         completion
+    }
+
+    fn receive_owned(&self, op: *mut OperationHandle) -> OwnedCompletion {
+        OwnedCompletion(
+            NonNull::new(self.receive(op)).expect("delivered completion must be non-null"),
+        )
     }
 
     fn open(&self, request: &CosmosCursorRequest) -> *mut CursorHandle {
@@ -490,6 +1857,180 @@ fn documents(completion: *const CosmosCursorCompletion) -> Vec<serde_json::Value
             kind => panic!("unexpected body kind {kind}"),
         }
     }
+}
+
+fn assert_reduced_query(
+    query: &str,
+    mut expected: Vec<serde_json::Value>,
+    expected_requests: [u32; 2],
+    retained_checkpoint_unsupported: bool,
+) {
+    for (page_size, requests) in [1, 2].into_iter().zip(expected_requests) {
+        for binary in [1, 2] {
+            let fixture = Fixture::scripted();
+            let mut request = fixture.request();
+            request.operation.partition_key = ptr::null_mut();
+            let body = serde_json::to_vec(&serde_json::json!({"query":query})).unwrap();
+            request.operation.body = body.as_ptr();
+            request.operation.body_len = body.len();
+            request.operation.max_item_count = page_size;
+            let mut options = cosmos_operation_options_default();
+            options.query_plan_mode = 2;
+            options.binary_encoding_enabled = binary;
+            options.binary_encoding_request_text_response = 2;
+            request.operation.options = &options;
+            let cursor = fixture.open(&request);
+            let mut values = Vec::new();
+            let mut retained = Vec::new();
+            let mut charge = 0.0;
+            let mut ended = false;
+            let mut unsupported = false;
+            if retained_checkpoint_unsupported {
+                let checkpoint = fixture.receive_owned(cosmos_cursor_checkpoint_submit(
+                    cursor,
+                    0,
+                    ptr::null_mut(),
+                ));
+                assert_eq!(checkpoint.common.status.0 & 0xffff, 20124, "{query}");
+                unsupported = true;
+            }
+            for _ in 0..20 {
+                let page =
+                    fixture.receive_owned(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
+                assert_eq!(page.common.status, COSMOS_STATUS_SUCCESS, "{query}");
+                let common = &page.common;
+                // SAFETY: all header entries are owned by this live completion.
+                unsafe {
+                    if common.headers_len > 0 {
+                        for header in std::slice::from_raw_parts(common.headers, common.headers_len)
+                        {
+                            if header.id == CosmosHeaderId::CosmosHeaderIdRequestCharge {
+                                assert_eq!(header.value.kind, CosmosValueKind::F64.0);
+                                charge += header.value.payload.f64_value;
+                            }
+                        }
+                    }
+                }
+                if page.result_kind == 4 {
+                    ended = true;
+                    break;
+                }
+                assert_eq!(page.result_kind, 2);
+                values.extend(documents(page.as_ptr()));
+                retained.push(page);
+                let checkpoint = fixture.receive_owned(cosmos_cursor_checkpoint_submit(
+                    cursor,
+                    0,
+                    ptr::null_mut(),
+                ));
+                let status = checkpoint.common.status;
+                if retained_checkpoint_unsupported && values.len() < expected.len() {
+                    assert_eq!(status.0 & 0xffff, 20124, "{query}");
+                    unsupported = true;
+                } else {
+                    assert_eq!(status, COSMOS_STATUS_SUCCESS, "{query}");
+                }
+            }
+            assert!(ended, "query did not drain: {query}");
+            assert_eq!(unsupported, retained_checkpoint_unsupported);
+            assert_eq!(charge, f64::from(requests) * 1.5, "{query}");
+            let checkpoint =
+                fixture.receive_owned(cosmos_cursor_checkpoint_submit(cursor, 0, ptr::null_mut()));
+            assert_eq!(checkpoint.common.status, COSMOS_STATUS_SUCCESS);
+            if !retained_checkpoint_unsupported {
+                request.operation.continuation_token = checkpoint.checkpoint;
+                let resumed = fixture.open(&request);
+                let end =
+                    fixture.receive_owned(cosmos_cursor_next_submit(resumed, 0, ptr::null_mut()));
+                assert_eq!(end.common.status, COSMOS_STATUS_SUCCESS);
+                assert_eq!(end.result_kind, 4);
+                cosmos_cursor_free(resumed);
+            }
+            drop(checkpoint);
+            cosmos_cursor_free(cursor);
+            assert_eq!(
+                retained
+                    .iter()
+                    .flat_map(|page| documents(page.as_ptr()))
+                    .collect::<Vec<_>>(),
+                values,
+                "completion bodies must outlive the cursor"
+            );
+            drop(retained);
+            values.sort_by_key(serde_json::Value::to_string);
+            expected.sort_by_key(serde_json::Value::to_string);
+            assert_eq!(
+                values, expected,
+                "{query}, page size {page_size}, binary {binary}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cross_partition_aggregate_cursor_outputs_and_charges() {
+    for (operator, expected) in [
+        ("COUNT(1)", serde_json::json!(6)),
+        ("SUM(c.amount)", serde_json::json!(180)),
+        ("MIN(c.amount)", serde_json::json!(5)),
+        ("MAX(c.amount)", serde_json::json!(100)),
+        ("AVG(c.amount)", serde_json::json!(30)),
+    ] {
+        assert_reduced_query(
+            &format!("SELECT VALUE {operator} FROM c"),
+            vec![expected],
+            [4, 2],
+            true,
+        );
+    }
+    assert_reduced_query(
+        "SELECT COUNT(1) AS count, SUM(c.amount) AS total, MIN(c.amount) AS min, MAX(c.amount) AS max, AVG(c.amount) AS avg FROM c",
+        vec![serde_json::json!({"count":6,"total":180,"min":5,"max":100,"avg":30})],
+        [4, 2],
+        true,
+    );
+    assert_reduced_query(
+        "SELECT VALUE COUNT(1) FROM c WHERE false",
+        vec![serde_json::json!(0)],
+        [2, 2],
+        true,
+    );
+}
+
+#[test]
+fn cross_partition_group_by_cursor_retains_groups_after_checkpoint_rejection() {
+    assert_reduced_query(
+        "SELECT c.category AS category, COUNT(1) AS count, SUM(c.amount) AS total, MIN(c.amount) AS min, MAX(c.amount) AS max, AVG(c.amount) AS avg FROM c GROUP BY c.category",
+        vec![
+            serde_json::json!({"category":"a","count":3,"total":60,"min":10,"max":30,"avg":20}),
+            serde_json::json!({"category":"b","count":2,"total":20,"min":5,"max":15,"avg":10}),
+            serde_json::json!({"category":"c","count":1,"total":100,"min":100,"max":100,"avg":100}),
+        ],
+        [5, 3],
+        true,
+    );
+    assert_reduced_query(
+        "SELECT c.category AS category, COUNT(1) AS count FROM c WHERE false GROUP BY c.category",
+        vec![],
+        [2, 2],
+        true,
+    );
+}
+
+#[test]
+fn cross_partition_distinct_count_cursor_is_terminal_and_supports_checkpoints() {
+    assert_reduced_query(
+        "SELECT VALUE COUNT(1) FROM (SELECT DISTINCT VALUE c.category FROM c) AS t",
+        vec![serde_json::json!(3)],
+        [6, 4],
+        false,
+    );
+    assert_reduced_query(
+        "SELECT VALUE COUNT(1) FROM (SELECT DISTINCT VALUE c.category FROM c WHERE false) AS t",
+        vec![serde_json::json!(0)],
+        [2, 2],
+        false,
+    );
 }
 
 #[test]
@@ -592,6 +2133,7 @@ fn admission_busy_shutdown_and_abandon_are_observable() {
     let mut fixture = Fixture::new(1);
     let mut request = fixture.request();
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let cursor = fixture.open(&request);
     let op = cosmos_cursor_next_submit(cursor, 0, ptr::null_mut());
     let mut status = COSMOS_STATUS_SUCCESS;
@@ -630,6 +2172,7 @@ fn admission_busy_shutdown_and_abandon_are_observable() {
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let cursor = fixture.open(&request);
     let op = cosmos_cursor_next_submit(cursor, 0, ptr::null_mut());
     cosmos_completion_queue_shutdown(fixture.queue);
@@ -649,6 +2192,7 @@ fn published_page_survives_cursor_free() {
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let cursor = fixture.open(&request);
     let op = cosmos_cursor_next_submit(cursor, 7, ptr::null_mut());
     fixture.drive(op);
@@ -669,6 +2213,7 @@ fn page_and_error_diagnostics_live_until_completion_free() {
         let fixture = Fixture::from_handles(fixture::scripted_gated(true, Some(gate.clone())), 1);
         let mut request = fixture.request();
         request.operation.kind = 15;
+        request.operation.partition_key = fixture.partition_key;
         let cursor = fixture.open(&request);
         gate.failure
             .store(if failed { 2 } else { 0 }, Ordering::Release);
@@ -724,12 +2269,12 @@ fn page_and_error_diagnostics_live_until_completion_free() {
 fn versions_kinds_and_queue_format_fail_before_execution() {
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
-    for version in [0, 2] {
+    for version in [0, 1, 3] {
         request.abi_version = version;
         // SAFETY: full initialized request.
         assert!(unsafe { build_cursor_request(&request) }.is_err());
     }
-    request.abi_version = 1;
+    request.abi_version = 2;
     request.struct_size_bytes = 8;
     // SAFETY: full allocation with deliberately short declared prefix.
     assert!(unsafe { build_cursor_request(&request) }.is_err());
@@ -740,6 +2285,7 @@ fn versions_kinds_and_queue_format_fail_before_execution() {
         assert!(unsafe { build_cursor_request(&request) }.is_err());
     }
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let legacy = cosmos_completion_queue_create(fixture.runtime, ptr::null());
     let mut status = COSMOS_STATUS_SUCCESS;
     assert!(cosmos_cursor_open_submit(fixture.driver, &request, legacy, 0, &mut status).is_null());
@@ -799,6 +2345,7 @@ fn concurrent_admission_has_one_winner_and_preserves_capacity() {
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
     request.operation.kind = 15;
+    request.operation.partition_key = fixture.partition_key;
     let cursor = fixture.open(&request);
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
     let workers: Vec<_> = [false, true]
@@ -838,17 +2385,36 @@ fn concurrent_admission_has_one_winner_and_preserves_capacity() {
 
 #[test]
 fn binary_items_survive_cursor_release() {
-    let fixture = Fixture::new(2);
+    binary_item_pages_survive_release(false);
+}
+
+#[test]
+fn referenced_binary_items_survive_cursor_release() {
+    binary_item_pages_survive_release(true);
+}
+
+fn binary_item_pages_survive_release(scripted: bool) {
+    let fixture = if scripted {
+        Fixture::scripted()
+    } else {
+        Fixture::new(2)
+    };
     let mut request = fixture.request();
-    let body = br#"{"query":"SELECT * FROM c ORDER BY c.rank"}"#;
+    let body: &[u8] = if scripted {
+        br#"{"query":"SELECT TOP 6 * FROM c ORDER BY c.rank"}"#
+    } else {
+        br#"{"query":"SELECT * FROM c ORDER BY c.rank"}"#
+    };
     request.operation.body = body.as_ptr();
     request.operation.body_len = body.len();
     request.operation.max_item_count = 2;
     let mut options = cosmos_operation_options_default();
     options.binary_encoding_enabled = 2;
+    options.query_plan_mode = if scripted { 2 } else { 0 };
     request.operation.options = &options;
     let cursor = fixture.open(&request);
     let mut pages = Vec::new();
+    let mut source_snapshots = Vec::new();
     loop {
         let page = fixture.receive(cosmos_cursor_next_submit(cursor, 0, ptr::null_mut()));
         // SAFETY: page is a live, owned completion.
@@ -860,20 +2426,40 @@ fn binary_items_survive_cursor_release() {
             }
             assert_eq!((*page).body_kind, 2);
             assert!((*page).items_len <= 2);
+            assert!((*page).common.body.is_null());
+            assert_eq!((*page).common.body_len, 0);
+            let mut snapshots = Vec::new();
+            for item in std::slice::from_raw_parts((*page).items, (*page).items_len) {
+                snapshots.push((
+                    item.data,
+                    std::slice::from_raw_parts(item.data, item.len).to_vec(),
+                ));
+            }
+            source_snapshots.push(snapshots);
         }
         pages.push(page);
     }
     cosmos_cursor_free(cursor);
     let mut ranks = Vec::new();
-    for page in pages {
+    assert_eq!(pages.len(), source_snapshots.len());
+    for (page, snapshots) in pages.into_iter().zip(source_snapshots) {
         // SAFETY: each page owns its item views independently of the freed cursor.
         unsafe {
             if (*page).items_len > 0 {
-                for item in std::slice::from_raw_parts((*page).items, (*page).items_len) {
+                for (index, item) in std::slice::from_raw_parts((*page).items, (*page).items_len)
+                    .iter()
+                    .enumerate()
+                {
                     let bytes = std::slice::from_raw_parts(item.data, item.len);
                     assert_eq!(bytes.first(), Some(&0x80));
                     let value: serde_json::Value =
                         azure_data_cosmos_driver::binary_json::from_slice(bytes).unwrap();
+                    let (original_source, snapshot) = &snapshots[index];
+                    assert_eq!(bytes.as_ptr(), *original_source);
+                    assert_eq!(bytes, snapshot);
+                    if scripted {
+                        assert_eq!(value["shared"], "reference outside every document");
+                    }
                     ranks.push(value["rank"].as_i64().unwrap());
                 }
             }
@@ -886,9 +2472,18 @@ fn binary_items_survive_cursor_release() {
 #[test]
 fn legacy_feeds_report_checkpoint_or_representation_errors() {
     for singleton in [false, true] {
-        for (query, expected) in [
-            ("SELECT DISTINCT TOP 6 VALUE c.group FROM c", 20124),
+        for (binary, query, expected) in [
+            (false, "SELECT DISTINCT TOP 6 VALUE c.group FROM c", 20124),
             (
+                false,
+                "SELECT * FROM c ORDER BY c.rank",
+                CosmosErrorCode::CosmosErrorCodeRepresentationUnsupported
+                    .as_status_code()
+                    .0
+                    & 0xffff,
+            ),
+            (
+                true,
                 "SELECT * FROM c ORDER BY c.rank",
                 CosmosErrorCode::CosmosErrorCodeRepresentationUnsupported
                     .as_status_code()
@@ -902,6 +2497,9 @@ fn legacy_feeds_report_checkpoint_or_representation_errors() {
             let body = serde_json::to_vec(&serde_json::json!({"query":query})).unwrap();
             request.operation.body = body.as_ptr();
             request.operation.body_len = body.len();
+            let mut options = cosmos_operation_options_default();
+            options.binary_encoding_enabled = if binary { 2 } else { 1 };
+            request.operation.options = &options;
             let submit = if singleton {
                 crate::submit::cosmos_submit_singleton_operation
             } else {
@@ -981,6 +2579,7 @@ fn panic_error_and_timeout_during_io_are_terminal() {
         let fixture = Fixture::from_handles(fixture::scripted_gated(true, Some(gate.clone())), 1);
         let mut request = fixture.request();
         request.operation.kind = 15;
+        request.operation.partition_key = fixture.partition_key;
         let mut options = cosmos_operation_options_default();
         options.end_to_end_timeout_ms = 1_000;
         request.operation.options = &options;
@@ -1035,6 +2634,7 @@ fn abandon_during_io_and_free_during_io_retain_task_owners() {
             Fixture::from_handles(fixture::scripted_gated(true, Some(gate.clone())), 1);
         let mut request = fixture.request();
         request.operation.kind = 15;
+        request.operation.partition_key = fixture.partition_key;
         let cursor = fixture.open(&request);
         let op = cosmos_cursor_next_submit(cursor, 0, ptr::null_mut());
         let rt = RuntimeContext::inner_arc(fixture.runtime).unwrap();

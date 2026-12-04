@@ -14,6 +14,10 @@ use azure_data_cosmos::models::{ContainerProperties, PartitionKeyVersion};
 use azure_data_cosmos::options::{
     ContentResponseOnWrite, ItemWriteOptions, OperationOptions, Precondition,
 };
+#[cfg(feature = "unstable_delete_by_partition_key")]
+use azure_data_cosmos::options::{
+    ItemReadOptions, OperationOptionsBuilder, QueryOptions, ReadConsistencyStrategy,
+};
 use azure_data_cosmos::PartitionKey;
 use azure_data_cosmos_driver::{
     models::{AccountReference as DriverAccountReference, CosmosOperation, DatabaseReference},
@@ -24,8 +28,12 @@ use azure_data_cosmos_driver::{
     CosmosDriverRuntime, DriverOptions,
 };
 use framework::get_effective_hub_endpoint;
+#[cfg(feature = "unstable_delete_by_partition_key")]
+use framework::test_client::{partition_delete_skip_reason, AuthMode};
 use framework::TestRunContext;
 use framework::{TestClient, TestOptions};
+#[cfg(feature = "unstable_delete_by_partition_key")]
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::{borrow::Cow, error::Error};
@@ -156,51 +164,89 @@ async fn create_v1_container(
 ) -> Result<ContainerClient, Box<dyn Error>> {
     let db_client = run_context.create_db().await?;
     let container_id = format!("Container-V1-{}", Uuid::new_v4());
-    let connection_string = framework::resolve_connection_string()
-        .ok_or("Cosmos connection string is not configured")?;
-    let account = DriverAccountReference::with_account_key(
-        connection_string.account_endpoint().parse::<url::Url>()?,
-        connection_string.account_key().clone(),
-    );
-    let runtime = CosmosDriverRuntime::builder()
-        .with_connection_pool(
-            ConnectionPoolOptions::builder()
-                .with_server_certificate_validation(
-                    ServerCertificateValidation::RequiredUnlessEmulator,
-                )
-                .build()?,
-        )
-        .build()
-        .await?;
-    let driver = runtime
-        .create_driver(DriverOptions::builder(account.clone()).build())
-        .await?;
-    let database = DatabaseReference::from_name(
-        account,
-        db_client
+    if let Some(resource_manager) = run_context.resource_manager() {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct V1Container<'a> {
+            id: &'a str,
+            partition_key: V1PartitionKey<'a>,
+        }
+
+        #[derive(Serialize)]
+        struct V1PartitionKey<'a> {
+            paths: [&'a str; 1],
+            kind: &'a str,
+        }
+
+        let database_name = db_client
             .name()
-            .expect("emulator database is name-addressed")
-            .to_string(),
-    );
-    let body = format!(
-        r#"{{"id":"{container_id}","partitionKey":{{"paths":["/partition_key"],"kind":"Hash"}}}}"#
-    );
-    let response = driver
-        .execute_singleton_operation(
-            CosmosOperation::create_container(database).with_body(body.into_bytes()),
-            DriverOperationOptions::default(),
-        )
-        .await?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "failed to create version-less V1 container: {}",
-            response.status()
-        )
-        .into());
+            .ok_or("resource management requires a name-addressed database")?;
+        let resource = V1Container {
+            id: &container_id,
+            partition_key: V1PartitionKey {
+                paths: ["/partition_key"],
+                kind: "Hash",
+            },
+        };
+        resource_manager
+            .create_or_update_container(
+                database_name,
+                &container_id,
+                &serde_json::to_value(resource)?,
+                None,
+            )
+            .await?;
+    } else {
+        let connection_string = framework::resolve_connection_string()
+            .ok_or("Cosmos connection string is not configured")?;
+        let account = DriverAccountReference::with_account_key(
+            connection_string.account_endpoint().parse::<url::Url>()?,
+            connection_string.account_key().clone(),
+        );
+        let runtime = CosmosDriverRuntime::builder()
+            .with_connection_pool(
+                ConnectionPoolOptions::builder()
+                    .with_server_certificate_validation(
+                        ServerCertificateValidation::RequiredUnlessEmulator,
+                    )
+                    .build()?,
+            )
+            .build()
+            .await?;
+        let driver = runtime
+            .create_driver(DriverOptions::builder(account.clone()).build())
+            .await?;
+        let database = DatabaseReference::from_name(
+            account,
+            db_client
+                .name()
+                .expect("emulator database is name-addressed")
+                .to_string(),
+        );
+        let body = format!(
+            r#"{{"id":"{container_id}","partitionKey":{{"paths":["/partition_key"],"kind":"Hash"}}}}"#
+        );
+        let response = driver
+            .execute_singleton_operation(
+                CosmosOperation::create_container(database).with_body(body.into_bytes()),
+                DriverOperationOptions::default(),
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "failed to create version-less V1 container: {}",
+                response.status()
+            )
+            .into());
+        }
     }
     let container_client = db_client.container_client(&container_id, None).await?;
 
     let body = container_client.read(None).await?.into_body().single()?;
+    if run_context.resource_manager().is_some() {
+        framework::probe_data_plane_ready("version-less V1 container", &container_client, 1)
+            .await?;
+    }
     let raw: serde_json::Value = serde_json::from_slice(&body)?;
     assert!(
         raw["partitionKey"].get("version").is_none(),
@@ -224,10 +270,6 @@ async fn create_v1_container(
         test_category = "emulator_inmemory"
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
-)]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
 )]
 pub async fn item_crud() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
@@ -342,6 +384,101 @@ pub async fn item_crud() -> Result<(), Box<dyn Error>> {
     .await
 }
 
+#[tokio::test]
+#[cfg_attr(
+    not(any(test_category = "emulator", test_category = "emulator_inmemory")),
+    ignore = "requires test_category 'emulator' or 'emulator_inmemory'"
+)]
+#[cfg(feature = "unstable_delete_by_partition_key")]
+async fn begin_delete_by_partition_key() -> Result<(), Box<dyn Error>> {
+    let emulator = framework::targets_emulator();
+    if !emulator {
+        let reason = partition_delete_skip_reason(AuthMode::from_env(), emulator)
+            .unwrap_or("emulator-category test requires an emulator");
+        eprintln!("SKIP begin_delete_by_partition_key: {reason}");
+        return Ok(());
+    }
+    TestClient::run_with_shared_db(
+        async |run_context, _db_client| {
+            let container = create_container(run_context).await?;
+            let operation_options = OperationOptionsBuilder::new()
+                .with_read_consistency_strategy(ReadConsistencyStrategy::LatestCommitted)
+                .build();
+            let read_options =
+                ItemReadOptions::default().with_operation_options(operation_options.clone());
+            let query_options = QueryOptions::default().with_operation_options(operation_options);
+            for (pk, id) in [
+                ("target", "shared"),
+                ("target", "second"),
+                ("control", "shared"),
+            ] {
+                let item = serde_json::json!({"id": id, "partition_key": pk});
+                container.create_item(pk, id, &item, None).await?;
+                let stored: serde_json::Value = run_context
+                    .read_item(&container, pk, id, Some(read_options.clone()))
+                    .await?
+                    .into_model()?;
+                assert_eq!(stored["id"], id);
+                assert_eq!(stored["partition_key"], pk);
+            }
+            let response = container
+                .begin_delete_by_partition_key("target", None)
+                .await?;
+            assert!(response.status().is_success());
+            assert_eq!(
+                response.diagnostics().operation_name(),
+                Some("begin_delete_by_partition_key")
+            );
+
+            // Absence proves invisibility, not whether physical deletion or masking occurred.
+            for id in ["shared", "second"] {
+                let error = container
+                    .read_item("target", id, Some(read_options.clone()))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.status().status_code(), StatusCode::NotFound);
+            }
+            for (scope, expected) in [
+                (
+                    azure_data_cosmos::feed::FeedScope::partition("target"),
+                    Vec::<String>::new(),
+                ),
+                (
+                    azure_data_cosmos::feed::FeedScope::partition("control"),
+                    vec!["shared".to_owned()],
+                ),
+                (
+                    azure_data_cosmos::feed::FeedScope::full_container(),
+                    vec!["shared".to_owned()],
+                ),
+            ] {
+                let mut pages = container
+                    .query_items::<String>(
+                        "SELECT VALUE c.id FROM c",
+                        scope,
+                        Some(query_options.clone()),
+                    )
+                    .await?
+                    .into_pages();
+                let mut actual = Vec::new();
+                while let Some(page) = pages.next().await {
+                    actual.extend(page?.into_items());
+                }
+                assert_eq!(actual, expected);
+            }
+            let control: serde_json::Value = container
+                .read_item("control", "shared", Some(read_options))
+                .await?
+                .into_model()?;
+            assert_eq!(control["id"], "shared");
+            assert_eq!(control["partition_key"], "control");
+            Ok(())
+        },
+        Some(TestOptions::for_emulator()),
+    )
+    .await
+}
+
 /// Point CRUD (create → read → replace → delete) against a legacy **partition
 /// key version 1** container over the classic gateway. Companion to the
 /// Gateway 2.0 V1 test: classic gateway hashes the partition key server-side,
@@ -351,10 +488,6 @@ pub async fn item_crud() -> Result<(), Box<dyn Error>> {
 #[cfg_attr(
     not(any(test_category = "emulator", test_category = "emulator_vnext")),
     ignore = "requires test_category 'emulator' or 'emulator_vnext'"
-)]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
 )]
 pub async fn v1_container_item_crud() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
@@ -458,10 +591,6 @@ pub async fn v1_container_item_crud() -> Result<(), Box<dyn Error>> {
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn item_read_system_properties() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
         async |run_context, _db_client| {
@@ -528,10 +657,6 @@ pub async fn item_read_system_properties() -> Result<(), Box<dyn Error>> {
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn item_upsert_new() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
         async |run_context, _db_client| {
@@ -588,10 +713,6 @@ pub async fn item_upsert_new() -> Result<(), Box<dyn Error>> {
         test_category = "emulator_inmemory"
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
-)]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
 )]
 pub async fn item_upsert_existing() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
@@ -656,10 +777,6 @@ pub async fn item_upsert_existing() -> Result<(), Box<dyn Error>> {
         test_category = "emulator_inmemory"
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
-)]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
 )]
 pub async fn item_null_partition_key() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
@@ -760,10 +877,6 @@ pub async fn item_null_partition_key() -> Result<(), Box<dyn Error>> {
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn item_replace_if_match_etag() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
         async |run_context, _db_client| {
@@ -863,10 +976,6 @@ pub async fn item_replace_if_match_etag() -> Result<(), Box<dyn Error>> {
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn item_upsert_if_match_etag() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
         async |run_context, _db_client| {
@@ -965,10 +1074,6 @@ pub async fn item_upsert_if_match_etag() -> Result<(), Box<dyn Error>> {
         test_category = "emulator_inmemory"
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
-)]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
 )]
 pub async fn item_delete_if_match_etag() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
@@ -1089,7 +1194,7 @@ struct ExplicitPkItem {
 )]
 #[cfg_attr(
     test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
+    ignore = "vnext emulator returns an undefined-key item for a null-key read: https://github.com/Azure/azure-cosmos-db-emulator-docker/issues/378"
 )]
 #[cfg_attr(
     test_category = "emulator_inmemory",
@@ -1251,10 +1356,6 @@ pub async fn item_undefined_partition_key() -> Result<(), Box<dyn Error>> {
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn create_item_duplicate_returns_conflict() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
         async |run_context, _db_client| {
@@ -1314,10 +1415,6 @@ pub async fn create_item_duplicate_returns_conflict() -> Result<(), Box<dyn Erro
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn create_item_with_content_response() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(
         async |run_context, _db_client| {
@@ -1371,10 +1468,6 @@ pub async fn create_item_with_content_response() -> Result<(), Box<dyn Error>> {
         test_category = "emulator_inmemory"
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
-)]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
 )]
 pub async fn create_item_response_metadata() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_shared_db(

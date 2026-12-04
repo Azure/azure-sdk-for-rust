@@ -8,7 +8,10 @@ use azure_data_cosmos_driver::options::{
     OperationOptions, PlanOptions, DEFAULT_MAX_BUFFERED_QUERY_WINDOW, DEFAULT_MAX_FAN_OUT,
 };
 
-use crate::{feed::ContinuationToken, options::QueryPlanMode};
+use crate::{
+    feed::ContinuationToken,
+    options::{FullTextScoreScope, QueryPlanMode},
+};
 
 /// Options that apply to feed-style operations (paged reads, queries, etc.).
 ///
@@ -42,14 +45,13 @@ pub struct FeedOptions {
     /// See [`QueryPageIterator::to_continuation_token`](crate::feed::QueryPageIterator::to_continuation_token).
     pub continuation_token: Option<ContinuationToken>,
 
-    /// Maximum number of physical partitions a fresh cross-partition operation
-    /// may fan out to.
+    /// Maximum number of request leaves planned for a fresh cross-partition operation.
     ///
     /// Cross-partition queries and change feeds are expensive by design: a
     /// container can have a very large number of physical partitions, and an
-    /// accidental broad query can span all of them. To guard against this, the
-    /// SDK refuses to start a fresh operation that would fan out to more than
-    /// this many partitions.
+    /// accidental broad query can span all of them. Ranked full-text and hybrid
+    /// queries count each statistics and component request per partition toward
+    /// this limit.
     ///
     /// `None` applies the default of [`DEFAULT_MAX_FAN_OUT`]. `Some(0)` is
     /// treated the same as `None` — a fan-out of zero is meaningless, so it
@@ -59,7 +61,7 @@ pub struct FeedOptions {
     /// workload.
     ///
     /// The limit is only checked at **initial query setup**, against the
-    /// partition topology at that moment. It is not a runtime cap: if a
+    /// partition topology and query plan at that moment. It is not a runtime cap: if a
     /// partition splits while the operation is executing and pushes the
     /// effective fan-out above this value, the operation continues to run and is
     /// not aborted. Likewise, resuming from a `continuation_token` does not
@@ -124,9 +126,23 @@ impl FeedOptions {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct QueryOptions {
-    /// Maximum global OFFSET plus effective take for client-buffered queries.
+    /// Partitions used for ranked full-text statistics. Defaults to
+    /// [`FullTextScoreScope::Global`]. Does not change the result scope.
+    pub full_text_score_scope: FullTextScoreScope,
+
+    /// Maximum client-side buffering for cross-partition query operations that need it.
     ///
-    /// Requires a finite TOP or LIMIT; when both exist, the smaller is used.
+    /// The unit depends on the operation, so treat this as a relative scale rather
+    /// than a byte count. Window-gated shapes (unordered DISTINCT, non-streaming
+    /// ORDER BY, and buffered hybrid search) use the global OFFSET plus effective
+    /// take; cross-partition GROUP BY uses the number of unique groups.
+    ///
+    /// Streaming query shapes, such as streaming ORDER BY and simple unordered
+    /// queries, are not affected. This limit helps prevent unexpectedly high memory
+    /// use from buffered queries. Use TOP or LIMIT to constrain returned rows where
+    /// supported; these clauses do not reduce the groups retained by GROUP BY.
+    ///
+    /// Window-gated queries require a finite TOP or LIMIT. GROUP BY does not.
     /// Defaults to 1000. Zero is a valid limit.
     pub max_buffered_query_window: u64,
 
@@ -160,6 +176,7 @@ pub struct QueryOptions {
 impl Default for QueryOptions {
     fn default() -> Self {
         Self {
+            full_text_score_scope: FullTextScoreScope::default(),
             max_buffered_query_window: DEFAULT_MAX_BUFFERED_QUERY_WINDOW,
             query_plan_mode: QueryPlanMode::default(),
             operation: OperationOptions::default(),
@@ -172,7 +189,16 @@ impl Default for QueryOptions {
 }
 
 impl QueryOptions {
-    /// Sets the maximum global OFFSET plus effective take for client-buffered queries.
+    /// Sets the partitions used for ranked full-text statistics.
+    pub fn with_full_text_score_scope(mut self, scope: FullTextScoreScope) -> Self {
+        self.full_text_score_scope = scope;
+        self
+    }
+
+    /// Sets the maximum client-buffered query window and retained GROUP BY
+    /// group count.
+    ///
+    /// GROUP BY fails if it would retain more unique groups than this value.
     pub fn with_max_buffered_query_window(mut self, max_buffered_query_window: u64) -> Self {
         self.max_buffered_query_window = max_buffered_query_window;
         self
@@ -239,6 +265,7 @@ impl QueryOptions {
             .to_plan_options()
             .with_max_buffered_query_window(self.max_buffered_query_window)
             .with_query_plan_mode(self.query_plan_mode)
+            .with_full_text_score_scope(self.full_text_score_scope)
     }
 }
 
@@ -252,6 +279,10 @@ mod tests {
         assert_eq!(plan.max_buffered_query_window, 1000);
         assert_eq!(plan.query_plan_mode, QueryPlanMode::LocalPreferred);
         assert_eq!(plan.max_fan_out, DEFAULT_MAX_FAN_OUT);
+        assert_eq!(
+            plan.full_text_score_scope,
+            azure_data_cosmos_driver::options::FullTextScoreScope::Global
+        );
     }
 
     #[test]
@@ -268,8 +299,24 @@ mod tests {
                     assert_eq!(plan.max_buffered_query_window, maximum);
                     assert_eq!(plan.query_plan_mode, mode);
                     assert_eq!(plan.max_fan_out, expected);
+                    assert_eq!(
+                        plan.full_text_score_scope,
+                        azure_data_cosmos_driver::options::FullTextScoreScope::Global
+                    );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn full_text_scope_is_forwarded_to_the_driver() {
+        for scope in [
+            azure_data_cosmos_driver::options::FullTextScoreScope::Global,
+            azure_data_cosmos_driver::options::FullTextScoreScope::Local,
+        ] {
+            let options = QueryOptions::default().with_full_text_score_scope(scope);
+            assert_eq!(options.full_text_score_scope, scope);
+            assert_eq!(options.to_plan_options().full_text_score_scope, scope);
         }
     }
 

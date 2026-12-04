@@ -3,15 +3,18 @@
 
 //! Request policy types.
 
-use crate::{driver::transport::is_emulator_host, models::AccountEndpoint, options::Region};
+use crate::{emulator::is_emulator_host, models::AccountEndpoint, options::Region};
 use std::time::Duration;
 
 const MIN_END_TO_END_OPERATION_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Controls whether the response body is returned for write operations.
+/// Controls whether the response body is returned for item write operations.
 ///
 /// When disabled, reduces networking and CPU load by not sending the payload
 /// back over the network. Does not impact RU usage.
+///
+/// Applies only to item writes, including batches. Writes to databases,
+/// containers, scripts and offers are not affected by this setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ContentResponseOnWrite {
     /// Content response is enabled (response body returned).

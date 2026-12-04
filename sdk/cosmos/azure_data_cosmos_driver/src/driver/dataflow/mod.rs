@@ -18,6 +18,8 @@
 //!   children round-robin without evicting them, suitable for change feed.
 //!   [`StreamingOrderedMerge`] k-way merges globally-ordered `ORDER BY`
 //!   results across children, each executing a Gateway-rewritten query.
+//!   Aggregate and GROUP BY stages combine rewritten partials; distinct-count
+//!   stages count the globally deduplicated stream.
 //! - Planner: [`planner::build_trivial_pipeline`] handles point reads and
 //!   single-partition operations; [`planner::build_sequential_drain`] handles
 //!   natural-order cross-partition queries; [`planner::build_streaming_ordered_merge`]
@@ -33,12 +35,17 @@
 //! The design follows Spec 0012: Feed operations and dataflow, including paged
 //! operations, split recovery, continuation tokens, and cross-partition strategies.
 
+mod aggregate;
+mod aggregate_values;
 mod binary_heap;
 mod context;
+mod dcount;
 mod distinct;
 pub(crate) mod distinct_hash;
 mod drain;
 mod drained;
+mod group_by;
+mod hybrid_search;
 #[cfg(test)]
 mod integration_tests;
 #[cfg(test)]
@@ -50,8 +57,10 @@ mod pipeline;
 pub(crate) mod planner;
 pub(crate) mod query_plan;
 mod query_response;
+pub(crate) mod read_many;
 mod recovery_diagnostics;
 mod request;
+mod response;
 mod skip_take;
 mod skip_take_page;
 mod snapshot;
@@ -73,6 +82,7 @@ pub(crate) use non_streaming_ordered_merge::NonStreamingOrderedMerge;
 pub use pipeline::OperationPlan;
 pub(crate) use pipeline::Pipeline;
 pub(crate) use request::{intersect_feed_ranges, Request, RequestTarget};
+pub(crate) use response::{ItemView, PipelineBody, PipelineResponse};
 pub(crate) use skip_take::SkipTake;
 pub(crate) use snapshot::{PipelineNodeState, RangedToken};
 pub(crate) use streaming_ordered_merge::StreamingOrderedMerge;
@@ -550,5 +560,19 @@ mod tests {
         assert_eq!(plan.take_initial_execution_deadline(), Some(deadline));
         assert!(plan.take_initial_execution_deadline().is_none());
         assert!(plan.operation.absolute_deadline().is_none());
+    }
+
+    #[test]
+    fn replan_preserves_pinned_operation_deadline_for_later_pages() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut replacement = plan();
+        replacement.set_initial_execution_deadline(deadline + std::time::Duration::from_secs(5));
+        replacement.reset_replan_deadlines(Some(deadline));
+        for _ in 0..3 {
+            assert_eq!(replacement.take_initial_execution_deadline(), None);
+            assert_eq!(replacement.operation.absolute_deadline(), Some(deadline));
+        }
+        replacement.reset_replan_deadlines(None);
+        assert_eq!(replacement.operation.absolute_deadline(), None);
     }
 }

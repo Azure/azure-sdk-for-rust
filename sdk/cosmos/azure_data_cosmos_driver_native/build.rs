@@ -106,6 +106,10 @@ fn generate_c_header() {
     let rename = HashMap::from([
         ("CosmosCursorRequest".into(), "cursor_request_t".into()),
         (
+            "CosmosThroughputOptions".into(),
+            "throughput_options_t".into(),
+        ),
+        (
             "CosmosCursorCompletion".into(),
             "cursor_completion_t".into(),
         ),
@@ -145,7 +149,9 @@ fn generate_c_header() {
             "operation_options_builder_t".into(),
         ),
         ("FeedRange".into(), "feed_range_t".into()),
-        ("FeedRangeHandle".into(), "feed_range_t".into()),
+        ("CosmosFeedRange".into(), "feed_range_t".into()),
+        ("CosmosFeedRangeList".into(), "feed_range_list_t".into()),
+        ("CosmosFeedRangeOwned".into(), "feed_range_owned_t".into()),
         ("DiagnosticsContext".into(), "diagnostics_t".into()),
         ("CosmosDiagnostics".into(), "diagnostics_t".into()),
         (
@@ -183,6 +189,15 @@ fn generate_c_header() {
             "partition_key_component_value_t".into(),
         ),
         ("CosmosStringView".into(), "string_view_t".into()),
+        ("CosmosReadManyRequest".into(), "read_many_request_t".into()),
+        (
+            "CosmosReadManyIdentity".into(),
+            "read_many_identity_t".into(),
+        ),
+        (
+            "CosmosReadManyParameter".into(),
+            "read_many_parameter_t".into(),
+        ),
         ("CosmosResponseHeader".into(), "response_header_t".into()),
         ("CosmosValue".into(), "value_t".into()),
         ("CosmosValueKind".into(), "value_kind_t".into()),

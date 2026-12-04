@@ -9,12 +9,12 @@ use std::error::Error;
 use azure_data_cosmos::feed::ContinuationToken;
 use azure_data_cosmos::{
     clients::{ContainerClient, DatabaseClient},
-    feed::FeedScope,
+    feed::{FeedScope, ItemFilter, ItemScope},
     models::ThroughputProperties,
     options::{MaxItemCountHint, QueryOptions},
     Query,
 };
-use framework::{test_data, MockItem, TestClient, TestOptions};
+use framework::{test_data, MockItem, TestClient, TestOptions, TestRunContext};
 use futures::StreamExt;
 use serde::de::DeserializeOwned;
 
@@ -30,6 +30,61 @@ struct QueryTestOptions {
     max_item_count: Option<u32>,
     use_continuation_token_resume: bool,
     result_order: QueryResultOrder,
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(any(
+        test_category = "emulator",
+        test_category = "emulator_vnext",
+        test_category = "emulator_inmemory"
+    )),
+    ignore = "requires a Cosmos emulator test category"
+)]
+async fn read_many_scoped_filter() -> Result<(), Box<dyn Error>> {
+    TestClient::run_with_unique_db(
+        async |run_context, db_client| {
+            let items = test_data::generate_mock_items(3, 4);
+            let container =
+                test_data::create_container_with_items(run_context, db_client, items.clone(), None)
+                    .await?;
+            let filter = "c.partitionKey != @excluded"
+                .parse::<ItemFilter>()?
+                .with_parameter("@excluded", "partition1")?;
+            for selection in [
+                ItemScope::Partitions(vec![
+                    "partition0".into(),
+                    "partition1".into(),
+                    "partition0".into(),
+                ]),
+                ItemScope::Items(
+                    items
+                        .iter()
+                        .filter(|item| item.partition_key != "partition2")
+                        .map(|item| (item.partition_key.clone().into(), item.id.clone()))
+                        .collect(),
+                ),
+            ] {
+                let result = container
+                    .read_many::<MockItem>(
+                        azure_data_cosmos::feed::ItemSelector::from(selection)
+                            .with_filter(filter.clone()),
+                        None,
+                    )
+                    .await?
+                    .collect_all()
+                    .await?;
+                assert_query_results(
+                    collect_matching_items(&items, |item| item.partition_key == "partition0"),
+                    result.into_items(),
+                    QueryResultOrder::Unordered,
+                );
+            }
+            Ok(())
+        },
+        Some(TestOptions::for_emulator()),
+    )
+    .await
 }
 
 #[derive(Default)]
@@ -80,6 +135,7 @@ fn unordered_query_results_preserve_multiplicity() {
 }
 
 async fn execute_query_test<T>(
+    run_context: &TestRunContext,
     db_client: &DatabaseClient,
     items: Vec<MockItem>,
     query: impl Into<Query>,
@@ -90,7 +146,8 @@ async fn execute_query_test<T>(
 where
     T: DeserializeOwned + Send + Eq + std::fmt::Debug + 'static,
 {
-    let container_client = test_data::create_container_with_items(db_client, items, None).await?;
+    let container_client =
+        test_data::create_container_with_items(run_context, db_client, items, None).await?;
     let query: Query = query.into();
 
     let build_options = || -> QueryOptions {
@@ -194,12 +251,13 @@ async fn collect_ids_for_scope(
 )]
 pub async fn single_partition_query_simple() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(10, 10);
             let expected_items =
                 collect_matching_items(&items, |p| p.partition_key == "partition0");
 
             execute_query_test(
+                run_context,
                 db_client,
                 items,
                 "select * from docs c",
@@ -227,7 +285,7 @@ pub async fn single_partition_query_simple() -> Result<(), Box<dyn Error>> {
 )]
 pub async fn single_partition_query_with_parameters() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(10, 10);
 
             // Find a merge order value in partition1's items
@@ -243,6 +301,7 @@ pub async fn single_partition_query_with_parameters() -> Result<(), Box<dyn Erro
             let expected_items = collect_matching_items(&items, |p| p.merge_order == merge_order);
 
             execute_query_test(
+                run_context,
                 db_client,
                 items,
                 query,
@@ -270,7 +329,7 @@ pub async fn single_partition_query_with_parameters() -> Result<(), Box<dyn Erro
 )]
 pub async fn single_partition_query_with_projection() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(10, 10);
             let expected_items = items
                 .iter()
@@ -282,6 +341,7 @@ pub async fn single_partition_query_with_projection() -> Result<(), Box<dyn Erro
                 .collect::<Vec<_>>();
 
             execute_query_test(
+                run_context,
                 db_client,
                 items,
                 "select c.id, c.mergeOrder from c",
@@ -309,7 +369,7 @@ pub async fn single_partition_query_with_projection() -> Result<(), Box<dyn Erro
 )]
 pub async fn cross_partition_query_with_projection_and_filter() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(10, 2);
             let expected_items = items
                 .iter()
@@ -318,6 +378,7 @@ pub async fn cross_partition_query_with_projection_and_filter() -> Result<(), Bo
                 .collect::<Vec<_>>();
 
             execute_query_test(
+                run_context,
                 db_client,
                 items,
                 "select value c.id from c where c.mergeOrder between 40 and 60",
@@ -343,19 +404,16 @@ pub async fn cross_partition_query_with_projection_and_filter() -> Result<(), Bo
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn cross_partition_query_with_order_by() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(10, 10);
             let mut expected = items.clone();
             expected.sort_by_key(|item| item.merge_order);
             let expected_ids = expected.into_iter().map(|item| item.id).collect();
 
             execute_query_test(
+                run_context,
                 db_client,
                 items,
                 "select value c.id from c order by c.mergeOrder",
@@ -391,16 +449,12 @@ pub async fn cross_partition_query_with_order_by() -> Result<(), Box<dyn Error>>
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn cross_partition_query_with_unordered_distinct() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(10, 10);
             let container_client =
-                test_data::create_container_with_items(db_client, items, None).await?;
+                test_data::create_container_with_items(run_context, db_client, items, None).await?;
 
             let mut pages = container_client
                 .query_items::<String>(
@@ -457,18 +511,15 @@ pub async fn cross_partition_query_with_unordered_distinct() -> Result<(), Box<d
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn cross_partition_query_with_ordered_distinct_resumes() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(10, 10);
             let mut expected: Vec<String> = (0..10).map(|i| format!("partition{i}")).collect();
             expected.sort();
 
             execute_query_test(
+                run_context,
                 db_client,
                 items,
                 "select distinct value c.partitionKey from c order by c.partitionKey",
@@ -502,16 +553,12 @@ pub async fn cross_partition_query_with_ordered_distinct_resumes() -> Result<(),
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn unordered_distinct_refuses_a_continuation_token() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(10, 10);
             let container_client =
-                test_data::create_container_with_items(db_client, items, None).await?;
+                test_data::create_container_with_items(run_context, db_client, items, None).await?;
 
             let mut pages = container_client
                 .query_items::<String>(
@@ -555,7 +602,7 @@ pub async fn unordered_distinct_refuses_a_continuation_token() -> Result<(), Box
 )]
 #[cfg_attr(
     test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
+    ignore = "vnext emulator returns index metrics that are not valid base64: https://github.com/Azure/azure-cosmos-db-emulator-docker/issues/380"
 )]
 #[cfg_attr(
     test_category = "emulator_inmemory",
@@ -563,10 +610,16 @@ pub async fn unordered_distinct_refuses_a_continuation_token() -> Result<(), Box
 )]
 pub async fn query_returns_index_and_query_metrics() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(5, 1);
             let container_client =
-                test_data::create_container_with_items(db_client, items.clone(), None).await?;
+                test_data::create_container_with_items(
+                    run_context,
+                    db_client,
+                    items.clone(),
+                    None,
+                )
+                .await?;
 
             // Enable both index metrics and query metrics via typed options.
             let options = QueryOptions::default()
@@ -658,7 +711,7 @@ pub async fn query_returns_index_and_query_metrics() -> Result<(), Box<dyn Error
 )]
 pub async fn single_partition_query_pagination() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(1, 5);
             let expected_items =
                 collect_matching_items(&items, |p| p.partition_key == "partition0");
@@ -668,6 +721,7 @@ pub async fn single_partition_query_pagination() -> Result<(), Box<dyn Error>> {
             );
 
             execute_query_test(
+                run_context,
                 db_client,
                 items,
                 "select * from c",
@@ -699,9 +753,10 @@ pub async fn single_partition_query_pagination() -> Result<(), Box<dyn Error>> {
 )]
 pub async fn cross_partition_query_pagination() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(3, 3);
             execute_query_test(
+                run_context,
                 db_client,
                 items.clone(),
                 "select * from c",
@@ -729,19 +784,23 @@ pub async fn cross_partition_query_pagination() -> Result<(), Box<dyn Error>> {
 )]
 #[cfg_attr(
     test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
+    ignore = "vnext emulator does not implement request units needed for throughput-driven partitioning: https://learn.microsoft.com/en-us/azure/cosmos-db/emulator-linux#feature-support"
 )]
 pub async fn feed_range_scoped_query_honors_range() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             // 10 logical partitions × 2 items. Provision 11000 RU/s so the
             // container splits into 2 physical partitions — a scoped query then
             // has a neighbouring range it must NOT touch.
             let items = test_data::generate_mock_items(10, 2);
             let throughput = ThroughputProperties::manual(11000);
-            let container_client =
-                test_data::create_container_with_items(db_client, items.clone(), Some(throughput))
-                    .await?;
+            let container_client = test_data::create_container_with_items(
+                run_context,
+                db_client,
+                items.clone(),
+                Some(throughput),
+            )
+            .await?;
 
             let ranges = container_client.read_feed_ranges(None).await?;
             assert_eq!(
@@ -807,13 +866,14 @@ pub async fn feed_range_scoped_query_honors_range() -> Result<(), Box<dyn Error>
 )]
 pub async fn cross_partition_query_suspend_resume() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             // Four logical partitions × three items per partition. With a
             // page size of one, this exercises both intra-partition and
             // cross-partition resume points.
             let items = test_data::generate_mock_items(4, 3);
 
             execute_query_test(
+                run_context,
                 db_client,
                 items.clone(),
                 "select * from c",
@@ -841,10 +901,10 @@ pub async fn cross_partition_query_suspend_resume() -> Result<(), Box<dyn Error>
 )]
 pub async fn query_rejects_newer_sdk_continuation_token() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(1, 1);
             let container_client =
-                test_data::create_container_with_items(db_client, items, None).await?;
+                test_data::create_container_with_items(run_context, db_client, items, None).await?;
 
             // A `c3.` prefix indicates the token was issued by a future
             // SDK version this client does not understand.
@@ -881,10 +941,10 @@ pub async fn query_rejects_newer_sdk_continuation_token() -> Result<(), Box<dyn 
 )]
 pub async fn query_rejects_server_token_for_cross_partition() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             let items = test_data::generate_mock_items(2, 1);
             let container_client =
-                test_data::create_container_with_items(db_client, items, None).await?;
+                test_data::create_container_with_items(run_context, db_client, items, None).await?;
 
             // An un-prefixed token is treated as an opaque server
             // continuation, which is only valid for trivial (single-
@@ -925,7 +985,7 @@ pub async fn single_partition_query_resumes_with_raw_server_token() -> Result<()
     use base64::Engine as _;
 
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             // One logical partition × five items so we get multiple pages
             // with `max_item_count(1)`.
             let items = test_data::generate_mock_items(1, 5);
@@ -937,7 +997,7 @@ pub async fn single_partition_query_resumes_with_raw_server_token() -> Result<()
             );
 
             let container_client =
-                test_data::create_container_with_items(db_client, items, None).await?;
+                test_data::create_container_with_items(run_context, db_client, items, None).await?;
             let scope = FeedScope::partition("partition0");
 
             // --- Round 1: fetch the first page through the SDK and pull
@@ -1098,17 +1158,14 @@ pub async fn single_partition_query_resumes_with_raw_server_token() -> Result<()
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
 pub async fn distinct_projection_shapes() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
             // 4 partitions x 3 items: `partitionKey` repeats within a
             // partition, `id` is unique across the container.
             let items = test_data::generate_mock_items(4, 3);
-            let container = test_data::create_container_with_items(db_client, items, None).await?;
+            let container =
+                test_data::create_container_with_items(run_context, db_client, items, None).await?;
 
             async fn count(
                 container: &ContainerClient,
@@ -1193,15 +1250,64 @@ pub async fn distinct_projection_shapes() -> Result<(), Box<dyn Error>> {
     .await
 }
 
-/// Live counterpart for the `unsupported_combination_*` scenarios.
-///
-/// Those scenarios assert the driver rejects `DISTINCT` combined with a stage
-/// it has no pipeline for. That rejection is only half the story: because the
-/// SDK advertises just the features it implements (`SUPPORTED_QUERY_FEATURES`),
-/// the *service* refuses these plans first, with 400 / 1004
-/// CrossPartitionQueryNotServable. Pinning that here means adding a new feature
-/// token without its pipeline stage cannot silently start serving a query the
-/// driver would then mishandle.
+/// DISTINCT composes with the ordinary aggregate and GROUP BY stages.
+#[tokio::test]
+#[cfg_attr(
+    not(any(test_category = "emulator", test_category = "emulator_vnext")),
+    ignore = "requires test_category 'emulator' or 'emulator_vnext'"
+)]
+#[cfg_attr(
+    test_category = "emulator_vnext",
+    ignore = "skipped on vnext emulator: behavioral divergence"
+)]
+pub async fn distinct_combined_with_aggregate_stages() -> Result<(), Box<dyn Error>> {
+    TestClient::run_with_unique_db(
+        async |run_context, db_client| {
+            println!("Aggregate validation database: {}", run_context.db_name());
+            let items = test_data::generate_mock_items(4, 3);
+            let maximum = items.iter().map(|item| item.merge_order).max().unwrap();
+            let container =
+                test_data::create_container_with_items(run_context, db_client, items, None).await?;
+
+            for (query, mut expected) in [
+                (
+                    "select distinct top 1000 c.partitionKey, count(1) as n from c group by c.partitionKey",
+                    (0..4)
+                        .map(|index| serde_json::json!({
+                            "partitionKey": format!("partition{index}"),
+                            "n": 3,
+                        }))
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    "select distinct top 1000 value max(c.mergeOrder) from c",
+                    vec![serde_json::json!(maximum)],
+                ),
+            ] {
+                let mut pages = container
+                    .query_items::<serde_json::Value>(query, FeedScope::full_container(), None)
+                    .await?
+                    .into_pages();
+                let mut actual = Vec::new();
+                while let Some(page) = pages.next().await {
+                    actual.extend(page?.into_items());
+                }
+                actual.sort_by_key(serde_json::Value::to_string);
+                expected.sort_by_key(serde_json::Value::to_string);
+                assert_eq!(
+                    actual, expected,
+                    "`{query}` must compose DISTINCT with global aggregation"
+                );
+            }
+
+            Ok(())
+        },
+        Some(TestOptions::for_emulator()),
+    )
+    .await
+}
+
+/// Row windows count deduplicated values, including in the in-memory emulator.
 #[tokio::test]
 #[cfg_attr(
     not(any(
@@ -1211,56 +1317,13 @@ pub async fn distinct_projection_shapes() -> Result<(), Box<dyn Error>> {
     )),
     ignore = "requires test_category 'emulator', 'emulator_vnext', or 'emulator_inmemory'"
 )]
-#[cfg_attr(
-    test_category = "emulator_vnext",
-    ignore = "skipped on vnext emulator: behavioral divergence"
-)]
-pub async fn distinct_combined_with_unsupported_stages_is_rejected() -> Result<(), Box<dyn Error>> {
+pub async fn distinct_combined_with_row_windows() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
-        async |_, db_client| {
+        async |run_context, db_client| {
+            println!("Aggregate validation database: {}", run_context.db_name());
             let items = test_data::generate_mock_items(4, 3);
-            let container = test_data::create_container_with_items(db_client, items, None).await?;
-
-            // Each of these needs a composition stage the driver does not have
-            // yet: GROUP BY and aggregates. `TOP` and `OFFSET`/`LIMIT` are no
-            // longer here — `SkipTake` composes above `DISTINCT`, so those
-            // shapes are servable and are asserted positively below.
-            let unsupported = [
-                "select distinct top 1000 c.partitionKey, count(1) as n from c group by c.partitionKey",
-                "select distinct top 1000 value max(c.mergeOrder) from c",
-            ];
-
-            for query in unsupported {
-                let outcome = container
-                    .query_items::<serde_json::Value>(
-                        query,
-                        FeedScope::full_container(),
-                        None,
-                    )
-                    .await;
-                let error = match outcome {
-                    Err(error) => error,
-                    Ok(pager) => {
-                        // Some shapes fail while draining rather than at setup.
-                        let mut pages = pager.into_pages();
-                        let mut drain_error = None;
-                        while let Some(page) = pages.next().await {
-                            if let Err(error) = page {
-                                drain_error = Some(error);
-                                break;
-                            }
-                        }
-                        drain_error.unwrap_or_else(|| {
-                            panic!("expected `{query}` to be rejected, but it drained cleanly")
-                        })
-                    }
-                };
-                assert_eq!(
-                    error.status().status_code(),
-                    azure_core::http::StatusCode::BadRequest,
-                    "expected 400 for `{query}`, got {error}"
-                );
-            }
+            let container =
+                test_data::create_container_with_items(run_context, db_client, items, None).await?;
 
             // `DISTINCT` composed under a row window is servable, and the window
             // counts *deduplicated* values: 4 partition keys over 12 items, so

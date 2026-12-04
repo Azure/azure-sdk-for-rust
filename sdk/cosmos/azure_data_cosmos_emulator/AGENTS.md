@@ -189,7 +189,8 @@ API can further modify state at runtime. (YAML support is deferred; see ADR-006.
 | Path                                      | Type                  | Notes                                                                                              |
 | ----------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------- |
 | `account.writeMode`                       | `"single" \| "multi"` | Maps to `WriteMode`. In `single`, the first region is the hub/write region.                        |
-| `account.consistency`                     | enum                  | `strong \| boundedStaleness \| session \| consistentPrefix \| eventual` (camelCase, matching `writeMode`). |
+| `account.consistency`                     | enum                  | `strong \| boundedStaleness \| session \| consistentPrefix \| eventual` (camelCase).               |
+| `account.continuousBackupEnabled`         | bool, optional        | Adds `backupPolicy: {"type": 1}` to containers. Defaults to `false` (periodic; no `backupPolicy`). |
 | `account.perPartitionFailover`            | bool                  | Initial `enablePerPartitionFailoverBehavior`; can be toggled at runtime.                           |
 | `account.throttling`                      | bool                  | Enables per-partition RU/s enforcement (429/3200).                                                 |
 | `account.regions[].gatewayPort`           | u16, optional         | Standard gateway port. Missing or `0` requests an OS-assigned port.                                |
@@ -261,7 +262,7 @@ interoperability is a validation target, not a compatibility guarantee of this p
 The driver already owns the client-side RNTBD codec (`RntbdRequestFrame::write`,
 `RntbdResponse::read`). This work promotes the currently test-only inverse halves
 (`RntbdRequestFrame::read`, `RntbdResponse::write`) to production, co-located in
-`src/driver/transport/rntbd/` behind the host feature (ADR-007). Because the driver's request
+`src/rntbd_encoding/` behind the host feature (ADR-007). Because the driver's request
 pipeline decides Gateway 2.0 purely from whether the endpoint advertises a Gateway 2.0 URL,
 advertising it plus serving RNTBD is sufficient — no driver routing change is required.
 
@@ -631,5 +632,5 @@ architecture decisions and are intentionally excluded from the ADR directory.
 - Gateway 2.0 spec: `sdk/cosmos/azure_data_cosmos_driver/docs/GATEWAY_V2_SPEC.md`
 - Transport pipeline spec:
   `sdk/cosmos/azure_data_cosmos_driver/docs/TRANSPORT_PIPELINE_SPEC.md`
-- RNTBD codec: `sdk/cosmos/azure_data_cosmos_driver/src/driver/transport/rntbd/`
+- RNTBD codec: `sdk/cosmos/azure_data_cosmos_driver/src/rntbd_encoding/`
 - Cosmos test setup: `sdk/cosmos/eng/scripts/Invoke-CosmosTestSetup.ps1`

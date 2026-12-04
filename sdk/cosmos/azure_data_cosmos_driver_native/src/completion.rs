@@ -348,6 +348,7 @@ pub struct CosmosCompletion {
 /// it as an opaque forward-declared struct the C side only ever holds by
 /// pointer.
 pub struct CosmosCompletionBacking {
+    feed_ranges: Option<Box<crate::feed_range::OwnedFeedRangeList>>,
     response: Option<CosmosResponse>,
     headers: OwnedResponseHeaders,
     message: Option<CString>,
@@ -361,6 +362,7 @@ pub struct CosmosCompletionBacking {
 /// handed to the host, converted to an FFI [`CosmosCompletion`] at drain time
 /// by [`PendingCompletion::into_ffi`].
 pub(crate) struct PendingCompletion {
+    feed_ranges: Option<Box<crate::feed_range::OwnedFeedRangeList>>,
     outcome: CosmosCompletionOutcome,
     status: CosmosStatusCode,
     user_data: isize,
@@ -413,6 +415,7 @@ impl PendingCompletion {
     ) -> Self {
         let patch_tracking_id = op_inner.patch_tracking_id();
         Self {
+            feed_ranges: None,
             outcome,
             status,
             user_data,
@@ -507,6 +510,22 @@ impl PendingCompletion {
         p
     }
 
+    pub(crate) fn ok_feed_ranges(
+        user_data: isize,
+        op_inner: Arc<OperationInner>,
+        ranges: Vec<azure_data_cosmos_driver::models::FeedRange>,
+    ) -> Self {
+        let list = crate::feed_range::OwnedFeedRangeList::new(ranges);
+        let mut p = Self::base(
+            CosmosCompletionOutcome::CosmosCompletionOutcomeOk,
+            COSMOS_STATUS_SUCCESS,
+            user_data,
+            op_inner,
+        );
+        p.feed_ranges = Some(Box::new(list));
+        p
+    }
+
     /// Error completion. When `include_details` is set the rich error fields
     /// (message, wire status, headers, backtrace) are flattened inline;
     /// otherwise only the packed `status` is populated.
@@ -587,6 +606,7 @@ impl PendingCompletion {
             .map_or(std::ptr::null_mut(), ContainerRefHandle::into_raw);
 
         let backing = Box::new(CosmosCompletionBacking {
+            feed_ranges: self.feed_ranges,
             response: self.response,
             headers: self.headers,
             message: self.message,
@@ -628,6 +648,26 @@ impl PendingCompletion {
             container,
             backing: Box::into_raw(backing),
         }
+    }
+}
+
+/// Borrows a discovery list; returns NULL for NULL or non-discovery completions.
+///
+/// The returned list, contiguous entries, and bound bytes are borrowed until
+/// [`cosmos_completion_queue_free_completions()`] frees this completion.
+/// Copy bound bytes before freeing; repeated calls return the same list.
+/// An empty result has a non-NULL list with NULL `ranges` and zero `count`.
+#[no_mangle]
+pub extern "C" fn cosmos_completion_feed_ranges(
+    completion: *const CosmosCompletion,
+) -> *const crate::feed_range::CosmosFeedRangeList {
+    // SAFETY: non-NULL completion and backing are live library-owned allocations.
+    unsafe {
+        completion
+            .as_ref()
+            .and_then(|completion| completion.backing.as_ref())
+            .and_then(|backing| backing.feed_ranges.as_ref())
+            .map_or(std::ptr::null(), |list| list.view())
     }
 }
 
@@ -1544,6 +1584,25 @@ mod tests {
     use crate::runtime::__test_only_create_default_runtime;
     use std::ffi::CStr;
     use std::mem::MaybeUninit;
+
+    #[test]
+    fn empty_feed_range_completion_borrows_a_non_null_list() {
+        let pending =
+            PendingCompletion::ok_feed_ranges(42, Arc::new(OperationInner::new()), Vec::new());
+        let mut completion = pending.into_ffi();
+        assert_eq!(completion.status, COSMOS_STATUS_SUCCESS);
+        let list = cosmos_completion_feed_ranges(&completion);
+        assert!(!list.is_null());
+        assert_eq!(cosmos_completion_feed_ranges(&completion), list);
+        // SAFETY: the completion still owns the empty list.
+        unsafe {
+            assert_eq!((*list).count, 0);
+            assert!((*list).ranges.is_null());
+        }
+        completion.free_inner();
+        assert!(cosmos_completion_feed_ranges(&completion).is_null());
+        assert!(cosmos_completion_feed_ranges(std::ptr::null()).is_null());
+    }
 
     #[tokio::test]
     async fn wrapped_service_completions_preserve_status_diagnostics_and_body() {

@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-use super::session_container::SessionContainer;
+use super::session_container::{ScopingError, SessionContainer};
 
 /// Determines whether a given resource type + operation type combination targets
 /// the master partition (metadata), meaning session tokens should NOT be
@@ -62,12 +62,24 @@ impl SessionManager {
     }
 
     /// Scopes caller-owned progress using routing metadata, never cached session state.
-    pub(crate) fn scope_explicit_token(
+    ///
+    /// Returns `Ok(None)` when the target lineage has no progress, or an error when scoping is unsafe.
+    pub(crate) fn try_scope_explicit_token(
         token: &SessionToken,
         pk_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
-    ) -> Option<SessionToken> {
-        SessionContainer::scope_explicit_token(token, pk_range_id, topology)
+        ignore_retired_ranges: bool,
+    ) -> Result<Option<SessionToken>, ScopingError> {
+        SessionContainer::try_scope_explicit_token(
+            token,
+            pk_range_id,
+            topology,
+            ignore_retired_ranges,
+        )
+    }
+
+    pub(crate) fn is_valid_explicit_token(token: &SessionToken) -> bool {
+        SessionContainer::is_valid_explicit_token(token)
     }
 
     /// Resolves the session token that should be sent on the next request.
@@ -298,6 +310,7 @@ mod tests {
         let props = ContainerProperties {
             id: "coll1".into(),
             partition_key: pk_def,
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         };
         ContainerReference::new(account, "db1", "db_rid1", "coll1", "coll_rid1", &props)
@@ -442,6 +455,7 @@ mod tests {
         let props = ContainerProperties {
             id: "coll1".into(),
             partition_key: pk_def.clone(),
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         };
         let c_capture = ContainerReference::new(
@@ -470,6 +484,7 @@ mod tests {
         let props2 = ContainerProperties {
             id: "coll1".into(),
             partition_key: pk_def,
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         };
         let c_resolve =
@@ -992,6 +1007,7 @@ mod tests {
         let props1 = ContainerProperties {
             id: "coll1".into(),
             partition_key: pk_def.clone(),
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         };
         let c1 = ContainerReference::new(
@@ -1005,6 +1021,7 @@ mod tests {
         let props2 = ContainerProperties {
             id: "coll2".into(),
             partition_key: pk_def,
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         };
         let c2 = ContainerReference::new(account, "db1", "db_rid1", "coll2", "coll_rid2", &props2);
@@ -1173,6 +1190,7 @@ mod tests {
         let props = ContainerProperties {
             id: "new_coll".into(),
             partition_key: pk_def,
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         };
         let probe = ContainerReference::new(
@@ -1220,6 +1238,7 @@ mod tests {
         let props = ContainerProperties {
             id: "coll1".into(),
             partition_key: pk_def,
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         };
         let probe = ContainerReference::new(account, "db1", "db_rid1", "coll1", "coll_rid", &props);

@@ -17,6 +17,8 @@
 - `key_auth`
 - `native_tls`
 - `rustls`
+- `unstable_delete_by_partition_key`
+- `unstable_dtx`
 - `unstable_opentelemetry`
 - `unstable_patch`
 
@@ -300,6 +302,8 @@ pub mod clients {
     pub struct ContainerClient {
     }
     impl ContainerClient {
+        #[cfg(feature = "unstable_delete_by_partition_key")]
+        pub async fn begin_delete_by_partition_key<impl Into<PartitionKey>: Into<PartitionKey>>(&self, partition_key: impl Into<PartitionKey>, options: Option<DeleteByPartitionKeyOptions>) -> crate::Result<DeleteByPartitionKeyResponse>;
         #[cfg(feature = "control_plane")]
         pub async fn begin_replace_throughput(&self, throughput: ThroughputProperties, options: Option<ThroughputOptions>) -> crate::Result<ThroughputPoller>;
         pub async fn create_item<T: Serialize, impl Into<PartitionKey>: Into<PartitionKey>>(&self, partition_key: impl Into<PartitionKey>, item_id: &str, item: T, options: Option<ItemWriteOptions>) -> crate::Result<ItemResponse>;
@@ -316,6 +320,7 @@ pub mod clients {
         pub async fn read(&self, options: Option<ReadContainerOptions>) -> crate::Result<ResourceResponse<ContainerProperties>>;
         pub async fn read_feed_ranges(&self, options: Option<ReadFeedRangesOptions>) -> crate::Result<Vec<FeedRange>>;
         pub async fn read_item<impl Into<PartitionKey>: Into<PartitionKey>>(&self, partition_key: impl Into<PartitionKey>, item_id: &str, options: Option<ItemReadOptions>) -> crate::Result<ItemResponse>;
+        pub async fn read_many<T: DeserializeOwned + Send + 'static, impl Into<ItemSelector>: Into<ItemSelector>>(&self, selection: impl Into<ItemSelector>, options: Option<ReadManyOptions>) -> crate::Result<ReadManyIterator<T>>;
         #[cfg(feature = "control_plane")]
         pub async fn read_throughput(&self, options: Option<ThroughputOptions>) -> crate::Result<Option<ThroughputProperties>>;
         #[cfg(feature = "control_plane")]
@@ -354,6 +359,8 @@ pub mod clients {
         pub fn with_partition_failover_options(self, options: PartitionFailoverOptions) -> Self;
         pub fn with_resource_name_validation(self, enabled: bool) -> Self;
         pub fn with_runtime(self, runtime: CosmosRuntime) -> Self;
+        #[cfg(feature = "__internal_transport_observer")]
+        pub fn with_transport_observer(self, observer: Arc<dyn azure_data_cosmos_driver::transport_observer::TransportObserver>) -> Self;
         pub fn with_user_agent_suffix(self, suffix: UserAgentSuffix) -> Self;
     }
     pub struct DatabaseClient {
@@ -576,6 +583,7 @@ pub mod diagnostics {
     #[doc(inline)]
     impl DiagnosticsContext {
         pub fn activity_id(&self) -> &ActivityId;
+        pub fn clone_with_status(&self, status: CosmosStatus) -> Self;
         pub fn compaction(&self) -> Option<&CompactionInfo>;
         pub fn duration(&self) -> Duration;
         pub fn effective_status(&self) -> Option<CosmosStatus>;
@@ -596,6 +604,7 @@ pub mod diagnostics {
         pub fn requests(&self) -> Arc<Vec<RequestDiagnostics>>;
         pub fn responded_regions(&self) -> Vec<&Region>;
         pub fn retained_request_count(&self) -> usize;
+        pub fn start_time(&self) -> OffsetDateTime;
         pub fn status(&self) -> Option<&CosmosStatus>;
         pub fn threshold_breach_for(&self, thresholds: &DiagnosticsThresholds, operation_name: Option<&str>) -> Option<ThresholdBreach>;
         pub fn to_json_string(&self, verbosity: Option<DiagnosticsVerbosity>) -> &str;
@@ -1207,6 +1216,22 @@ pub mod feed {
     impl<'de> Deserialize<'de> for FeedRange {
         fn deserialize<D>(deserializer: D) -> Result<Self, <D as >::Error> where D: serde::Deserializer<'de>;
     }
+    #[derive(Clone, Debug)]
+    pub struct ItemFilter {
+    }
+    impl ItemFilter {
+        pub fn with_parameter<impl Into<String>: Into<String>, impl Serialize: Serialize>(self, name: impl Into<String>, value: impl Serialize) -> crate::Result<Self>;
+    }
+    impl FromStr for ItemFilter {
+        type Err = CosmosError;
+        fn from_str(value: &str) -> crate::Result<Self>;
+    }
+    #[derive(Clone, Debug)]
+    pub struct ItemSelector {
+    }
+    impl ItemSelector {
+        pub fn with_filter<impl Into<ItemFilter>: Into<ItemFilter>>(self, filter: impl Into<ItemFilter>) -> Self;
+    }
     #[derive(Clone, Debug, serde::Serialize)]
     pub struct Query {
     }
@@ -1250,6 +1275,27 @@ pub mod feed {
         type Item = Result<QueryFeedPage<T>, CosmosError>;
         fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> task::Poll<Option<<Self as >::Item>>;
     }
+    #[pin_project]
+    pub struct ReadManyIterator<T: Send> {
+    }
+    impl<T: DeserializeOwned + Send + 'static> ReadManyIterator<T> {
+        pub async fn collect_all(self) -> crate::Result<ReadManyResponse<T>>;
+    }
+    impl<T: DeserializeOwned + Send + 'static> Stream for ReadManyIterator<T> {
+        type Item = Result<QueryFeedPage<T>, CosmosError>;
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<<Self as >::Item>>;
+    }
+    pub struct ReadManyResponse<T> {
+    }
+    impl<T> ReadManyResponse<T> {
+        pub fn diagnostics(&self) -> Option<Arc<DiagnosticsContext>>;
+        pub fn into_items(self) -> Vec<T>;
+        pub fn items(&self) -> &[T];
+        pub fn request_charge(&self) -> RequestCharge;
+    }
+    impl<T> Debug for ReadManyResponse<T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+    }
     #[derive(Clone)]
     #[non_exhaustive]
     pub enum FeedScope {
@@ -1260,6 +1306,16 @@ pub mod feed {
         pub fn full_container() -> Self;
         pub fn partition<impl Into<PartitionKey>: Into<PartitionKey>>(pk: impl Into<PartitionKey>) -> Self;
         pub fn range<impl Into<FeedRange>: Into<FeedRange>>(fr: impl Into<FeedRange>) -> Self;
+    }
+    #[derive(Clone, Debug)]
+    #[non_exhaustive]
+    pub enum ItemScope {
+        Items(Vec<(crate::models::PartitionKey, String)>),
+        Partitions(Vec<crate::models::PartitionKey>),
+        FeedRanges(Vec<crate::models::FeedRange>),
+    }
+    impl From<ItemScope> for ItemSelector {
+        fn from(selection: ItemScope) -> Self;
     }
 }
 pub mod models {
@@ -1477,6 +1533,17 @@ pub mod models {
         pub id: Option<String>,
         #[serde(flatten)]
         pub system_properties: crate::models::SystemProperties,
+    }
+    #[cfg(feature = "unstable_delete_by_partition_key")]
+    #[derive(Debug)]
+    #[non_exhaustive]
+    pub struct DeleteByPartitionKeyResponse {
+    }
+    #[cfg(feature = "unstable_delete_by_partition_key")]
+    impl DeleteByPartitionKeyResponse {
+        pub fn diagnostics(&self) -> Arc<DiagnosticsContext>;
+        pub fn headers(&self) -> &ResponseHeaders;
+        pub fn status(&self) -> CosmosStatus;
     }
     #[doc(inline)]
     #[derive(Clone, Debug, Eq)]
@@ -1836,8 +1903,10 @@ pub mod models {
     #[cfg(feature = "unstable_patch")]
     #[doc(inline)]
     impl PatchInstructions {
+        pub fn filter_predicate(&self) -> Option<&str>;
         pub fn is_retry_safe(&self) -> bool;
         pub fn new() -> Self;
+        pub fn with_filter_predicate<impl Into<Cow<'static, str>>: Into<Cow<'static, str>>>(self, predicate: impl Into<Cow<'static, str>>) -> Self;
         pub fn with_operation(self, operation: PatchOperation) -> Self;
     }
     #[cfg(feature = "unstable_patch")]
@@ -2474,6 +2543,16 @@ pub mod options {
     impl CreateDatabaseOptions {
         pub fn with_operation_options(self, operation: OperationOptions) -> Self;
     }
+    #[cfg(feature = "unstable_delete_by_partition_key")]
+    #[derive(Clone, Default)]
+    #[non_exhaustive]
+    pub struct DeleteByPartitionKeyOptions {
+        pub operation: azure_data_cosmos_driver::options::OperationOptions,
+    }
+    #[cfg(feature = "unstable_delete_by_partition_key")]
+    impl DeleteByPartitionKeyOptions {
+        pub fn with_operation_options(self, operation: OperationOptions) -> Self;
+    }
     #[cfg(feature = "control_plane")]
     #[derive(Clone, Default)]
     #[non_exhaustive]
@@ -2753,6 +2832,7 @@ pub mod options {
     #[derive(Clone)]
     #[non_exhaustive]
     pub struct QueryOptions {
+        pub full_text_score_scope: crate::options::FullTextScoreScope,
         pub max_buffered_query_window: u64,
         pub query_plan_mode: crate::options::QueryPlanMode,
         pub operation: azure_data_cosmos_driver::options::OperationOptions,
@@ -2764,6 +2844,7 @@ pub mod options {
     impl QueryOptions {
         pub fn with_continuation_token(self, continuation_token: ContinuationToken) -> Self;
         pub fn with_feed_options(self, feed: FeedOptions) -> Self;
+        pub fn with_full_text_score_scope(self, scope: FullTextScoreScope) -> Self;
         pub fn with_max_buffered_query_window(self, max_buffered_query_window: u64) -> Self;
         pub fn with_max_item_count(self, max_item_count: MaxItemCountHint) -> Self;
         pub fn with_operation_options(self, operation: OperationOptions) -> Self;
@@ -2801,6 +2882,20 @@ pub mod options {
     impl ReadFeedRangesOptions {
         pub fn with_force_refresh(self, force_refresh: bool) -> Self;
         pub fn with_operation_options(self, operation: OperationOptions) -> Self;
+    }
+    #[derive(Clone, Default)]
+    #[non_exhaustive]
+    pub struct ReadManyOptions {
+        pub operation: crate::options::OperationOptions,
+        pub session_token: Option<crate::options::SessionToken>,
+        pub max_item_count: Option<crate::options::MaxItemCountHint>,
+        pub max_fan_out: Option<u32>,
+    }
+    impl ReadManyOptions {
+        pub fn with_max_fan_out(self, limit: u32) -> Self;
+        pub fn with_max_item_count(self, hint: MaxItemCountHint) -> Self;
+        pub fn with_operation_options(self, options: OperationOptions) -> Self;
+        pub fn with_session_token<impl Into<SessionToken>: Into<SessionToken>>(self, token: impl Into<SessionToken>) -> Self;
     }
     #[doc(inline)]
     #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize)]
@@ -3130,6 +3225,14 @@ pub mod options {
     impl FromStr for DiagnosticsVerbosity {
         type Err = String;
         fn from_str(s: &str) -> Result<Self, <Self as >::Err>;
+    }
+    #[doc(inline)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum FullTextScoreScope {
+        #[default]
+        Global,
+        Local,
     }
     #[doc(inline)]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

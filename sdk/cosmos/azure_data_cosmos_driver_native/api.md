@@ -6,6 +6,9 @@
 
 ## Features
 
+- `default`
+  - `mimalloc`
+- `mimalloc`
 - `test-abi`
 
 ```rust
@@ -40,6 +43,8 @@ pub mod bytes {
     }
 }
 pub mod completion {
+    #[no_mangle]
+    pub extern "C" fn cosmos_completion_feed_ranges(completion: *const CosmosCompletion) -> *const crate::feed_range::CosmosFeedRangeList;
     #[no_mangle]
     pub extern "C" fn cosmos_completion_patch_tracking_id(completion: *const CosmosCompletion) -> *const std::ffi::c_char;
     #[no_mangle]
@@ -488,12 +493,25 @@ pub mod fault_injection {
 }
 pub mod feed_range {
     #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_for_partition_key(container: *const crate::container_ref::ContainerRefHandle, pk: *const crate::partition_key::PartitionKeyHandle, out_fr: *mut *mut FeedRangeHandle) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_free(fr: *mut FeedRangeHandle);
-    #[no_mangle]
-    pub extern "C" fn cosmos_feed_range_full(out_fr: *mut *mut FeedRangeHandle) -> crate::error::CosmosStatusCode;
-    pub struct FeedRangeHandle {
+    pub extern "C" fn cosmos_feed_range_for_partition_key(container: *const crate::container_ref::ContainerRefHandle, pk: *const crate::partition_key::PartitionKeyHandle, out: *mut CosmosFeedRangeOwned) -> crate::error::CosmosStatusCode;
+    #[derive(Clone, Copy, Default)]
+    #[repr(C)]
+    pub struct CosmosFeedRange {
+        pub min_inclusive: crate::string::CosmosStringView,
+        pub max_exclusive: crate::string::CosmosStringView,
+    }
+    #[repr(C)]
+    pub struct CosmosFeedRangeList {
+        pub ranges: *const CosmosFeedRange,
+        pub count: usize,
+    }
+    #[repr(C)]
+    pub struct CosmosFeedRangeOwned {
+        pub range: CosmosFeedRange,
+        pub storage: crate::bytes::CosmosBytes,
+    }
+    impl Default for CosmosFeedRangeOwned {
+        fn default() -> Self;
     }
 }
 pub mod op_request {
@@ -541,7 +559,7 @@ pub mod op_request {
         pub partition_key: *const crate::partition_key::PartitionKeyHandle,
         pub partition_key_components: *const crate::partition_key::CosmosPartitionKeyComponent,
         pub partition_key_len: usize,
-        pub feed_range: *const crate::feed_range::FeedRangeHandle,
+        pub feed_range: *const crate::feed_range::CosmosFeedRange,
         pub body: *const u8,
         pub body_len: usize,
         pub session_token: crate::string::CosmosStringView,
@@ -596,6 +614,7 @@ pub mod op_request {
         CosmosOperationKindReplaceItem = 22,
         CosmosOperationKindDeleteItem = 23,
         CosmosOperationKindPatchItem = 24,
+        CosmosOperationKindDeleteByPartitionKey = 25,
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[repr(i32)]
@@ -677,6 +696,36 @@ pub mod partition_key {
         pub string_value: CosmosStringView,
         pub number_value: f64,
         pub bool_value: u8,
+    }
+}
+pub mod read_many {
+    #[no_mangle]
+    pub unsafe extern "C" fn cosmos_read_many_open_submit(driver: *const crate::driver::DriverHandle, request: *const CosmosReadManyRequest, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
+    #[no_mangle]
+    pub unsafe extern "C" fn cosmos_read_many_request_init(out: *mut CosmosReadManyRequest);
+    #[repr(C)]
+    pub struct CosmosReadManyIdentity {
+        pub partition_key: *const crate::partition_key::CosmosPartitionKeyComponent,
+        pub partition_key_len: usize,
+        pub item_id: crate::string::CosmosStringView,
+    }
+    #[repr(C)]
+    pub struct CosmosReadManyParameter {
+        pub name: crate::string::CosmosStringView,
+        pub json_value: crate::string::CosmosStringView,
+    }
+    #[repr(C)]
+    pub struct CosmosReadManyRequest {
+        pub struct_size_bytes: u32,
+        pub abi_version: u32,
+        pub operation: crate::op_request::CosmosOperationRequest,
+        pub selection_kind: u32,
+        pub identities: *const CosmosReadManyIdentity,
+        pub identities_len: usize,
+        pub filter: crate::string::CosmosStringView,
+        pub parameters: *const CosmosReadManyParameter,
+        pub parameters_len: usize,
+        pub reserved: [u32; 4],
     }
 }
 pub mod response_header {
@@ -778,6 +827,8 @@ pub mod string {
 }
 pub mod submit {
     #[no_mangle]
+    pub extern "C" fn cosmos_container_read_feed_ranges_submit(driver: *const crate::driver::DriverHandle, container: *const crate::container_ref::ContainerRefHandle, force_refresh: u8, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
+    #[no_mangle]
     pub extern "C" fn cosmos_driver_get_or_create_submit(runtime: *const crate::runtime::RuntimeContext, account: *const crate::account_ref::AccountRefHandle, options: *const crate::driver_options::DriverOptionsHandle, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
     #[no_mangle]
     pub extern "C" fn cosmos_driver_resolve_container_submit(driver: *const crate::driver::DriverHandle, database_id: crate::string::CosmosStringView, container_id: crate::string::CosmosStringView, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
@@ -785,5 +836,20 @@ pub mod submit {
     pub extern "C" fn cosmos_submit_operation(driver: *const crate::driver::DriverHandle, request: *const crate::op_request::CosmosOperationRequest, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
     #[no_mangle]
     pub extern "C" fn cosmos_submit_singleton_operation(driver: *const crate::driver::DriverHandle, request: *const crate::op_request::CosmosOperationRequest, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
+    #[no_mangle]
+    pub extern "C" fn cosmos_submit_singleton_operation_with_throughput_submit(driver: *const crate::driver::DriverHandle, request: *const crate::op_request::CosmosOperationRequest, throughput: *const crate::throughput::CosmosThroughputOptions, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
+}
+pub mod throughput {
+    #[repr(C)]
+    pub struct CosmosThroughputOptions {
+        pub struct_size_bytes: u32,
+        pub abi_version: u32,
+        pub throughput_kind: u32,
+        pub manual_throughput: u64,
+        pub autoscale_max_throughput: u64,
+        pub has_auto_upgrade_policy: u8,
+        pub has_throughput_policy: u8,
+        pub increment_percent: u32,
+    }
 }
 ```

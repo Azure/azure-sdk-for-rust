@@ -4,11 +4,12 @@
 //! Cosmos DB operation representation.
 
 use crate::models::{
-    AccountReference, ContainerReference, CosmosRequestHeaders, CosmosResourceReference,
-    DatabaseReference, FeedRange, ItemReference, OperationType, PartitionKey, Precondition,
-    ResourceType,
+    cosmos_resource_reference::validate_resource_name, AccountReference, ContainerReference,
+    CosmosRequestHeaders, CosmosResourceReference, DatabaseReference, FeedRange, ItemReference,
+    OperationType, PartitionKey, Precondition, ResourceType,
 };
 use crate::options::Utf8DecodingMode;
+use crate::read_many::ItemScope;
 use azure_core::http::Etag;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, time::Instant};
@@ -128,6 +129,7 @@ fn format_rfc1123(timestamp: &OffsetDateTime) -> String {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct CosmosOperation {
+    pub(crate) read_many: Option<std::sync::Arc<crate::read_many::ReadManyRequest>>,
     /// The type of operation (immutable after construction).
     operation_type: OperationType,
     /// The type of resource (derived from resource reference, immutable).
@@ -238,6 +240,9 @@ impl CosmosOperation {
     /// caller actually invoked keeps reporting `patch_item` on the root span and
     /// the operation metric.
     pub fn db_operation_name(&self) -> Option<&'static str> {
+        if self.read_many.is_some() {
+            return Some("read_many");
+        }
         let name = match (self.operation_type, self.resource_type) {
             // Data-plane item operations.
             (OperationType::Create, ResourceType::Document) => "create_item",
@@ -280,6 +285,9 @@ impl CosmosOperation {
             (OperationType::Read, ResourceType::DocumentCollection) => "read_container",
             (OperationType::Replace, ResourceType::DocumentCollection) => "replace_container",
             (OperationType::Delete, ResourceType::DocumentCollection) => "delete_container",
+            (OperationType::DeleteByPartitionKey, ResourceType::DocumentCollection) => {
+                "begin_delete_by_partition_key"
+            }
             (OperationType::Query, ResourceType::DocumentCollection)
             | (OperationType::SqlQuery, ResourceType::DocumentCollection) => "query_containers",
             (OperationType::ReadFeed, ResourceType::DocumentCollection) => "read_all_containers",
@@ -336,7 +344,11 @@ impl CosmosOperation {
     /// Cosmos DB REST API POSTs these to the collection feed. All other
     /// operations use the standard resource paths.
     pub(crate) fn compute_resource_paths(&self) -> crate::models::ResourcePaths {
-        if self.uses_feed_paths() {
+        if self.operation_type == OperationType::DeleteByPartitionKey {
+            self.resource_reference
+                .compute_paths()
+                .with_operation_suffix("/operations/partitionkeydelete")
+        } else if self.uses_feed_paths() {
             self.resource_reference.compute_feed_paths()
         } else {
             self.resource_reference.compute_paths()
@@ -351,16 +363,37 @@ impl CosmosOperation {
     /// id so the created item remains addressable by later point operations.
     /// Batch validation reads only item IDs from the service-defined envelope;
     /// all other document fields remain schema-agnostic.
+    /// Read-many validates selected IDs before planning point reads or queries.
     pub(crate) fn validate_addressing(
         &self,
         validate_resource_names: bool,
     ) -> crate::error::Result<()> {
         self.resource_reference
             .validate_addressing(!self.uses_feed_paths())?;
+        if self.requires_complete_partition_key()
+            && !self
+                .partition_key()
+                .zip(self.container())
+                .is_some_and(|(key, container)| {
+                    container.partition_key_definition().is_complete(key)
+                })
+        {
+            return Err(crate::error::CosmosError::builder()
+                .with_status(crate::error::status_codes::CLIENT_BAD_REQUEST)
+                .with_message("operation requires a complete logical partition key")
+                .build());
+        }
         if validate_resource_names {
             self.resource_reference.validate_resource_names()?;
             if self.operation_type == OperationType::Batch {
                 super::transactional_batch::validate_resource_names(self.body())?;
+            }
+            if let Some(request) = &self.read_many {
+                if let ItemScope::Items(items) = &request.selection {
+                    for (_, id) in items {
+                        validate_resource_name("item", id)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -410,6 +443,10 @@ impl CosmosOperation {
     /// Returns the partition key for this operation, if applicable.
     pub fn partition_key(&self) -> Option<&PartitionKey> {
         self.target.as_ref().and_then(|t| t.partition_key())
+    }
+
+    fn requires_complete_partition_key(&self) -> bool {
+        matches!(self.operation_type, OperationType::DeleteByPartitionKey)
     }
 
     /// Returns `true` if this is a change feed request.
@@ -757,6 +794,7 @@ impl CosmosOperation {
             "Attempted to create a partitioned operation without an OperationTarget specifying the partitions to access"
         );
         Self {
+            read_many: None,
             operation_type,
             resource_type,
             resource_reference,
@@ -781,6 +819,24 @@ impl CosmosOperation {
     fn for_item(operation_type: OperationType, item: ItemReference) -> Self {
         let range = FeedRange::for_item(&item);
         Self::new(operation_type, item, Some(range))
+    }
+
+    /// Reads selected items, logical partitions, or feed ranges, optionally filtered.
+    ///
+    /// Item and partition scopes accept complete keys or nonempty hierarchical prefixes.
+    /// A prefix plus an id returns every matching item across logical partitions.
+    ///
+    /// Execute with [`CosmosDriver::plan_operation()`](crate::CosmosDriver::plan_operation)
+    /// and [`CosmosDriver::execute_plan()`](crate::CosmosDriver::execute_plan).
+    /// Pages are unordered, duplicates are removed, and missing items are omitted.
+    /// Durable continuation tokens are not supported.
+    pub fn read_many(
+        container: ContainerReference,
+        selection: impl Into<crate::read_many::ItemSelector>,
+    ) -> Self {
+        let mut operation = Self::query_items(container, Some(FeedRange::full()));
+        operation.read_many = Some(std::sync::Arc::new(selection.into()));
+        operation
     }
 
     // ===== Control Plane Factory Methods =====
@@ -1089,6 +1145,28 @@ impl CosmosOperation {
         Self::for_item(OperationType::Delete, item)
     }
 
+    /// Creates an operation that starts asynchronously deleting items with the specified partition key.
+    ///
+    /// Submit this operation through
+    /// [`CosmosDriver::execute_singleton_operation`](crate::driver::CosmosDriver::execute_singleton_operation).
+    /// Specify every component of the container's logical partition key; prefixes
+    /// aren't supported.
+    ///
+    /// Successful execution confirms initiation, not completed deletion. Physical
+    /// deletion may take several hours, and there's no way to monitor progress.
+    /// The service attempts to hide affected items from reads and queries, but
+    /// some aggregate queries may still include them until deletion completes.
+    ///
+    /// Deletion consumes the same request units (RUs) as deleting the items
+    /// individually. Consider whether background deletion meets your requirements.
+    pub fn delete_by_partition_key(
+        container: ContainerReference,
+        partition_key: PartitionKey,
+    ) -> Self {
+        let target = FeedRange::for_partition(partition_key, container.partition_key_definition());
+        Self::new(OperationType::DeleteByPartitionKey, container, Some(target))
+    }
+
     /// Executes a transactional batch of operations against a single partition.
     ///
     /// All operations in the batch target the same `partition_key` and are
@@ -1125,8 +1203,12 @@ impl CosmosOperation {
     /// Builds a PATCH operation for an item.
     ///
     /// [`crate::options::PatchStrategy`] selects one server-side request or the
-    /// client-side Read-Modify-Write loop. Callers serialize
-    /// [`crate::models::PatchInstructions`] into the operation body.
+    /// client-side Read-Modify-Write loop. Provide a UTF-8 JSON body containing
+    /// `operations` and an optional string `condition` (a SQL `FROM ... WHERE ...`
+    /// predicate). Conditions require effective server-side execution.
+    /// Serialize [`crate::models::PatchInstructions`] to supply this body,
+    /// including any predicate set with
+    /// [`PatchInstructions::with_filter_predicate()`](crate::models::PatchInstructions::with_filter_predicate).
     pub fn patch_item(item: ItemReference) -> Self {
         Self::for_item(OperationType::Patch, item)
     }
@@ -1338,7 +1420,7 @@ impl CosmosOperation {
     /// shard retry in the transport pipeline.
     pub fn allows_ambiguous_outcome_retry(&self) -> bool {
         match self.operation_type {
-            OperationType::Execute => false,
+            OperationType::Execute | OperationType::DeleteByPartitionKey => false,
             OperationType::Patch => self.patch_retry_safe.unwrap_or(false),
             _ => true,
         }
@@ -1455,6 +1537,7 @@ mod tests {
         ContainerProperties {
             id: "testcontainer".into(),
             partition_key: test_partition_key_definition("/pk"),
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         }
     }
@@ -1468,6 +1551,109 @@ mod tests {
             "testcontainer_rid",
             &test_container_props(),
         )
+    }
+
+    #[test]
+    fn delete_by_partition_key_preserves_container_signing_link() {
+        for (container, path, signing_link) in [
+            (
+                test_container(),
+                "/dbs/testdb/colls/testcontainer/operations/partitionkeydelete",
+                "dbs/testdb/colls/testcontainer",
+            ),
+            (
+                test_container_by_rid(),
+                "/dbs/Lx1BAA==/colls/Lx1BALxJyZ8=/operations/partitionkeydelete",
+                "lx1balxjyz8=",
+            ),
+        ] {
+            let operation = CosmosOperation::delete_by_partition_key(container, "tenant".into());
+            operation.validate_addressing(true).unwrap();
+            let paths = operation.compute_resource_paths();
+            assert_eq!(paths.request_path(), path);
+            assert_eq!(paths.signing_link(), signing_link);
+            assert_eq!(operation.resource_type().path_segment(), "colls");
+            assert_eq!(
+                operation.operation_type().http_method(),
+                azure_core::http::Method::Post
+            );
+            assert_eq!(
+                operation.db_operation_name(),
+                Some("begin_delete_by_partition_key")
+            );
+            assert_eq!(
+                operation.partition_key(),
+                Some(&PartitionKey::from("tenant"))
+            );
+            assert!(operation.body().is_none());
+            assert!(!operation.is_read_only());
+            assert!(!operation.is_idempotent());
+            assert!(!operation.allows_ambiguous_outcome_retry());
+            assert!(!operation.operation_type().is_feed());
+            assert!(operation.operation_type().routes_to_write_endpoints());
+            assert!(operation
+                .resource_type()
+                .is_partitioned(operation.operation_type()));
+        }
+    }
+
+    #[test]
+    fn delete_by_partition_key_rejects_incomplete_and_excess_keys() {
+        let mut properties = test_container_props();
+        properties.partition_key = ("/tenant", "/user").into();
+        let container = ContainerReference::new(
+            test_account(),
+            "testdb",
+            "testdb_rid",
+            "testcontainer",
+            "testcontainer_rid",
+            &properties,
+        );
+        for key in [
+            PartitionKey::from("tenant"),
+            PartitionKey::from(("tenant", "user", "extra")),
+        ] {
+            let operation = CosmosOperation::delete_by_partition_key(container.clone(), key);
+            assert_eq!(
+                operation.validate_addressing(false).unwrap_err().status(),
+                crate::error::status_codes::CLIENT_BAD_REQUEST,
+            );
+        }
+        CosmosOperation::delete_by_partition_key(container, ("tenant", "user").into())
+            .validate_addressing(false)
+            .unwrap();
+    }
+
+    #[test]
+    fn complete_partition_key_requirement_rejects_missing_key_but_allows_query_prefixes() {
+        let container = test_container();
+        let mut operation =
+            CosmosOperation::delete_by_partition_key(container.clone(), "tenant".into());
+        operation.target = None;
+        assert_eq!(
+            operation.validate_addressing(false).unwrap_err().status(),
+            crate::error::status_codes::CLIENT_BAD_REQUEST,
+        );
+
+        let mut properties = test_container_props();
+        properties.partition_key = ("/tenant", "/user").into();
+        let container = ContainerReference::new(
+            test_account(),
+            "testdb",
+            "testdb_rid",
+            "testcontainer",
+            "testcontainer_rid",
+            &properties,
+        );
+        let query = CosmosOperation::query_items(
+            container.clone(),
+            Some(FeedRange::for_partition(
+                "tenant".into(),
+                container.partition_key_definition(),
+            )),
+        );
+        assert!(!query.requires_complete_partition_key());
+        query.validate_addressing(false).unwrap();
     }
 
     #[test]
@@ -1642,6 +1828,48 @@ mod tests {
             operation
                 .validate_addressing(false)
                 .expect("the compatibility option must disable creation-time name validation");
+        }
+    }
+
+    #[test]
+    fn read_many_validates_selected_names_with_compatibility_opt_out() {
+        for id in ["..", "a/b", "item?query", "item#fragment", "item\nname"] {
+            for ids in [vec![id], vec!["safe-item", id]] {
+                let operation = CosmosOperation::read_many(
+                    test_container(),
+                    ItemScope::Items(
+                        ids.into_iter()
+                            .map(|id| (PartitionKey::from("pk1"), id.to_owned()))
+                            .collect(),
+                    ),
+                );
+                let error = operation
+                    .validate_addressing(true)
+                    .expect_err("unsafe selected IDs must be rejected before planning");
+                assert_eq!(
+                    error.status(),
+                    crate::error::status_codes::CLIENT_BAD_REQUEST
+                );
+                operation
+                    .validate_addressing(false)
+                    .expect("the compatibility option must disable selected ID validation");
+            }
+        }
+    }
+
+    #[test]
+    fn read_many_accepts_safe_names_and_partition_scopes() {
+        for selection in [
+            ItemScope::Items(vec![
+                (PartitionKey::from("pk1"), "item with spaces".into()),
+                (PartitionKey::from("pk2"), "item+value=1".into()),
+            ]),
+            ItemScope::Partitions(vec![PartitionKey::from("a/b")]),
+            ItemScope::Items(Vec::new()),
+        ] {
+            CosmosOperation::read_many(test_container(), selection)
+                .validate_addressing(true)
+                .expect("safe selections must pass name validation");
         }
     }
 
@@ -1855,6 +2083,7 @@ mod tests {
         let properties = ContainerProperties {
             id: "hpk".into(),
             partition_key: ("/tenant", "/user", "/device").into(),
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         };
         let container = ContainerReference::new(

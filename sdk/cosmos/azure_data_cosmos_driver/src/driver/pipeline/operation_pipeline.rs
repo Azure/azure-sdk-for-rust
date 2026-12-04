@@ -7,12 +7,12 @@
 //! session retry, endpoint unavailability tracking, partition-level failover
 //! (PPAF/PPCB), and deadline enforcement.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use std::{borrow::Cow, pin::Pin};
 
-use azure_core::http::headers::{AsHeaders, HeaderName, HeaderValue};
+use azure_core::http::headers::{AsHeaders, HeaderName, HeaderValue, Headers};
 use futures::future::{pending, select, Either, Future};
 use futures::FutureExt;
 
@@ -29,28 +29,37 @@ use crate::{
             AccountEndpointState, CosmosEndpoint, LocationEffect, LocationSnapshot,
             LocationStateStore,
         },
-        transport::CosmosTransport,
         CosmosDriver,
     },
     models::{
         cosmos_headers::{PATCH_CONTENT_TYPE, QUERY_CONTENT_TYPE},
         effective_partition_key::EffectivePartitionKey,
         request_header_names, AccountEndpoint, ActivityId, CosmosOperation, CosmosResponse,
-        Credential, DefaultConsistencyLevel, OperationType, SessionToken, SubStatusCode,
+        Credential, DefaultConsistencyLevel, OperationType, ResourceType, SessionToken,
+        SubStatusCode,
     },
     options::{
         resolve_effective_consistency, HedgeThreshold, OperationOptions, OperationOptionsView,
         PartitionTopologyCacheMode, ReadConsistencyStrategy, Region, ResolvedThroughputControl,
     },
+    pipeline::transport::{
+        self, is_operation_supported_by_gateway_v2,
+        recovery::{
+            ThrottleRetryPolicy, DATA_PLANE_MAX_PER_RETRY_DELAY, DATA_PLANE_MAX_THROTTLE_ATTEMPTS,
+            DATA_PLANE_MAX_THROTTLE_WAIT, METADATA_MAX_PER_RETRY_DELAY,
+            METADATA_MAX_THROTTLE_ATTEMPTS, METADATA_MAX_THROTTLE_WAIT,
+        },
+        types::{
+            SessionTokenFallback, TransportMode, TransportOutcome, TransportRequest,
+            TransportResult,
+        },
+        AuthorizationContext, CosmosTransport, EndpointKey, TransportPipelineConfig,
+        TransportPipelineServices,
+    },
 };
 
 use super::{
-    components::{
-        OperationAction, OperationRetryState, RoutingDecision, TransportMode, TransportOutcome,
-        TransportRequest, TransportResult, DATA_PLANE_MAX_PER_RETRY_DELAY,
-        DATA_PLANE_MAX_THROTTLE_ATTEMPTS, DATA_PLANE_MAX_THROTTLE_WAIT,
-        METADATA_MAX_PER_RETRY_DELAY, METADATA_MAX_THROTTLE_ATTEMPTS, METADATA_MAX_THROTTLE_WAIT,
-    },
+    components::{OperationAction, OperationRetryState, RoutingDecision},
     hedge_budget::{HedgeBudget, HedgePermit},
     hedging_diagnostics::{HedgeDiagnostics, HedgingStrategyConfig},
     hedging_eligibility::evaluate_hedge_eligibility,
@@ -58,12 +67,6 @@ use super::{
         build_service_error, evaluate_hedge_leg_effects, evaluate_transport_result,
         is_region_confirming_status, partition_effects_for_deferral,
     },
-};
-
-use crate::driver::transport::{
-    is_operation_supported_by_gateway_v2,
-    transport_pipeline::{execute_transport_pipeline, TransportPipelineContext},
-    AuthorizationContext, EndpointKey,
 };
 
 /// Default throttle-retry budget for a pipeline class when the caller hasn't
@@ -187,7 +190,157 @@ fn resolve_session_token_for_attempt(
 
 enum AttemptSessionToken {
     Resolved(Option<SessionToken>),
-    RequiresClassic(SessionToken),
+    CannotScope,
+    /// Gateway omits caller progress it cannot safely scope without changing consistency.
+    GatewayScopeUnresolved,
+}
+
+impl AttemptSessionToken {
+    fn apply(
+        self,
+        ctx: &mut TransportRequestContext<'_>,
+        is_read_only: bool,
+    ) -> Option<SessionTokenFallback> {
+        let (token, fallback) = self.resolve(
+            &mut ctx.effective_consistency,
+            &mut ctx.read_consistency_strategy,
+            is_read_only,
+        );
+        ctx.resolved_session_token = token;
+        fallback
+    }
+
+    fn resolve(
+        self,
+        consistency: &mut DefaultConsistencyLevel,
+        strategy: &mut ReadConsistencyStrategy,
+        is_read_only: bool,
+    ) -> (Option<SessionToken>, Option<SessionTokenFallback>) {
+        match self {
+            Self::Resolved(token) => (token, None),
+            Self::CannotScope if strategy.is_session_effective(*consistency) => {
+                *consistency = DefaultConsistencyLevel::Eventual;
+                *strategy = if is_read_only {
+                    ReadConsistencyStrategy::Eventual
+                } else {
+                    ReadConsistencyStrategy::Default
+                };
+                (
+                    None,
+                    Some(SessionTokenFallback::SessionDowngradedToEventual),
+                )
+            }
+            Self::CannotScope | Self::GatewayScopeUnresolved => {
+                (None, Some(SessionTokenFallback::ConsistencyUnchanged))
+            }
+        }
+    }
+}
+
+fn set_session_token_header(headers: &mut Headers, token: Option<&SessionToken>) {
+    let name = HeaderName::from_static(request_header_names::SESSION_TOKEN);
+    if let Some(token) = token {
+        headers.insert(name, HeaderValue::from(token.as_str().to_owned()));
+    } else {
+        headers.remove(name);
+    }
+}
+
+async fn load_explicit_session_topology(
+    driver: &CosmosDriver,
+    operation: &CosmosOperation,
+    transport_mode: TransportMode,
+    overrides: &mut OperationOverrides,
+    operation_options: &OperationOptions,
+    deadline: Option<Instant>,
+) -> crate::error::Result<()> {
+    let Some(token) = operation.request_headers().session_token.as_ref() else {
+        return Ok(());
+    };
+    if transport_mode != TransportMode::GatewayV2 || !token.as_str().contains(',') {
+        return Ok(());
+    }
+
+    if !SessionManager::is_valid_explicit_token(token) {
+        return Err(crate::error::CosmosError::builder()
+            .with_status(crate::error::status_codes::CLIENT_BAD_REQUEST)
+            .with_message("the explicit compound session token is malformed")
+            .build());
+    }
+
+    let container = operation.container().ok_or_else(|| {
+        crate::error::CosmosError::builder()
+            .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+            .with_message("cannot scope an explicit compound session token without a container")
+            .build()
+    })?;
+    overrides.session_token_routing_map = driver
+        .load_session_token_routing_map(container, operation_options.clone(), deadline)
+        .await?;
+    Ok(())
+}
+
+fn explicit_session_target_id(
+    operation: &CosmosOperation,
+    partition_key_range_id: Option<&PartitionKeyRangeId>,
+    overrides: &OperationOverrides,
+) -> Option<String> {
+    let routing_map = overrides.session_token_routing_map.as_deref()?;
+    if let (Some(partition_key), Some(container)) =
+        (operation.partition_key(), operation.container())
+    {
+        let definition = container.partition_key_definition();
+        if definition.is_complete(partition_key) {
+            let epk = EffectivePartitionKey::compute(
+                partition_key.values(),
+                definition.kind(),
+                definition.version(),
+            );
+            return routing_map
+                .get_range_by_effective_partition_key(&epk)
+                .map(|range| range.id.clone());
+        }
+        if overrides.logical_partition_key_target {
+            return None;
+        }
+    }
+    let id = partition_key_range_id
+        .map(PartitionKeyRangeId::as_str)
+        .or_else(|| overrides.effective_partition_key_range_id())?;
+    routing_map.range(id).map(|range| range.id.clone())
+}
+
+/// Scopes caller compound progress to an attempt's physical range for either gateway.
+///
+/// The transport mode selects only the unsafe-scope policy and Gateway's no-range passthrough.
+fn scope_explicit_compound_token(
+    operation: &CosmosOperation,
+    token: &SessionToken,
+    transport_mode: TransportMode,
+    partition_key_range_id: Option<&PartitionKeyRangeId>,
+    overrides: &OperationOverrides,
+) -> AttemptSessionToken {
+    let gateway = transport_mode == TransportMode::Gateway;
+    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
+    if gateway
+        && target.is_none()
+        && partition_key_range_id.is_none()
+        && overrides.effective_partition_key_range_id().is_none()
+    {
+        return AttemptSessionToken::Resolved(Some(token.clone()));
+    }
+    let scoped = SessionManager::try_scope_explicit_token(
+        token,
+        target.as_deref(),
+        overrides.session_token_routing_map.as_deref(),
+        gateway,
+    );
+    match (scoped, gateway) {
+        (Ok(scoped), true) => AttemptSessionToken::Resolved(scoped),
+        (Err(_), true) => AttemptSessionToken::GatewayScopeUnresolved,
+        (Ok(Some(scoped)), false) => AttemptSessionToken::Resolved(Some(scoped)),
+        (_, false) => AttemptSessionToken::CannotScope,
+    }
 }
 
 fn prepare_session_token_for_attempt(
@@ -199,18 +352,14 @@ fn prepare_session_token_for_attempt(
     automatic_resolution_active: bool,
 ) -> AttemptSessionToken {
     if let Some(token) = operation.request_headers().session_token.as_ref() {
-        if transport_mode == TransportMode::GatewayV2 && token.as_str().contains(',') {
-            if let Some(scoped) = SessionManager::scope_explicit_token(
+        if token.as_str().contains(',') {
+            return scope_explicit_compound_token(
+                operation,
                 token,
-                partition_key_range_id.map(PartitionKeyRangeId::as_str),
-                overrides.session_token_routing_map.as_deref(),
-            ) {
-                return AttemptSessionToken::Resolved(Some(scoped));
-            }
-            tracing::debug!(
-                "using classic Gateway because explicit compound session progress cannot be safely scoped"
+                transport_mode,
+                partition_key_range_id,
+                overrides,
             );
-            return AttemptSessionToken::RequiresClassic(token.clone());
         }
         return AttemptSessionToken::Resolved(Some(token.clone()));
     }
@@ -227,6 +376,60 @@ fn prepare_session_token_for_attempt(
             })
             .flatten(),
     )
+}
+
+/// The first response range is shared across hedge legs; each Gateway leg scopes its own request once.
+pub(crate) struct SessionTokenRetryState<'a> {
+    pub(crate) response_range: &'a OnceLock<PartitionKeyRangeId>,
+    operation: &'a CosmosOperation,
+    overrides: &'a OperationOverrides,
+    pending_token: Option<&'a SessionToken>,
+}
+
+impl<'a> SessionTokenRetryState<'a> {
+    fn new(
+        operation: &'a CosmosOperation,
+        overrides: &'a OperationOverrides,
+        prepared_range: Option<&PartitionKeyRangeId>,
+        response_range: &'a OnceLock<PartitionKeyRangeId>,
+    ) -> Option<Self> {
+        if prepared_range.is_some() {
+            return None;
+        }
+        let token = operation.request_headers().session_token.as_ref()?;
+        token.as_str().contains(',').then_some(Self {
+            response_range,
+            operation,
+            overrides,
+            pending_token: Some(token),
+        })
+    }
+
+    pub(crate) fn scope_gateway_request(&mut self, request: &mut TransportRequest) {
+        if request.transport_mode != TransportMode::Gateway {
+            return;
+        }
+        let Some(target) = self.response_range.get() else {
+            return;
+        };
+        let Some(token) = self.pending_token.take() else {
+            return;
+        };
+        let (token, fallback) = scope_explicit_compound_token(
+            self.operation,
+            token,
+            TransportMode::Gateway,
+            Some(target),
+            self.overrides,
+        )
+        .resolve(
+            &mut request.effective_consistency,
+            &mut request.read_consistency_strategy,
+            self.operation.is_read_only(),
+        );
+        set_session_token_header(&mut request.headers, token.as_ref());
+        request.session_token_fallback = fallback;
+    }
 }
 
 fn use_classic_gateway(routing: &mut RoutingDecision) {
@@ -336,6 +539,8 @@ pub(crate) struct RegionPin {
 /// constrains hedging and the STAGE 2 routing decision.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OperationOverrides {
+    /// Cache-owned PK-range fills do not inherit an initiating caller's deadline.
+    pub independent_metadata_fill: bool,
     /// Feed range to constrain the request to (emits `x-ms-start-epk` / `x-ms-end-epk`).
     pub feed_range: Option<crate::models::FeedRange>,
 
@@ -359,7 +564,7 @@ pub(crate) struct OperationOverrides {
     /// Ancestors whose session vectors remain valid for the resolved child.
     pub resolved_partition_key_range_parents: Vec<String>,
 
-    /// Snapshot used to validate automatic classic Gateway session scoping.
+    /// Snapshot used to validate automatic and caller-supplied session scoping.
     pub session_token_routing_map: Option<Arc<ContainerRoutingMap>>,
 
     /// Logical partition key (emits `x-ms-documentdb-partitionkey`).
@@ -566,6 +771,15 @@ pub(crate) async fn execute_operation_pipeline(
 ) -> crate::error::Result<CosmosResponse> {
     let mut diagnostics = diagnostics;
     let mut throughput_control = throughput_control;
+    let mut overrides = overrides;
+    if operation.request_headers().session_token.is_none() {
+        let session_header = HeaderName::from_static(request_header_names::SESSION_TOKEN);
+        if let Some(value) = custom_headers.and_then(|headers| headers.get(&session_header)) {
+            let mut headers = operation.request_headers().clone();
+            headers.session_token = Some(SessionToken::new(value.as_str().to_owned()));
+            *operation = operation.clone().with_request_headers(headers);
+        }
+    }
     #[cfg(feature = "fault_injection")]
     let fault_injection_enabled = driver.fault_injection_enabled();
     #[cfg(not(feature = "fault_injection"))]
@@ -573,6 +787,12 @@ pub(crate) async fn execute_operation_pipeline(
     let mut container_recreation_retry_attempted = false;
     let location_snapshot = location_state_store.snapshot();
     let max_failover_retries = options.max_failover_retry_count().copied().unwrap_or(3);
+    let max_failover_retries = if operation.resource_type() == ResourceType::PartitionKeyRange {
+        let region_count = location_snapshot.account.preferred_endpoints(true).len();
+        max_failover_retries.min(u32::try_from(region_count.saturating_sub(1)).unwrap_or(u32::MAX))
+    } else {
+        max_failover_retries
+    };
     let endpoint_unavailability_ttl = options
         .endpoint_unavailability_ttl()
         .copied()
@@ -586,7 +806,7 @@ pub(crate) async fn execute_operation_pipeline(
     // throttle retries.
     //
     // **Scope note**: each value is forwarded as a *per-transport-pipeline*
-    // budget — `execute_transport_pipeline` is invoked once per attempt that
+    // budget — `transport::execute` is invoked once per attempt that
     // this operation pipeline makes (e.g., per region during failover or per
     // leg during hedging), and each invocation starts with a fresh
     // throttle-retry budget. Total wall-clock cost across an operation is
@@ -595,10 +815,15 @@ pub(crate) async fn execute_operation_pipeline(
     let throttling_retry_options = options.throttling_retry_options();
     let (default_attempts, default_wait, max_throttle_per_retry_delay) =
         default_throttle_budget(pipeline_type);
-    let max_throttle_attempts = throttling_retry_options
-        .max_retry_count()
-        .copied()
-        .unwrap_or(default_attempts);
+    // PK-range pages retry at the page boundary, keeping live diagnostics bounded.
+    let max_throttle_attempts = if operation.resource_type() == ResourceType::PartitionKeyRange {
+        0
+    } else {
+        throttling_retry_options
+            .max_retry_count()
+            .copied()
+            .unwrap_or(default_attempts)
+    };
     let max_throttle_wait_time = throttling_retry_options
         .max_retry_wait_time()
         .copied()
@@ -719,9 +944,13 @@ pub(crate) async fn execute_operation_pipeline(
     // duration) into `evaluate_hedge_eligibility` / `maybe_upgrade_to_hedge`
     // below so the threshold stays stable across retry-driven upgrades.
     let configured_request_timeout = options.end_to_end_latency_policy().map(|p| p.timeout());
-    let deadline = operation
-        .absolute_deadline()
-        .or_else(|| configured_request_timeout.map(|t| Instant::now() + t));
+    let deadline = if overrides.independent_metadata_fill {
+        None
+    } else {
+        operation
+            .absolute_deadline()
+            .or_else(|| configured_request_timeout.map(|t| Instant::now() + t))
+    };
 
     loop {
         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
@@ -777,20 +1006,23 @@ pub(crate) async fn execute_operation_pipeline(
             attempt_session_token_resolution_active,
             lazy_topology,
         );
-        let resolved_session_token = match prepare_session_token_for_attempt(
+        load_explicit_session_topology(
+            driver,
+            operation,
+            routing.transport_mode,
+            &mut overrides,
+            operation_options,
+            deadline,
+        )
+        .await?;
+        let attempt_session_token = prepare_session_token_for_attempt(
             session_manager,
             operation,
             routing.transport_mode,
             retry_state.partition_key_range_id.as_ref(),
             &overrides,
             attempt_session_token_resolution_active,
-        ) {
-            AttemptSessionToken::Resolved(token) => token,
-            AttemptSessionToken::RequiresClassic(token) => {
-                use_classic_gateway(&mut routing);
-                Some(token)
-            }
-        };
+        );
 
         // Emit one structured debug record per attempt with the chosen
         // routing decision. Tests and SREs filter on this to verify which
@@ -865,6 +1097,15 @@ pub(crate) async fn execute_operation_pipeline(
                 }
             });
             if let Some((upgrade, _hedge_permit)) = admitted {
+                load_explicit_session_topology(
+                    driver,
+                    operation,
+                    upgrade.secondary_routing.transport_mode,
+                    &mut overrides,
+                    operation_options,
+                    deadline,
+                )
+                .await?;
                 let attempt_ctx = AttemptContext {
                     operation,
                     overrides: &overrides,
@@ -935,12 +1176,14 @@ pub(crate) async fn execute_operation_pipeline(
                     } => {
                         // Both legs failed with retriable errors; fall back
                         // into the failover loop against the untried regions.
-                        tracing::warn!(
-                            activity_id = %activity_id,
-                            primary_region = ?primary_region.as_ref().map(crate::options::Region::as_str),
-                            secondary_region = ?secondary_region.as_ref().map(crate::options::Region::as_str),
-                            "hedge race: both transient on STAGE 2b; attempting failover fallback",
-                        );
+                        if !last_error.status().is_throttled() {
+                            tracing::warn!(
+                                activity_id = %activity_id,
+                                primary_region = ?primary_region.as_ref().map(crate::options::Region::as_str),
+                                secondary_region = ?secondary_region.as_ref().map(crate::options::Region::as_str),
+                                "hedge race: both transient on STAGE 2b; attempting failover fallback",
+                            );
+                        }
                         diagnostics = returned_diagnostics;
                         // Fold race-observed PK-range-id and 1002 latch back
                         // into retry_state so the fallback behaves like a
@@ -983,27 +1226,32 @@ pub(crate) async fn execute_operation_pipeline(
         // ── STAGE 3: Build transport request ───────────────────────────
         let execution_context = compute_execution_context(&retry_state);
 
-        let ctx = TransportRequestContext {
-            routing: &routing,
-            activity_id,
-            execution_context,
-            deadline,
-            effective_consistency: attempt_effective_consistency,
-            read_consistency_strategy: if operation.is_read_only() {
-                attempt_read_consistency_strategy
-            } else {
-                ReadConsistencyStrategy::Default
-            },
-            resolved_session_token,
-            throughput_control,
+        let mut transport_request = {
+            let mut ctx = TransportRequestContext {
+                routing: &routing,
+                activity_id,
+                execution_context,
+                deadline,
+                effective_consistency: attempt_effective_consistency,
+                read_consistency_strategy: if operation.is_read_only() {
+                    attempt_read_consistency_strategy
+                } else {
+                    ReadConsistencyStrategy::Default
+                },
+                resolved_session_token: None,
+                throughput_control,
+            };
+            let session_token_fallback =
+                attempt_session_token.apply(&mut ctx, operation.is_read_only());
+            build_transport_request_with_fault_injection(
+                operation,
+                &overrides,
+                custom_headers,
+                &ctx,
+                session_token_fallback,
+                fault_injection_enabled,
+            )?
         };
-        let mut transport_request = build_transport_request_with_fault_injection(
-            operation,
-            &overrides,
-            custom_headers,
-            &ctx,
-            fault_injection_enabled,
-        )?;
 
         // Spec 0010, Hub-region processing header, §3 / public spec §3.4:
         // Emit the `x-ms-cosmos-hub-region-processing-only: True` header
@@ -1035,12 +1283,15 @@ pub(crate) async fn execute_operation_pipeline(
 
         // ── STAGE 4: Execute via transport pipeline ────────────────────
 
-        let result = execute_transport_pipeline(
+        let session_target = retry_state
+            .partition_key_range_id
+            .clone()
+            .map(OnceLock::from)
+            .unwrap_or_default();
+        let result = transport::execute(
             transport_request,
-            &TransportPipelineContext {
-                transport: &selected_transport,
+            &TransportPipelineConfig {
                 allow_sent_transport_retry: operation.allows_ambiguous_outcome_retry(),
-                credential,
                 user_agent,
                 client_id,
                 pipeline_type,
@@ -1048,14 +1299,30 @@ pub(crate) async fn execute_operation_pipeline(
                 endpoint_key: routing.endpoint_key.clone(),
                 account_name: account_name.clone(),
                 collection_rid: operation.container().map(|c| c.rid().to_owned()),
-                max_throttle_attempts,
-                max_throttle_wait_time,
-                max_throttle_per_retry_delay,
+                throttle_policy: ThrottleRetryPolicy::with_limits(
+                    max_throttle_attempts,
+                    max_throttle_wait_time,
+                    max_throttle_per_retry_delay,
+                ),
+            },
+            &TransportPipelineServices {
+                transport: &selected_transport,
+                credential,
+                clock: Default::default(),
             },
             &mut diagnostics,
+            SessionTokenRetryState::new(
+                operation,
+                &overrides,
+                retry_state.partition_key_range_id.as_ref(),
+                &session_target,
+            ),
         )
         .await;
 
+        if retry_state.partition_key_range_id.is_none() {
+            retry_state.partition_key_range_id = session_target.get().cloned();
+        }
         // Fallback: capture the partition key range ID from response headers
         // only if pre-resolution (from the request's partition key / EPK range)
         // did not already seed it. Set once, on the first response that carries it.
@@ -1088,6 +1355,12 @@ pub(crate) async fn execute_operation_pipeline(
                     session_manager.capture_session_token(operation, cosmos_headers);
                 }
             }
+        }
+
+        let cold_capacity_failover =
+            overrides.region_pin.is_none() && is_capacity_throttle(&result);
+        if is_pk_range_throttle(operation, &result) && !cold_capacity_failover {
+            return finalize_hedge_attempt(Box::new(result), diagnostics);
         }
 
         if container_recreation_refresh_eligible(
@@ -1457,6 +1730,26 @@ pub(crate) async fn execute_operation_pipeline(
                         continue;
                     }
                 };
+                // Stage 7 can transition classic->GatewayV2 after advancing retry state;
+                // preload explicit-token topology before preparing either post-advance leg.
+                load_explicit_session_topology(
+                    driver,
+                    operation,
+                    primary_routing.transport_mode,
+                    &mut overrides,
+                    operation_options,
+                    deadline,
+                )
+                .await?;
+                load_explicit_session_topology(
+                    driver,
+                    operation,
+                    secondary_routing.transport_mode,
+                    &mut overrides,
+                    operation_options,
+                    deadline,
+                )
+                .await?;
                 let attempt_ctx = AttemptContext {
                     operation,
                     overrides: &overrides,
@@ -1517,12 +1810,14 @@ pub(crate) async fn execute_operation_pipeline(
                         // budget remaining — fall back into the failover
                         // loop (same shape as the STAGE 2b post-race
                         // fallback earlier in this function).
-                        tracing::warn!(
-                            activity_id = %activity_id,
-                            primary_region = ?primary_region.as_ref().map(crate::options::Region::as_str),
-                            secondary_region = ?secondary_region.as_ref().map(crate::options::Region::as_str),
-                            "hedge race: both transient on STAGE 7; attempting failover fallback",
-                        );
+                        if !last_error.status().is_throttled() {
+                            tracing::warn!(
+                                activity_id = %activity_id,
+                                primary_region = ?primary_region.as_ref().map(crate::options::Region::as_str),
+                                secondary_region = ?secondary_region.as_ref().map(crate::options::Region::as_str),
+                                "hedge race: both transient on STAGE 7; attempting failover fallback",
+                            );
+                        }
                         diagnostics = returned_diagnostics;
                         // Same fold-back as the STAGE 2b handler above.
                         if retry_state.partition_key_range_id.is_none() {
@@ -1710,7 +2005,7 @@ fn routing_decision_for_pinned_endpoint(
     };
     let selected_url = pinned.selected_url(use_gateway_v2).clone();
     let endpoint_key = if use_gateway_v2 {
-        crate::driver::transport::EndpointKey::try_from(&selected_url)
+        crate::pipeline::transport::EndpointKey::try_from(&selected_url)
             .expect("selected URL must have a valid host and port")
     } else {
         pinned.endpoint_key()
@@ -2350,7 +2645,14 @@ fn build_transport_request(
     custom_headers: Option<&std::collections::HashMap<HeaderName, HeaderValue>>,
     ctx: &TransportRequestContext<'_>,
 ) -> crate::error::Result<TransportRequest> {
-    build_transport_request_with_fault_injection(operation, overrides, custom_headers, ctx, false)
+    build_transport_request_with_fault_injection(
+        operation,
+        overrides,
+        custom_headers,
+        ctx,
+        None,
+        false,
+    )
 }
 
 fn build_transport_request_with_fault_injection(
@@ -2358,6 +2660,7 @@ fn build_transport_request_with_fault_injection(
     overrides: &OperationOverrides,
     custom_headers: Option<&std::collections::HashMap<HeaderName, HeaderValue>>,
     ctx: &TransportRequestContext<'_>,
+    session_token_fallback: Option<SessionTokenFallback>,
     fault_injection_enabled: bool,
 ) -> crate::error::Result<TransportRequest> {
     let paths = operation.compute_resource_paths();
@@ -2488,7 +2791,7 @@ fn build_transport_request_with_fault_injection(
             );
             // These two headers must always be set on QueryPlan
             // requests. The thin-client proxy reads them out of the RNTBD body
-            // (mirrored from these HTTP headers in gateway_v2_dispatch) and rejects
+            // (mirrored from these HTTP headers in gateway_v2::request_tokens) and rejects
             // requests where they're missing entirely. Default them here when the
             // caller hasn't already set explicit values.
             let supported_features_header =
@@ -2519,7 +2822,7 @@ fn build_transport_request_with_fault_injection(
                 &operation.resource_type(),
             )
         {
-            crate::driver::transport::cosmos_headers::apply_fault_injection_operation_tag(
+            crate::pipeline::transport::cosmos_headers::apply_fault_injection_operation_tag(
                 &mut headers,
                 fault_op,
             );
@@ -2549,13 +2852,8 @@ fn build_transport_request_with_fault_injection(
         effective_partition_key
     };
 
-    // Add resolved session token
-    if let Some(token) = &ctx.resolved_session_token {
-        headers.insert(
-            request_header_names::SESSION_TOKEN,
-            HeaderValue::from(token.as_str().to_owned()),
-        );
-    }
+    // Resolution is authoritative, including when an explicit token is omitted.
+    set_session_token_header(&mut headers, ctx.resolved_session_token.as_ref());
 
     // Add throughput control headers, if any layer (direct override or
     // resolved group) produced a value.
@@ -2590,7 +2888,8 @@ fn build_transport_request_with_fault_injection(
         auth_context,
         execution_context: ctx.execution_context,
         routing_fallback: ctx.routing.routing_fallback,
-        deadline: ctx.deadline,
+        session_token_fallback,
+        deadline: ctx.deadline.into(),
     })
 }
 
@@ -2817,15 +3116,31 @@ fn apply_tentative_writes_header(
     }
 }
 
+/// Returns true when `content_response_on_write` governs the operation, i.e.
+/// it is a non-read item-level operation whose response body can be suppressed.
+fn can_suppress_content_response(operation: &CosmosOperation) -> bool {
+    if operation.operation_type().is_read_only() {
+        return false;
+    }
+    match operation.resource_type() {
+        ResourceType::Document => true,
+        #[cfg(feature = "unstable_dtx")]
+        ResourceType::DistributedTransactionBatch => true,
+        _ => false,
+    }
+}
+
 /// Applies operation-options-driven request headers that are only known
 /// after the request has been built by `build_transport_request`.
 ///
 /// Two concerns are layered here, in this order:
 ///
-/// 1. **content-response-on-write**: For non-read operations whose
-///    `content_response_on_write` is `None` (default) or `Disabled`,
-///    inject `Prefer: return=minimal` so the service suppresses the
-///    response body. Reads always need the body and are unaffected.
+/// 1. **content-response-on-write**: For item-level writes (including
+///    batches) whose `content_response_on_write` is `None` (default) or
+///    `Disabled`, inject `Prefer: return=minimal` so the service suppresses
+///    the response body. Reads always need the body, and resource-management
+///    operations (databases, containers, scripts, offers) are unaffected;
+///    the service rejects `DELETE` of a container carrying this header.
 /// 2. **custom_headers**: Pass-through of caller-supplied headers, but
 ///    only when no SDK-set header with the same name already exists —
 ///    SDK headers always take precedence.
@@ -2839,7 +3154,7 @@ fn apply_optional_request_headers(
             options.content_response_on_write(),
             Some(&crate::options::ContentResponseOnWrite::Enabled)
         );
-    if !operation.operation_type().is_read_only() && !content_response_enabled {
+    if can_suppress_content_response(operation) && !content_response_enabled {
         transport_request.headers.insert(
             request_header_names::PREFER,
             HeaderValue::from_static("return=minimal"),
@@ -2848,7 +3163,9 @@ fn apply_optional_request_headers(
 
     if let Some(custom_headers) = options.custom_headers() {
         for (name, value) in custom_headers {
-            if !transport_request.headers.iter().any(|(n, _)| n == name) {
+            if name.as_str() != request_header_names::SESSION_TOKEN
+                && !transport_request.headers.iter().any(|(n, _)| n == name)
+            {
                 transport_request
                     .headers
                     .insert(name.clone(), value.clone());
@@ -3305,15 +3622,18 @@ fn classify_secondary_hedge_result(
     }
 }
 
-/// Non-consuming version of [`classify_hedge_result`] for the
-/// pre-threshold primary-completion branch, where the caller still
-/// needs the original `TransportResult` to surface the response via
-/// [`finalize_hedge_attempt`] but only wants to know whether the
-/// primary's outcome was `Final` for [`record_hedge_outcome`] gating.
-///
-/// Returns `true` iff a `Success` or an `HttpError` whose status passes
-/// [`CosmosStatus::is_final_result`]. Mirrors `classify_hedge_result` exactly — keep
-/// the two in lockstep.
+fn is_pk_range_throttle(operation: &CosmosOperation, result: &TransportResult) -> bool {
+    operation.resource_type() == ResourceType::PartitionKeyRange
+        && matches!(&result.outcome, TransportOutcome::HttpError { status, .. } if status.is_throttled())
+}
+
+fn is_capacity_throttle(result: &TransportResult) -> bool {
+    matches!(&result.outcome, TransportOutcome::HttpError { status, .. }
+        if status.is_throttled()
+            && status.sub_status() == Some(crate::error::status_codes::substatus::SYSTEM_RESOURCE_UNAVAILABLE))
+}
+
+/// Non-consuming version of `classify_hedge_result` for the pre-threshold branch.
 fn result_is_final(tr: &TransportResult) -> bool {
     match &tr.outcome {
         TransportOutcome::Success { .. } => true,
@@ -3562,16 +3882,10 @@ fn maybe_upgrade_to_hedge<'a>(
 ///
 /// Differences from the inline loop body:
 ///
-/// - **No per-state `hub_region_processing_only` latch.** Each hedge
-///   today runs a single transport attempt with no retry loop, so the
-///   per-state latch has nothing to drive. The cross-hedge shared
-///   latch is plumbed through `shared_hub_region_latch` instead — the
-///   secondary reads it on its first request so a 1002 latched by the
-///   main pipeline (before hedging upgraded) immediately gets the
-///   `x-ms-cosmos-hub-region-processing-only` header.
-/// - **No `partition_key_range_id` capture.** The PK range ID is already
-///   known to the surrounding `execute_operation_pipeline` (the
-///   triggering attempt populated it) and is read-only inside a hedge.
+/// - Hedge legs read `shared_hub_region_latch` before their first send.
+///   Their transport-local retries reuse that header.
+/// - Hedge legs share the first response range for explicit compound-token scoping.
+///   Only the winning response advances the automatic session cache.
 async fn perform_single_attempt(
     ctx: &AttemptContext<'_>,
     routing: &RoutingDecision,
@@ -3579,41 +3893,39 @@ async fn perform_single_attempt(
     shared_hub_region_latch: Option<&Arc<AtomicBool>>,
     sent_hub_region_header: Option<&AtomicBool>,
     diagnostics: &mut DiagnosticsContextBuilder,
+    session_target: &OnceLock<PartitionKeyRangeId>,
 ) -> crate::error::Result<TransportResult> {
-    let (routing, resolved_session_token) = match prepare_session_token_for_attempt(
+    let attempt_session_token = prepare_session_token_for_attempt(
         ctx.session_manager,
         ctx.operation,
         routing.transport_mode,
         ctx.partition_key_range_id.as_ref(),
         ctx.overrides,
         ctx.session_token_resolution_active,
-    ) {
-        AttemptSessionToken::Resolved(token) => (Cow::Borrowed(routing), token),
-        AttemptSessionToken::RequiresClassic(token) => {
-            let mut routing = routing.clone();
-            use_classic_gateway(&mut routing);
-            (Cow::Owned(routing), Some(token))
-        }
-    };
+    );
 
-    let request_ctx = TransportRequestContext {
-        routing: &routing,
-        activity_id: ctx.activity_id,
-        execution_context,
-        deadline: ctx.deadline,
-        resolved_session_token,
-        throughput_control: ctx.throughput_control,
-        effective_consistency: ctx.effective_consistency,
-        read_consistency_strategy: ctx.read_consistency_strategy,
+    let mut transport_request = {
+        let mut request_ctx = TransportRequestContext {
+            routing,
+            activity_id: ctx.activity_id,
+            execution_context,
+            deadline: ctx.deadline,
+            resolved_session_token: None,
+            throughput_control: ctx.throughput_control,
+            effective_consistency: ctx.effective_consistency,
+            read_consistency_strategy: ctx.read_consistency_strategy,
+        };
+        let session_token_fallback =
+            attempt_session_token.apply(&mut request_ctx, ctx.operation.is_read_only());
+        build_transport_request_with_fault_injection(
+            ctx.operation,
+            ctx.overrides,
+            ctx.custom_headers,
+            &request_ctx,
+            session_token_fallback,
+            ctx.fault_injection_enabled,
+        )?
     };
-
-    let mut transport_request = build_transport_request_with_fault_injection(
-        ctx.operation,
-        ctx.overrides,
-        ctx.custom_headers,
-        &request_ctx,
-        ctx.fault_injection_enabled,
-    )?;
     // Hedging attempts have no per-state latch to consult — the only
     // signal is the cross-hedge shared latch.
     if should_emit_hub_region_header(false, shared_hub_region_latch) {
@@ -3641,21 +3953,24 @@ async fn perform_single_attempt(
     let throttling_retry_options = ctx.options.throttling_retry_options();
     let (default_attempts, default_wait, max_throttle_per_retry_delay) =
         default_throttle_budget(ctx.pipeline_type);
-    let max_throttle_attempts = throttling_retry_options
-        .max_retry_count()
-        .copied()
-        .unwrap_or(default_attempts);
+    let max_throttle_attempts = if ctx.operation.resource_type() == ResourceType::PartitionKeyRange
+    {
+        0
+    } else {
+        throttling_retry_options
+            .max_retry_count()
+            .copied()
+            .unwrap_or(default_attempts)
+    };
     let max_throttle_wait_time = throttling_retry_options
         .max_retry_wait_time()
         .copied()
         .unwrap_or(default_wait);
 
-    let result = execute_transport_pipeline(
+    let result = transport::execute(
         transport_request,
-        &TransportPipelineContext {
-            transport: &selected_transport,
+        &TransportPipelineConfig {
             allow_sent_transport_retry: ctx.operation.allows_ambiguous_outcome_retry(),
-            credential: ctx.credential,
             user_agent: ctx.user_agent,
             client_id: ctx.client_id,
             pipeline_type: ctx.pipeline_type,
@@ -3663,11 +3978,24 @@ async fn perform_single_attempt(
             endpoint_key: routing.endpoint_key.clone(),
             account_name: ctx.account_name.clone(),
             collection_rid: ctx.operation.container().map(|c| c.rid().to_owned()),
-            max_throttle_attempts,
-            max_throttle_wait_time,
-            max_throttle_per_retry_delay,
+            throttle_policy: ThrottleRetryPolicy::with_limits(
+                max_throttle_attempts,
+                max_throttle_wait_time,
+                max_throttle_per_retry_delay,
+            ),
+        },
+        &TransportPipelineServices {
+            transport: &selected_transport,
+            credential: ctx.credential,
+            clock: Default::default(),
         },
         diagnostics,
+        SessionTokenRetryState::new(
+            ctx.operation,
+            ctx.overrides,
+            ctx.partition_key_range_id.as_ref(),
+            session_target,
+        ),
     )
     .await;
 
@@ -3757,6 +4085,32 @@ pub(crate) fn deadline_signal(
     match azure_core::time::Duration::try_from(remaining_std) {
         Ok(remaining) => Box::pin(azure_core::sleep(remaining)),
         Err(_) => Box::pin(futures::future::ready(())),
+    }
+}
+
+// A throttled page gives its partner a bounded chance to succeed before the
+// page loop retries; a stuck partner must not retain this batch indefinitely.
+async fn await_pk_range_hedge_partner<F>(
+    partner: F,
+    deadline: Option<Instant>,
+    request_timeout: Duration,
+) -> Option<(
+    crate::error::Result<TransportResult>,
+    DiagnosticsContextBuilder,
+)>
+where
+    F: Future<
+            Output = (
+                crate::error::Result<TransportResult>,
+                DiagnosticsContextBuilder,
+            ),
+        > + Unpin,
+{
+    let batch_deadline = Instant::now() + request_timeout;
+    let deadline = deadline.map_or(batch_deadline, |deadline| deadline.min(batch_deadline));
+    match select(partner, deadline_signal(Some(deadline))).await {
+        Either::Left((result, _)) => Some(result),
+        Either::Right(((), _)) => None,
     }
 }
 
@@ -3858,6 +4212,8 @@ where
     }
     let deadline_fut = deadline_signal(deadline).fuse();
     let attempt = attempt.fuse();
+    // The selection macro polls through pinned references because async futures may not be Unpin.
+    // Stack pinning keeps both futures at stable addresses until this scope drops them.
     futures::pin_mut!(deadline_fut, attempt);
     // Bias toward the operation deadline so application cancellation wins when
     // the partner attempt's own per-attempt deadline becomes ready at the same
@@ -4073,6 +4429,13 @@ async fn execute_hedged(
 ) -> HedgedRaceResult {
     let primary_region = primary_routing.endpoint.region().cloned();
     let secondary_region = secondary_routing.endpoint.region().cloned();
+    // Transport responses can identify the range before another hedge leg starts sending.
+    let session_target = ctx
+        .partition_key_range_id
+        .clone()
+        .map(OnceLock::from)
+        .unwrap_or_default();
+    let session_target = &session_target;
     // `HedgeDiagnostics` is attached iff `execute_hedged` ran,
     // regardless of whether the routed endpoints carry a named region
     // (global-endpoint accounts do not). For diagnostics-construction
@@ -4126,6 +4489,7 @@ async fn execute_hedged(
             None,
             None,
             &mut diag,
+            session_target,
         )
         .await;
         (result, diag)
@@ -4329,7 +4693,7 @@ async fn execute_hedged(
     // Recorded at send time: the shared latch can flip after this leg's request was built.
     let secondary_sent_hub_region_header = Arc::new(AtomicBool::new(false));
     let sent_hub_region_header = Arc::clone(&secondary_sent_hub_region_header);
-    let secondary_attempt = Box::pin(async move {
+    let secondary_attempt: PrimaryAttemptFuture<'_> = Box::pin(async move {
         let mut diag = secondary_diag;
         let result = perform_single_attempt(
             ctx,
@@ -4338,6 +4702,7 @@ async fn execute_hedged(
             secondary_shared_latch.as_ref(),
             Some(&sent_hub_region_header),
             &mut diag,
+            session_target,
         )
         .await;
         (result, diag)
@@ -4376,22 +4741,170 @@ async fn execute_hedged(
     // — see `pk_range_id_from_result` and `apply_hedge_leg_effects`.
     let mut captured_pk_range_id: Option<PartitionKeyRangeId> = None;
     let mut race_observed_session_unavailable = false;
-    match select(primary_attempt, secondary_attempt).await {
-        Either::Left(((primary_result, primary_diag), secondary_remaining)) => {
-            parent_diagnostics.merge_hedge_attempt(primary_diag);
-            captured_pk_range_id =
-                captured_pk_range_id.or_else(|| pk_range_id_from_result(&primary_result));
+    let (completed, remaining, primary_first) =
+        match select(primary_attempt, secondary_attempt).await {
+            Either::Left((completed, remaining)) => (completed, remaining, true),
+            Either::Right((completed, remaining)) => (completed, remaining, false),
+        };
+    let (completed, remaining, primary_first, leg_effects_applied) = match completed {
+        (result, diag)
+            if result.as_ref().is_ok_and(|throttle| {
+                is_pk_range_throttle(ctx.operation, throttle)
+                    && (!result_is_final(throttle) || !primary_first)
+            }) =>
+        {
             apply_hedge_leg_effects(
                 ctx,
                 retry_state_snapshot,
-                &primary_routing.endpoint,
-                &primary_result,
+                if primary_first {
+                    &primary_routing.endpoint
+                } else {
+                    &secondary_routing.endpoint
+                },
+                &result,
                 shared_hub_region_latch.as_ref(),
-                false,
+                !primary_first
+                    && ctx.operation.is_read_only()
+                    && secondary_sent_hub_region_header.load(Ordering::Relaxed),
                 &mut race_observed_session_unavailable,
             )
             .await;
-            match classify_hedge_result(primary_result) {
+            let mut throttle = result.expect("matched a metadata throttle");
+            let partner = await_pk_range_hedge_partner(
+                remaining,
+                ctx.deadline,
+                ctx.transport.metadata_request_timeout(),
+            )
+            .await;
+            if let Some((result, _)) = &partner {
+                apply_hedge_leg_effects(
+                    ctx,
+                    retry_state_snapshot,
+                    if primary_first {
+                        &secondary_routing.endpoint
+                    } else {
+                        &primary_routing.endpoint
+                    },
+                    result,
+                    shared_hub_region_latch.as_ref(),
+                    primary_first
+                        && ctx.operation.is_read_only()
+                        && secondary_sent_hub_region_header.load(Ordering::Relaxed),
+                    &mut race_observed_session_unavailable,
+                )
+                .await;
+            }
+            if partner.as_ref().is_some_and(|(result, _)| {
+                result.as_ref().is_ok_and(|result| {
+                    is_pk_range_throttle(ctx.operation, result)
+                        && (result_is_final(&throttle) || result_is_final(result))
+                })
+            }) {
+                let (Ok(partner), partner_diag) = partner.expect("throttled partner completed")
+                else {
+                    unreachable!("throttled partner is an HTTP result");
+                };
+                parent_diagnostics.merge_hedge_attempt(diag);
+                parent_diagnostics.merge_hedge_attempt(partner_diag);
+                parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
+                    strategy_config,
+                    primary_region_for_diag,
+                    secondary_region_for_diag,
+                    deadline_elapsed(ctx.deadline),
+                ));
+                // Final alternate throttles cannot override metadata's primary, or trigger a sweep.
+                return HedgedRaceResult::Terminal(if deadline_elapsed(ctx.deadline) {
+                    Err(application_cancelled_error(parent_diagnostics))
+                } else {
+                    finalize_hedge_attempt(
+                        Box::new(if primary_first { throttle } else { partner }),
+                        parent_diagnostics,
+                    )
+                });
+            }
+            if partner.as_ref().is_none_or(|(result, _)| {
+                result.as_ref().is_ok_and(|result| {
+                    is_pk_range_throttle(ctx.operation, result) && !result_is_final(result)
+                })
+            }) {
+                parent_diagnostics.merge_hedge_attempt(diag);
+                if let Some((Ok(result), diag)) = partner {
+                    parent_diagnostics.merge_hedge_attempt(diag);
+                    if is_capacity_throttle(&result) {
+                        throttle = result;
+                    }
+                }
+                if !deadline_elapsed(ctx.deadline) {
+                    let TransportOutcome::HttpError {
+                        status,
+                        cosmos_headers,
+                        body,
+                        ..
+                    } = &throttle.outcome
+                    else {
+                        unreachable!("throttle is an HTTP error");
+                    };
+                    return HedgedRaceResult::BothTransient {
+                        primary_region,
+                        secondary_region,
+                        strategy_config,
+                        primary_region_for_diag,
+                        secondary_region_for_diag,
+                        last_error: build_service_error(status, cosmos_headers, body),
+                        diagnostics: parent_diagnostics,
+                        partition_key_range_id: None,
+                        observed_session_unavailable: false,
+                    };
+                }
+                parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
+                    strategy_config,
+                    primary_region_for_diag,
+                    secondary_region_for_diag,
+                    deadline_elapsed(ctx.deadline),
+                ));
+                return HedgedRaceResult::Terminal(if deadline_elapsed(ctx.deadline) {
+                    Err(application_cancelled_error(parent_diagnostics))
+                } else {
+                    finalize_hedge_attempt(Box::new(throttle), parent_diagnostics)
+                });
+            }
+            parent_diagnostics.merge_hedge_attempt(diag);
+            let diag = parent_diagnostics.clone_for_hedge_attempt();
+            // Both legs completed and their effects were applied above.
+            // Replaying the buffered throttle must not apply them again.
+            (
+                partner.expect("non-throttled partner completed"),
+                Box::pin(futures::future::ready((Ok(throttle), diag))) as PrimaryAttemptFuture<'_>,
+                !primary_first,
+                true,
+            )
+        }
+        completed => (completed, remaining, primary_first, false),
+    };
+    let race = if primary_first {
+        Either::Left((completed, remaining))
+    } else {
+        Either::Right((completed, remaining))
+    };
+    match race {
+        Either::Left(((primary_result, primary_diag), secondary_remaining)) => {
+            parent_diagnostics.merge_hedge_attempt(primary_diag);
+            captured_pk_range_id = captured_pk_range_id
+                .or_else(|| pk_range_id_from_result(&primary_result))
+                .or_else(|| session_target.get().cloned());
+            if !leg_effects_applied {
+                apply_hedge_leg_effects(
+                    ctx,
+                    retry_state_snapshot,
+                    &primary_routing.endpoint,
+                    &primary_result,
+                    shared_hub_region_latch.as_ref(),
+                    false,
+                    &mut race_observed_session_unavailable,
+                )
+                .await;
+            }
+            match classify_secondary_hedge_result(primary_result, false, false) {
                 HedgeClass::Final(tr) => {
                     // Primary won post-threshold; drop secondary.
                     parent_diagnostics.set_hedge_diagnostics(
@@ -4462,20 +4975,23 @@ async fn execute_hedged(
                         )));
                     };
                     parent_diagnostics.merge_hedge_attempt(secondary_diag);
-                    captured_pk_range_id =
-                        captured_pk_range_id.or_else(|| pk_range_id_from_result(&secondary_result));
+                    captured_pk_range_id = captured_pk_range_id
+                        .or_else(|| pk_range_id_from_result(&secondary_result))
+                        .or_else(|| session_target.get().cloned());
                     let hub_only_read = ctx.operation.is_read_only()
                         && secondary_sent_hub_region_header.load(Ordering::Relaxed);
-                    apply_hedge_leg_effects(
-                        ctx,
-                        retry_state_snapshot,
-                        &secondary_routing.endpoint,
-                        &secondary_result,
-                        shared_hub_region_latch.as_ref(),
-                        hub_only_read,
-                        &mut race_observed_session_unavailable,
-                    )
-                    .await;
+                    if !leg_effects_applied {
+                        apply_hedge_leg_effects(
+                            ctx,
+                            retry_state_snapshot,
+                            &secondary_routing.endpoint,
+                            &secondary_result,
+                            shared_hub_region_latch.as_ref(),
+                            hub_only_read,
+                            &mut race_observed_session_unavailable,
+                        )
+                        .await;
+                    }
                     match classify_secondary_hedge_result(
                         secondary_result,
                         metadata_primary_authoritative,
@@ -4548,20 +5064,23 @@ async fn execute_hedged(
         }
         Either::Right(((secondary_result, secondary_diag), primary_remaining)) => {
             parent_diagnostics.merge_hedge_attempt(secondary_diag);
-            captured_pk_range_id =
-                captured_pk_range_id.or_else(|| pk_range_id_from_result(&secondary_result));
+            captured_pk_range_id = captured_pk_range_id
+                .or_else(|| pk_range_id_from_result(&secondary_result))
+                .or_else(|| session_target.get().cloned());
             let hub_only_read = ctx.operation.is_read_only()
                 && secondary_sent_hub_region_header.load(Ordering::Relaxed);
-            apply_hedge_leg_effects(
-                ctx,
-                retry_state_snapshot,
-                &secondary_routing.endpoint,
-                &secondary_result,
-                shared_hub_region_latch.as_ref(),
-                hub_only_read,
-                &mut race_observed_session_unavailable,
-            )
-            .await;
+            if !leg_effects_applied {
+                apply_hedge_leg_effects(
+                    ctx,
+                    retry_state_snapshot,
+                    &secondary_routing.endpoint,
+                    &secondary_result,
+                    shared_hub_region_latch.as_ref(),
+                    hub_only_read,
+                    &mut race_observed_session_unavailable,
+                )
+                .await;
+            }
             match classify_secondary_hedge_result(
                 secondary_result,
                 metadata_primary_authoritative,
@@ -4643,19 +5162,22 @@ async fn execute_hedged(
                         )));
                     };
                     parent_diagnostics.merge_hedge_attempt(primary_diag);
-                    captured_pk_range_id =
-                        captured_pk_range_id.or_else(|| pk_range_id_from_result(&primary_result));
-                    apply_hedge_leg_effects(
-                        ctx,
-                        retry_state_snapshot,
-                        &primary_routing.endpoint,
-                        &primary_result,
-                        shared_hub_region_latch.as_ref(),
-                        false,
-                        &mut race_observed_session_unavailable,
-                    )
-                    .await;
-                    match classify_hedge_result(primary_result) {
+                    captured_pk_range_id = captured_pk_range_id
+                        .or_else(|| pk_range_id_from_result(&primary_result))
+                        .or_else(|| session_target.get().cloned());
+                    if !leg_effects_applied {
+                        apply_hedge_leg_effects(
+                            ctx,
+                            retry_state_snapshot,
+                            &primary_routing.endpoint,
+                            &primary_result,
+                            shared_hub_region_latch.as_ref(),
+                            false,
+                            &mut race_observed_session_unavailable,
+                        )
+                        .await;
+                    }
+                    match classify_secondary_hedge_result(primary_result, false, false) {
                         HedgeClass::Final(tr) => {
                             parent_diagnostics.set_hedge_diagnostics(
                                 HedgeDiagnostics::primary_won_after_hedge(
@@ -5051,8 +5573,8 @@ mod tests {
     use super::{
         build_transport_request, container_recreation_retry_eligible,
         partition_key_range_id_from_overrides, prepare_session_token_for_attempt,
-        resolve_session_token_for_attempt, use_classic_gateway, AttemptSessionToken,
-        OperationOverrides, TransportRequestContext,
+        resolve_session_token_for_attempt, AttemptSessionToken, OperationOverrides,
+        TransportRequestContext,
     };
     #[cfg(feature = "fault_injection")]
     use crate::options::Region;
@@ -5060,19 +5582,11 @@ mod tests {
         diagnostics::ExecutionContext,
         driver::{
             cache::ContainerRoutingMap,
-            pipeline::components::{RoutingDecision, TransportMode},
+            pipeline::components::RoutingDecision,
             routing::{
                 partition_key_range_id::PartitionKeyRangeId, session_manager::SessionManager,
                 AccountEndpointState, CosmosEndpoint, LocationEffect, LocationIndex,
                 LocationSnapshot,
-            },
-            transport::{
-                cosmos_transport_client::HttpRequest,
-                rntbd::{
-                    tokens::{ReadFeedKeyType, RntbdRequestToken},
-                    RntbdRequestFrame, Token,
-                },
-                wrap_request_for_gateway_v2, EndpointKey, WrapInputs,
             },
         },
         models::{
@@ -5082,6 +5596,14 @@ mod tests {
             PartitionKeyDefinition, PartitionKeyValue, SessionToken, SystemProperties,
         },
         options::{PriorityLevel, ResolvedThroughputControl},
+        pipeline::transport::{
+            cosmos_transport_client::HttpRequest, types::TransportMode,
+            wrap_request_for_gateway_v2, EndpointKey, GatewayV2Headers,
+        },
+        rntbd_encoding::{
+            tokens::{ReadFeedKeyType, RntbdRequestToken},
+            RntbdRequestFrame, Token,
+        },
     };
 
     fn test_account() -> AccountReference {
@@ -5099,6 +5621,7 @@ mod tests {
         ContainerProperties {
             id: "testcontainer".into(),
             partition_key: test_partition_key_definition("/pk"),
+            vector_embedding_policy: None,
             system_properties: SystemProperties::default(),
         }
     }
@@ -5306,6 +5829,49 @@ mod tests {
     }
 
     #[test]
+    fn delete_by_partition_key_transport_uses_post_and_container_authorization() {
+        let operation = CosmosOperation::delete_by_partition_key(
+            test_container(),
+            PartitionKey::from("tenant"),
+        );
+        let routing = test_routing();
+        let activity_id = ActivityId::new_uuid();
+        let ctx = TransportRequestContext {
+            routing: &routing,
+            activity_id: &activity_id,
+            execution_context: ExecutionContext::OperationRetry,
+            deadline: None,
+            effective_consistency: DefaultConsistencyLevel::Session,
+            read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
+            resolved_session_token: None,
+            throughput_control: None,
+        };
+        let overrides = OperationOverrides {
+            partition_key: operation.partition_key().cloned(),
+            ..Default::default()
+        };
+        let request = build_transport_request(&operation, &overrides, None, &ctx).unwrap();
+        assert_eq!(request.method, azure_core::http::Method::Post);
+        assert_eq!(
+            request.url.path(),
+            "/dbs/testdb/colls/testcontainer/operations/partitionkeydelete"
+        );
+        assert_eq!(request.auth_context.resource_type.path_segment(), "colls");
+        assert_eq!(
+            request.auth_context.resource_link.as_str(),
+            "dbs/testdb/colls/testcontainer"
+        );
+        assert_eq!(
+            request.headers.get_optional_str(&HeaderName::from_static(
+                request_header_names::PARTITION_KEY
+            )),
+            Some("[\"tenant\"]"),
+        );
+        assert!(request.body.is_none());
+        assert_eq!(request.transport_mode, TransportMode::Gateway);
+    }
+
+    #[test]
     fn resolved_logical_partition_identity_is_not_emitted_as_range_header() {
         let overrides = OperationOverrides {
             resolved_partition_key_range_id: Some("7".to_string()),
@@ -5443,10 +6009,10 @@ mod tests {
         };
         for automatic in [false, true] {
             for (mode, id, expected) in [
-                (TransportMode::Gateway, "0", original),
+                (TransportMode::Gateway, "0", "0:1#10#1=9"),
                 (TransportMode::GatewayV2, "0", "0:1#10#1=9"),
-                (TransportMode::GatewayV2, "1", "1:1#20#2=19"),
-                (TransportMode::Gateway, "1", original),
+                (TransportMode::GatewayV2, "1", "0:1#10#1=9"),
+                (TransportMode::Gateway, "1", "0:1#10#1=9"),
             ] {
                 let id = PartitionKeyRangeId::from(id.to_owned());
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
@@ -5500,24 +6066,357 @@ mod tests {
             ),
             AttemptSessionToken::Resolved(None)
         ));
+        let range = PartitionKeyRangeId::from("1".to_owned());
+        let gateway_overrides = OperationOverrides {
+            session_token_routing_map: Some(test_session_topology(serde_json::json!([
+                {"id":"0","minInclusive":"","maxExclusive":"80"},
+                {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+            ]))),
+            ..Default::default()
+        };
         for original in ["0:1#10", "opaque", ""] {
             let operation = operation.clone().with_session_token(original);
-            let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
-                &manager,
-                &operation,
-                TransportMode::GatewayV2,
-                None,
-                &OperationOverrides::default(),
-                false,
-            ) else {
-                panic!("single explicit tokens must keep existing passthrough behavior");
-            };
-            assert_eq!(token.as_str(), original);
+            for (mode, range, overrides) in [
+                (
+                    TransportMode::GatewayV2,
+                    None,
+                    &OperationOverrides::default(),
+                ),
+                (TransportMode::Gateway, Some(&range), &gateway_overrides),
+            ] {
+                let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
+                    &manager, &operation, mode, range, overrides, false,
+                ) else {
+                    panic!("single explicit tokens must keep existing passthrough behavior");
+                };
+                assert_eq!(token.as_str(), original);
+            }
+        }
+    }
+
+    /// Prepares, applies, and builds one Gateway attempt, returning its session header.
+    fn gateway_attempt_session_header(
+        manager: &SessionManager,
+        operation: &CosmosOperation,
+        overrides: &OperationOverrides,
+        automatic: bool,
+    ) -> Option<String> {
+        let range = partition_key_range_id_from_overrides(overrides);
+        let routing = test_routing();
+        let activity_id = ActivityId::from_string("gateway-explicit-session".to_owned());
+        let mut ctx = TransportRequestContext {
+            routing: &routing,
+            activity_id: &activity_id,
+            execution_context: ExecutionContext::Initial,
+            deadline: None,
+            effective_consistency: DefaultConsistencyLevel::Session,
+            read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
+            resolved_session_token: None,
+            throughput_control: None,
+        };
+        prepare_session_token_for_attempt(
+            manager,
+            operation,
+            TransportMode::Gateway,
+            range.as_ref(),
+            overrides,
+            automatic,
+        )
+        .apply(&mut ctx, operation.is_read_only());
+        // Gateway never downgrades consistency for caller progress.
+        assert_eq!(ctx.effective_consistency, DefaultConsistencyLevel::Session);
+        assert_eq!(
+            ctx.read_consistency_strategy,
+            crate::options::ReadConsistencyStrategy::Default
+        );
+        build_transport_request(operation, overrides, None, &ctx)
+            .unwrap()
+            .headers
+            .get_optional_str(&HeaderName::from_static(
+                request_header_names::SESSION_TOKEN,
+            ))
+            .map(str::to_owned)
+    }
+
+    fn gateway_range_overrides(
+        id: &str,
+        routing_map: Option<Arc<ContainerRoutingMap>>,
+    ) -> OperationOverrides {
+        OperationOverrides {
+            partition_key_range_id: Some(id.to_owned()),
+            session_token_routing_map: routing_map,
+            ..Default::default()
         }
     }
 
     #[test]
-    fn unresolved_explicit_scope_preserves_original_and_classic_endpoint() {
+    fn gateway_scopes_explicit_compound_tokens_per_fan_out_range() {
+        let original = "0:1#10#1=9,1:1#20#2=19";
+        let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()))
+            .with_session_token(original);
+        let manager = SessionManager::new();
+        capture_session_token(&manager, &operation, "0:1#900#1=899,1:1#800#2=799");
+        let map = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80"},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        // Capture-disabled (false) and enabled (true) attempts scope the caller token alike.
+        for automatic in [false, true] {
+            for (id, expected) in [("0", "0:1#10#1=9"), ("1", "1:1#20#2=19")] {
+                let overrides = gateway_range_overrides(id, Some(Arc::clone(&map)));
+                assert_eq!(
+                    gateway_attempt_session_header(&manager, &operation, &overrides, automatic)
+                        .as_deref(),
+                    Some(expected),
+                    "range {id}, automatic={automatic}"
+                );
+            }
+        }
+        assert_eq!(
+            operation
+                .request_headers()
+                .session_token
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            original
+        );
+    }
+
+    #[test]
+    fn gateway_rekeys_parent_progress_for_split_children() {
+        let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()))
+            .with_session_token("0:1#10#1=9,3:1#15#2=12");
+        let manager = SessionManager::new();
+        let map = test_session_topology(serde_json::json!([
+            {"id":"2","minInclusive":"","maxExclusive":"40","parents":["0"]},
+            {"id":"3","minInclusive":"40","maxExclusive":"80","parents":["0"]},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        for (id, expected) in [("2", "2:1#10#1=9"), ("3", "3:1#15#1=9#2=12")] {
+            let overrides = gateway_range_overrides(id, Some(Arc::clone(&map)));
+            assert_eq!(
+                gateway_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
+                Some(expected),
+                "range {id}"
+            );
+        }
+        // Progress for a split range outside the target lineage cannot affect a sibling target.
+        let sibling = gateway_range_overrides("1", Some(Arc::clone(&map)));
+        let range = partition_key_range_id_from_overrides(&sibling);
+        for (token, expected) in [
+            ("0:1#10#1=9,1:1#20#2=19", Some("1:1#20#2=19")),
+            ("0:1#10#1=9,3:1#15#2=12", None),
+        ] {
+            let operation = operation.clone().with_session_token(token);
+            assert!(matches!(
+                prepare_session_token_for_attempt(
+                    &manager,
+                    &operation,
+                    TransportMode::Gateway,
+                    range.as_ref(),
+                    &sibling,
+                    false,
+                ),
+                AttemptSessionToken::Resolved(_)
+            ));
+            assert_eq!(
+                gateway_attempt_session_header(&manager, &operation, &sibling, false).as_deref(),
+                expected,
+                "{token}"
+            );
+        }
+        // Shared scoping still makes Gateway V2 reject split progress with unknown lineage.
+        let retired = operation
+            .clone()
+            .with_session_token("0:1#10#1=9,1:1#20#2=19");
+        assert!(matches!(
+            prepare_session_token_for_attempt(
+                &manager,
+                &retired,
+                TransportMode::GatewayV2,
+                range.as_ref(),
+                &sibling,
+                false,
+            ),
+            AttemptSessionToken::CannotScope
+        ));
+        // Malformed progress for a split range is still rejected, even outside the target lineage.
+        for token in [
+            "0:future-format,1:1#20",
+            "0:1#10#1=9#1=8,1:1#20",
+            "0:1#10,0:1#20,1:1#30",
+        ] {
+            let malformed = operation.clone().with_session_token(token);
+            assert!(
+                matches!(
+                    prepare_session_token_for_attempt(
+                        &manager,
+                        &malformed,
+                        TransportMode::Gateway,
+                        range.as_ref(),
+                        &sibling,
+                        false,
+                    ),
+                    AttemptSessionToken::GatewayScopeUnresolved
+                ),
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_omits_unsafe_explicit_compound_tokens() {
+        let manager = SessionManager::new();
+        let map = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80"},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        let query = CosmosOperation::query_items(test_container(), Some(FeedRange::full()));
+        let mut cases = Vec::new();
+        for token in [
+            "0:1#10,child:1#30",
+            "0:1#10,0:1#20",
+            "0:1#10#1=9#1=8,1:1#20",
+            ":1#10,1:1#20",
+            "0:1#10,",
+            "0:1#10,1:future-format",
+        ] {
+            cases.push((
+                query.clone().with_session_token(token),
+                gateway_range_overrides("0", Some(Arc::clone(&map))),
+            ));
+        }
+        let valid = query.with_session_token("0:1#10,1:1#20");
+        for overrides in [
+            gateway_range_overrides("old", Some(Arc::clone(&map))),
+            gateway_range_overrides("0", None),
+            OperationOverrides {
+                logical_partition_key_target: true,
+                resolved_partition_key_range_id: Some("0".to_owned()),
+                partition_key: Some(PartitionKey::from("pk")),
+                ..Default::default()
+            },
+        ] {
+            cases.push((valid.clone(), overrides));
+        }
+        for (operation, overrides) in &cases {
+            for automatic in [false, true] {
+                let range = partition_key_range_id_from_overrides(overrides);
+                assert!(matches!(
+                    prepare_session_token_for_attempt(
+                        &manager,
+                        operation,
+                        TransportMode::Gateway,
+                        range.as_ref(),
+                        overrides,
+                        automatic,
+                    ),
+                    AttemptSessionToken::GatewayScopeUnresolved
+                ));
+                assert_eq!(
+                    gateway_attempt_session_header(&manager, operation, overrides, automatic),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_keeps_quiet_omission_and_passthrough_without_range() {
+        let manager = SessionManager::new();
+        let map = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"40"},
+            {"id":"1","minInclusive":"40","maxExclusive":"80"},
+            {"id":"2","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        let original = "1:1#20,2:1#30";
+        let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()))
+            .with_session_token(original);
+        let overrides = gateway_range_overrides("0", Some(Arc::clone(&map)));
+        let range = partition_key_range_id_from_overrides(&overrides);
+        // Valid caller progress without a segment for the target lineage is omitted quietly.
+        assert!(matches!(
+            prepare_session_token_for_attempt(
+                &manager,
+                &operation,
+                TransportMode::Gateway,
+                range.as_ref(),
+                &overrides,
+                false,
+            ),
+            AttemptSessionToken::Resolved(None)
+        ));
+        assert_eq!(
+            gateway_attempt_session_header(&manager, &operation, &overrides, false),
+            None
+        );
+        // Without a physical range, the full caller token passes through as before.
+        for overrides in [
+            OperationOverrides::default(),
+            OperationOverrides {
+                session_token_routing_map: Some(map),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                gateway_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
+                Some(original)
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_omits_compound_token_after_retry_learns_range_without_topology() {
+        let original = "0:1#10,1:1#20";
+        let operation = CosmosOperation::read_item(ItemReference::from_name(
+            &test_container(),
+            PartitionKey::from("pk"),
+            "item",
+        ))
+        .with_session_token(original);
+        let manager = SessionManager::new();
+        let overrides = OperationOverrides::default();
+        let range = PartitionKeyRangeId::from("0".to_owned());
+        for automatic in [false, true] {
+            let initial = prepare_session_token_for_attempt(
+                &manager,
+                &operation,
+                TransportMode::Gateway,
+                None,
+                &overrides,
+                automatic,
+            );
+            assert!(matches!(
+                initial,
+                AttemptSessionToken::Resolved(Some(token)) if token.as_str() == original
+            ));
+            // A response can supply physical identity even while the topology cache stays cold.
+            assert!(matches!(
+                prepare_session_token_for_attempt(
+                    &manager,
+                    &operation,
+                    TransportMode::Gateway,
+                    Some(&range),
+                    &overrides,
+                    automatic,
+                ),
+                AttemptSessionToken::GatewayScopeUnresolved
+            ));
+        }
+        assert_eq!(
+            operation
+                .request_headers()
+                .session_token
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            original
+        );
+    }
+
+    #[test]
+    fn unresolved_explicit_scope_is_reported_by_attempt_preparation() {
         let original = "0:1#10,1:1#20";
         let operation = CosmosOperation::read_item(ItemReference::from_name(
             &test_container(),
@@ -5528,48 +6427,17 @@ mod tests {
         let manager = SessionManager::new();
         let id = PartitionKeyRangeId::from("0".to_owned());
         for automatic in [false, true] {
-            let AttemptSessionToken::RequiresClassic(token) = prepare_session_token_for_attempt(
-                &manager,
-                &operation,
-                TransportMode::GatewayV2,
-                Some(&id),
-                &OperationOverrides::default(),
-                automatic,
-            ) else {
-                panic!("missing topology must retain the original token through classic Gateway");
-            };
-            assert_eq!(token.as_str(), original);
-            let mut routing = test_routing();
-            routing.transport_mode = TransportMode::GatewayV2;
-            routing.selected_url = Url::parse("https://thin.documents.azure.com:10250/").unwrap();
-            routing.endpoint_key = EndpointKey::try_from(&routing.selected_url).unwrap();
-            use_classic_gateway(&mut routing);
-            assert_eq!(routing.transport_mode, TransportMode::Gateway);
-            assert_eq!(&routing.selected_url, routing.endpoint.url());
-            assert_eq!(routing.endpoint_key, routing.endpoint.endpoint_key());
-            let activity = ActivityId::from_string("explicit-fallback".to_owned());
-            let request = build_transport_request(
-                &operation,
-                &OperationOverrides::default(),
-                None,
-                &TransportRequestContext {
-                    routing: &routing,
-                    activity_id: &activity,
-                    execution_context: ExecutionContext::OperationRetry,
-                    deadline: None,
-                    effective_consistency: DefaultConsistencyLevel::Session,
-                    read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
-                    resolved_session_token: Some(token),
-                    throughput_control: None,
-                },
-            )
-            .unwrap();
-            assert_eq!(
-                request.headers.get_optional_str(&HeaderName::from_static(
-                    request_header_names::SESSION_TOKEN
-                )),
-                Some(original)
-            );
+            assert!(matches!(
+                prepare_session_token_for_attempt(
+                    &manager,
+                    &operation,
+                    TransportMode::GatewayV2,
+                    Some(&id),
+                    &OperationOverrides::default(),
+                    automatic,
+                ),
+                AttemptSessionToken::CannotScope
+            ));
         }
     }
 
@@ -6095,6 +6963,7 @@ mod tests {
             &OperationOverrides::default(),
             None,
             &ctx,
+            None,
             false,
         )
         .expect("request should build");
@@ -6109,6 +6978,7 @@ mod tests {
             &OperationOverrides::default(),
             None,
             &ctx,
+            None,
             true,
         )
         .expect("request should build");
@@ -6513,7 +7383,7 @@ mod tests {
                 HeaderName::from_static("x-ms-date"),
                 "Wed, 21 Oct 2015 07:28:00 GMT",
             );
-            let inputs = WrapInputs {
+            let inputs = GatewayV2Headers {
                 auth_context: &request.auth_context,
                 operation_type: operation.operation_type(),
                 resource_type: operation.resource_type(),
@@ -6532,6 +7402,8 @@ mod tests {
                     timeout: None,
                     #[cfg(feature = "fault_injection")]
                     evaluation_collector: None,
+                    #[cfg(feature = "__internal_transport_observer")]
+                    observer_context: None,
                 },
                 &inputs,
             )
@@ -6812,6 +7684,60 @@ mod tests {
                 .expect("request should build");
         super::apply_optional_request_headers(&mut request, &operation, &view);
         assert!(request.headers.get_optional_str(&session_header).is_none());
+    }
+
+    #[test]
+    fn prefer_minimal_applies_only_to_item_writes() {
+        let routing = test_routing();
+        let activity_id = ActivityId::from_string("prefer-minimal-scope".to_string());
+        let ctx = TransportRequestContext {
+            routing: &routing,
+            activity_id: &activity_id,
+            execution_context: ExecutionContext::Initial,
+            deadline: None,
+            effective_consistency: DefaultConsistencyLevel::Session,
+            read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
+            resolved_session_token: None,
+            throughput_control: None,
+        };
+        let prefer_header = HeaderName::from_static(request_header_names::PREFER);
+        let view = crate::options::OperationOptionsView::new(None, None, None, None);
+        let item = ItemReference::from_name(&test_container(), PartitionKey::from("pk1"), "doc1");
+        let database = crate::models::DatabaseReference::from_name(test_account(), "testdb");
+
+        let cases = [
+            (
+                "create_item",
+                CosmosOperation::create_item(item),
+                Some("return=minimal"),
+            ),
+            (
+                "batch",
+                CosmosOperation::batch(test_container(), PartitionKey::from("pk1")),
+                Some("return=minimal"),
+            ),
+            (
+                "delete_container",
+                CosmosOperation::delete_container(test_container()),
+                None,
+            ),
+            (
+                "delete_database",
+                CosmosOperation::delete_database(database),
+                None,
+            ),
+        ];
+        for (name, operation, expected) in cases {
+            let mut request =
+                build_transport_request(&operation, &OperationOverrides::default(), None, &ctx)
+                    .expect("request should build");
+            super::apply_optional_request_headers(&mut request, &operation, &view);
+            assert_eq!(
+                request.headers.get_optional_str(&prefer_header),
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -8283,8 +9209,8 @@ mod tests {
         use azure_core::http::StatusCode;
 
         use crate::{
-            driver::pipeline::components::TransportOutcome,
             models::{CosmosResponseHeaders, CosmosStatus},
+            pipeline::transport::types::TransportOutcome,
         };
 
         use super::super::should_capture_session_token_from_status;

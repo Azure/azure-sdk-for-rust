@@ -25,6 +25,43 @@ optimization, and on-demand cancellation remain separate concerns.
 
 ## 2. Relationship to existing designs
 
+### Read-many extension
+
+Read-many uses an additive versioned open request and the same cursor queues,
+Open/Next/Free lifecycle, complete item buffers, and delivery-loss rules.
+Existing cursor and legacy request layouts do not change.
+
+Selection is explicit: partition-key/id pairs or partition keys. Both accept
+complete keys and nonempty hierarchical prefixes. A prefix/id pair matches every
+document with that id under the prefix. Empty selections issue no item requests;
+empty keys are rejected. Item selections complete a missing final hierarchical
+`/id` component from the item id when that supplies a complete key.
+
+Normalization removes exact duplicates and descendants of selected prefixes
+before grouping or batching. For key/id pairs, ancestor removal applies only to
+the same item id. A prefix is routed to every intersecting physical partition
+and SQL constrains every supplied key component. The initial fan-out limit counts
+physical ranges, not selection entries or batches. Prefix coverage must have no
+gaps, and split replacements retain the selection predicate.
+
+An optional parameterized scalar predicate narrows the selection. The driver
+parses and serializes the predicate, then conjoins it with generated identity or
+partition predicates using distinct parameter names. Filters have a 256-token
+complexity bound; subqueries, user-defined functions, and full SELECT queries
+are rejected. Only unfiltered singleton item groups with complete, name-addressable
+keys use point reads. Query
+batches contain at most 64 selections and 256 KiB of serialized query input.
+
+Both native callers and the Rust SDK page over the same retained plan. Results
+are unordered, missing items are omitted, and there is no cross-partition
+snapshot guarantee. The SDK's explicit collection helper buffers all items and
+aggregates charge and diagnostics with normal per-page timeouts. Collection is only
+available before the iterator is polled.
+
+Read-many never emits durable continuation tokens. Checkpoint failure is
+non-terminal; inbound resume is rejected. A failed page terminates the cursor,
+and already transferred pages remain valid until their completions are freed.
+
 Paths below are relative to `sdk/cosmos/docs`.
 
 | Document | Relationship |
@@ -45,11 +82,14 @@ authoritative for exported names, layouts, and numeric values.
 The additive cursor records preserve existing ABI layouts, signatures,
 discriminants, and ownership contracts. Their `struct_size_bytes`/`abi_version`
 prefix is validated before accessing the rest of the caller-declared allocation.
-The current record version is 1. Unknown versions, insufficient sizes, invalid
+`cosmos_cursor_request_init` sets the feed cursor open request version to 2.
+Open rejects version 1 (opaque feed-range handles) before reading nested pointers.
+The read-many request and cursor completion remain at version 1.
+Unknown versions, insufficient sizes, invalid
 integer selectors, and unsupported nonzero extensions fail explicitly; reserved
 fields are zero.
 
-The open record embeds the frozen legacy request plus change-feed selectors.
+The open record embeds the operation request with value-based feed ranges plus change-feed selectors.
 Queries, read feeds, and change feed are accepted; writes, batches, and other
 singleton operations are rejected before planning. Common input and status
 contracts follow the native ABI, including the borrowed diagnostics handle in

@@ -67,6 +67,7 @@ pub use distributed_transaction::{
     DistributedTransactionResponse, DistributedTransactionResultBody, DistributedTransactionTarget,
     DistributedTransactionType,
 };
+pub(crate) use patch::parse_patch_request;
 pub use resource_id::is_database_rid;
 // Cosmos status types are owned by `crate::error::cosmos_status` (canonical home,
 // tightly coupled to the typed Cosmos error). Re-exported here for ergonomic access
@@ -74,7 +75,7 @@ pub use resource_id::is_database_rid;
 // internals.
 pub use crate::error::cosmos_status::{CosmosStatus, SubStatusCode};
 pub use effective_partition_key::EffectivePartitionKey;
-pub use feed_range::FeedRange;
+pub use feed_range::{partition_key_bounds, FeedRange};
 pub use partition_key::{PartitionKey, PartitionKeyValue};
 pub(crate) use patch::MAX_SERVER_SIDE_PATCH_OPERATIONS;
 pub use patch::{
@@ -131,9 +132,56 @@ pub(crate) struct ContainerProperties {
     /// Partition key definition specifying the partition key path(s).
     pub partition_key: PartitionKeyDefinition,
 
+    /// Vector embedding policy; drives `VectorDistance` ordering in query plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_embedding_policy: Option<VectorEmbeddingPolicy>,
+
     /// System-managed properties (e.g., _rid, _ts, _etag).
     #[serde(flatten)]
     pub system_properties: SystemProperties,
+}
+
+/// Vector embedding policy of a container.
+///
+/// Fields the driver does not model are kept in `extra` so the policy
+/// round-trips unchanged to the query planner.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VectorEmbeddingPolicy {
+    /// Vector embeddings declared on the container.
+    #[serde(default)]
+    pub vector_embeddings: Vec<VectorEmbedding>,
+
+    /// Properties this version of the driver does not model.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A single vector embedding of a [`VectorEmbeddingPolicy`].
+///
+/// Everything except `path` is optional so an unexpected policy shape
+/// cannot fail container resolution.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VectorEmbedding {
+    /// Path to the property containing the vector (e.g., `/embedding`).
+    pub path: String,
+
+    /// Element data type (e.g., `float32`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_type: Option<String>,
+
+    /// Number of dimensions in the vector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
+
+    /// Distance function (e.g., `cosine`, `dotproduct`, `euclidean`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_function: Option<String>,
+
+    /// Properties this version of the driver does not model.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Partition key definition for a container.
@@ -514,6 +562,9 @@ impl ResourceType {
     pub fn is_partitioned(self, operation_type: OperationType) -> bool {
         match self {
             ResourceType::Document => operation_type != OperationType::QueryPlan,
+            ResourceType::DocumentCollection => {
+                operation_type == OperationType::DeleteByPartitionKey
+            }
             ResourceType::StoredProcedure => operation_type == OperationType::Execute,
             _ => false,
         }
@@ -628,6 +679,13 @@ pub enum OperationType {
     /// Execute a distributed read transaction.
     #[cfg(feature = "unstable_dtx")]
     ReadDistributedTransaction,
+    /// Start asynchronously deleting items with a complete logical partition key from a container.
+    ///
+    /// Successful execution confirms initiation, not completed deletion. Physical deletion
+    /// may take several hours, and progress can't be monitored. The service attempts to
+    /// hide affected items, but some aggregate queries may still include them.
+    /// Deletion consumes the same request units as deleting the items individually.
+    DeleteByPartitionKey,
 }
 
 impl OperationType {
@@ -687,6 +745,7 @@ impl OperationType {
             | OperationType::SqlQuery
             | OperationType::Batch
             | OperationType::QueryPlan
+            | OperationType::DeleteByPartitionKey
             | OperationType::Execute => Method::Post,
             #[cfg(feature = "unstable_dtx")]
             OperationType::CommitDistributedTransaction
@@ -753,6 +812,7 @@ impl OperationType {
             OperationType::ReadFeed => "read_feed",
             OperationType::Replace => "replace",
             OperationType::Delete => "delete",
+            OperationType::DeleteByPartitionKey => "delete_by_partition_key",
             OperationType::Upsert => "upsert",
             OperationType::Query => "query",
             OperationType::SqlQuery => "sql_query",
@@ -782,15 +842,10 @@ impl AsRef<str> for OperationType {
     }
 }
 
-/// A session token for maintaining session consistency.
+/// Tracks partition progress to support read-your-writes consistency within a session.
 ///
-/// Session tokens track the logical sequence number of operations, enabling
-/// read-your-writes consistency within a session.
-///
-/// Explicit tokens take precedence over cached state. Gateway V2 may send a
-/// topology-scoped copy of a compound token without modifying this value. When
-/// the scope cannot be established safely, classic Gateway receives the original.
-/// This normalization is independent of automatic session capture.
+/// A token supplied by the caller takes precedence over cached progress. If a
+/// request omits the token, it cannot guarantee read-your-writes for that request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);
 

@@ -79,6 +79,13 @@ region exclusions. If routing adopts Gateway 2.0 after cache-only resolution,
 an unresolved logical request with an automatic session token stays on classic
 Gateway so it can send the composite token. This also applies to retry and
 hedge routing; subsequent pages can resolve identity for Gateway 2.0 normally.
+An explicit compound token is different: when an attempt actually selects
+Gateway 2.0, lazy mode loads topology on demand to scope it. Required load failures
+propagate. If the lookup succeeds but topology is empty or the token cannot be
+safely scoped, the attempt omits the token and downgrades Session consistency to
+Eventual, without a read-your-writes guarantee. Non-session consistency settings
+are preserved. Classic-only attempts and single-range explicit tokens do not
+cause this lookup.
 
 The same decision applies during planning and before each page, using current
 feature and session state. Optional logical-identity recovery invalidates stale
@@ -490,6 +497,33 @@ If `fetch_fn` returns `None` (service unreachable or unexpected response):
   performs a full metadata refresh. If recovery fails, the previous map is preserved.
 
 ---
+
+### 6.7 Shared Fill Lifetime
+
+Cold/eager loading, topology refresh, and session-token topology resolution join
+one cache-owned fill per container. A caller's end-to-end deadline or cancellation
+stops only that caller's wait. Other and later callers join the existing fill,
+including its accumulated pages, active-page continuation, activity ID, and
+region pin. Only a complete, validated routing map is published.
+
+The shared fill does not inherit the initiating caller's end-to-end deadline.
+Transport attempts keep their configured metadata request timeouts. Signing and
+token acquisition have no SDK time limit; bounding credential preparation is
+future work. HTTP 429
+retries retain the same page and honor bounded backoff; batch diagnostics are
+discarded before the next retry. Non-429 failures keep the existing bounded
+pipeline retries, cold-recovery rules, and previous-map fallback.
+
+The cache owns an abort handle for each pending fill. Invalidating a container
+aborts that fill; dropping the cache aborts all remaining fills. The external
+driver owns a separate lifetime guard that also aborts all pending fills when
+its final owner drops. Workers share execution state, caches, routing state,
+and retry admission budgets, but never retain that lifetime guard or a strong
+reference to the external driver across signing, transport, or backoff.
+Overlapping fills therefore cannot keep the driver alive for one another.
+Signing can still wait indefinitely while an external owner remains alive;
+no credential preparation timeout is imposed. Once signing completes, the
+batch's transport timeouts and retry limits apply as before.
 
 ## 7. Async Caching Infrastructure
 

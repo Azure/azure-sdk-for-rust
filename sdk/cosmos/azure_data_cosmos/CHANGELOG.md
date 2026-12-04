@@ -1,8 +1,28 @@
 # Release History
 
-## 1.1.0-beta.3 (Unreleased)
+## 1.2.0-beta.1 (Unreleased)
 
 ### Features Added
+
+### Breaking Changes
+
+### Bugs Fixed
+
+### Other Changes
+
+## 1.1.0 (2026-12-03)
+
+### Features Added
+
+- Reuse `QueryOptions::max_buffered_query_window` to cap unique groups retained by cross-partition `GROUP BY` (default 1000); queries exceeding the cap fail before returning partial results, without requiring TOP/LIMIT. ([#5684](https://github.com/Azure/azure-sdk-for-rust/pull/5684))
+- Added `ContainerClient::begin_delete_by_partition_key` behind the off-by-default `unstable_delete_by_partition_key` feature to start background deletion of items in a logical partition. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
+- Added UTC timestamps to diagnostics JSON and `DiagnosticsContext::start_time()` for correlating operations with service incidents. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
+- Aggregate and dotted-path `GROUP BY` queries over simple container roots and validated array JOINs can now use Rust-local planning without a native planner or Gateway query-plan request. ([#5664](https://github.com/Azure/azure-sdk-for-rust/pull/5664))
+- Added cross-partition `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, and distinct-count queries using `COUNT` over a `DISTINCT` subquery; grouped results support live paging, but aggregates and groups do not support external continuation tokens. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
+- Added SQL filter predicates to unstable PATCH instruction payloads for atomic conditional server-side PATCH execution. ([#5572](https://github.com/Azure/azure-sdk-for-rust/pull/5572))
+- Added `DiagnosticsContext::clone_with_status` to copy diagnostics with an updated operation status while preserving request history. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
+- Added paged `ContainerClient::read_many` with shared `ItemSelector`, `ItemScope`, and `ItemFilter` types for key/id, partition, or feed-range selections, optional selector filters, and result collection with aggregate diagnostics. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
+- Added ranked full-text and weighted text/vector hybrid search, with per-query `FullTextScoreScope` and bounded buffered results. ([#5384](https://github.com/Azure/azure-sdk-for-rust/pull/5384))
 
 ### Breaking Changes
 
@@ -10,6 +30,11 @@
 
 ### Bugs Fixed
 
+- Keep shared partition topology loading independent of caller deadlines and cancellation, so other callers can reuse completed pages without restarting the fill. Dropping the final external driver owner aborts pending fills, including overlapping fills for different containers. Token acquisition remains unbounded while the driver is owned. ([#5603](https://github.com/Azure/azure-sdk-for-rust/pull/5603))
+- Preserve query routing for complex FROM sources and JOIN aliases by limiting Rust-local planning to proven container-document references; reject unescaped keyword aliases and distinguish actual OFFSET clauses during rewriting. ([#5664](https://github.com/Azure/azure-sdk-for-rust/pull/5664))
+- Retain partition-key-range pages across HTTP 429 retries, bypassing configured throttle caps until success, a non-429 result, deadline, or cancellation; persistent throttling without a deadline or cancellation can wait indefinitely, while joined callers keep independent deadlines. ([#5595](https://github.com/Azure/azure-sdk-for-rust/pull/5595))
+- Report query-page deserialization failures in operation-level diagnostics while preserving request statuses and charges. ([#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385))
+- Gateway now scopes explicit compound session tokens to each request's resolved physical partition key range. Without a resolved range, Gateway sends the original token. If scoping is unsafe, Gateway omits the token without changing consistency; Gateway V2 retains its Session-to-Eventual fallback. Both record the omission in request diagnostics. The omitted token cannot guarantee read-your-writes for that attempt. ([#5683](https://github.com/Azure/azure-sdk-for-rust/pull/5683))
 - Restore checkpoint-owned change-feed starts, preserve round-robin progress across resumes, and correctly scope hierarchical-prefix feeds across overlapping partitions. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 - A checkpoint's saved start takes precedence over a newly supplied change-feed start. Omit the continuation token to start a new feed. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 
@@ -17,6 +42,7 @@
 
 - New query and change-feed checkpoints use `c2.` and cannot be read by SDKs that only support `c1.`. Query checkpoint payloads are unchanged, and supported legacy `c1.` checkpoints remain readable. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 - Hierarchical-prefix change feeds can poll multiple overlapping physical ranges, increasing request cost and latency compared with a single-range feed. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
+- Binary cross-partition `ORDER BY` avoids intermediate document transcoding during sorting and filtering; final raw item buffers remain independently decodable without changing the response-body API. ([#5409](https://github.com/Azure/azure-sdk-for-rust/pull/5409))
 
 ## 1.1.0-beta.2 (2026-11-03)
 

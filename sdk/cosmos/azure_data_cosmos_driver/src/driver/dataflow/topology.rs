@@ -4,6 +4,7 @@
 //! Topology provider adapter backed by the partition key range cache.
 
 use futures::future::BoxFuture;
+use std::{sync::Arc, time::Instant};
 
 use crate::{
     driver::cache::{PartitionKeyRangeCache, PkRangeFetchResult},
@@ -23,13 +24,13 @@ use super::{PartitionRoutingRefresh, ResolvedRange, TopologyProvider};
 /// # Type parameters
 ///
 /// * `F` — `Fn(ContainerReference, Option<String>) -> Fut` that fetches
-///   pk-ranges from the service. Passed by reference to the cache so the
-///   adapter can call it repeatedly without requiring `Clone`.
+///   pk-ranges from the service. Shared with cache-owned fills.
 pub(crate) struct CachedTopologyProvider<'a, F> {
     cache: &'a PartitionKeyRangeCache,
     container: ContainerReference,
-    fetch_pk_ranges: F,
+    fetch_pk_ranges: Arc<F>,
     cache_only: bool,
+    absolute_deadline: Option<Instant>,
 }
 
 impl<'a, F> CachedTopologyProvider<'a, F> {
@@ -42,9 +43,15 @@ impl<'a, F> CachedTopologyProvider<'a, F> {
         Self {
             cache,
             container,
-            fetch_pk_ranges,
+            fetch_pk_ranges: Arc::new(fetch_pk_ranges),
             cache_only: false,
+            absolute_deadline: None,
         }
+    }
+
+    pub(crate) fn with_absolute_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.absolute_deadline = deadline;
+        self
     }
 
     /// Uses optional cached identity without fetching topology, even during recovery.
@@ -56,8 +63,10 @@ impl<'a, F> CachedTopologyProvider<'a, F> {
 
 impl<F, Fut> TopologyProvider for CachedTopologyProvider<'_, F>
 where
-    F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>> + Send,
+    F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
+        + Send
+        + 'static,
 {
     fn resolve_ranges<'a>(
         &'a mut self,
@@ -76,14 +85,16 @@ where
                     .cached_overlapping_ranges(&self.container, epk_range)
                     .await?
             } else {
+                let fetch = Arc::clone(&self.fetch_pk_ranges);
                 self.cache
-                    .resolve_overlapping_ranges_result(
+                    .try_lookup_shared(
                         &self.container,
-                        epk_range,
                         force_refresh,
-                        &self.fetch_pk_ranges,
+                        move |container, continuation| fetch(container, continuation),
+                        self.absolute_deadline,
                     )
                     .await?
+                    .map(|map| PartitionKeyRangeCache::overlapping_ranges(&map, epk_range))
             };
 
             let pk_ranges = match pk_ranges {
@@ -195,6 +206,8 @@ mod tests {
         let pending = cache.try_lookup_result(&container, false, |_, _| {
             futures::future::pending::<crate::error::Result<Option<PkRangeFetchResult>>>()
         });
+        // Polling requires a pinned reference; the macro prevents this async future
+        // from moving while it holds the cache fetch open for the assertion below.
         futures::pin_mut!(pending);
         assert!(futures::poll!(pending.as_mut()).is_pending());
 
@@ -220,6 +233,7 @@ mod tests {
         let props = ContainerProperties {
             id: "c".into(),
             partition_key: serde_json::from_str(r#"{"paths":["/pk"],"version":2}"#).unwrap(),
+            vector_embedding_policy: None,
             system_properties: Default::default(),
         };
         ContainerReference::new(account, "db", "db_rid", "c", rid, &props)

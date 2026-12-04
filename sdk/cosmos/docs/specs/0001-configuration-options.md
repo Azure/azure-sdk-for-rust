@@ -224,8 +224,16 @@ pub struct OperationOptions { /* fields below */ }
 | `excluded_regions`                             | `Option<Vec<RegionName>>`         | `AZURE_COSMOS_EXCLUDED_REGIONS`          | Regions to exclude from routing. `None` inherits from a lower layer; `Some(vec![])` explicitly clears exclusions. Env var is comma-separated (e.g. `"West US,East US"`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `content_response_on_write`                    | `Option<bool>`                    | `AZURE_COSMOS_CONTENT_RESPONSE_ON_WRITE` | Whether write operations return the resource body in the response. Only applicable to write operations; ignored by reads and queries. Cascades from runtime → account → operation, matching .NET/Java/Go behavior.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `hedging_enabled`                              | `Option<bool>`                    | `AZURE_COSMOS_HEDGING_ENABLED`           | Master switch for cross-region read hedging. `None` (unset) means **no env override**: resolution defers to the programmatic `AvailabilityStrategy` (which may explicitly disable hedging). Only when neither the env switch nor a programmatic strategy is set does the driver default to hedging **on**, using the built-in default threshold of `min(1000ms, request_timeout / 2)`. When set, it is the **source of truth** and takes precedence over the programmatic `AvailabilityStrategy` in both directions: `false` disables hedging even when an explicit `AvailabilityStrategy::Hedging(..)` is configured, and `true` enables hedging even when an explicit `AvailabilityStrategy::Disabled` is configured (a programmatic `Hedging(..)` still supplies its custom threshold). Also recognizes the `AZURE_COSMOS_HEDGING_ENABLED_OVERRIDE` kill switch (see [`_OVERRIDE` kill switches](#_override-kill-switches)), which wins over every layer including a per-request value. |
-| `throttling_retry_options.max_retry_count`     | `Option<u32>`                     | `AZURE_COSMOS_MAX_THROTTLE_RETRY_COUNT`  | Maximum number of retries when a request is throttled (HTTP 429, rate-limited) before the error surfaces to the caller. Field of the nested `ThrottlingRetryOptions` group. Analogous to .NET's `MaxRetryAttemptsOnRateLimitedRequests`. Defaults to `9` when unset; `0` disables throttle retries entirely. **Scope**: applies per transport-pipeline invocation, not per logical operation — an operation that fans out across regions (failover, hedging) gets a fresh budget per leg. Use `end_to_end_latency_policy` to bound total per-operation time. Settable client-wide via [`CosmosClientBuilder::with_default_operation_options`].                                                                                                                                                                                                                                                                                                                                             |
-| `throttling_retry_options.max_retry_wait_time` | `Option<Duration>`                | —                                        | Maximum cumulative time to spend waiting across throttle (HTTP 429) retries before the error surfaces. Field of the nested `ThrottlingRetryOptions` group. Analogous to .NET's `MaxRetryWaitTimeOnRateLimitedRequests`. Defaults to `30s` when unset. No env var because `Duration` is not parseable from a single string. **Scope**: same per-invocation scope as `max_retry_count` — not a per-operation cap. Settable client-wide via [`CosmosClientBuilder::with_default_operation_options`].                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `throttling_retry_options.max_retry_count`     | `Option<u32>`                     | `AZURE_COSMOS_MAX_THROTTLE_RETRY_COUNT`  | Maximum number of retries when a request is throttled (HTTP 429, rate-limited) before the error surfaces to the caller. Field of the nested `ThrottlingRetryOptions` group. Analogous to .NET's `MaxRetryAttemptsOnRateLimitedRequests`. Defaults to `9` when unset; `0` disables throttle retries except for partition-key-range page reads, which ignore both throttle budgets. **Scope**: applies per transport-pipeline invocation, not per logical operation — an operation that fans out across regions (failover, hedging) gets a fresh budget per leg. Use `end_to_end_latency_policy` to bound total per-operation time. Settable client-wide via [`CosmosClientBuilder::with_default_operation_options`].                                                                                                                                                                                                                                                                        |
+| `throttling_retry_options.max_retry_wait_time` | `Option<Duration>`                | —                                        | Maximum cumulative time to spend waiting across throttle (HTTP 429) retries before the error surfaces. Field of the nested `ThrottlingRetryOptions` group. Analogous to .NET's `MaxRetryWaitTimeOnRateLimitedRequests`. Defaults to `30s` when unset. No env var because `Duration` is not parseable from a single string. **Scope**: same per-invocation scope and partition-key-range exception as `max_retry_count` — not a per-operation cap. Settable client-wide via [`CosmosClientBuilder::with_default_operation_options`].                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+
+Partition-key-range page reads retain the current continuation, region affinity,
+and accumulated pages while retrying HTTP 429 responses in bounded internal
+batches. Both configured throttle caps, including zero, are ignored for these
+reads. Retries stop on success, a non-429 result, the operation's absolute
+deadline, or cancellation by dropping the future. Without a deadline or
+cancellation, persistent throttling may wait indefinitely. Joined callers honor
+their own deadlines; incomplete routing maps are never published.
 
 ### 3.2 `ConnectionOptions`
 
@@ -427,6 +435,26 @@ pub struct ItemWriteOptions {
 | `session_token` | `Option<SessionToken>` | Session token for session-consistent writes. Operation-only.                                      |
 | `precondition`  | `Option<Precondition>` | Conditional ETag check. For writes, typically `IfMatch` (optimistic concurrency). Operation-only. |
 
+#### Point PATCH options and payload
+
+`PatchItemOptions` configures point-PATCH execution strategy, ETag preconditions,
+session tokens, and client-side tracking. SQL filter predicates belong to
+`PatchInstructions`, which serializes them as the optional `condition` body
+property. They do not participate in layered option resolution or change
+strategy selection. Predicates require effective server-side execution.
+
+```rust
+use azure_data_cosmos::models::{PatchInstructions, PatchOperation};
+use azure_data_cosmos::options::{PatchItemOptions, PatchStrategy};
+
+let patch = PatchInstructions::from(vec![
+    PatchOperation::set("/status", serde_json::json!("done")),
+]).with_filter_predicate("from c where c.status = 'pending'");
+let options = PatchItemOptions::default().with_strategy(PatchStrategy::ServerSide);
+
+container.patch_item(partition_key, "item-id", patch, Some(options)).await?;
+```
+
 ### 5.3 `QueryOptions`
 
 Options for query operations (`query_items`, `query_items_single_partition`).
@@ -452,7 +480,7 @@ pub struct QueryOptions {
 | Option | Type | Notes |
 | --- | --- | --- |
 | `operation` | `OperationOptions` | Layered group; `content_response_on_write` is ignored for queries. |
-| `max_buffered_query_window` | `u64` | Maximum global OFFSET plus effective take for client-buffered queries. Defaults to 1000; zero is valid. |
+| `max_buffered_query_window` | `u64` | Maximum global OFFSET plus effective take for window-gated buffered queries, and maximum unique groups retained by cross-partition GROUP BY. Defaults to 1000; zero is valid. |
 | `query_plan_mode` | `QueryPlanMode` | Per-query provider selection. Defaults to `LocalPreferred`; `GatewayOnly` bypasses local planning. |
 | `session_token` | `Option<SessionToken>` | Session token for session-consistent queries. Operation-only. |
 | `enable_scan_if_no_index` | `Option<bool>` | If the query can't be served by indexes because the relevant paths are not indexed, setting this permits the query engine to perform a full container scan. Operation-only. |
@@ -468,7 +496,9 @@ operation/account/runtime layering or reads environment variables.
 
 The SDK convenience setter
 `QueryOptions::with_max_buffered_query_window(u64)` sets the per-query field.
-A global TOP or LIMIT is always required for affected buffered shapes:
+Window-gated query shapes (including unordered DISTINCT, non-streaming
+ORDER BY, and buffered hybrid search) require a finite TOP or LIMIT. GROUP BY
+does not; it applies the setting as a runtime group-count cap:
 
 ```rust
 use azure_data_cosmos::options::{QueryOptions, QueryPlanMode};
@@ -479,13 +509,16 @@ let query_options = QueryOptions::default()
     .with_query_plan_mode(QueryPlanMode::GatewayOnly);
 ```
 
-Admission requires checked `OFFSET + min(TOP, LIMIT) <= max_buffered_query_window`,
-using whichever finite clause is present. Zero is valid; OFFSET still counts
-when take is zero. Missing bounds, arithmetic overflow, and excess windows fail
-with 400/20125, even at `u64::MAX`. The driver exports
+Admission for unordered DISTINCT and non-streaming ORDER BY requires checked
+`OFFSET + min(TOP, LIMIT) <= max_buffered_query_window`, using whichever finite
+clause is present. Zero is valid; OFFSET still counts when take is zero. Missing
+bounds, arithmetic overflow, and excess windows fail with 400/20125, even at
+`u64::MAX`. GROUP BY instead fails with 400/20130 before retaining a unique
+group beyond the configured maximum. The driver exports
 `DEFAULT_MAX_BUFFERED_QUERY_WINDOW = 1000`, reused internally by the SDK.
-There is no opt-out or C ABI option. This is a row-window admission policy,
-not a byte budget, and does not change service or continuation restrictions.
+There is no opt-out or C ABI option. The GROUP BY group-count limit is not a
+byte budget and does not limit documents scanned. Neither behavior changes
+service or continuation restrictions.
 
 ### 5.4 `TransactionalBatchOptions`
 
