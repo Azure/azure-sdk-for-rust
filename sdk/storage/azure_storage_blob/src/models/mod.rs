@@ -20,14 +20,20 @@ pub use crate::generated::models::*;
 pub use download_result::{
     BlobClientDownloadIntoResult, BlobClientDownloadResult, BlobDownloadProperties,
 };
+pub use header_traits::AppendBlobClientAppendBlockResultHeaders;
 pub use header_traits::BlockBlobClientStageBlockResultHeaders;
+pub use header_traits::PageBlobClientUploadPagesInternalResultHeaders;
+pub use method_options::AppendBlobClientAppendBlockOptions;
 pub use method_options::BlobClientDownloadOptions;
 pub use method_options::BlockBlobClientStageBlockOptions;
 pub use method_options::BlockBlobClientUploadOptions;
 pub use method_options::BlockBlobClientUploadOptions as BlobClientUploadOptions;
 pub use method_options::DownloadContentValidation;
+pub use method_options::PageBlobClientUploadPagesOptions;
 pub use method_options::UploadContentValidation;
+pub use method_results::AppendBlobClientAppendBlockResult;
 pub use method_results::BlockBlobClientStageBlockResult;
+pub use method_results::PageBlobClientUploadPagesResult;
 pub use upload_result::BlockBlobClientUploadResult;
 pub use upload_result::BlockBlobClientUploadResult as BlobClientUploadResult;
 
