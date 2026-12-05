@@ -20,34 +20,37 @@ use std::{
 
 use async_trait::async_trait;
 use azure_core::http::StatusCode;
-use futures::{
-    future::{select, Either},
-    stream::FuturesUnordered,
-    StreamExt,
-};
+use futures::{stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
-        cancellation::RunCancellation, ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreMutation,
-        LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
+        cancellation::RunCancellation,
+        ownership::{bounded, Clock, SystemClock},
+        ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreMutation, LeaseStoreRetryDisposition,
+        LeaseStoreWriteOutcome, LEASE_OPERATION_TIMEOUT,
     },
-    models::{partition_key_range::PartitionKeyRange, ChangeFeedMode, ContainerReference},
+    models::{
+        effective_partition_key::EffectivePartitionKey, partition_key_range::PartitionKeyRange,
+        ChangeFeedMode, ContainerReference, FeedRange,
+    },
     options::OperationOptions,
     CosmosDriver, CosmosError, CosmosErrorBuilder, CosmosStatus, Result,
 };
 
+pub(crate) const WORKLOAD_IDENTITY_SEPARATOR: char = '_';
+const INFO_RECORD_ID: &str = ".info";
+const LOCK_RECORD_ID: &str = ".lock";
 const CLAIM_DURATION: time::Duration = time::Duration::seconds(600);
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CREATES: usize = 16;
 
-pub(crate) mod feed_mode_serde {
+mod feed_mode_serde {
     use serde::{Deserialize, Deserializer, Serializer};
 
     use crate::models::ChangeFeedMode;
 
-    pub(crate) fn serialize<S: Serializer>(
+    pub(super) fn serialize<S: Serializer>(
         mode: &ChangeFeedMode,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
@@ -58,7 +61,7 @@ pub(crate) mod feed_mode_serde {
         serializer.serialize_str(value)
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<ChangeFeedMode, D::Error> {
         let value = String::deserialize(deserializer)?;
@@ -70,19 +73,19 @@ pub(crate) mod feed_mode_serde {
     }
 }
 
-/// Configuration passed by SDK adapters to workload initialization.
+/// Configuration passed by SDK adapters to workload bootstrap.
 ///
 /// This driver boundary is unstable. It does not configure feed processing.
-pub struct WorkloadInitializationOptions {
+pub struct BootstrapOptions {
     /// Workload identifier, independent of the worker.
     pub workload_name: String,
-    /// Initializer's worker identifier.
+    /// Bootstrapper's worker identifier.
     pub worker_name: String,
     /// Required persisted feed mode.
     pub feed_mode: ChangeFeedMode,
-    /// Positive initialization wait budget.
+    /// Positive bootstrap wait budget.
     pub bootstrap_timeout: Duration,
-    /// Recheck complete coverage even if a completion record exists.
+    /// Recheck complete coverage even if a completion marker exists.
     pub verify_lease_coverage: bool,
 }
 
@@ -92,8 +95,6 @@ pub(crate) enum LeaseRecordType {
     Info,
     InitializationClaim,
     Lease,
-    Handoff,
-    RetirementFence,
 }
 impl<'de> Deserialize<'de> for LeaseRecordType {
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -104,16 +105,15 @@ impl<'de> Deserialize<'de> for LeaseRecordType {
             Some("info") => Ok(Self::Info),
             Some("initialization_claim") => Ok(Self::InitializationClaim),
             Some("lease") => Ok(Self::Lease),
-            Some("handoff") => Ok(Self::Handoff),
-            Some("retirement_fence") => Ok(Self::RetirementFence),
             _ => Err(serde::de::Error::custom("unknown or invalid record_type")),
         }
     }
 }
 
+/// Persisted `.info` document in the lease store certifying completed bootstrap coverage.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Metadata {
+struct LeaseStoreBootstrapMarker {
     id: String,
     record_type: LeaseRecordType,
     workload_identity: String,
@@ -121,9 +121,10 @@ struct Metadata {
     feed_mode: ChangeFeedMode,
 }
 
+/// Persisted `.lock` document in the lease store serializing concurrent bootstrappers.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Claim {
+pub(crate) struct LeaseStoreBootstrapLock {
     id: String,
     record_type: LeaseRecordType,
     workload_identity: String,
@@ -134,19 +135,16 @@ struct Claim {
     expires_at: OffsetDateTime,
 }
 
+/// Persisted `<min>-<max>` document in the lease store tracking one logical EPK range.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Lease {
+pub(crate) struct LeaseDocument {
     pub(crate) id: String,
     pub(crate) record_type: LeaseRecordType,
     pub(crate) workload_identity: String,
     #[serde(with = "feed_mode_serde")]
     pub(crate) feed_mode: ChangeFeedMode,
-    pub(crate) feed_range: LeaseFeedRange,
-    #[serde(deserialize_with = "required_nullable")]
-    pub(crate) created_by_handoff_id: Option<String>,
-    #[serde(deserialize_with = "required_nullable")]
-    pub(crate) pending_handoff_id: Option<String>,
+    pub(crate) feed_range: FeedRange,
     #[serde(deserialize_with = "required_nullable")]
     pub(crate) owner: Option<String>,
     #[serde(deserialize_with = "required_nullable")]
@@ -157,56 +155,37 @@ pub(crate) struct Lease {
     pub(crate) processed_at: Option<OffsetDateTime>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LeaseFeedRange {
-    pub(crate) range: Bounds,
+/// Formats the deterministic `<min>-<max>` lease document ID for an EPK range.
+pub(crate) fn lease_id(range: &FeedRange) -> String {
+    format!("{}-{}", range.min_inclusive(), range.max_exclusive())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Bounds {
-    pub(crate) min: String,
-    pub(crate) max: String,
-}
-
-impl Bounds {
-    pub(crate) fn new(min: &str, max: &str) -> Result<Self> {
-        let min = crate::models::EffectivePartitionKey::try_from(min)?;
-        let max = crate::models::EffectivePartitionKey::try_from(max)?;
-        if min >= max || max > crate::models::EffectivePartitionKey::try_from("FF")? {
-            return Err(invalid("invalid coordination range boundaries"));
-        }
-        Ok(Self {
-            min: min.to_string(),
-            max: max.to_string(),
-        })
+/// Validates that `range` is a non-empty half-open interval within `[MIN, MAX)`.
+pub(crate) fn validate_lease_range(range: &FeedRange) -> Result<()> {
+    if range.min_inclusive() >= range.max_exclusive()
+        || range.max_exclusive() > &EffectivePartitionKey::MAX
+    {
+        return Err(invalid("invalid coordination range boundaries"));
     }
-
-    pub(crate) fn id(&self) -> String {
-        format!("lease.{}.{}", self.min, self.max)
-    }
+    Ok(())
 }
 
+/// Parses and validates a half-open EPK range for unit tests.
+#[cfg(test)]
+pub(crate) fn lease_range(min: &str, max: &str) -> Result<FeedRange> {
+    let range = FeedRange::new(
+        EffectivePartitionKey::try_from(min)?,
+        EffectivePartitionKey::try_from(max)?,
+    )?;
+    validate_lease_range(&range)?;
+    Ok(range)
+}
+
+/// Clock and partition-range discovery seam enabling deterministic bootstrap tests.
 #[async_trait]
-trait Environment: Send + Sync {
-    fn utc_now(&self) -> OffsetDateTime;
-    fn now(&self) -> Instant;
-    async fn sleep(&self, duration: Duration);
+trait Environment: Clock {
+    /// Returns the source container's current physical partition key ranges.
     async fn ranges(&self) -> Result<Vec<PartitionKeyRange>>;
-}
-struct EnvironmentClock<'a>(&'a dyn Environment);
-#[async_trait]
-impl super::ownership::Clock for EnvironmentClock<'_> {
-    fn utc_now(&self) -> OffsetDateTime {
-        self.0.utc_now()
-    }
-    fn now(&self) -> Instant {
-        self.0.now()
-    }
-    async fn sleep(&self, duration: Duration) {
-        self.0.sleep(duration).await;
-    }
 }
 
 struct SourceEnvironment {
@@ -215,17 +194,20 @@ struct SourceEnvironment {
 }
 
 #[async_trait]
-impl Environment for SourceEnvironment {
+impl Clock for SourceEnvironment {
     fn utc_now(&self) -> OffsetDateTime {
-        OffsetDateTime::now_utc()
+        SystemClock.utc_now()
     }
     fn now(&self) -> Instant {
-        Instant::now()
+        SystemClock.now()
     }
     async fn sleep(&self, duration: Duration) {
-        azure_core::sleep(time::Duration::try_from(duration).expect("bounded timer duration"))
-            .await;
+        SystemClock.sleep(duration).await;
     }
+}
+
+#[async_trait]
+impl Environment for SourceEnvironment {
     async fn ranges(&self) -> Result<Vec<PartitionKeyRange>> {
         self.driver
             .resolve_all_partition_key_ranges(&self.container, true)
@@ -234,9 +216,9 @@ impl Environment for SourceEnvironment {
     }
 }
 
-/// Initializes compatible, durable workload coverage through the selected store.
+/// Bootstraps compatible, durable workload coverage through the selected store.
 ///
-/// Resolves current source identity, claims initialization, and creates only
+/// Resolves current source identity, acquires the bootstrap lock, and creates only
 /// missing unowned leases. A retained parent can cover split children. Does not
 /// poll changes, acquire range ownership, or update heartbeats/checkpoints.
 ///
@@ -245,13 +227,13 @@ impl Environment for SourceEnvironment {
 /// Returns source/provider failures, incompatible coordination records,
 /// incomplete saved coverage, timeouts, or conditional cleanup failures.
 /// Dropping this future does not confirm asynchronous cleanup or roll back issued writes.
-pub async fn initialize_workload(
+pub async fn bootstrap_workload(
     driver: Arc<CosmosDriver>,
     container: ContainerReference,
     store: Arc<dyn ChangeFeedLeaseStore>,
-    options: WorkloadInitializationOptions,
+    options: BootstrapOptions,
 ) -> Result<()> {
-    initialize_with_identity(
+    bootstrap_with_identity(
         driver,
         container,
         store,
@@ -262,11 +244,12 @@ pub async fn initialize_workload(
     .map(|_| ())
 }
 
-pub(crate) async fn initialize_with_identity(
+/// Resolves source identity, runs bootstrap under `cancellation`, and returns the namespace.
+pub(crate) async fn bootstrap_with_identity(
     driver: Arc<CosmosDriver>,
     container: ContainerReference,
     store: Arc<dyn ChangeFeedLeaseStore>,
-    options: WorkloadInitializationOptions,
+    options: BootstrapOptions,
     cancellation: &RunCancellation,
 ) -> Result<String> {
     cancellation.initialize_diagnostics(&options.workload_name, &options.worker_name);
@@ -299,17 +282,10 @@ pub(crate) async fn initialize_with_identity(
         Ok((identity, container))
     };
     let (identity, container) = cancellation
-        .wait(bounded(
-            &SourceEnvironment {
-                driver: driver.clone(),
-                container: container.clone(),
-            },
-            deadline,
-            resolve,
-        ))
+        .wait(bounded(&SystemClock, deadline, resolve))
         .await?;
     let environment = SourceEnvironment { driver, container };
-    Initializer {
+    Bootstrapper {
         store: store.as_ref(),
         environment: &environment,
         options: &options,
@@ -323,6 +299,7 @@ pub(crate) async fn initialize_with_identity(
     Ok(identity)
 }
 
+/// Encodes the escaped `_`-joined workload namespace (`workload_account_dbrid_containerrid`).
 fn workload_identity(workload: &str, account_id: &str, database: &str, container: &str) -> String {
     [
         workload,
@@ -330,11 +307,12 @@ fn workload_identity(workload: &str, account_id: &str, database: &str, container
         database,
         container,
     ]
-    .map(|value| value.replace('%', "%25").replace('|', "%7C"))
-    .join("|")
+    .map(|value| value.replace('%', "%25").replace('_', "%5F"))
+    .join("_")
 }
 
-fn validate_options(options: &WorkloadInitializationOptions) -> Result<()> {
+/// Validates non-blank identity names and a positive, representable bootstrap timeout.
+fn validate_options(options: &BootstrapOptions) -> Result<()> {
     if options.workload_name.trim().is_empty() || options.worker_name.trim().is_empty() {
         return Err(invalid("workload and worker names must not be blank"));
     }
@@ -351,105 +329,105 @@ fn validate_options(options: &WorkloadInitializationOptions) -> Result<()> {
     Ok(())
 }
 
-struct Initializer<'a> {
+enum RetryMode<'a> {
+    Read,
+    Write,
+    GuardedLeaseCreate {
+        lock_version: &'a str,
+        admission_open: &'a AtomicBool,
+    },
+    LockCleanup,
+}
+
+impl RetryMode<'_> {
+    fn is_mutation(&self) -> bool {
+        !matches!(self, Self::Read)
+    }
+
+    fn is_cleanup(&self) -> bool {
+        matches!(self, Self::LockCleanup)
+    }
+}
+
+struct Bootstrapper<'a> {
     store: &'a dyn ChangeFeedLeaseStore,
     environment: &'a dyn Environment,
-    options: &'a WorkloadInitializationOptions,
+    options: &'a BootstrapOptions,
     identity: String,
     deadline: Instant,
     limit: usize,
     cancellation: &'a RunCancellation,
 }
 
-impl Initializer<'_> {
+impl Bootstrapper<'_> {
+    /// Runs bootstrap end to end: check `.info`, acquire `.lock`, bootstrap leases, and release `.lock`.
     async fn run(&self) -> Result<()> {
-        if self.ready().await? && !self.options.verify_lease_coverage {
+        if self.is_bootstrapped().await? && !self.options.verify_lease_coverage {
             return Ok(());
         }
-        let version = self.claim().await?;
-        let result = self.reconcile(&version).await;
-        // Expiry does not authorize deleting a replacement initializer's claim.
+        let lock_version = self.acquire_lock().await?;
+        let result = self.bootstrap_leases(&lock_version).await;
+        let cleanup = self.release_lock(&lock_version).await;
+        combine_bootstrap_and_cleanup(result, cleanup)
+    }
+
+    /// Conditionally deletes `.lock` using our observed version within the 30s cleanup budget.
+    async fn release_lock(&self, lock_version: &str) -> Result<()> {
+        // Expiry does not authorize deleting a replacement bootstrapper's lock.
         let cleanup_deadline = self
             .environment
             .now()
-            .checked_add(CLEANUP_TIMEOUT)
+            .checked_add(LEASE_OPERATION_TIMEOUT)
             .ok_or_else(|| invalid("cleanup deadline overflow"))?;
-        let cleanup = self
-            .retry_with_authority(cleanup_deadline, true, None, true, || {
-                self.store.delete(&self.identity, ".lock", &version)
-            })
-            .await
-            .and_then(|outcome| match outcome {
-                LeaseStoreMutation::Applied(())
-                | LeaseStoreMutation::NotFound
-                | LeaseStoreMutation::VersionMismatch => Ok(()),
-                LeaseStoreMutation::AlreadyExists => {
-                    Err(invalid("invalid initialization claim release outcome"))
-                }
-            });
-        match (result, cleanup) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(error), Err(cleanup)) => {
-                if RunCancellation::is_canceled(&error) {
-                    Err(
-                        CosmosErrorBuilder::from_error(RunCancellation::unconfirmed(cleanup))
-                            .with_context("canceled initialization claim cleanup failed")
-                            .build(),
-                    )
-                } else {
-                    Err(CosmosErrorBuilder::from_error(error)
-                        .with_context(format!(
-                            "initialization claim cleanup also failed: {cleanup}"
-                        ))
-                        .build())
-                }
+        self.retry(cleanup_deadline, RetryMode::LockCleanup, || {
+            self.store
+                .delete(&self.identity, LOCK_RECORD_ID, lock_version)
+        })
+        .await
+        .and_then(|outcome| match outcome {
+            LeaseStoreMutation::Applied(())
+            | LeaseStoreMutation::NotFound
+            | LeaseStoreMutation::VersionMismatch => Ok(()),
+            LeaseStoreMutation::AlreadyExists => {
+                Err(invalid("invalid initialization claim release outcome"))
             }
-        }
+        })
     }
 
-    async fn call<F: Future<Output = Result<T>>, T>(&self, future: F) -> Result<T> {
+    /// Runs `future` bounded by both `self.deadline` and run cancellation.
+    async fn bounded_wait<F: Future<Output = Result<T>>, T>(&self, future: F) -> Result<T> {
         self.cancellation
             .wait(bounded(self.environment, self.deadline, future))
             .await
     }
 
-    async fn retry_at<T, F, Fut>(
+    /// Executes a lease-store operation with bounded exponential backoff according to `mode`.
+    async fn retry<T, F, Fut>(
         &self,
         deadline: Instant,
-        mutation: bool,
-        operation: F,
-    ) -> Result<T>
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<T>>,
-    {
-        self.retry_with_authority(deadline, mutation, None, false, operation)
-            .await
-    }
-
-    async fn retry_with_authority<T, F, Fut>(
-        &self,
-        deadline: Instant,
-        mutation: bool,
-        authority: Option<(&str, &AtomicBool)>,
-        cleanup: bool,
+        mode: RetryMode<'_>,
         mut operation: F,
     ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
+        let cleanup = mode.is_cleanup();
+        let mutation = mode.is_mutation();
         let mut attempt = 0;
         loop {
             if !cleanup {
                 self.cancellation.check()?;
             }
-            if let Some((version, admission_open)) = authority {
+            if let RetryMode::GuardedLeaseCreate {
+                lock_version,
+                admission_open,
+            } = mode
+            {
                 if !admission_open.load(Ordering::SeqCst) {
                     return Err(invalid("initialization stopped admitting lease creates"));
                 }
-                Box::pin(self.authority(version)).await?;
+                Box::pin(self.verify_lock(lock_version)).await?;
                 if !admission_open.load(Ordering::SeqCst) {
                     return Err(invalid("initialization stopped admitting lease creates"));
                 }
@@ -489,7 +467,7 @@ impl Initializer<'_> {
                     }
                     if attempt == 3
                         || classification.retry_disposition
-                            == LeaseStoreRetryDisposition::NonRetryable
+                            == LeaseStoreRetryDisposition::NonRetriable
                         || (mutation
                             && classification.write_outcome == LeaseStoreWriteOutcome::Unknown)
                         || self.environment.now() >= deadline
@@ -515,88 +493,50 @@ impl Initializer<'_> {
         }
     }
 
+    /// Reads one coordination record in this workload's namespace with retry.
     async fn read(&self, id: &str) -> Result<Option<LeaseStoreEntry>> {
-        self.retry_at(self.deadline, false, || self.store.read(&self.identity, id))
-            .await
+        self.retry(self.deadline, RetryMode::Read, || {
+            self.store.read(&self.identity, id)
+        })
+        .await
     }
 
-    fn can_reconcile(&self, error: &CosmosError) -> bool {
+    /// Returns whether an uncertain `create` error is eligible for read-back verification.
+    fn can_read_back_uncertain_create(&self, error: &CosmosError) -> bool {
         let classification = self.store.classify_error(error);
-        classification.retry_disposition == LeaseStoreRetryDisposition::Retryable
+        classification.retry_disposition == LeaseStoreRetryDisposition::Retriable
             && classification.write_outcome == LeaseStoreWriteOutcome::Unknown
             && self.environment.now() < self.deadline
             && !self.cancellation.is_requested()
     }
 
-    async fn ready(&self) -> Result<bool> {
-        if let Some(entry) = self.read(".info").await? {
-            self.validate_info(&entry)?;
+    /// Returns `true` if a valid `.info` completion marker already exists in the lease store.
+    async fn is_bootstrapped(&self) -> Result<bool> {
+        if let Some(entry) = self.read(INFO_RECORD_ID).await? {
+            validate_marker(&entry, &self.identity, self.options.feed_mode)?;
             return Ok(true);
         }
         Ok(false)
     }
 
-    fn metadata(&self, id: &str) -> Metadata {
-        Metadata {
-            id: id.into(),
+    /// Builds the `.info` completion marker document for this workload and feed mode.
+    fn bootstrap_marker(&self) -> LeaseStoreBootstrapMarker {
+        LeaseStoreBootstrapMarker {
+            id: INFO_RECORD_ID.into(),
             record_type: LeaseRecordType::Info,
             workload_identity: self.identity.clone(),
             feed_mode: self.options.feed_mode,
         }
     }
 
-    fn compatible(
-        &self,
-        id: &str,
-        record_type: LeaseRecordType,
-        identity: &str,
-        mode: ChangeFeedMode,
-        expected_id: &str,
-    ) -> Result<()> {
-        if id != expected_id {
-            return Err(invalid(&format!(
-                "record ID mismatch: expected {expected_id}, got {id}"
-            )));
-        }
-        if record_type != LeaseRecordType::InitializationClaim {
-            return Err(invalid(&format!("incompatible record_type in {id}")));
-        }
-        if identity != self.identity {
-            return Err(invalid(&format!("workload identity mismatch in {id}")));
-        }
-        if mode != self.options.feed_mode {
-            return Err(invalid(&format!("feed mode mismatch in {id}")));
-        }
-        Ok(())
-    }
-
-    fn validate_info(&self, entry: &LeaseStoreEntry) -> Result<()> {
-        validate_completion(entry, &self.identity, self.options.feed_mode)
-    }
-
-    fn validate_claim(&self, entry: &LeaseStoreEntry) -> Result<Claim> {
-        validate_entry(entry, ".lock")?;
-        let claim: Claim = decode(&entry.payload)?;
-        self.compatible(
-            &claim.id,
-            claim.record_type,
-            &claim.workload_identity,
-            claim.feed_mode,
-            ".lock",
-        )?;
-        if claim.worker_name.trim().is_empty() {
-            return Err(invalid("blank initialization claim worker"));
-        }
-        Ok(claim)
-    }
-
-    async fn claim(&self) -> Result<String> {
+    /// Acquires or takes over an expired `.lock` document, waiting while an active lock is held.
+    async fn acquire_lock(&self) -> Result<String> {
         loop {
-            let existing = self.read(".lock").await?;
+            let existing = self.read(LOCK_RECORD_ID).await?;
             if let Some(entry) = &existing {
-                let claim = self.validate_claim(entry)?;
-                if claim.expires_at > self.environment.utc_now() {
-                    self.call(async {
+                let lock = validate_lock(entry, &self.identity, self.options.feed_mode)?;
+                if lock.expires_at > self.environment.utc_now() {
+                    self.bounded_wait(async {
                         self.environment.sleep(Duration::from_millis(100)).await;
                         Ok(())
                     })
@@ -604,8 +544,8 @@ impl Initializer<'_> {
                     continue;
                 }
             }
-            let claim = Claim {
-                id: ".lock".into(),
+            let lock = LeaseStoreBootstrapLock {
+                id: LOCK_RECORD_ID.into(),
                 record_type: LeaseRecordType::InitializationClaim,
                 workload_identity: self.identity.clone(),
                 feed_mode: self.options.feed_mode,
@@ -616,31 +556,36 @@ impl Initializer<'_> {
                     .checked_add(CLAIM_DURATION)
                     .ok_or_else(|| invalid("initialization claim expiry overflow"))?,
             };
-            let payload = encode(&claim)?;
+            let payload = encode(&lock)?;
             let replacing = existing.is_some();
             let outcome = if let Some(entry) = existing {
-                self.retry_at(self.deadline, true, || {
-                    self.store
-                        .replace(&self.identity, ".lock", &entry.version, payload.clone())
+                self.retry(self.deadline, RetryMode::Write, || {
+                    self.store.replace(
+                        &self.identity,
+                        LOCK_RECORD_ID,
+                        &entry.version,
+                        payload.clone(),
+                    )
                 })
                 .await?
             } else {
-                self.retry_at(self.deadline, true, || {
-                    self.store.create(&self.identity, ".lock", payload.clone())
+                self.retry(self.deadline, RetryMode::Write, || {
+                    self.store
+                        .create(&self.identity, LOCK_RECORD_ID, payload.clone())
                 })
                 .await?
             };
             match outcome {
                 LeaseStoreMutation::Applied(version) if !version.is_empty() => return Ok(version),
                 LeaseStoreMutation::AlreadyExists if !replacing => {
-                    self.call(async {
+                    self.bounded_wait(async {
                         self.environment.sleep(Duration::from_millis(100)).await;
                         Ok(())
                     })
                     .await?;
                 }
                 LeaseStoreMutation::NotFound | LeaseStoreMutation::VersionMismatch if replacing => {
-                    self.call(async {
+                    self.bounded_wait(async {
                         self.environment.sleep(Duration::from_millis(100)).await;
                         Ok(())
                     })
@@ -658,26 +603,28 @@ impl Initializer<'_> {
         }
     }
 
-    async fn authority(&self, version: &str) -> Result<()> {
+    /// Re-reads `.lock` and fails if our lock version was lost, replaced, or expired.
+    async fn verify_lock(&self, lock_version: &str) -> Result<()> {
         let entry = self
-            .read(".lock")
+            .read(LOCK_RECORD_ID)
             .await?
             .ok_or_else(|| invalid("initialization claim was lost"))?;
-        let claim = self.validate_claim(&entry)?;
-        if entry.version != version
-            || claim.worker_name != self.options.worker_name
-            || claim.expires_at <= self.environment.utc_now()
+        let lock = validate_lock(&entry, &self.identity, self.options.feed_mode)?;
+        if entry.version != lock_version
+            || lock.worker_name != self.options.worker_name
+            || lock.expires_at <= self.environment.utc_now()
         {
             return Err(invalid("initialization claim expired or was replaced"));
         }
         Ok(())
     }
 
-    async fn leases(&self) -> Result<Vec<Lease>> {
+    /// Lists and validates all existing lease documents in this workload's namespace.
+    async fn list_leases(&self) -> Result<Vec<LeaseDocument>> {
         let view = self
-            .call(super::topology::inventory_at(
+            .bounded_wait(super::topology::list_leases(
                 self.store,
-                &EnvironmentClock(self.environment),
+                self.environment,
                 &self.identity,
                 self.options.feed_mode,
                 self.cancellation,
@@ -685,26 +632,36 @@ impl Initializer<'_> {
                 true,
             ))
             .await?;
-        Ok(view.coverage)
+        Ok(view.leases)
     }
 
-    fn validate_lease(&self, entry: &LeaseStoreEntry) -> Result<Lease> {
-        validate_lease(entry, &self.identity, self.options.feed_mode)
-    }
-
-    async fn reconcile(&self, version: &str) -> Result<()> {
-        self.cancellation.check()?;
-        let completed = self.ready().await?;
-        if completed && !self.options.verify_lease_coverage {
+    /// Discovers uncovered ranges, creates missing leases, and publishes the `.info` marker.
+    async fn bootstrap_leases(&self, lock_version: &str) -> Result<()> {
+        let Some(missing) = self.discover_missing_ranges(lock_version).await? else {
             return Ok(());
+        };
+        self.create_missing_leases(missing, lock_version).await?;
+        self.publish_bootstrap_marker().await
+    }
+
+    /// Compares source partition ranges against persisted leases and returns uncovered intervals.
+    async fn discover_missing_ranges(&self, lock_version: &str) -> Result<Option<Vec<FeedRange>>> {
+        self.cancellation.check()?;
+        let completed = self.is_bootstrapped().await?;
+        if completed && !self.options.verify_lease_coverage {
+            return Ok(None);
         }
-        self.authority(version).await?;
-        let topology = self.call(self.environment.ranges()).await?;
+        self.verify_lock(lock_version).await?;
+        let topology = self.bounded_wait(self.environment.ranges()).await?;
         let discovered = topology
             .iter()
-            .map(|r| Bounds::new(&r.min_inclusive.to_string(), &r.max_exclusive.to_string()))
+            .map(|r| {
+                let range = FeedRange::try_from(r)?;
+                validate_lease_range(&range)?;
+                Ok(range)
+            })
             .collect::<Result<Vec<_>>>()?;
-        let leases = self.leases().await?;
+        let leases = self.list_leases().await?;
         self.cancellation.check()?;
         let coverage = lease_coverage(&leases, self.cancellation).await?;
         self.cancellation.check()?;
@@ -722,6 +679,15 @@ impl Initializer<'_> {
                 "missing lease coverage cannot be recovered from surviving progress",
             ));
         }
+        Ok(Some(missing))
+    }
+
+    /// Creates missing lease documents with bounded concurrency, halting admission on first error.
+    async fn create_missing_leases(
+        &self,
+        missing: Vec<FeedRange>,
+        lock_version: &str,
+    ) -> Result<()> {
         let admission_open = AtomicBool::new(true);
         let mut pending = FuturesUnordered::new();
         let mut plan = missing.into_iter();
@@ -732,7 +698,7 @@ impl Initializer<'_> {
                 match plan.next() {
                     None => exhausted = true,
                     Some(range) => {
-                        pending.push(self.create_lease(range, version, &admission_open));
+                        pending.push(self.create_lease(range, lock_version, &admission_open));
                     }
                 }
             }
@@ -751,28 +717,29 @@ impl Initializer<'_> {
         if let Some(error) = failure {
             return Err(error);
         }
-        let final_leases = self.leases().await?;
+        Ok(())
+    }
+
+    /// Re-verifies full `[MIN, MAX)` lease coverage and durably creates the `.info` marker.
+    async fn publish_bootstrap_marker(&self) -> Result<()> {
+        let final_leases = self.list_leases().await?;
         let final_coverage = lease_coverage(&final_leases, self.cancellation).await?;
-        if final_coverage
-            != vec![Bounds {
-                min: String::new(),
-                max: "FF".into(),
-            }]
-        {
+        if final_coverage != vec![FeedRange::full()] {
             return Err(invalid(
                 "initialization did not establish complete durable lease coverage",
             ));
         }
-        let payload = encode(&self.metadata(".info"))?;
+        let payload = encode(&self.bootstrap_marker())?;
         match self
-            .retry_at(self.deadline, true, || {
-                self.store.create(&self.identity, ".info", payload.clone())
+            .retry(self.deadline, RetryMode::Write, || {
+                self.store
+                    .create(&self.identity, INFO_RECORD_ID, payload.clone())
             })
             .await
         {
             Ok(LeaseStoreMutation::Applied(_)) => Ok(()),
             Ok(LeaseStoreMutation::AlreadyExists) => {
-                if self.ready().await? {
+                if self.is_bootstrapped().await? {
                     Ok(())
                 } else {
                     Err(invalid(
@@ -781,8 +748,8 @@ impl Initializer<'_> {
                 }
             }
             Ok(_) => Err(invalid("invalid completion marker create outcome")),
-            Err(error) if self.can_reconcile(&error) => {
-                let result = self.ready().await;
+            Err(error) if self.can_read_back_uncertain_create(&error) => {
+                let result = self.is_bootstrapped().await;
                 if result.as_ref().is_err_and(RunCancellation::is_canceled) {
                     return Err(error);
                 }
@@ -796,32 +763,32 @@ impl Initializer<'_> {
         }
     }
 
+    /// Atomically creates one unowned lease document, verifying read-back on conflict or uncertain write.
     async fn create_lease(
         &self,
-        range: Bounds,
-        version: &str,
+        feed_range: FeedRange,
+        lock_version: &str,
         admission_open: &AtomicBool,
     ) -> Result<()> {
-        let lease = Lease {
-            id: range.id(),
+        let lease = LeaseDocument {
+            id: lease_id(&feed_range),
             record_type: LeaseRecordType::Lease,
             workload_identity: self.identity.clone(),
             feed_mode: self.options.feed_mode,
-            feed_range: LeaseFeedRange { range },
+            feed_range,
             owner: None,
             continuation_token: None,
             last_heartbeat_at: None,
             processed_at: None,
-            created_by_handoff_id: None,
-            pending_handoff_id: None,
         };
         let payload = encode(&lease)?;
         match self
-            .retry_with_authority(
+            .retry(
                 self.deadline,
-                true,
-                Some((version, admission_open)),
-                false,
+                RetryMode::GuardedLeaseCreate {
+                    lock_version,
+                    admission_open,
+                },
                 || {
                     self.store
                         .create(&self.identity, &lease.id, payload.clone())
@@ -835,11 +802,11 @@ impl Initializer<'_> {
                     .read(&lease.id)
                     .await?
                     .ok_or_else(|| invalid("lease create conflict without a readable lease"))?;
-                self.validate_lease(&entry)?;
+                validate_lease(&entry, &self.identity, self.options.feed_mode)?;
                 Ok(())
             }
             Ok(_) => Err(invalid("invalid lease create outcome")),
-            Err(error) if self.can_reconcile(&error) => {
+            Err(error) if self.can_read_back_uncertain_create(&error) => {
                 let result = self.read(&lease.id).await;
                 if result.as_ref().is_err_and(RunCancellation::is_canceled) {
                     return Err(error);
@@ -847,7 +814,7 @@ impl Initializer<'_> {
                 let Some(entry) = result? else {
                     return Err(error);
                 };
-                self.validate_lease(&entry)?;
+                validate_lease(&entry, &self.identity, self.options.feed_mode)?;
                 Ok(())
             }
             Err(error) => Err(error),
@@ -855,21 +822,45 @@ impl Initializer<'_> {
     }
 }
 
+/// Merges bootstrap and `.lock` cleanup results, preserving both errors when both fail.
+fn combine_bootstrap_and_cleanup(result: Result<()>, cleanup: Result<()>) -> Result<()> {
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => {
+            if RunCancellation::is_canceled(&error) {
+                Err(
+                    CosmosErrorBuilder::from_error(RunCancellation::unconfirmed(cleanup))
+                        .with_context("canceled initialization claim cleanup failed")
+                        .build(),
+                )
+            } else {
+                Err(CosmosErrorBuilder::from_error(error)
+                    .with_context(format!(
+                        "initialization claim cleanup also failed: {cleanup}"
+                    ))
+                    .build())
+            }
+        }
+    }
+}
+
+/// Decodes and validates a persisted lease document against expected identity and feed mode.
 pub(crate) fn validate_lease(
     entry: &LeaseStoreEntry,
     identity: &str,
     mode: ChangeFeedMode,
-) -> Result<Lease> {
+) -> Result<LeaseDocument> {
     validate_entry(entry, &entry.id)?;
-    let mut lease: Lease = decode(&entry.payload)?;
+    let lease: LeaseDocument = decode(&entry.payload)?;
     if lease.record_type != LeaseRecordType::Lease {
         return Err(invalid("incompatible record_type in range lease"));
     }
-    let range = Bounds::new(&lease.feed_range.range.min, &lease.feed_range.range.max)?;
+    validate_lease_range(&lease.feed_range)?;
     if lease.id != entry.id
         || lease.workload_identity != identity
         || lease.feed_mode != mode
-        || range.id() != lease.id
+        || lease_id(&lease.feed_range) != lease.id
         || lease
             .continuation_token
             .as_ref()
@@ -879,47 +870,61 @@ pub(crate) fn validate_lease(
     {
         return Err(invalid("incompatible range lease fields"));
     }
-    lease.feed_range.range = range;
     Ok(lease)
 }
 
-pub(crate) fn validate_completion(
+/// Decodes and validates a persisted `.info` bootstrap marker against identity and feed mode.
+pub(crate) fn validate_marker(
     entry: &LeaseStoreEntry,
     identity: &str,
     mode: ChangeFeedMode,
 ) -> Result<()> {
-    validate_entry(entry, ".info")?;
-    let metadata: Metadata = decode(&entry.payload)?;
-    if metadata.record_type != LeaseRecordType::Info {
+    validate_entry(entry, INFO_RECORD_ID)?;
+    let marker: LeaseStoreBootstrapMarker = decode(&entry.payload)?;
+    if marker.record_type != LeaseRecordType::Info {
         return Err(invalid("incompatible record_type in workload completion"));
     }
-    if metadata.id != ".info"
-        || metadata.workload_identity != identity
-        || metadata.feed_mode != mode
+    if marker.id != INFO_RECORD_ID
+        || marker.workload_identity != identity
+        || marker.feed_mode != mode
     {
         return Err(invalid("incompatible workload completion"));
     }
     Ok(())
 }
 
-pub(crate) fn validate_claim_record(
+/// Decodes and validates a persisted `.lock` bootstrap lock against identity and feed mode.
+pub(crate) fn validate_lock(
     entry: &LeaseStoreEntry,
     identity: &str,
     mode: ChangeFeedMode,
-) -> Result<()> {
-    let claim: Claim = decode(&entry.payload)?;
-    if entry.version.is_empty()
-        || claim.id != ".lock"
-        || entry.id != claim.id
-        || claim.record_type != LeaseRecordType::InitializationClaim
-        || claim.workload_identity != identity
-        || claim.feed_mode != mode
-        || claim.worker_name.trim().is_empty()
-    {
-        return Err(invalid("invalid initialization claim record"));
+) -> Result<LeaseStoreBootstrapLock> {
+    validate_entry(entry, LOCK_RECORD_ID)?;
+    let lock: LeaseStoreBootstrapLock = decode(&entry.payload)?;
+    if lock.id != LOCK_RECORD_ID {
+        return Err(invalid(&format!(
+            "record ID mismatch: expected {LOCK_RECORD_ID}, got {}",
+            lock.id
+        )));
     }
-    Ok(())
+    if lock.record_type != LeaseRecordType::InitializationClaim {
+        return Err(invalid(&format!("incompatible record_type in {}", lock.id)));
+    }
+    if lock.workload_identity != identity {
+        return Err(invalid(&format!(
+            "workload identity mismatch in {}",
+            lock.id
+        )));
+    }
+    if lock.feed_mode != mode {
+        return Err(invalid(&format!("feed mode mismatch in {}", lock.id)));
+    }
+    if lock.worker_name.trim().is_empty() {
+        return Err(invalid("blank initialization claim worker"));
+    }
+    Ok(lock)
 }
+/// Verifies that a returned store entry has the expected ID and a non-empty version.
 fn validate_entry(entry: &LeaseStoreEntry, expected_id: &str) -> Result<()> {
     if entry.id != expected_id || entry.version.is_empty() {
         return Err(invalid(
@@ -929,19 +934,29 @@ fn validate_entry(entry: &LeaseStoreEntry, expected_id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn lease_coverage(leases: &[Lease], cancellation: &RunCancellation) -> Result<Vec<Bounds>> {
+/// Sorts leases, rejects overlapping ranges, and merges adjacent ranges into maximal intervals.
+async fn lease_coverage(
+    leases: &[LeaseDocument],
+    cancellation: &RunCancellation,
+) -> Result<Vec<FeedRange>> {
     let sorted = sorted_cooperatively(
         leases
             .iter()
             .enumerate()
-            .map(|(index, lease)| (lease.feed_range.range.clone(), index))
+            .map(|(index, lease)| {
+                (
+                    lease.feed_range.min_inclusive().clone(),
+                    lease.feed_range.max_exclusive().clone(),
+                    index,
+                )
+            })
             .collect(),
         cancellation,
     )
     .await?;
-    let mut result: Vec<Bounds> = Vec::new();
-    let mut previous: Option<&Lease> = None;
-    for (position, (range, index)) in sorted.into_iter().enumerate() {
+    let mut result: Vec<FeedRange> = Vec::new();
+    let mut previous: Option<&LeaseDocument> = None;
+    for (position, (min, max, index)) in sorted.into_iter().enumerate() {
         if position % 1024 == 0 {
             azure_core::async_runtime::get_async_runtime()
                 .yield_now()
@@ -950,7 +965,7 @@ async fn lease_coverage(leases: &[Lease], cancellation: &RunCancellation) -> Res
         }
         let lease = &leases[index];
         if let Some(previous) = previous {
-            if range.min < previous.feed_range.range.max {
+            if &min < previous.feed_range.max_exclusive() {
                 return Err(invalid(&format!(
                     "overlapping persisted leases: {} and {}",
                     previous.id, lease.id
@@ -958,26 +973,38 @@ async fn lease_coverage(leases: &[Lease], cancellation: &RunCancellation) -> Res
             }
         }
         if let Some(last) = result.last_mut() {
-            if range.min == last.max {
-                last.max = range.max;
+            if &min == last.max_exclusive() {
+                *last = FeedRange::new(last.min_inclusive().clone(), max)?;
                 previous = Some(lease);
                 continue;
             }
         }
-        result.push(range);
+        result.push(FeedRange::new(min, max)?);
         previous = Some(lease);
     }
     Ok(result)
 }
 
+/// Linearly matches discovered partition ranges against merged lease coverage and returns gaps.
 async fn match_ranges(
-    discovered: Vec<Bounds>,
-    coverage: &[Bounds],
+    discovered: Vec<FeedRange>,
+    coverage: &[FeedRange],
     mut compared: impl FnMut(),
     cancellation: &RunCancellation,
-) -> Result<Vec<Bounds>> {
-    let discovered = sorted_cooperatively(discovered, cancellation).await?;
-    let mut cursor = "";
+) -> Result<Vec<FeedRange>> {
+    let sorted = sorted_cooperatively(
+        discovered
+            .into_iter()
+            .map(|range| (range.min_inclusive().clone(), range.max_exclusive().clone()))
+            .collect(),
+        cancellation,
+    )
+    .await?;
+    let mut discovered = Vec::with_capacity(sorted.len());
+    for (min, max) in sorted {
+        discovered.push(FeedRange::new(min, max)?);
+    }
+    let mut cursor = &EffectivePartitionKey::MIN;
     for (index, range) in discovered.iter().enumerate() {
         if index % 1024 == 0 {
             azure_core::async_runtime::get_async_runtime()
@@ -985,12 +1012,12 @@ async fn match_ranges(
                 .await;
             cancellation.check()?;
         }
-        if range.min != cursor {
+        if range.min_inclusive() != cursor {
             return Err(invalid("source topology has gaps or overlapping ranges"));
         }
-        cursor = &range.max;
+        cursor = range.max_exclusive();
     }
-    if cursor != "FF" {
+    if cursor != &EffectivePartitionKey::MAX {
         return Err(invalid(
             "source topology does not cover the logical key space",
         ));
@@ -1010,20 +1037,21 @@ async fn match_ranges(
                     .await;
                 cancellation.check()?;
             }
-            if existing.max <= range.min {
+            if existing.max_exclusive() <= range.min_inclusive() {
                 current = stored.next();
                 continue;
             }
-            if existing.min >= range.max {
+            if existing.min_inclusive() >= range.max_exclusive() {
                 break;
             }
-            if existing.min <= range.min && range.max <= existing.max {
+            if range.is_subset_of(existing) {
                 covered = true;
                 break;
             }
             return Err(invalid(&format!(
                 "partial overlap for discovered interval [{}, {})",
-                range.min, range.max
+                range.min_inclusive(),
+                range.max_exclusive()
             )));
         }
         if !covered {
@@ -1033,6 +1061,7 @@ async fn match_ranges(
     Ok(missing)
 }
 
+/// Sorts large collections in 1024-item chunks while cooperatively yielding and checking cancellation.
 async fn sorted_cooperatively<T: Ord>(
     values: Vec<T>,
     cancellation: &RunCancellation,
@@ -1075,6 +1104,7 @@ async fn sorted_cooperatively<T: Ord>(
     Ok(sorted)
 }
 
+/// Deserializes a required JSON field that may explicitly be `null` (unlike `#[serde(default)]`).
 pub(super) fn required_nullable<'de, D, T>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error>
@@ -1085,28 +1115,7 @@ where
     Option::deserialize(deserializer)
 }
 
-async fn bounded<F: Future<Output = Result<T>>, T>(
-    environment: &dyn Environment,
-    deadline: Instant,
-    future: F,
-) -> Result<T> {
-    let remaining = deadline
-        .checked_duration_since(environment.now())
-        .filter(|duration| !duration.is_zero())
-        .ok_or_else(timeout)?;
-    match select(Box::pin(future), Box::pin(environment.sleep(remaining))).await {
-        Either::Left((result, _)) => result,
-        Either::Right(_) => Err(timeout()),
-    }
-}
-
-fn timeout() -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::new(StatusCode::RequestTimeout))
-        .with_message("workload initialization wait timed out; issued writes may have committed")
-        .build()
-}
-
+/// Builds a `400 BadRequest` error for invalid bootstrap options or coordination records.
 fn invalid(message: &str) -> CosmosError {
     CosmosError::builder()
         .with_status(CosmosStatus::new(StatusCode::BadRequest))
@@ -1114,6 +1123,7 @@ fn invalid(message: &str) -> CosmosError {
         .build()
 }
 
+/// Builds a `400 BadRequest` error preserving an underlying serialization/parsing cause.
 fn invalid_source(
     message: &str,
     error: impl std::error::Error + Send + Sync + 'static,
@@ -1125,11 +1135,13 @@ fn invalid_source(
         .build()
 }
 
+/// Serializes a coordination record to JSON bytes.
 fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(value)
         .map_err(|error| invalid_source("could not encode coordination record", error))
 }
 
+/// Deserializes a coordination record from JSON bytes.
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes)
         .map_err(|error| invalid_source(&format!("invalid coordination record: {error}"), error))

@@ -5,8 +5,8 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
 
 use super::{
-    bounded, failure, write_checkpoint, Acquisition, Duration, Lease, OffsetDateTime, Result,
-    RunCancellation, StatusCode, EXPIRATION, OPERATION_TIMEOUT,
+    bounded, failure, write_checkpoint, Acquisition, Duration, LeaseDocument, OffsetDateTime,
+    Result, RunCancellation, StatusCode, EXPIRATION, LEASE_OPERATION_TIMEOUT,
 };
 use crate::change_feed::diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase};
 
@@ -16,7 +16,7 @@ pub(super) enum CheckpointObservation {
     Unconfirmed,
     Confirmed,
 }
-use crate::change_feed::bootstrap::Bounds;
+use crate::{change_feed::bootstrap::lease_id, models::FeedRange};
 use futures::{
     channel::oneshot,
     future::{select, Either},
@@ -35,7 +35,7 @@ pub(super) struct Progress {
     pub(super) interval: Option<Duration>,
     pub(super) expires: OffsetDateTime,
     pub(super) draining: bool,
-    bounds: Bounds,
+    feed_range: FeedRange,
     acknowledged: Snapshot,
     durable_sequence: u64,
     running: bool,
@@ -44,12 +44,12 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    pub(super) fn new(lease: &Lease) -> Self {
+    pub(super) fn new(lease: &LeaseDocument) -> Self {
         Self {
             interval: None,
             expires: lease.last_heartbeat_at.expect("confirmed heartbeat") + EXPIRATION,
             draining: false,
-            bounds: lease.feed_range.range.clone(),
+            feed_range: lease.feed_range.clone(),
             acknowledged: Snapshot {
                 continuation: lease.continuation_token.clone(),
                 processed_at: lease.processed_at,
@@ -62,7 +62,7 @@ impl Progress {
         }
     }
 
-    pub(super) fn confirm_eager(&mut self, lease: &Lease) {
+    pub(super) fn confirm_eager(&mut self, lease: &LeaseDocument) {
         self.acknowledged.continuation = lease.continuation_token.clone();
         self.acknowledged.processed_at = lease.processed_at;
     }
@@ -117,18 +117,20 @@ impl Acquisition {
     }
 
     pub(crate) fn lease_id(&self) -> String {
-        self.progress
-            .lock()
-            .expect("safe progress mutex")
-            .bounds
-            .id()
+        lease_id(
+            &self
+                .progress
+                .lock()
+                .expect("safe progress mutex")
+                .feed_range,
+        )
     }
 
-    pub(crate) fn read_progress(&self) -> Result<(Bounds, Option<String>)> {
+    pub(crate) fn read_progress(&self) -> Result<(FeedRange, Option<String>)> {
         let progress = self.progress.lock().expect("safe progress mutex");
         self.check_progress(&progress)?;
         Ok((
-            progress.bounds.clone(),
+            progress.feed_range.clone(),
             progress.acknowledged.continuation.clone(),
         ))
     }
@@ -250,7 +252,7 @@ impl Acquisition {
         draining: bool,
         observation: &mut CheckpointObservation,
     ) -> Result<()> {
-        let deadline = self.clock.now() + OPERATION_TIMEOUT;
+        let deadline = self.clock.now() + LEASE_OPERATION_TIMEOUT;
         let lock = bounded(self.clock.as_ref(), deadline, async {
             Ok(self.state.lock().await)
         });
@@ -268,9 +270,9 @@ impl Acquisition {
                 "checkpoint acquisition has ended",
             ));
         }
-        // A committed handoff supersedes the parent's pending memory, not its stored seed.
-        if state.lease.pending_handoff_id.is_some() {
-            self.diagnostic_event("cfp.checkpoint_decided",DiagnosticPhase::Checkpoint,"Checkpoint skipped: a committed parent handoff inherits persisted progress only; unsaved parent acknowledgments may replay.");
+        // Once child creation starts for a split, children inherit persisted progress only.
+        if self.splitting.load(Ordering::SeqCst) {
+            self.diagnostic_event("cfp.checkpoint_decided",DiagnosticPhase::Checkpoint,"Checkpoint skipped: split children inherit persisted progress only; unsaved parent acknowledgments may replay.");
             return Ok(());
         }
         if !draining && self.suspended.load(Ordering::SeqCst) {
@@ -306,7 +308,7 @@ impl Acquisition {
             }
             progress.acknowledged.clone()
         };
-        let deadline = deadline.min(self.deadline(&state, OPERATION_TIMEOUT)?);
+        let deadline = deadline.min(self.deadline(&state, LEASE_OPERATION_TIMEOUT)?);
         self.diagnostic_event("cfp.checkpoint_decided",DiagnosticPhase::Checkpoint,
             if draining {"Checkpoint required for the frozen ordinary shutdown target, bypassing the interval."}
             else if state.lease.processed_at.is_none() {"Checkpoint required because persisted processing time is null."}
@@ -370,7 +372,7 @@ impl Acquisition {
         }
         self.request_release();
         let released = if self.active.load(Ordering::SeqCst) {
-            self.release(self.cleanup_deadline()?).await
+            self.release_now().await
         } else {
             Err(failure(
                 StatusCode::Conflict,

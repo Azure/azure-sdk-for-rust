@@ -5,7 +5,7 @@
 
 use super::super::{
     assert_leases, body, cleanup, driver, entries, options, ranges, test_error,
-    InitializationTestContext, NonZeroU32, NonZeroUsize, PartitionKeyRange, Result, Setup,
+    BootstrapTestContext, NonZeroU32, NonZeroUsize, PartitionKeyRange, Result, Setup,
 };
 use crate::{
     fault_injection::{
@@ -114,7 +114,7 @@ impl driver::ChangeFeedLeaseStore for MeasuredStore {
         id: &str,
         payload: Vec<u8>,
     ) -> Result<driver::LeaseStoreMutation<String>> {
-        if !id.starts_with("lease.") {
+        if id.starts_with('.') {
             return self.store.create(ns, id, payload).await;
         }
         if let Some(rule) = &self.rule {
@@ -176,8 +176,8 @@ async fn authority_checks_share_create_slots_without_serial_admission_io() -> Re
     Ok(())
 }
 
-fn real_context(topology: Vec<PartitionKeyRange>) -> InitializationTestContext {
-    InitializationTestContext::with_real_time(
+fn real_context(topology: Vec<PartitionKeyRange>) -> BootstrapTestContext {
+    BootstrapTestContext::with_real_time(
         &format!("cfp-followup-{}", uuid::Uuid::new_v4().simple()),
         "example.documents.azure.com",
         "database-rid",
@@ -247,10 +247,7 @@ async fn run_fault_case(kind: FaultInjectionErrorType, hits: Option<u32>) -> Res
         let fresh = setup.provider().await?;
         ctx.run(fresh.as_ref(), &options("fault-B"), limit).await?;
         let recovered = entries(fresh.as_ref(), ctx.namespace()).await?;
-        for lease in retained
-            .iter()
-            .filter(|entry| entry.id.starts_with("lease."))
-        {
+        for lease in retained.iter().filter(|entry| !entry.id.starts_with('.')) {
             assert_eq!(
                 recovered.iter().find(|entry| entry.id == lease.id),
                 Some(lease)
@@ -317,12 +314,12 @@ fn scale_topology(count: u32) -> Vec<PartitionKeyRange> {
 
 async fn verify_scale(
     store: &dyn driver::ChangeFeedLeaseStore,
-    ctx: &InitializationTestContext,
+    ctx: &BootstrapTestContext,
     topology: &[PartitionKeyRange],
 ) -> Result<()> {
     let mut expected: HashSet<_> = topology
         .iter()
-        .map(|range| format!("lease.{}.{}", range.min_inclusive, range.max_exclusive))
+        .map(|range| format!("{}-{}", range.min_inclusive, range.max_exclusive))
         .collect();
     let mut token = None;
     let mut completed = false;
@@ -356,9 +353,9 @@ async fn verify_scale(
             assert_eq!(
                 entry.id,
                 format!(
-                    "lease.{}.{}",
-                    record["feed_range"]["range"]["min"].as_str().unwrap(),
-                    record["feed_range"]["range"]["max"].as_str().unwrap()
+                    "{}-{}",
+                    record["feed_range"]["Range"]["min"].as_str().unwrap(),
+                    record["feed_range"]["Range"]["max"].as_str().unwrap()
                 )
             );
         }

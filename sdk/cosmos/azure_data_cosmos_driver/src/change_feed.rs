@@ -24,20 +24,27 @@ pub(crate) mod topology;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
 pub mod diagnostics;
 
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Duration};
 
 use async_trait::async_trait;
 use azure_core::fmt::SafeDebug;
 
 use crate::{CosmosError, Result};
 
+/// Unified monotonic timeout budget for internal CFP lease-store operations and cleanup.
+///
+/// Bounds every internal coordination step (acquisition, ownership discovery, renewal,
+/// checkpoint, topology recovery stage, initialization-claim cleanup, and lease release)
+/// so an unresponsive custom [`ChangeFeedLeaseStore`] cannot block the worker indefinitely.
+pub(crate) const LEASE_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Whether repeating a failed provider operation may succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaseStoreRetryDisposition {
     /// The driver may retry if safe and within its original budget.
-    Retryable,
+    Retriable,
     /// Repeating the unchanged operation is not expected to succeed.
-    NonRetryable,
+    NonRetriable,
 }
 
 /// What the provider can establish about a failed mutation.

@@ -34,7 +34,7 @@ Common narrower `--lib` selectors in `azure_data_cosmos`: `feed::change_feed_pro
 The in-process emulator does not cover full All Versions and Deletes (AVAD) history/TTL, `If-Modified-Since` timestamp filtering, or real physical partition splits.
 
 1. Set `AZURE_COSMOS_CONNECTION_STRING` for a test account.
-2. Create a temporary database (`DATABASE_NAME`) with `source` and `leases` containers partitioned by `/id`, and set the `leases` container default TTL to `-1`.
+2. Create a temporary database (`DATABASE_NAME`) with `source` and `leases` containers partitioned by `/id` (without a positive default TTL on `leases`).
 3. Run the CFP suite with `AZURE_COSMOS_CFP_LIVE=1`:
 
    ```powershell

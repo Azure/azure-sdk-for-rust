@@ -5,8 +5,8 @@
 
 use super::{
     assert_leases, body, cleanup, context, drive_until, driver, entries, json, options,
-    provider_races, ranges, Arc, Backend, BarrierStore, ChangeFeedItem, ChangeFeedMode,
-    ChangeFeedProcessorBuilder, ChangeFeedProcessorContext, Duration, InitializationTestContext,
+    provider_races, ranges, Arc, Backend, BarrierStore, BootstrapTestContext, ChangeFeedItem,
+    ChangeFeedMode, ChangeFeedProcessorBuilder, ChangeFeedProcessorContext, Duration,
     LeaseStoreOptions, MapStore, NonZeroUsize, OffsetDateTime, Ordering, Result, Setup, StatusCode,
     Value,
 };
@@ -24,7 +24,7 @@ async fn shared_hashmap_and_cosmos_happy_path_publish_only_after_durable_coverag
         let ctx = context();
         let ns = ctx.namespace();
         provider_races(store.as_ref(), ns).await?;
-        let (barrier, release) = BarrierStore::new(store.clone(), "lease.C0.FF");
+        let (barrier, release) = BarrierStore::new(store.clone(), "C0-FF");
         let opts = options("A");
         let mut attempt = Box::pin(ctx.run(&barrier, &opts, NonZeroUsize::new(4).unwrap()));
         drive_until(attempt.as_mut(), || {
@@ -51,7 +51,7 @@ async fn crash_and_resume(split: bool, cosmos: bool) -> Result<()> {
     let ns = ctx.namespace();
     provider_races(store.as_ref(), ns).await?;
     let (barrier, _never_release) =
-        provider_and_coverage::ObservedStore::new(store.clone(), &["lease.80.C0", "lease.C0.FF"]);
+        provider_and_coverage::ObservedStore::new(store.clone(), &["80-C0", "C0-FF"]);
     let opts = options("A");
     let mut first = Box::pin(ctx.run(&barrier, &opts, NonZeroUsize::new(4).unwrap()));
     drive_until(first.as_mut(), || {
@@ -69,7 +69,7 @@ async fn crash_and_resume(split: bool, cosmos: bool) -> Result<()> {
             .iter()
             .map(|entry| entry.id.as_str())
             .collect::<Vec<_>>(),
-        vec![".lock", "lease..40", "lease.40.80"]
+        vec!["-40", ".lock", "40-80"]
     );
     let fresh = setup.provider().await?;
     let mut contender = options("B");
@@ -90,10 +90,7 @@ async fn crash_and_resume(split: bool, cosmos: bool) -> Result<()> {
         .await?;
     let records = entries(fresh.as_ref(), ns).await?;
     assert_leases(&records, ns);
-    for previous in retained
-        .iter()
-        .filter(|entry| entry.id.starts_with("lease."))
-    {
+    for previous in retained.iter().filter(|entry| !entry.id.starts_with('.')) {
         assert_eq!(
             records.iter().find(|entry| entry.id == previous.id),
             Some(previous)
@@ -139,7 +136,7 @@ async fn shared_providers_fail_closed_for_incompatible_records_and_missing_compl
             .await
             .is_err());
         assert_eq!(entries(store.as_ref(), ns).await?, before);
-        let missing = store.read(ns, "lease..40").await?.unwrap();
+        let missing = store.read(ns, "-40").await?.unwrap();
         store.delete(ns, &missing.id, &missing.version).await?;
         let mut verify = options("B");
         verify.verify_lease_coverage = true;
@@ -179,7 +176,7 @@ async fn shared_providers_preserve_replacement_claim_and_stop_new_creates() -> R
         let store = setup.provider().await?;
         let ctx = context();
         let ns = ctx.namespace();
-        let (barrier, release) = BarrierStore::new(store.clone(), "lease.40.80");
+        let (barrier, release) = BarrierStore::new(store.clone(), "40-80");
         let opts = options("A");
         let mut attempt = Box::pin(ctx.run(&barrier, &opts, NonZeroUsize::new(1).unwrap()));
         drive_until(attempt.as_mut(), || {
@@ -201,7 +198,7 @@ async fn shared_providers_preserve_replacement_claim_and_stop_new_creates() -> R
         release.send(()).unwrap();
         assert!(attempt.await.is_err());
         assert_eq!(store.read(ns, ".lock").await?, Some(replacement));
-        assert!(store.read(ns, "lease.80.C0").await?.is_none());
+        assert!(store.read(ns, "80-C0").await?.is_none());
         assert!(store.read(ns, ".info").await?.is_none());
         cleanup(store.as_ref(), ns).await?;
     }
@@ -222,7 +219,7 @@ async fn source_discovery_failure_and_store_failure_do_not_publish_completion() 
         assert!(entries(store.as_ref(), ctx.namespace()).await?.is_empty());
         ctx.fail_discovery(false);
         let (mut failed, _) = BarrierStore::new(store.clone(), "never");
-        failed.fail_id = Some("lease.80.C0".into());
+        failed.fail_id = Some("80-C0".into());
         let error = ctx
             .run(&failed, &options("A"), NonZeroUsize::new(1).unwrap())
             .await
@@ -247,7 +244,7 @@ async fn shared_providers_stop_after_claim_expiry_and_account_for_issued_write()
         let setup = Setup::new(cosmos).await?;
         let store = setup.provider().await?;
         let ctx = context();
-        let (barrier, release) = BarrierStore::new(store.clone(), "lease.40.80");
+        let (barrier, release) = BarrierStore::new(store.clone(), "40-80");
         let mut opts = options("A");
         opts.bootstrap_timeout = Duration::from_secs(1000);
         let mut attempt = Box::pin(ctx.run(&barrier, &opts, NonZeroUsize::new(1).unwrap()));
@@ -265,7 +262,7 @@ async fn shared_providers_stop_after_claim_expiry_and_account_for_issued_write()
                 .iter()
                 .map(|entry| entry.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["lease..40", "lease.40.80"]
+            vec!["-40", "40-80"]
         );
         cleanup(store.as_ref(), ctx.namespace()).await?;
     }
@@ -297,7 +294,7 @@ async fn shared_providers_recover_after_all_leases_but_before_completion_publica
             .await?;
         let after = entries(fresh.as_ref(), ctx.namespace()).await?;
         assert_leases(&after, ctx.namespace());
-        for lease in before.iter().filter(|entry| entry.id.starts_with("lease.")) {
+        for lease in before.iter().filter(|entry| !entry.id.starts_with('.')) {
             assert_eq!(after.iter().find(|entry| entry.id == lease.id), Some(lease));
         }
         cleanup(fresh.as_ref(), ctx.namespace()).await?;
@@ -318,16 +315,10 @@ async fn children_without_a_persisted_parent_receive_their_own_coverage() -> Res
         assert_eq!(
             records
                 .iter()
-                .filter(|entry| entry.id.starts_with("lease."))
+                .filter(|entry| !entry.id.starts_with('.'))
                 .map(|entry| entry.id.as_str())
                 .collect::<Vec<_>>(),
-            vec![
-                "lease..20",
-                "lease.20.40",
-                "lease.40.80",
-                "lease.80.C0",
-                "lease.C0.FF"
-            ]
+            vec!["-20", "20-40", "40-80", "80-C0", "C0-FF"]
         );
         assert!(store.read(ctx.namespace(), ".info").await?.is_some());
         cleanup(store.as_ref(), ctx.namespace()).await?;
@@ -351,7 +342,7 @@ async fn shared_providers_bound_cleanup_and_report_primary_and_cleanup_errors() 
         .await?;
         assert_eq!(delayed.entered.load(Ordering::SeqCst), 1);
         assert!(store.read(ctx.namespace(), ".info").await?.is_some());
-        ctx.advance(Duration::from_secs(5));
+        ctx.advance(Duration::from_secs(30));
         assert_eq!(
             attempt.await.unwrap_err().status().status_code(),
             StatusCode::RequestTimeout
@@ -359,7 +350,7 @@ async fn shared_providers_bound_cleanup_and_report_primary_and_cleanup_errors() 
         assert!(store.read(ctx.namespace(), ".lock").await?.is_some());
         cleanup(store.as_ref(), ctx.namespace()).await?;
         let (mut failed, _) = BarrierStore::new(store.clone(), "never");
-        failed.fail_id = Some("lease.80.C0".into());
+        failed.fail_id = Some("80-C0".into());
         failed.fail_release = true;
         let error = ctx
             .run(&failed, &options("B"), NonZeroUsize::new(1).unwrap())
@@ -478,7 +469,7 @@ async fn sdk_start_bootstraps_acquires_restarts_and_releases_ownership() -> Resu
             .split('.')
             .next()
             .unwrap();
-        let ctx = InitializationTestContext::new(
+        let ctx = BootstrapTestContext::new(
             &workload,
             account_id,
             source_ref.database_rid(),
@@ -490,10 +481,7 @@ async fn sdk_start_bootstraps_acquires_restarts_and_releases_ownership() -> Resu
         let persisted = entries(store.as_ref(), ctx.namespace()).await?;
         assert!(persisted.iter().any(|entry| entry.id == ".info"));
         assert!(!persisted.iter().any(|entry| entry.id == ".lock"));
-        for lease in persisted
-            .iter()
-            .filter(|entry| entry.id.starts_with("lease."))
-        {
+        for lease in persisted.iter().filter(|entry| !entry.id.starts_with('.')) {
             assert_eq!(body(lease)["owner"], "worker");
             assert!(body(lease)["last_heartbeat_at"].is_string());
         }
@@ -504,7 +492,7 @@ async fn sdk_start_bootstraps_acquires_restarts_and_releases_ownership() -> Resu
         for lease in entries(store.as_ref(), ctx.namespace())
             .await?
             .iter()
-            .filter(|entry| entry.id.starts_with("lease."))
+            .filter(|entry| !entry.id.starts_with('.'))
         {
             assert!(body(lease)["owner"].is_null());
         }

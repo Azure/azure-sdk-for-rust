@@ -5,9 +5,9 @@
 
 use super::super::{
     assert_leases, body, cleanup, context, drive_until, driver, entries, options, ranges,
-    ChangeFeedMode, ChangeFeedProcessorBuilder, ConsistencyLevel, CosmosError,
-    InitializationTestContext, LeaseStoreErrorClassification, Method, NonZeroU32, NonZeroUsize,
-    OperationOptions, PartitionKeyRange, Result, Setup, StatusCode, WriteMode,
+    BootstrapTestContext, ChangeFeedMode, ChangeFeedProcessorBuilder, ConsistencyLevel,
+    CosmosError, LeaseStoreErrorClassification, Method, NonZeroU32, NonZeroUsize, OperationOptions,
+    PartitionKeyRange, Result, Setup, StatusCode, WriteMode,
 };
 use super::handler;
 use crate::options::{ExcludedRegions, ReadConsistencyStrategy, Region};
@@ -66,11 +66,7 @@ impl driver::ChangeFeedLeaseStore for ObservedStore {
     ) -> Result<driver::LeaseStorePage> {
         let mut page = self.inner.list(ns, token, limit).await?;
         if self.duplicate_listing {
-            if let Some(entry) = page
-                .entries
-                .iter()
-                .find(|entry| entry.id.starts_with("lease."))
-            {
+            if let Some(entry) = page.entries.iter().find(|entry| !entry.id.starts_with('.')) {
                 assert!(page.entries.len() < limit.get() as usize);
                 page.entries.push(entry.clone());
             }
@@ -83,7 +79,7 @@ impl driver::ChangeFeedLeaseStore for ObservedStore {
         id: &str,
         payload: Vec<u8>,
     ) -> Result<driver::LeaseStoreMutation<String>> {
-        if id.starts_with("lease.") {
+        if !id.starts_with('.') {
             self.creates.fetch_add(1, Ordering::SeqCst);
         }
         if self.held_ids.iter().any(|value| value == id) {
@@ -94,7 +90,7 @@ impl driver::ChangeFeedLeaseStore for ObservedStore {
                 .expect("test create barrier remains alive");
         }
         let result = self.inner.create(ns, id, payload).await?;
-        if id.starts_with("lease.") && matches!(&result, driver::LeaseStoreMutation::Applied(_)) {
+        if !id.starts_with('.') && matches!(&result, driver::LeaseStoreMutation::Applied(_)) {
             self.confirmed_lease_creates.fetch_add(1, Ordering::SeqCst);
         }
         Ok(result)
@@ -120,10 +116,10 @@ impl driver::ChangeFeedLeaseStore for ObservedStore {
 
 fn payload(ns: &str, min: &str, max: &str) -> Value {
     json!({
-        "id":format!("lease.{min}.{max}"), "record_type":"lease", "workload_identity":ns,
-        "feed_mode":"LatestVersion", "feed_range":{"range":{"min":min,"max":max}},
+        "id":format!("{min}-{max}"), "record_type":"lease", "workload_identity":ns,
+        "feed_mode":"LatestVersion",
+        "feed_range":{"Range":{"min":min,"max":max,"isMinInclusive":true,"isMaxInclusive":false}},
         "owner":null,"continuation_token":null,"last_heartbeat_at":null,"processed_at":null,
-        "created_by_handoff_id":null,"pending_handoff_id":null,
     })
 }
 
@@ -162,7 +158,7 @@ async fn parent_detection_without_crash_uses_boundaries_and_never_creates_childr
             let ctx = context();
             ctx.set_ranges(parent_topology(ancestry));
             let mut parent = payload(ctx.namespace(), "", "40");
-            parent["feed_range"]["range"]["max"] = json!("40");
+            parent["feed_range"]["Range"]["max"] = json!("40");
             seed(inner.as_ref(), ctx.namespace(), &parent).await?;
             seed(
                 inner.as_ref(),
@@ -180,7 +176,7 @@ async fn parent_detection_without_crash_uses_boundaries_and_never_creates_childr
             assert_eq!(
                 after
                     .iter()
-                    .filter(|e| e.id.starts_with("lease."))
+                    .filter(|e| !e.id.starts_with('.'))
                     .cloned()
                     .collect::<Vec<_>>(),
                 before
@@ -227,8 +223,8 @@ async fn overlapping_parent_child_documents_and_partial_coverage_fail_without_mu
                 .await
                 .unwrap_err();
             if bounds.len() > 1 {
-                assert!(error.to_string().contains("lease..40"));
-                assert!(error.to_string().contains("lease..20"));
+                assert!(error.to_string().contains("-40"));
+                assert!(error.to_string().contains("-20"));
             } else {
                 assert!(error.to_string().contains("partial overlap"));
             }
@@ -246,8 +242,7 @@ async fn independent_lease_creates_reach_provider_before_either_completes() -> R
         let setup = Setup::new(cosmos).await?;
         let inner = setup.provider().await?;
         let ctx = context();
-        let (observed, release) =
-            ObservedStore::new(inner.clone(), &["lease.80.C0", "lease.C0.FF"]);
+        let (observed, release) = ObservedStore::new(inner.clone(), &["80-C0", "C0-FF"]);
         let opts = options("worker");
         let mut attempt = Box::pin(ctx.run(&observed, &opts, NonZeroUsize::new(4).unwrap()));
         drive_until(attempt.as_mut(), || {
@@ -274,11 +269,11 @@ async fn format_and_required_field_validation_rejects_legacy_unknown_missing_doc
 ) -> Result<()> {
     for cosmos in [false, true] {
         let setup = Setup::new(cosmos).await?;
-        for id in [".info", ".lock", "lease..FF"] {
+        for id in [".info", ".lock", "-FF"] {
             for format in [Some(json!(1)), Some(json!("unknown")), None] {
                 let inner = setup.provider().await?;
                 let ctx = context();
-                let mut value = if id.starts_with("lease.") {
+                let mut value = if !id.starts_with('.') {
                     payload(ctx.namespace(), "", "FF")
                 } else {
                     json!({"id":id,"record_type":if id==".info" {"info"} else {"initialization_claim"},"workload_identity":ctx.namespace(),"feed_mode":"LatestVersion"})
@@ -389,7 +384,7 @@ async fn saved_owner_heartbeat_processing_and_continuation_remain_unchanged() ->
         assert_eq!(
             after
                 .iter()
-                .filter(|e| e.id.starts_with("lease."))
+                .filter(|e| !e.id.starts_with('.'))
                 .cloned()
                 .collect::<Vec<_>>(),
             before
@@ -621,7 +616,7 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
             .split('.')
             .next()
             .unwrap();
-        let ctx = InitializationTestContext::new(
+        let ctx = BootstrapTestContext::new(
             &workload,
             account_id,
             source_ref.database_rid(),
@@ -682,7 +677,7 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
                 source_container,
                 lease_store,
                 driver::processing::ChangeFeedDriverStartOptions {
-                    initialization: driver::bootstrap::WorkloadInitializationOptions {
+                    bootstrap: driver::bootstrap::BootstrapOptions {
                         workload_name: workload.clone(),
                         worker_name: "worker".into(),
                         feed_mode: ChangeFeedMode::LatestVersion,
@@ -706,7 +701,7 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
                 .into_iter()
                 .map(|entry| {
                     let mut value = body(&entry);
-                    if entry.id.starts_with("lease.") {
+                    if !entry.id.starts_with('.') {
                         assert!(value["owner"].is_null());
                         assert!(value["continuation_token"].is_null());
                         assert!(value["processed_at"].is_null());

@@ -31,7 +31,7 @@ use futures::{future::BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     future::Future,
     num::NonZeroU32,
@@ -81,11 +81,8 @@ struct Delivered {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
-    Journal,
-    Link,
     Child,
     Delete,
-    Fence,
     Acquire,
     Checkpoint,
     Other,
@@ -223,7 +220,7 @@ struct MapStore {
 impl ChangeFeedLeaseStore for MapStore {
     fn classify_error(&self, _: &CosmosError) -> LeaseStoreErrorClassification {
         LeaseStoreErrorClassification {
-            retry_disposition: LeaseStoreRetryDisposition::NonRetryable,
+            retry_disposition: LeaseStoreRetryDisposition::NonRetriable,
             write_outcome: LeaseStoreWriteOutcome::Unknown,
         }
     }
@@ -321,29 +318,24 @@ struct ObservedStore {
     inner: Arc<dyn ChangeFeedLeaseStore>,
     run: Arc<Run>,
     confirmed: Mutex<BTreeMap<String, Value>>,
+    child_ids: Mutex<BTreeSet<String>>,
 }
 impl ObservedStore {
     fn action(&self, id: &str, value: &Value) -> Action {
         match value["record_type"].as_str() {
-            Some("handoff") => Action::Journal,
-            Some("retirement_fence") => Action::Fence,
             Some("lease") => {
-                let old = self.confirmed.lock().unwrap().get(id).cloned();
-                if value["pending_handoff_id"].is_string()
-                    && old
-                        .as_ref()
-                        .is_some_and(|old| old["pending_handoff_id"].is_null())
-                {
-                    Action::Link
-                } else if old.is_none() && value["created_by_handoff_id"].is_string() {
+                let confirmed = self.confirmed.lock().unwrap();
+                let old = confirmed.get(id);
+                let info_ready = confirmed.contains_key(".info");
+                let is_child = self.child_ids.lock().unwrap().contains(id);
+                if old.is_none() && info_ready {
                     Action::Child
-                } else if value["created_by_handoff_id"].is_string()
+                } else if is_child
                     && value["owner"].is_string()
-                    && old.as_ref().is_some_and(|old| old["owner"].is_null())
+                    && old.is_some_and(|old| old["owner"].is_null())
                 {
                     Action::Acquire
                 } else if old
-                    .as_ref()
                     .is_some_and(|old| value["continuation_token"] != old["continuation_token"])
                 {
                     Action::Checkpoint
@@ -362,6 +354,9 @@ impl ObservedStore {
         outcome: &LeaseStoreMutation<String>,
     ) {
         if let LeaseStoreMutation::Applied(version) = outcome {
+            if action == Action::Child {
+                self.child_ids.lock().unwrap().insert(id.into());
+            }
             self.confirmed
                 .lock()
                 .unwrap()
@@ -596,7 +591,7 @@ async fn exercise(
             println!("CFP service split replacement topology: elapsed={:?}, count={after_count}, ranges={topology:?}",triggered.elapsed());
             assert!(topology.len()>initial_count);
             let parent=initial.iter().find(|old|!topology.iter().any(|new|new.id==old.id)).ok_or("no original physical parent was replaced")?;
-            let parent_id=format!("lease.{}.{}",parent.min_inclusive,parent.max_exclusive);
+            let parent_id=format!("{}-{}",parent.min_inclusive,parent.max_exclusive);
             let mut intersections=topology.iter().filter_map(|physical| {
                 let min=physical.min_inclusive.clone().max(parent.min_inclusive.clone());
                 let max=physical.max_exclusive.clone().min(parent.max_exclusive.clone());
@@ -608,31 +603,61 @@ async fn exercise(
             assert_eq!(intersections.last().unwrap().1,parent.max_exclusive);
             assert!(intersections.windows(2).all(|pair|pair[0].1==pair[1].0));
             run.phase.store(2,Ordering::SeqCst);
-            wait_until(run,deadline,||async {
-                Ok(run.events.lock().unwrap().iter().any(|event|event.action==Action::Fence&&event.confirmed&&event.id==parent_id))
-            }).await?;
-            let journal=run.events.lock().unwrap().iter().find(|event|
-                event.action==Action::Journal&&event.confirmed&&event.payload["parent"]["id"]==parent_id)
-                .ok_or("CFP did not journal the replaced source parent")?.clone();
-            let children=journal.payload["children"].as_array().ok_or("missing child manifest")?.clone();
-            assert_eq!(children.len(),intersections.len());
-            for (child,(min,max)) in children.iter().zip(&intersections) {
-                assert_eq!(child["id"],format!("lease.{min}.{max}"));
-                assert_eq!(child["feed_range"]["range"]["min"],min.to_string());
-                assert_eq!(child["feed_range"]["range"]["max"],max.to_string());
-                let child_range=FeedRange::new(min.clone(),max.clone())?;
-                let item=item_in_range(run,reference.partition_key_definition(),&child_range)?;
-                write(source,run,item.clone()).await?;
-                wait_until(run,deadline,||async {
-                    let delivered=run.delivered.lock().unwrap().clone();
-                    let Some(delivered)=delivered.iter().find(|entry|entry.item==item&&entry.lease==child["id"].as_str().unwrap()) else {return Ok(false);};
-                    if run.deferred {return Ok(true);}
-                    let saved=store.inner.read(namespace,&delivered.lease).await?.ok_or_else(||failure("post-split lease missing"))?;
-                    let saved=body(&saved)?;
-                    Ok(saved["continuation_token"].is_string() && saved["continuation_token"]!=child["continuation_token"]
-                        && saved["processed_at"].as_str().is_some_and(|value|OffsetDateTime::parse(value,&time::format_description::well_known::Rfc3339)
-                            .is_ok_and(|at|at>=delivered.finished)))
-                }).await?;
+            wait_until(run, deadline, || async {
+                Ok(run
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.action == Action::Delete && event.confirmed && event.id == parent_id))
+            })
+            .await?;
+            for (min, max) in &intersections {
+                let child_id = format!("{min}-{max}");
+                let child = run
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|event| {
+                        event.action == Action::Child && event.confirmed && event.id == child_id
+                    })
+                    .ok_or("CFP did not create expected child lease")?
+                    .payload
+                    .clone();
+                assert_eq!(child["feed_range"]["Range"]["min"], min.to_string());
+                assert_eq!(child["feed_range"]["Range"]["max"], max.to_string());
+                let child_range = FeedRange::new(min.clone(), max.clone())?;
+                let item = item_in_range(run, reference.partition_key_definition(), &child_range)?;
+                write(source, run, item.clone()).await?;
+                wait_until(run, deadline, || async {
+                    let delivered = run.delivered.lock().unwrap().clone();
+                    let Some(delivered) = delivered
+                        .iter()
+                        .find(|entry| entry.item == item && entry.lease == child_id)
+                    else {
+                        return Ok(false);
+                    };
+                    if run.deferred {
+                        return Ok(true);
+                    }
+                    let saved = store
+                        .inner
+                        .read(namespace, &delivered.lease)
+                        .await?
+                        .ok_or_else(|| failure("post-split lease missing"))?;
+                    let saved = body(&saved)?;
+                    Ok(saved["continuation_token"].is_string()
+                        && saved["continuation_token"] != child["continuation_token"]
+                        && saved["processed_at"].as_str().is_some_and(|value| {
+                            OffsetDateTime::parse(
+                                value,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .is_ok_and(|at| at >= delivered.finished)
+                        }))
+                })
+                .await?;
             }
             Ok(())
         }.await;
@@ -738,27 +763,28 @@ fn verify(run: &Run) -> Result<()> {
     assert!(written
         .iter()
         .all(|entry| counts.contains_key(&entry.item.id)));
-    for journal in events
+    let find = |action, confirmed, id: &str| {
+        events
+            .iter()
+            .find(|event| event.action == action && event.confirmed == confirmed && event.id == id)
+            .ok_or_else(|| failure(format!("missing {action:?} confirmed={confirmed} for {id}")))
+    };
+    let deleted_parents: Vec<_> = events
         .iter()
-        .filter(|event| event.action == Action::Journal && event.confirmed)
-    {
-        let parent = journal.payload["parent"]["id"]
-            .as_str()
-            .ok_or_else(|| failure("journal parent missing"))?;
-        let find = |action, confirmed, id: &str| {
-            events
-                .iter()
-                .find(|event| {
-                    event.action == action && event.confirmed == confirmed && event.id == id
-                })
-                .ok_or_else(|| {
-                    failure(format!("missing {action:?} confirmed={confirmed} for {id}"))
-                })
-        };
-        let link = find(Action::Link, true, parent)?;
+        .filter(|event| event.action == Action::Delete && event.confirmed)
+        .collect();
+    assert!(!deleted_parents.is_empty(), "no actual CFP split observed");
+    let created_children: Vec<_> = events
+        .iter()
+        .filter(|event| event.action == Action::Child && event.confirmed)
+        .collect();
+    assert!(
+        created_children.len() >= 2,
+        "split must create at least two child leases"
+    );
+    for deleted in &deleted_parents {
+        let parent = deleted.id.as_str();
         let delete = find(Action::Delete, false, parent)?;
-        let deleted = find(Action::Delete, true, parent)?;
-        let fence = find(Action::Fence, true, parent)?;
         let progress = events
             .iter()
             .rev()
@@ -766,19 +792,9 @@ fn verify(run: &Run) -> Result<()> {
                 event.id == parent
                     && event.confirmed
                     && event.action == Action::Checkpoint
-                    && event.at < journal.at
+                    && event.at < delete.at
             })
-            .ok_or_else(|| {
-                failure("split parent has no confirmed saved progress before preparation")
-            })?;
-        assert_eq!(
-            journal.payload["parent"]["continuation_token"],
-            progress.payload["continuation_token"]
-        );
-        assert_eq!(
-            journal.payload["parent"]["processed_at"],
-            progress.payload["processed_at"]
-        );
+            .ok_or_else(|| failure("split parent has no confirmed saved progress before delete"))?;
         if run.deferred {
             let persisted = OffsetDateTime::parse(
                 progress.payload["processed_at"]
@@ -798,7 +814,7 @@ fn verify(run: &Run) -> Result<()> {
                     || event.action != Action::Checkpoint
                     || event.at <= progress.at
                     || event.at >= delete.at),
-                "handoff must not add a parent catch-up checkpoint"
+                "split must not add a parent catch-up checkpoint"
             );
         }
         let authority = events
@@ -815,63 +831,47 @@ fn verify(run: &Run) -> Result<()> {
             delete.version, authority.version,
             "delete must use the latest confirmed parent version"
         );
-        assert!(
-            journal.at < link.at
-                && link.at < delete.at
-                && delete.at <= deleted.at
-                && deleted.at < fence.at
-        );
+        assert!(delete.at <= deleted.at);
         assert!(!delete.version.is_empty());
-        for child in journal.payload["children"]
-            .as_array()
-            .ok_or_else(|| failure("manifest missing"))?
-        {
-            let id = child["id"]
-                .as_str()
-                .ok_or_else(|| failure("child id missing"))?;
-            let created = find(Action::Child, true, id)?;
-            assert!(link.at < created.at && created.at < delete.at);
-            let acquire = find(Action::Acquire, false, id)?;
-            let acquired = find(Action::Acquire, true, id)?;
-            assert!(fence.at < acquire.at && acquire.at <= acquired.at);
-            assert_eq!(
-                created.payload["continuation_token"],
-                child["continuation_token"]
-            );
-            assert_eq!(
-                created.payload["processed_at"],
-                journal.payload["parent"]["processed_at"]
-            );
+    }
+    let last_delete = deleted_parents
+        .iter()
+        .map(|event| event.at)
+        .max()
+        .expect("at least one deleted parent");
+    for created in &created_children {
+        let id = created.id.as_str();
+        assert!(
+            created.at < last_delete,
+            "child lease {id} must be created before parent deletion"
+        );
+        let acquire = find(Action::Acquire, false, id)?;
+        let acquired = find(Action::Acquire, true, id)?;
+        assert!(
+            created.at < acquire.at && acquire.at <= acquired.at,
+            "child lease {id} cannot acquire before creation"
+        );
+        assert!(
+            created.payload["owner"].is_null() && created.payload["last_heartbeat_at"].is_null()
+        );
+        let child_delivery = delivered
+            .iter()
+            .filter(|entry| entry.lease == id)
+            .collect::<Vec<_>>();
+        assert!(
+            !child_delivery.is_empty(),
+            "every child must process post-split data"
+        );
+        for item in child_delivery {
+            assert!(!item.requests_started.is_empty());
             assert!(
-                created.payload["owner"].is_null()
-                    && created.payload["last_heartbeat_at"].is_null()
+                item.requests_started
+                    .iter()
+                    .all(|start| *start >= acquired.at),
+                "child request began before its acquisition confirmed"
             );
-            assert_eq!(created.payload["created_by_handoff_id"], journal.id);
-            let child_delivery = delivered
-                .iter()
-                .filter(|entry| entry.lease == id)
-                .collect::<Vec<_>>();
-            assert!(
-                !child_delivery.is_empty(),
-                "every child must process post-split data"
-            );
-            for item in child_delivery {
-                assert!(!item.requests_started.is_empty());
-                assert!(
-                    item.requests_started
-                        .iter()
-                        .all(|start| *start >= acquired.at),
-                    "child request began before its acquisition confirmed"
-                );
-            }
         }
     }
-    assert!(
-        events
-            .iter()
-            .any(|event| event.action == Action::Journal && event.confirmed),
-        "no actual CFP handoff"
-    );
     println!("CFP service split readback: mode={:?},planned={},confirmed={},callbacks={},replays={:?},write_confirmation_window={:?}..{:?}",
         run.mode,planned.len(),written.len(),delivered.len(),counts.iter().filter(|(_,count)|**count>1).collect::<Vec<_>>(),
         written.first().map(|entry|entry.confirmed),written.last().map(|entry|entry.confirmed));
@@ -885,38 +885,36 @@ async fn run_case(mode: ChangeFeedMode, cosmos: bool) -> TestResult {
 async fn verify_durable_children(store: &ObservedStore, namespace: &str, run: &Run) -> TestResult {
     let events = run.events.lock().unwrap().clone();
     let deliveries = run.delivered.lock().unwrap().clone();
-    for journal in events
+    for created in events
         .iter()
-        .filter(|event| event.action == Action::Journal && event.confirmed)
+        .filter(|event| event.action == Action::Child && event.confirmed)
     {
-        for child in journal.payload["children"]
-            .as_array()
-            .ok_or("missing child manifest")?
-        {
-            let id = child["id"].as_str().ok_or("missing child id")?;
-            let last = deliveries
-                .iter()
-                .filter(|entry| entry.lease == id)
-                .map(|entry| entry.finished)
-                .max()
-                .ok_or("child never delivered")?;
-            let stored = store
-                .inner
-                .read(namespace, id)
-                .await?
-                .ok_or("child checkpoint missing")?;
-            let saved = body(&stored)?;
-            assert_ne!(saved["continuation_token"], child["continuation_token"]);
-            let processed_at = OffsetDateTime::parse(
-                saved["processed_at"]
-                    .as_str()
-                    .ok_or("child processing timestamp missing")?,
-                &time::format_description::well_known::Rfc3339,
-            )?;
-            assert!(processed_at >= last);
-            assert!(saved["owner"].is_null());
-            println!("CFP split durable child after stop: id={id},processed_at={processed_at},continuation_changed=true,owner=null");
-        }
+        let id = created.id.as_str();
+        let last = deliveries
+            .iter()
+            .filter(|entry| entry.lease == id)
+            .map(|entry| entry.finished)
+            .max()
+            .ok_or("child never delivered")?;
+        let stored = store
+            .inner
+            .read(namespace, id)
+            .await?
+            .ok_or("child checkpoint missing")?;
+        let saved = body(&stored)?;
+        assert_ne!(
+            saved["continuation_token"],
+            created.payload["continuation_token"]
+        );
+        let processed_at = OffsetDateTime::parse(
+            saved["processed_at"]
+                .as_str()
+                .ok_or("child processing timestamp missing")?,
+            &time::format_description::well_known::Rfc3339,
+        )?;
+        assert!(processed_at >= last);
+        assert!(saved["owner"].is_null());
+        println!("CFP split durable child after stop: id={id},processed_at={processed_at},continuation_changed=true,owner=null");
     }
     Ok(())
 }
@@ -958,7 +956,12 @@ async fn run_case_with_policy(mode: ChangeFeedMode, cosmos: bool, deferred: bool
         let reference=lease_driver.resolve_container(db.name().ok_or("unnamed test database")?,"cfp-leases",OperationOptions::default()).await?;
         let inner:Arc<dyn ChangeFeedLeaseStore>=if cosmos{Arc::new(CosmosLeaseStore::new(lease_driver,reference))}else{Arc::new(MapStore::default())};
         let run=Run::new(mode,deferred);
-        let store=Arc::new(ObservedStore {inner,run:run.clone(),confirmed:Mutex::new(BTreeMap::new())});
+        let store = Arc::new(ObservedStore {
+            inner,
+            run: run.clone(),
+            confirmed: Mutex::new(BTreeMap::new()),
+            child_ids: Mutex::new(BTreeSet::new()),
+        });
         let driver=runtime.create_driver(DriverOptions::builder(account).with_operation_options(options)
             .with_change_feed_lease_store(store.clone()).build()).await?;
         let reference=driver.resolve_container(db.name().unwrap(),"cfp-source",OperationOptions::default()).await?;
@@ -972,8 +975,8 @@ async fn run_case_with_policy(mode: ChangeFeedMode, cosmos: bool, deferred: bool
             .ok_or("source account ID missing")?
             .to_ascii_lowercase();
         let namespace = format!(
-            "{}|{account_id}|{}|{}",
-            run.id,
+            "{}_{account_id}_{}_{}",
+            run.id.replace('%', "%25").replace('_', "%5F"),
             reference.database_rid(),
             reference.rid()
         );
@@ -1103,20 +1106,31 @@ mod tests {
     fn observation() -> Arc<Run> {
         let run = Run::new(ChangeFeedMode::LatestVersion, false);
         let base = Instant::now();
-        let events=vec![
-            (Action::Checkpoint,true,"parent",json!({"continuation_token":"parent-progress","processed_at":null})),
-            (Action::Journal,true,"journal",json!({"parent":{"id":"parent","processed_at":null,"continuation_token":"parent-progress"},
-                "children":[{"id":"a","continuation_token":"seed"},{"id":"b","continuation_token":"seed"}]})),
-            (Action::Link,true,"parent",json!({})),
-            (Action::Child,true,"a",json!({"continuation_token":"seed","processed_at":null,"owner":null,"last_heartbeat_at":null,"created_by_handoff_id":"journal"})),
-            (Action::Child,true,"b",json!({"continuation_token":"seed","processed_at":null,"owner":null,"last_heartbeat_at":null,"created_by_handoff_id":"journal"})),
-            (Action::Delete,false,"parent",json!({})),
-            (Action::Delete,true,"parent",json!({})),
-            (Action::Fence,true,"parent",json!({})),
-            (Action::Acquire,false,"a",json!({})),
-            (Action::Acquire,true,"a",json!({})),
-            (Action::Acquire,false,"b",json!({})),
-            (Action::Acquire,true,"b",json!({})),
+        let events = vec![
+            (
+                Action::Checkpoint,
+                true,
+                "parent",
+                json!({"continuation_token":"parent-progress","processed_at":null}),
+            ),
+            (
+                Action::Child,
+                true,
+                "a",
+                json!({"continuation_token":"seed","processed_at":null,"owner":null,"last_heartbeat_at":null}),
+            ),
+            (
+                Action::Child,
+                true,
+                "b",
+                json!({"continuation_token":"seed","processed_at":null,"owner":null,"last_heartbeat_at":null}),
+            ),
+            (Action::Delete, false, "parent", json!({})),
+            (Action::Delete, true, "parent", json!({})),
+            (Action::Acquire, false, "a", json!({})),
+            (Action::Acquire, true, "a", json!({})),
+            (Action::Acquire, false, "b", json!({})),
+            (Action::Acquire, true, "b", json!({})),
         ].into_iter().enumerate().map(|(index,(action,confirmed,id,payload))|
             Event {action,confirmed,id:id.into(),payload,version:"confirmed-version".into(),
                 at:base+Duration::from_millis(u64::try_from(index).unwrap())}).collect();
@@ -1168,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn handoff_order_rejects_early_activation_and_unconfirmed_successors() {
+    fn split_order_rejects_early_activation_and_unconfirmed_successors() {
         let early = observation();
         {
             let mut events = early.events.lock().unwrap();

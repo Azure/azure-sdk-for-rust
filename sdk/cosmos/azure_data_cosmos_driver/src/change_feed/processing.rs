@@ -28,7 +28,7 @@ use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
-        bootstrap::WorkloadInitializationOptions,
+        bootstrap::BootstrapOptions,
         cancellation::RunCancellation,
         diagnostics::ChangeFeedProcessorDiagnostics,
         ownership::{
@@ -39,7 +39,7 @@ use crate::{
     diagnostics::DiagnosticsContext,
     models::{
         ChangeFeedMode, ChangeFeedStartFrom, ContainerReference, ContinuationToken,
-        CosmosOperation, CosmosResponse, FeedRange, MaxItemCountHint,
+        CosmosOperation, CosmosResponse, MaxItemCountHint,
     },
     options::{OperationOptions, PlanOptions},
     CosmosDriver, CosmosError, CosmosStatus, Result,
@@ -58,7 +58,7 @@ pub enum ChangeFeedLeaseStoreTarget {
 /// Startup and processing configuration for [`ChangeFeedDriverProcessor::configure`].
 pub struct ChangeFeedDriverStartOptions {
     /// Workload identity, feed mode, and bootstrap settings.
-    pub initialization: WorkloadInitializationOptions,
+    pub bootstrap: BootstrapOptions,
     /// One-page source polling settings.
     pub processing: ChangeFeedProcessingOptions,
 }
@@ -256,7 +256,7 @@ type ReadDiagnosticsObserver = Arc<dyn Fn(&DiagnosticsContext) + Send + Sync>;
 
 struct DriverStartup {
     lease_store: ChangeFeedLeaseStoreTarget,
-    initialization: WorkloadInitializationOptions,
+    bootstrap: BootstrapOptions,
 }
 
 /// Driver-owned round-robin demand and turn tracking over retained acquisitions.
@@ -306,9 +306,9 @@ impl ChangeFeedDriverProcessor {
         lease_store: ChangeFeedLeaseStoreTarget,
         options: ChangeFeedDriverStartOptions,
     ) -> Result<Self> {
-        let mode = options.initialization.feed_mode;
+        let mode = options.bootstrap.feed_mode;
         validate_processing_options(mode, &options.processing)?;
-        let timeout = options.initialization.bootstrap_timeout;
+        let timeout = options.bootstrap.bootstrap_timeout;
         if timeout.is_zero()
             || Instant::now().checked_add(timeout).is_none()
             || time::Duration::try_from(timeout).is_err()
@@ -320,8 +320,8 @@ impl ChangeFeedDriverProcessor {
         }
         let cancellation = Arc::new(RunCancellation::default());
         cancellation.initialize_diagnostics(
-            &options.initialization.workload_name,
-            &options.initialization.worker_name,
+            &options.bootstrap.workload_name,
+            &options.bootstrap.worker_name,
         );
         let (send, receive) = mpsc::unbounded();
         Ok(Self {
@@ -332,7 +332,7 @@ impl ChangeFeedDriverProcessor {
             deferred_interval: None,
             startup: Mutex::new(Some(DriverStartup {
                 lease_store,
-                initialization: options.initialization,
+                bootstrap: options.bootstrap,
             })),
             ownership: Mutex::new(None),
             shared: Arc::new(SharedState {
@@ -418,7 +418,7 @@ impl ChangeFeedDriverProcessor {
             ));
         };
         let cancellation = self.shared.cancellation.clone();
-        let mut options = startup.initialization;
+        let mut options = startup.bootstrap;
         let ownership = Box::pin(
             cancellation.observe_lifecycle(DiagnosticPhase::Initialization, async {
                 cancellation.check()?;
@@ -705,11 +705,10 @@ impl ChangeFeedDriverProcessor {
             let mut error_diagnostics: Option<Arc<DiagnosticsContext>> = None;
             let result: Result<PollOutcome> = diagnostic.scope(async {
             let (range, saved) = acquisition.read_progress()?;
-            let start = acquisition.initial_start.clone().unwrap_or_else(||self.options.start.clone());
+            let start = self.options.start.clone();
             acquisition.diagnostic_event("cfp.start_position_selected",DiagnosticPhase::SourceRead,
                 if saved.is_some() {
-                    if acquisition.initial_start.is_some() {"Resuming acknowledged or persisted progress within an inherited child scope."}
-                    else {"Resuming acknowledged progress, initialized from the saved checkpoint for this acquisition."}
+                    "Resuming acknowledged progress, initialized from the saved checkpoint for this acquisition."
                 } else {
                     match &start {
                         ChangeFeedStartFrom::PointInTime(at) => {
@@ -723,10 +722,6 @@ impl ChangeFeedDriverProcessor {
                         _ => "Starting from Now because this lease has no saved continuation; earlier changes may be excluded.",
                     }
                 });
-            let range = FeedRange::new(
-                range.min.as_str().try_into()?,
-                range.max.as_str().try_into()?,
-            )?;
             let mut operation = match self.mode {
                 ChangeFeedMode::LatestVersion => {
                     CosmosOperation::change_feed(self.container.clone(), Some(range))
@@ -738,12 +733,7 @@ impl ChangeFeedDriverProcessor {
                     )
                 }
             }
-            .with_change_feed_start(
-                acquisition
-                    .initial_start
-                    .clone()
-                    .unwrap_or_else(|| self.options.start.clone()),
-            )
+            .with_change_feed_start(start)
             .with_max_item_count(self.options.max_item_count);
             operation.change_feed_processing = true;
             for attempt in 0_u32..6 {
@@ -850,10 +840,6 @@ impl ChangeFeedDriverProcessor {
                             let source = self.source.clone();
                             let container = self.container.clone();
                             let acquired = acquisition.clone();
-                            let start = acquisition
-                                .initial_start
-                                .clone()
-                                .unwrap_or_else(|| self.options.start.clone());
                             let Some(runtime) = self.ownership() else {
                                 return Err(self::error(
                                     StatusCode::InternalServerError,
@@ -865,20 +851,20 @@ impl ChangeFeedDriverProcessor {
                             let reported = event.clone();
                             let (send, receive) = futures::channel::oneshot::channel();
                             let task = azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
-                                acquired.diagnostic_event("cfp.topology_decision",DiagnosticPhase::TopologyRecovery,"Source topology changed. Parent polling is suspended until recovery confirms successor eligibility.");
+                                acquired.diagnostic_event("cfp.topology_decision",DiagnosticPhase::TopologyRecovery,"Source topology changed. Parent polling is suspended while resolving replacement ranges.");
                                 let result = async {
-                                    super::topology::recover(&source, &container, &acquired, start).await?;
+                                    super::topology::recover(&source, &container, &acquired).await?;
                                     if acquired.active.load(Ordering::SeqCst) && !acquired.suspended.load(Ordering::SeqCst) {
                                         shared.finish(acquired.clone(), Duration::ZERO);
                                     } else {
-                                       let before = runtime.acquisitions();
-                                       let result = runtime.reconcile_handoffs().await;
-                                       for child in runtime.acquisitions() {
-                                           if !before.iter().any(|old| Arc::ptr_eq(old,&child)) {
-                                               shared.finish(child, Duration::ZERO);
-                                           }
+                                        let before = runtime.acquisitions();
+                                        let result = runtime.acquire_unowned().await;
+                                        for child in runtime.acquisitions() {
+                                            if !before.iter().any(|old| Arc::ptr_eq(old, &child)) {
+                                                shared.finish(child, Duration::ZERO);
+                                            }
                                         }
-                                       result?;
+                                        result?;
                                     }
                                     Ok(())
                                 }.await;

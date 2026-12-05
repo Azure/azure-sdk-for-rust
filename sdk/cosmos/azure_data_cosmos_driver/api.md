@@ -215,8 +215,8 @@ pub mod change_feed {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum LeaseStoreRetryDisposition {
-        Retryable,
-        NonRetryable,
+        Retriable,
+        NonRetriable,
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum LeaseStoreWriteOutcome {
@@ -233,8 +233,8 @@ pub mod change_feed {
         async fn replace(&self, namespace: &str, id: &str, expected_version: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
     }
     pub mod bootstrap {
-        pub async fn initialize_workload(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: WorkloadInitializationOptions) -> crate::Result<()>;
-        pub struct WorkloadInitializationOptions {
+        pub async fn bootstrap_workload(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: BootstrapOptions) -> crate::Result<()>;
+        pub struct BootstrapOptions {
             pub workload_name: String,
             pub worker_name: String,
             pub feed_mode: crate::models::ChangeFeedMode,
@@ -309,8 +309,8 @@ pub mod change_feed {
         }
     }
     pub mod ownership {
-        pub async fn start_lease_ownership(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::bootstrap::WorkloadInitializationOptions) -> crate::Result<LeaseOwnershipRuntime>;
-        pub async fn start_lease_ownership_with_cancellation(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::bootstrap::WorkloadInitializationOptions, cancellation: std::sync::Arc<crate::change_feed::cancellation::RunCancellation>) -> crate::Result<LeaseOwnershipRuntime>;
+        pub async fn start_lease_ownership(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::bootstrap::BootstrapOptions) -> crate::Result<LeaseOwnershipRuntime>;
+        pub async fn start_lease_ownership_with_cancellation(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::bootstrap::BootstrapOptions, cancellation: std::sync::Arc<crate::change_feed::cancellation::RunCancellation>) -> crate::Result<LeaseOwnershipRuntime>;
         pub struct LeaseOwnershipRuntime {
         }
         impl LeaseOwnershipRuntime {
@@ -354,7 +354,7 @@ pub mod change_feed {
             fn drop(&mut self);
         }
         pub struct ChangeFeedDriverStartOptions {
-            pub initialization: crate::change_feed::bootstrap::WorkloadInitializationOptions,
+            pub bootstrap: crate::change_feed::bootstrap::BootstrapOptions,
             pub processing: ChangeFeedProcessingOptions,
         }
         pub struct ChangeFeedProcessingOptions {

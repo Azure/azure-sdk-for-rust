@@ -24,7 +24,7 @@ use azure_core::{
     time::OffsetDateTime,
 };
 use azure_data_cosmos_driver::change_feed::{
-    bootstrap::WorkloadInitializationOptions,
+    bootstrap::BootstrapOptions,
     diagnostics::ChangeFeedProcessorDiagnostics,
     processing::{
         ChangeFeedDriverProcessor, ChangeFeedDriverStartOptions, ChangeFeedLeaseStoreTarget,
@@ -187,7 +187,7 @@ where
     ///
     /// [`LeaseStoreOptions::CosmosDb`] uses the supplied Cosmos container (which
     /// may use a different client and credentials, and requires `/id`
-    /// partitioning, default TTL `-1`, and read/write permissions).
+    /// partitioning, no positive default TTL, and read/write permissions).
     /// [`LeaseStoreOptions::DriverConfigured`] requires a provider supplied in
     /// the source driver's setup, with no Cosmos lease container or fallback.
     ///
@@ -479,7 +479,7 @@ fn configure_driver_processor<T>(
     };
     let (source, container) = config.monitored_container.change_feed_source();
     let options = ChangeFeedDriverStartOptions {
-        initialization: WorkloadInitializationOptions {
+        bootstrap: BootstrapOptions {
             workload_name: config.workload_name.clone(),
             worker_name: config.worker_name.clone(),
             feed_mode: config.mode,
@@ -573,9 +573,7 @@ where
     /// Deferred accepts safe progress in memory and checks its interval on each page.
     /// Lease-local failures are logged and retried on later turns without
     /// advancing past failed work. Unowned leases are conditionally acquired and renewed
-    /// every 10 seconds; already-owned normal leases are not taken over.
-    /// Interrupted linked handoffs are fenced only to finish recovery before
-    /// fresh child acquisitions. Calling this
+    /// every 10 seconds; already-owned leases are not taken over. Calling this
     /// method while already started is a no-op.
     ///
     /// # Errors
@@ -620,7 +618,7 @@ where
     /// Stops processing, flushes required Deferred progress, and releases leases.
     ///
     /// Deferred draining retains necessary ownership maintenance. Issued mutations
-    /// retain their operation budgets; each subsequent release has a five-second budget.
+    /// retain their operation budgets; each subsequent release has a 30-second budget.
     /// Committed splits inherit only saved progress, so unsaved parent progress may replay.
     /// Pending source reads and callbacks are canceled, without advancing their progress.
     /// Calling before start is a no-op.

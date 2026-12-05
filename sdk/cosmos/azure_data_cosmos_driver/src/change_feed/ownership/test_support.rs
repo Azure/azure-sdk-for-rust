@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use super::{
     Acquisition, Arc, ChangeFeedLeaseStore, ChangeFeedMode, Clock, Duration, Instant,
-    LeaseOwnershipRuntime, OffsetDateTime, Result, CLEANUP_TIMEOUT,
+    LeaseOwnershipRuntime, OffsetDateTime, Result, LEASE_OPERATION_TIMEOUT,
 };
 use futures::channel::oneshot;
 
@@ -174,10 +174,10 @@ impl TestAcquisition {
     pub async fn heartbeat(&self) -> Result<()> {
         self.inner.heartbeat().await
     }
-    /// Runs conditional release within its original cleanup budget.
+    /// Runs conditional release within its lease-operation cleanup budget.
     pub async fn release(&self) -> Result<()> {
         self.inner
-            .release(self.inner.clock.now() + CLEANUP_TIMEOUT)
+            .release(self.inner.clock.now() + LEASE_OPERATION_TIMEOUT)
             .await
     }
     /// Returns locally confirmed heartbeat and opaque version.
@@ -197,10 +197,7 @@ impl TestAcquisition {
         }
         let state = self.inner.state.lock().await;
         self.inner.active.load(super::Ordering::SeqCst)
-            && self
-                .inner
-                .deadline(&state, super::OPERATION_TIMEOUT)
-                .is_ok()
+            && self.inner.deadline(&state, LEASE_OPERATION_TIMEOUT).is_ok()
     }
     /// Returns remaining monotonic time to the next scheduled renewal.
     pub async fn renewal_due_in(&self) -> Duration {

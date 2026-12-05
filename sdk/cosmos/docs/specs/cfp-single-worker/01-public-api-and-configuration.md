@@ -1,38 +1,30 @@
 # Single-worker CFP - Public API and configuration
 
-> **Spec status:** Draft
-> **Revision:** 11
-> **Implementation:** Reconciliation required
-> **Last verified revision:** None
-> **Evidence:** Related implementation session `32129303-be82-408f-9770-5ca8f2da909c`, `files/revised-full-tests.log`; its 2026-11-24 local results predate the revised CFP start-option contract and do not verify this revision.
-> **Date:** 2026-11-19
-> **Updated:** 2026-12-02
-> **Author:** Not specified
-> **Scope:** `azure_data_cosmos` public API and local configuration validation
+> **Status:** Implemented (behind `unstable_change_feed_processor`)
+> **Owners:** Cosmos DB Rust SDK team
+> **Target crates:** `azure_data_cosmos`
+> **Updated:** 2026-12-03
 
 ## 1. Public API
 
 An application configures a processor, supplies an asynchronous handler, and
 builds a validated processor value. Construction does not contact the service,
 start background tasks, or invoke the handler. Invalid configuration produces
-the SDK's standard invalid-input error rather than a panic.
+the SDK's standard invalid-input error (`400 BadRequest`) rather than a panic.
 
-This increment establishes that public contract. It does not implement a running
-processor, native or Go support, balancing, or topology recovery. Those behaviors
-are developed separately. The API uses SDK-owned modes, items, diagnostics,
-clients, and errors. The application supplies a handler rather than requesting
-driver batches or manually acknowledging receipts.
+The API uses SDK-owned modes, items, diagnostics, clients, and errors. The
+application supplies a handler rather than requesting driver batches or manually
+acknowledging receipts. The earlier
+[batch-processing proposal](https://github.com/Azure/azure-sdk-for-rust/pull/5589)
+provides design context.
 
-The earlier [batch-processing proposal](https://github.com/Azure/azure-sdk-for-rust/pull/5589)
-provides design context. Existing scaffolding does not resolve the open API
-questions below.
-
-| Proposed type | Contract |
+| Public type | Contract |
 | --- | --- |
-| `ChangeFeedProcessorBuilder<T>` | The builder requires a source container, a `LeaseStoreOptions` selection, workload and worker names, a feed mode, and an async handler (`F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static`, `Fut: Future<Output = Result<()>> + Send + 'static`). The single `new(...)` constructor takes `LeaseStoreOptions` directly so the lease backing store is always explicit and abstracted. The handler and its future are type-erased internally so `F` and `Fut` do not appear on the builder or processor types. |
-| `ChangeFeedProcessor<T>` | The processor exposes `start().await`, `stop().await`, and `is_started()`. Its configuration, boxed handler, and lifecycle representation remain private. |
-| `ChangeFeedProcessorContext` | The context exposes the lease token and read diagnostics without granting ownership or checkpoint authority. |
-| `ChangeFeedCheckpointPolicy` | The policy is `Eager` or `Deferred { max_interval }`. The default is Deferred with a five-minute interval. |
+| `ChangeFeedProcessorBuilder<T>` | Single `new(...)` constructor taking `mode: ChangeFeedMode`, `monitored_container: ContainerClient`, `lease_store: LeaseStoreOptions`, `workload_name`, `worker_name`, and an async handler (`F: Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static`, `Fut: Future<Output = Result<()>> + Send + 'static`). Both `F` and `Fut` are type-erased internally so neither appears on the builder or processor types. |
+| `ChangeFeedProcessor<T>` | Exposes `start().await`, `stop().await`, `is_started()`, `diagnostics()`, and `Drop`. Configuration, boxed handler, and lifecycle state remain private. |
+| `ChangeFeedProcessorContext` | Owned, `Clone` callback context exposing `lease_token(&self) -> &str` and `diagnostics(&self) -> &DiagnosticsContext` (backed by `Arc<DiagnosticsContext>`, so callers may retain diagnostics past callback return by cloning or moving the context). Grants no ownership or checkpoint authority. |
+| `ChangeFeedCheckpointPolicy` | `#[non_exhaustive]` enum: `Eager` or `Deferred { max_interval }`. Defaults to `Deferred` with a five-minute interval (`ChangeFeedCheckpointPolicy::deferred()`). |
+| `LeaseStoreOptions` | `#[non_exhaustive]`, `Clone`, `SafeDebug` enum: `CosmosDb { lease_container }` or `DriverConfigured`. |
 
 ## 2. Configuration
 
@@ -65,58 +57,40 @@ them. Neither checkpoint policy makes application effects atomic with storage.
 
 ## 3. Lifecycle
 
-`build()` implements local validation in this increment. Once runtime support
-exists, `start()` will initialize or resume the workload and launch coordination.
-A successful start will not promise that a lease has been acquired or that the
-first batch has arrived.
+`build()` performs local validation with no I/O or spawned tasks.
 
-`stop()` will wait for outstanding work and required cleanup. Eager may abandon
-an unissued checkpoint. Deferred must flush accepted ordinary progress, subject
-to its committed-split replay exception. Neither policy permits saving
-unprocessed changes or introduces an implicit callback timeout.
+`start()` validates lease storage, initializes or resumes the workload, launches
+ownership maintenance, and starts the single-worker processing loop. Calling
+`start()` while already running is a no-op; overlapping start/stop transitions
+return `500 InternalServerError`. Dropping `start().await` mid-startup requests
+cancellation while background cleanup settles. A successful `start()` does not
+promise that a lease has been acquired or that the first batch has arrived.
 
-Until those runtime behaviors exist, `start()` and `stop()` must return explicit
-unsupported-operation errors, and `is_started()` must remain false. Unsupported
-behavior must not be represented by `todo!()`, panics, successful no-ops,
-permanently pending futures, or speculative driver stubs. The public documentation
-and release notes must state the limitation.
+`stop()` closes admission, cancels pending reads and callbacks, flushes
+accepted ordinary Deferred progress (subject to the split replay boundary),
+settles topology recovery, and releases leases. Calling `stop()` before `start()`
+is a no-op; concurrent and repeated `stop()` calls observe the same outcome.
 
-`is_started()` describes local lifecycle state, not service health or ownership.
-Dropping the processor releases ordinary local resources but cannot promise
-confirmed asynchronous cleanup. The API-only increment must not invent background
-tasks or cancellation machinery to simulate that cleanup.
+`is_started()` reports local lifecycle state, not service health or lease
+validity. `diagnostics()` returns a reader for the current or most recently
+stopped run (`None` before the first start). Dropping the processor requests
+cancellation but cannot promise confirmed asynchronous cleanup.
 
-## 4. Decisions required before API approval
+## 4. Verification
 
-One decision remains before the affected public API can be finalized (the
-handler-capture decision is resolved above, and minimum/maximum lease-count
-scale options are deferred to multi-worker balancing rather than exposed in the
-single-worker API):
+Covered by `azure_data_cosmos::feed::change_feed_processor::tests`,
+`azure_data_cosmos::feed::change_feed_processor_tests::processing::capturing_closure_handler_receives_typed_batches_without_globals`,
+and `tests/change_feed_lease_store.rs`:
 
-- The context's diagnostics accessor remains undecided. Its contract must
-  specify borrowed or owned access and explain whether diagnostics can survive
-  callback return. Do not promise retention or fabricate diagnostics to satisfy
-  tests before that lifetime contract is agreed.
-
-These are design decisions, not implementation choices delegated to an agent.
-The spec remains Draft. Record each accepted decision in the contract and its
-acceptance cases, and update the revision before finalizing the affected surface.
-Independent local validation may proceed when explicitly authorized.
-
-## 5. Acceptance
-
-The acceptance checks cover these observable outcomes:
-
-- Valid construction with either backend performs no I/O, launches no tasks,
-  and invokes no handler. Both capturing closures and `async fn` items construct
-  a `ChangeFeedProcessor<T>` with no `Fut` generic parameter.
-- Invalid names, incompatible modes and starts, and invalid timing fail locally
-  without overflow or panic. Zero idle delay remains valid.
-- Both orders of the Now and timestamp setters demonstrate last-call precedence.
-- Unavailable runtime operations return explicit unsupported errors, and the
-  started state remains false.
-- API review confirms that only Now and timestamp starts are exposed and that
-  SDK callers need no driver storage types.
-
-Follow the validation guidance in `index.md`. These checks prove local contracts,
-not service behavior, and do not resolve the open API decisions.
+- Valid construction with either `LeaseStoreOptions` variant performs no I/O,
+  launches no tasks, and invokes no handler; both capturing closures and
+  `async fn` items produce `ChangeFeedProcessor<T>` with no `Fut` parameter.
+- Blank names, incompatible `AllVersionsAndDeletes` + timestamp starts, and
+  zero/unrepresentable durations fail locally with `400 BadRequest`; zero idle
+  delay is valid.
+- Calling `with_start_from_now` and `with_start_time` in either order follows
+  last-call precedence.
+- Public API review (`azure_data_cosmos/api.md`) confirms only `Now` and
+  timestamp starts are exposed, `min_scale_count`/`max_scale_count` are
+  deferred to multi-worker balancing, and SDK callers need no driver storage
+  types.

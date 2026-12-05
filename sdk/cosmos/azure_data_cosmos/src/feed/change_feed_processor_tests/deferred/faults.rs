@@ -70,7 +70,7 @@ async fn deferred_completed_payloads_are_disposed_while_persistence_is_pending()
             let parent = entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
                 .into_iter()
-                .find(|entry| entry.id.starts_with("lease."))
+                .find(|entry| !entry.id.starts_with('.'))
                 .unwrap();
             let (release, wait) = oneshot::channel();
             *store.hold.lock().unwrap() = Some(wait);
@@ -110,7 +110,7 @@ async fn deferred_acknowledgment_admission_is_ordered_with_cancellation() -> Res
                 let parent = entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .into_iter()
-                    .find(|entry| entry.id.starts_with("lease."))
+                    .find(|entry| !entry.id.starts_with('.'))
                     .unwrap();
                 let baseline = in_lease(&fixture, &body(&parent), "baseline");
                 process(
@@ -170,7 +170,7 @@ async fn deferred_stop_retries_only_known_not_applied_and_never_releases_uncerta
                 let parent = entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .into_iter()
-                    .find(|entry| entry.id.starts_with("lease."))
+                    .find(|entry| !entry.id.starts_with('.'))
                     .unwrap();
                 let c1 = in_lease(&fixture, &body(&parent), "durable");
                 process(
@@ -193,7 +193,7 @@ async fn deferred_stop_retries_only_known_not_applied_and_never_releases_uncerta
                 settle_checkpoints(&runtime).await?;
                 store.attempts.lock().unwrap().clear();
                 store.replacements.store(0, Ordering::SeqCst);
-                store.retryable.store(true, Ordering::SeqCst);
+                store.retriable.store(true, Ordering::SeqCst);
                 let failures = match case {
                     "retry" => 5,
                     "exhaustion" => 6,
@@ -262,7 +262,7 @@ async fn deferred_stop_retries_only_known_not_applied_and_never_releases_uncerta
                 assert!(
                     records
                         .iter()
-                        .filter(|entry| entry.id.starts_with("lease.") && entry.id != parent.id)
+                        .filter(|entry| !entry.id.starts_with('.') && entry.id != parent.id)
                         .all(|entry| body(entry)["owner"].is_null()),
                     "other leases clean up independently"
                 );
@@ -289,7 +289,7 @@ async fn deferred_drain_waits_for_confirmed_renewal_and_preserves_its_version() 
             let parent = entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
                 .into_iter()
-                .find(|entry| entry.id.starts_with("lease."))
+                .find(|entry| !entry.id.starts_with('.'))
                 .unwrap();
             let baseline = in_lease(&fixture, &body(&parent), "durable");
             process(
@@ -303,7 +303,7 @@ async fn deferred_drain_waits_for_confirmed_renewal_and_preserves_its_version() 
             let leases = entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
                 .iter()
-                .filter(|entry| entry.id.starts_with("lease."))
+                .filter(|entry| !entry.id.starts_with('.'))
                 .count();
             until(|| async { Ok(clock.timers_due_in(Duration::from_secs(10)) == leases) }).await?;
             let release = store.hold_for(Phase::Renew, &parent.id, Outcome::Confirm);
@@ -324,7 +324,7 @@ async fn deferred_drain_waits_for_confirmed_renewal_and_preserves_its_version() 
                 Ok(entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .iter()
-                    .filter(|entry| entry.id.starts_with("lease.") && entry.id != parent.id)
+                    .filter(|entry| !entry.id.starts_with('.') && entry.id != parent.id)
                     .all(|entry| body(entry)["owner"].is_null()))
             })
             .await?;

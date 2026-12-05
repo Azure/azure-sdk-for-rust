@@ -19,7 +19,7 @@ use crate::options::FeedOptions;
 pub enum LeaseStoreOptions {
     /// Uses the built-in Cosmos provider with the supplied container's connection.
     CosmosDb {
-        /// Container partitioned by `/id` with default TTL `-1`.
+        /// Container partitioned by `/id` with no positive default TTL.
         lease_container: crate::ContainerClient,
     },
     /// Uses the provider already supplied in the source driver's configuration.

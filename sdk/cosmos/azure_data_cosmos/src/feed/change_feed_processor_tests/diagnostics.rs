@@ -129,8 +129,7 @@ async fn run_diagnostics_real_batches_keep_old_views_and_request_facts_without_a
                 .await?
                 .into_iter()
                 .find(|entry| {
-                    entry.id.starts_with("lease.")
-                        && Some(entry.id.as_str()) != failure.lease_token()
+                    !entry.id.starts_with('.') && Some(entry.id.as_str()) != failure.lease_token()
                 })
                 .unwrap();
             let peer_item = super::deferred::in_lease(&fixture, &body(&peer), "peer");
@@ -364,7 +363,7 @@ async fn run_diagnostics_request_handlers_are_optional_non_destructive_and_share
     let all = entries(fixture.store.as_ref(), &fixture.namespace).await?;
     assert!(all
         .iter()
-        .filter(|e| e.id.starts_with("lease."))
+        .filter(|e| !e.id.starts_with('.'))
         .all(|e| body(e)["owner"].is_null()));
     fixture.cleanup().await?;
     Ok(())

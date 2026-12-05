@@ -117,7 +117,7 @@ async fn source_io_times_out_at_six_seconds_without_ending_safe_ownership() -> R
             assert!(started.elapsed() >= Duration::from_secs(6));
             assert!(started.elapsed() < Duration::from_secs(8));
             let after=entries(fixture.store.as_ref(), &fixture.namespace).await?;
-            for entry in before.iter().filter(|entry|entry.id.starts_with("lease.")) {
+            for entry in before.iter().filter(|entry|!entry.id.starts_with('.')) {
                 let saved=after.iter().find(|saved|saved.id==entry.id).expect("lease retained after source timeout");
                 for field in ["owner","feed_range","continuation_token","processed_at"] {
                     assert_eq!(body(saved)[field],body(entry)[field],"source timeout cannot change safe progress; heartbeat maintenance remains independent");
@@ -174,7 +174,7 @@ async fn empty_200_page_bubbles_to_sdk_without_handler_and_invalid_json_fails_de
         let current = entries(fixture.store.as_ref(), &fixture.namespace).await?;
         Ok(empty_200.hit_count() == 1
             && current.iter().any(|entry| {
-                entry.id.starts_with("lease.")
+                !entry.id.starts_with('.')
                     && before
                         .iter()
                         .find(|prior| prior.id == entry.id)
@@ -192,7 +192,7 @@ async fn empty_200_page_bubbles_to_sdk_without_handler_and_invalid_json_fails_de
     );
     let after = entries(fixture.store.as_ref(), &fixture.namespace).await?;
     let mut updated = 0;
-    for entry in after.iter().filter(|entry| entry.id.starts_with("lease.")) {
+    for entry in after.iter().filter(|entry| !entry.id.starts_with('.')) {
         let prior = before.iter().find(|prior| prior.id == entry.id).unwrap();
         if body(entry)["continuation_token"] != body(prior)["continuation_token"] {
             assert!(
@@ -283,7 +283,7 @@ async fn eager_checkpoint_retries_persistence_without_repeating_callback_or_time
             store.replacements.store(0, Ordering::SeqCst);
             store.attempts.lock().unwrap().clear();
             store.fault_count.store(5, Ordering::SeqCst);
-            store.retryable.store(true, Ordering::SeqCst);
+            store.retriable.store(true, Ordering::SeqCst);
             let order = fixture.order("retry", 1);
             fixture
                 .source
@@ -325,7 +325,7 @@ async fn canceling_sdk_callback_abandons_progress_but_releases_safe_ownership() 
         processor.stop().await?;
         drop(sender);
         let after = entries(fixture.store.as_ref(), &fixture.namespace).await?;
-        for entry in after.iter().filter(|entry| entry.id.starts_with("lease.")) {
+        for entry in after.iter().filter(|entry| !entry.id.starts_with('.')) {
             let old = before.iter().find(|old| old.id == entry.id).unwrap();
             assert_eq!(
                 body(entry)["continuation_token"],
@@ -351,16 +351,16 @@ async fn incompatible_ingested_item_retains_a_progress_while_b_delivers() -> Res
             let records = entries(fixture.store.as_ref(), &fixture.namespace).await?;
             let a = records
                 .iter()
-                .find(|entry| entry.id.starts_with("lease."))
+                .find(|entry| !entry.id.starts_with('.'))
                 .unwrap();
             let value = body(a);
             let min: azure_data_cosmos_driver::models::EffectivePartitionKey = value["feed_range"]
-                ["range"]["min"]
+                ["Range"]["min"]
                 .as_str()
                 .unwrap()
                 .try_into()?;
             let max: azure_data_cosmos_driver::models::EffectivePartitionKey = value["feed_range"]
-                ["range"]["max"]
+                ["Range"]["max"]
                 .as_str()
                 .unwrap()
                 .try_into()?;
@@ -463,7 +463,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
             .split('.')
             .next()
             .unwrap();
-        let context = super::InitializationTestContext::new(
+        let context = super::BootstrapTestContext::new(
             &fixture.run,
             account_id,
             container.database_rid(),
@@ -471,7 +471,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
             ranges,
             azure_core::time::OffsetDateTime::UNIX_EPOCH,
         );
-        let options = super::driver::bootstrap::WorkloadInitializationOptions {
+        let options = super::driver::bootstrap::BootstrapOptions {
             workload_name: fixture.run.clone(),
             worker_name: "worker".into(),
             feed_mode: ChangeFeedMode::LatestVersion,
@@ -518,7 +518,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
         let id = batch.lease_id();
         let before = fixture.store.read(&fixture.namespace, &id).await?.unwrap();
         store.fault_count.store(6, Ordering::SeqCst);
-        store.retryable.store(true, Ordering::SeqCst);
+        store.retriable.store(true, Ordering::SeqCst);
         let mut acknowledgment =
             Box::pin(batch.acknowledge(Some(azure_core::time::OffsetDateTime::now_utc())));
         assert!(futures::poll!(acknowledgment.as_mut()).is_pending());
@@ -558,7 +558,7 @@ async fn first_and_resumed_empty_pages_issue_only_one_source_page_in_both_modes(
             let leases = entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
                 .iter()
-                .filter(|entry| entry.id.starts_with("lease."))
+                .filter(|entry| !entry.id.starts_with('.'))
                 .count();
             let before_polls = fixture.setup.observer.polls.load(Ordering::SeqCst);
             fixture.prime_driver(&driver).await?;
@@ -568,7 +568,7 @@ async fn first_and_resumed_empty_pages_issue_only_one_source_page_in_both_modes(
                 "initial Now 304 must issue one source poll per lease without priming/prefetch or bubbling up"
             );
             let after_initial = entries(fixture.store.as_ref(), &fixture.namespace).await?;
-            for entry in after_initial.iter().filter(|e| e.id.starts_with("lease.")) {
+            for entry in after_initial.iter().filter(|e| !e.id.starts_with('.')) {
                 assert!(body(entry)["continuation_token"].is_string());
                 assert!(
                     body(entry)["processed_at"].is_string(),
@@ -887,7 +887,7 @@ impl Fixture {
             .unwrap()
             .to_ascii_lowercase();
         let namespace = format!(
-            "{run}|{account_id}|{}|{}",
+            "{run}_{account_id}_{}_{}",
             reference.database_rid(),
             reference.rid()
         );
@@ -955,7 +955,7 @@ pub(super) struct CheckpointStore {
     pub(super) fault_count: AtomicU32,
     pub(super) unknown: bool,
     pub(super) replacements: AtomicU32,
-    pub(super) retryable: std::sync::atomic::AtomicBool,
+    pub(super) retriable: std::sync::atomic::AtomicBool,
     pub(super) attempts: Mutex<Vec<(String, String)>>,
     pub(super) acquisitions: Mutex<HashMap<String, u32>>,
 }
@@ -968,7 +968,7 @@ impl CheckpointStore {
             fault_count: AtomicU32::new(0),
             unknown,
             replacements: AtomicU32::new(0),
-            retryable: std::sync::atomic::AtomicBool::new(false),
+            retriable: std::sync::atomic::AtomicBool::new(false),
             attempts: Mutex::new(Vec::new()),
             acquisitions: Mutex::new(HashMap::new()),
         })
@@ -1071,10 +1071,10 @@ impl ChangeFeedLeaseStore for CheckpointStore {
                         azure_core::http::StatusCode::ServiceUnavailable,
                     ))
                     .with_source(CheckpointFailure(LeaseStoreErrorClassification {
-                        retry_disposition: if self.retryable.load(Ordering::SeqCst) {
-                            LeaseStoreRetryDisposition::Retryable
+                        retry_disposition: if self.retriable.load(Ordering::SeqCst) {
+                            LeaseStoreRetryDisposition::Retriable
                         } else {
-                            LeaseStoreRetryDisposition::NonRetryable
+                            LeaseStoreRetryDisposition::NonRetriable
                         },
                         write_outcome: outcome,
                     }))
@@ -1120,7 +1120,7 @@ async fn sdk_callback_then_checkpoint_barrier_blocks_the_next_page_and_preserves
                 let current = entries(store.as_ref(), &fixture.namespace).await?;
                 Ok(current
                     .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
+                    .filter(|entry| !entry.id.starts_with('.'))
                     .all(|entry| {
                         let old = before.iter().find(|old| old.id == entry.id).unwrap();
                         body(entry)["last_heartbeat_at"] != body(old)["last_heartbeat_at"]
@@ -1224,7 +1224,7 @@ async fn exhausted_a_poll_moves_behind_b_and_resumes_saved_progress_without_reac
                 let leases: Vec<_> = entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .into_iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
+                    .filter(|entry| !entry.id.starts_with('.'))
                     .collect();
                 assert!(leases.len() >= 2, "A/B require distinct partition leases");
                 let a = leases[0].id.clone();
@@ -1255,7 +1255,7 @@ async fn exhausted_a_poll_moves_behind_b_and_resumes_saved_progress_without_reac
                 until(|| async { Ok(entered.load(Ordering::SeqCst) > 0) }).await?;
                 let (_, source) = fixture.source.change_feed_source();
                 let definition = source.partition_key_definition();
-                let bounds = &body(&leases[0])["feed_range"]["range"];
+                let bounds = &body(&leases[0])["feed_range"]["Range"];
                 let mut a_order = None;
                 let mut b_order = None;
                 for index in 0..200 {
@@ -1308,7 +1308,7 @@ async fn exhausted_a_poll_moves_behind_b_and_resumes_saved_progress_without_reac
                     let records = entries(fixture.store.as_ref(), &fixture.namespace).await?;
                     Ok(records
                         .iter()
-                        .filter(|entry| entry.id.starts_with("lease."))
+                        .filter(|entry| !entry.id.starts_with('.'))
                         .all(|entry| {
                             let old = renewal_baseline
                                 .iter()
@@ -1472,7 +1472,7 @@ impl Fixture {
             Ok(leases
                 .iter()
                 .filter(|entry| {
-                    entry.id.starts_with("lease.") && body(entry)["continuation_token"].is_string()
+                    !entry.id.starts_with('.') && body(entry)["continuation_token"].is_string()
                 })
                 .count()
                 == ranges.len())
@@ -1551,7 +1551,7 @@ impl Fixture {
                 driver.clone(),
                 container.clone(),
                 self.store.clone(),
-                super::driver::bootstrap::WorkloadInitializationOptions {
+                super::driver::bootstrap::BootstrapOptions {
                     workload_name: self.run.clone(),
                     worker_name: "worker".into(),
                     feed_mode: mode,
@@ -2215,7 +2215,7 @@ async fn sdk_avad_ttl_ingestion_observes_service_expiration_and_durable_progress
                         Err(error) => return Err(error),
                     }
                     eprintln!("AVAD TTL source-poll observation: cosmos_lease_store={cosmos}, evidence={:?}", polls.lock().unwrap());
-                    for entry in entries(fixture.store.as_ref(), &fixture.namespace).await?.into_iter().filter(|entry| entry.id.starts_with("lease.")) {
+                    for entry in entries(fixture.store.as_ref(), &fixture.namespace).await?.into_iter().filter(|entry| !entry.id.starts_with('.')) {
                         eprintln!("AVAD TTL saved-progress observation: cosmos_lease_store={cosmos}, id={}, record={}", entry.id, body(&entry));
                     }
                 }

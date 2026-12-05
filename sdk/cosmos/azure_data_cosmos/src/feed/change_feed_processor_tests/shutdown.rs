@@ -109,7 +109,7 @@ async fn cancellation_before_dispatch_and_after_success_never_checkpoints_the_tu
                 for saved in entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
+                    .filter(|entry| !entry.id.starts_with('.'))
                 {
                     let old = before.iter().find(|entry| entry.id == saved.id).unwrap();
                     assert_eq!(
@@ -287,7 +287,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                 let leases = entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
+                    .filter(|entry| !entry.id.starts_with('.'))
                     .count();
                 fixture.prime_driver(&first).await?;
                 first.stop().await?;
@@ -346,7 +346,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                         Ok(entries(fixture.store.as_ref(), &fixture.namespace)
                             .await?
                             .iter()
-                            .filter(|entry| entry.id.starts_with("lease.") && entry.id != call.id)
+                            .filter(|entry| !entry.id.starts_with('.') && entry.id != call.id)
                             .all(|entry| body(entry)["owner"].is_null()))
                     })
                     .await?;
@@ -355,7 +355,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                 release.send(()).unwrap();
                 assert_eq!(stop.await.is_err(), unknown);
                 let after = entries(fixture.store.as_ref(), &fixture.namespace).await?;
-                for saved in after.iter().filter(|entry| entry.id.starts_with("lease.")) {
+                for saved in after.iter().filter(|entry| !entry.id.starts_with('.')) {
                     let before = original.iter().find(|entry| entry.id == saved.id).unwrap();
                     assert_eq!(
                         body(saved)["continuation_token"],
@@ -442,7 +442,7 @@ async fn source_io_and_retry_wait_cancellation_discard_turns_and_resume_saved_pr
                 for saved in entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
+                    .filter(|entry| !entry.id.starts_with('.'))
                 {
                     let old = before.iter().find(|entry| entry.id == saved.id).unwrap();
                     assert_eq!(
@@ -471,7 +471,7 @@ async fn canceled_initializer_cleanup_is_admitted_even_when_its_deadline_equals_
             let store = BarrierStore::new(setup.provider().await?);
             let context = super::context();
             let mut options = super::options("initializer");
-            options.bootstrap_timeout = std::time::Duration::from_secs(5);
+            options.bootstrap_timeout = std::time::Duration::from_secs(30);
             options.feed_mode = mode;
             let cancellation =
                 azure_data_cosmos_driver::change_feed::cancellation::RunCancellation::default();
@@ -695,7 +695,7 @@ impl BarrierStore {
                         azure_core::http::StatusCode::ServiceUnavailable,
                     ))
                     .with_source(Failure(LeaseStoreErrorClassification {
-                        retry_disposition: LeaseStoreRetryDisposition::Retryable,
+                        retry_disposition: LeaseStoreRetryDisposition::Retriable,
                         write_outcome: if barrier.after_application {
                             LeaseStoreWriteOutcome::Unknown
                         } else {
@@ -750,7 +750,7 @@ impl ChangeFeedLeaseStore for BarrierStore {
         while let Some(cause) = source {
             if cause.is::<CancellationFailure>() {
                 return LeaseStoreErrorClassification {
-                    retry_disposition: LeaseStoreRetryDisposition::Retryable,
+                    retry_disposition: LeaseStoreRetryDisposition::Retriable,
                     write_outcome: LeaseStoreWriteOutcome::Unknown,
                 };
             }
@@ -912,7 +912,7 @@ async fn dropped_release_waits_share_confirmation_or_uncertainty_without_duplica
                 for saved in entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
+                    .filter(|entry| !entry.id.starts_with('.'))
                 {
                     let old = before.iter().find(|entry| entry.id == saved.id).unwrap();
                     assert!(body(saved)["owner"].is_null());
@@ -1014,7 +1014,7 @@ async fn stopping_after_callback_failure_or_panic_restarts_from_baseline_without
                 for saved in entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
+                    .filter(|entry| !entry.id.starts_with('.'))
                 {
                     let old = before.iter().find(|entry| entry.id == saved.id).unwrap();
                     assert_eq!(
@@ -1103,10 +1103,7 @@ async fn startup_cancellation_retains_applied_documents_and_cleans_only_confirme
                 processor.stop().await?;
                 let after = entries(store.inner.as_ref(), &fixture.namespace).await?;
                 assert!(!after.iter().any(|entry| entry.id == ".lock"));
-                for old in applied
-                    .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
-                {
+                for old in applied.iter().filter(|entry| !entry.id.starts_with('.')) {
                     let saved = after.iter().find(|saved| saved.id == old.id).unwrap();
                     assert_eq!(
                         body(old)["continuation_token"],
@@ -1187,7 +1184,7 @@ async fn callback_cancellation_replays_saved_progress_after_dropped_stop_wait() 
             for saved in entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
                 .iter()
-                .filter(|entry| entry.id.starts_with("lease."))
+                .filter(|entry| !entry.id.starts_with('.'))
             {
                 let old = before.iter().find(|old| old.id == saved.id).unwrap();
                 assert_eq!(
@@ -1264,7 +1261,7 @@ async fn checkpoint_cancellation_settles_actual_application_and_releases_other_l
                 drop(stop);
                 if before
                     .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
+                    .filter(|entry| !entry.id.starts_with('.'))
                     .count()
                     > 1
                 {
@@ -1272,7 +1269,7 @@ async fn checkpoint_cancellation_settles_actual_application_and_releases_other_l
                         Ok(entries(fixture.store.as_ref(), &fixture.namespace)
                             .await?
                             .iter()
-                            .filter(|entry| entry.id.starts_with("lease.") && entry.id != call.id)
+                            .filter(|entry| !entry.id.starts_with('.') && entry.id != call.id)
                             .all(|entry| body(entry)["owner"].is_null()))
                     })
                     .await?;
@@ -1404,7 +1401,7 @@ async fn restart_without_saved_progress_establishes_fresh_now_but_invalid_tokens
             for entry in entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
                 .iter()
-                .filter(|entry| entry.id.starts_with("lease."))
+                .filter(|entry| !entry.id.starts_with('.'))
             {
                 assert!(body(entry)["continuation_token"].is_null());
             }
@@ -1438,7 +1435,7 @@ async fn restart_without_saved_progress_establishes_fresh_now_but_invalid_tokens
             for entry in entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
                 .iter()
-                .filter(|entry| entry.id.starts_with("lease."))
+                .filter(|entry| !entry.id.starts_with('.'))
             {
                 let mut value = body(entry);
                 value["continuation_token"] = Value::String("invalid-saved-token".into());

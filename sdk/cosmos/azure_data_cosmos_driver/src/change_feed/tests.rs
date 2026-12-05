@@ -89,7 +89,7 @@ impl ChangeFeedLeaseStore for ScriptedStore {
             return classification.classification;
         }
         LeaseStoreErrorClassification {
-            retry_disposition: LeaseStoreRetryDisposition::NonRetryable,
+            retry_disposition: LeaseStoreRetryDisposition::NonRetriable,
             write_outcome: LeaseStoreWriteOutcome::NotApplied,
         }
     }
@@ -239,8 +239,8 @@ async fn injected_provider_preserves_replace_outcomes_and_error_diagnostics() ->
 #[tokio::test]
 async fn classifications_remain_independent_for_overlapping_failures() -> crate::Result<()> {
     for retry_disposition in [
-        LeaseStoreRetryDisposition::Retryable,
-        LeaseStoreRetryDisposition::NonRetryable,
+        LeaseStoreRetryDisposition::Retriable,
+        LeaseStoreRetryDisposition::NonRetriable,
     ] {
         for write_outcome in [
             LeaseStoreWriteOutcome::NotApplied,
@@ -251,10 +251,10 @@ async fn classifications_remain_independent_for_overlapping_failures() -> crate:
                 write_outcome,
             };
             let other = LeaseStoreErrorClassification {
-                retry_disposition: if retry_disposition == LeaseStoreRetryDisposition::Retryable {
-                    LeaseStoreRetryDisposition::NonRetryable
+                retry_disposition: if retry_disposition == LeaseStoreRetryDisposition::Retriable {
+                    LeaseStoreRetryDisposition::NonRetriable
                 } else {
-                    LeaseStoreRetryDisposition::Retryable
+                    LeaseStoreRetryDisposition::Retriable
                 },
                 write_outcome: if write_outcome == LeaseStoreWriteOutcome::NotApplied {
                     LeaseStoreWriteOutcome::Unknown

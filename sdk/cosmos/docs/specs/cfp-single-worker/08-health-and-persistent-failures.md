@@ -1,12 +1,9 @@
 # Single-worker CFP - Health and persistent failures
 
-> **Spec status:** Draft
-> **Revision:** 11
-> **Implementation:** Verified
-> **Last verified revision:** 11
-> **Evidence:** Session 32129303-be82-408f-9770-5ca8f2da909c; explicitly authorized uncommitted revision-11 implementation and scoped verification in `08r11-validation-report.txt`. Local all-feature suites: 5,173 passed, 0 failed, 492 ignored; 14 new focused functions and a compiled C ABI consumer cover retention, run association, privacy, copying, and native buffer/lifetime rules. Scoped build, strict Clippy, docs, API and analyzer checks passed. Native coverage is diagnostic-boundary only, not a native/Go processor or host integration; live-service coverage is unexecuted. Earlier timestamp/TTL gaps remain separate. Prior evidence: None.
-> **Date:** 2026-12-01
-> **Updated:** 2026-12-01
+> **Status:** Implemented (behind `unstable_change_feed_processor`)
+> **Owners:** Cosmos DB Rust SDK team
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::diagnostics`), `azure_data_cosmos`, `azure_data_cosmos_driver_native`
+> **Updated:** 2026-12-03
 
 ## 1. What customers need to explain
 
@@ -192,7 +189,7 @@ out. It is not a prediction made before the checkpoint's outcome was observed.
   "worker_name": "orders-worker-01",
   "failures": [
     {
-      "lease_token": "lease.00.80",
+      "lease_token": "00-80",
       "phase": "checkpoint",
       "observed_at": "2026-12-01T16:47:30Z",
       "message": "Checkpoint write timed out. Whether it was saved is unknown. This worker stopped processing the lease."
@@ -523,17 +520,17 @@ An application callback begins and then returns an error:
 ```text
 2026-12-01T16:45:02.095Z TRACE cfp.phase_started
   message="Application callback started."
-  workload_name=orders worker_name=orders-worker-01 lease_token=lease.00.80
+  workload_name=orders worker_name=orders-worker-01 lease_token=00-80
   phase=application_callback
 
 2026-12-01T16:45:02.120Z WARN cfp.failure
   message="The application handler returned an error. The batch was not acknowledged."
-  workload_name=orders worker_name=orders-worker-01 lease_token=lease.00.80
+  workload_name=orders worker_name=orders-worker-01 lease_token=00-80
   phase=application_callback
 
 2026-12-01T16:45:02.120Z TRACE cfp.phase_completed
   message="Application callback completed with an error."
-  workload_name=orders worker_name=orders-worker-01 lease_token=lease.00.80
+  workload_name=orders worker_name=orders-worker-01 lease_token=00-80
   phase=application_callback
 ```
 
@@ -551,7 +548,7 @@ A restart that has no saved continuation explains its initial-position choice:
 
 2026-12-01T16:46:00.000Z INFO cfp.start_position_selected
   message="Starting from Now because this lease has no saved continuation."
-  workload_name=orders worker_name=orders-worker-01 lease_token=lease.00.80
+  workload_name=orders worker_name=orders-worker-01 lease_token=00-80
   phase=source_read
 ```
 
@@ -565,7 +562,7 @@ For a callback that remains pending, the relevant record can instead be:
 ```text
 2026-12-01T16:46:05.000Z TRACE cfp.phase_started
   message="Application callback started."
-  workload_name=orders worker_name=orders-worker-01 lease_token=lease.00.80
+  workload_name=orders worker_name=orders-worker-01 lease_token=00-80
   phase=application_callback
 ```
 
@@ -582,7 +579,7 @@ outcome is unknown. Its failure record is different from a callback failure:
 ```text
 2026-12-01T16:47:30Z WARN cfp.failure
   message="Checkpoint write timed out. Whether it was saved is unknown. This worker stopped processing the lease."
-  workload_name=orders worker_name=orders-worker-01 lease_token=lease.00.80
+  workload_name=orders worker_name=orders-worker-01 lease_token=00-80
   phase=checkpoint
 ```
 
@@ -647,87 +644,23 @@ write is confirmed. Applications must not construct, modify, or compare these
 opaque strings to infer progress. Base64 encoding is not encryption. Actual
 continuations remain excluded from ordinary logs and the exported failure snapshot.
 
-## 6. Acceptance
+## 6. Verification
 
-Reuse real failure fixtures and a test log sink. Assert the event names, customer
-dimensions, phases, observation times, and useful error messages above. Unknown
-checkpoint outcomes and consequential processor actions must remain explicit in
-the message. Do not compare the
-application formatter's whitespace or timestamp prefix, or require arbitrary
-backend exception text. Retain the checkpoint and ownership regression tests.
+Covered by `azure_data_cosmos_driver::change_feed::diagnostics::tests`,
+`feed::change_feed_processor_tests::diagnostics`, and the native C ABI tests in
+`azure_data_cosmos_driver_native`:
 
-- Fail a callback and a source read separately. The correct layer and phase must
-  record each failure. Logs must distinguish delivery, callback failure,
-  abandonment, and the absence of a successful checkpoint.
-- Apply a checkpoint and lose its response. The snapshot and logs must preserve
-  uncertainty, explain authority invalidation and suppressed release, and never
-  report false checkpoint success.
-- Generate thousands of concurrent failures across many leases and workers.
-  Each worker retains at most one consistent latest record for each phase.
-  A newer failure for a different lease replaces that phase's older record,
-  while another phase or worker remains unchanged. No per-lease history, retained
-  exception graph, or batch payload accumulates. Success does not erase a failure.
-- Vary the lengths of workload names, worker names, lease tokens, and sanitized
-  messages. Their full values survive snapshot reads without a new diagnostic
-  length limit, hashing, or truncation. Assert retained record counts rather than
-  a fixed allocation size. Separately verify that credentials, item bodies, and
-  raw tokens remain excluded.
-- Copy snapshots through SDK and native adapters. Customer dimensions, phase,
-  failure time, and complete message must agree. Validate buffer capacity,
-  unknown phase-code handling, and lifetimes.
-  Returned copies must outlive the worker without retaining its tasks.
-- Deliver a real typed batch and obtain the proposed reader through
-  `ChangeFeedProcessorContext::diagnostics()`, without registering a
-  `DiagnosticsHandler`. Verify that the reader belongs to the originating run
-  and that a missing association is reported rather than treated as empty state.
-- Read a snapshot inside the processing callback. It must not claim that this
-  callback completed or that its checkpoint succeeded. Record a later failure
-  and read again: the new copy may change, but the prior copy and original
-  source-read latency, charge, retry history, and response remain unchanged.
-- Verify that the snapshot can contain another lease's failure without attributing
-  it to the current batch. Its lease token must identify the affected lease,
-  not be copied from the batch reading the snapshot.
-- Verify the exact configured workload and reporting worker names on every log
-  and snapshot. Lease-scoped records retain the affected lease token, while
-  worker-wide records omit it. Test multiple leases, shared clients, restart,
-  and parent-to-child handoff without mixing these identities.
-- Register a request-diagnostics handler and use the same optional diagnostics
-  accessor. Reading remains non-destructive, repeated reads may contain the same
-  failure time and message, and no new observer API or callback invocation is required.
-- Share a client between processors and issue unrelated requests. Each CFP
-  callback must see only its originating run's reader, and unrelated callbacks
-  must not receive one. Restart must not redirect a retained old-run reader.
-- Run the callback before a higher-level phase records its failure. Verify that
-  the callback does not invent that outcome and that an independent subsequent
-  snapshot can see it. No synthetic request completion is emitted to deliver it.
-- Return no reader before the first admitted run, preserve diagnostic state after
-  failed initialization, and retain the stopped run until a new run is admitted.
-  Read errors must not be replaced with successful empty snapshots.
-- Hold a callback or storage operation pending. Its start must be observable
-  before completion, without inventing a failure merely because it is pending.
-  A complete captured log sequence must identify the waiting phase. An independent
-  snapshot read must finish without waiting for that operation or its lease lock.
-  Starting or holding the operation without a failure must not create another
-  retained record or change the phase's retained failure time and message.
-- Exercise an empty page, a source-read failure, a deserialization failure, and
-  failed initialization. Independent access must remain available without
-  invoking a synthetic processing callback or changing acknowledgment behavior.
-- Free a native batch completion after obtaining an owned snapshot or independent
-  reader. The owned value remains usable, while the borrowed `CosmosDiagnostics`
-  pointer is no longer valid. Retaining a reader must not retain the batch payload.
-- Capture the structured events above. Verify their required fields, severity,
-  confirmed-versus-unknown persistence explanations, and absence of raw
-  tokens or item data. The callback sample reports retained state, not a guarantee
-  that every intervening failure was delivered.
-- Render the application's JSON projection. It must contain only workload name,
-  worker name, and a list of populated phase records. Each record contains its
-  phase, observation time, message, and lease token when applicable. Empty phases
-  are omitted, and no diagnostic IDs or additional metadata appear.
-- Fail the copy of a required driver or adapter state. The customer snapshot must
-  report the error rather than appear complete with missing records. Repeated
-  successful reads preserve the original failure time and do not emit new
-  runtime failure events.
-- Validate the synthetic continuation's encoding against its decoded example.
+- Bounded per-phase latest-failure retention under concurrent multi-lease
+  failures (no per-lease history, exception-graph retention, or truncation of
+  customer dimensions/sanitized messages; credentials, item bodies, and raw
+  continuations excluded).
+- Run-scoped association across `ChangeFeedProcessor::diagnostics()`,
+  `ChangeFeedProcessorContext::diagnostics()`, and optional `DiagnosticsHandler`
+  observers (non-destructive, independent snapshot copies, safe across restart
+  and observer panics, no synthetic callbacks for empty/failed polls).
+- Structured `cfp.*` tracing events with required fields and severity,
+  confirmed vs. unknown persistence wording, and C ABI snapshot copying,
+  buffer-capacity checks, and lifetime isolation.
   This is a documentation check, not service-resume evidence. Check that real
   continuations remain absent from the log and failure-snapshot export paths.
 - Disable logs, stop, and restart. Snapshots must still work, reads must not

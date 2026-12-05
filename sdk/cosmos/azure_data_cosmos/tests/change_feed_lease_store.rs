@@ -54,7 +54,7 @@ impl CustomerStore {
 impl ChangeFeedLeaseStore for CustomerStore {
     fn classify_error(&self, _: &CosmosError) -> LeaseStoreErrorClassification {
         LeaseStoreErrorClassification {
-            retry_disposition: LeaseStoreRetryDisposition::NonRetryable,
+            retry_disposition: LeaseStoreRetryDisposition::NonRetriable,
             write_outcome: LeaseStoreWriteOutcome::NotApplied,
         }
     }
@@ -214,8 +214,107 @@ async fn selected_binding_is_retained_and_never_falls_back_after_provider_failur
     )
     .build()?;
     assert_eq!(store.client.calls.load(Ordering::SeqCst), 1);
-    let error = cosmos.start().await.unwrap_err();
-    assert!(error.to_string().contains("default TTL -1"));
+    cosmos.start().await?;
+    cosmos.stop().await?;
     assert_eq!(store.client.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cosmos_lease_container_validation_allows_disabled_or_no_default_ttl_and_rejects_positive_ttl_or_wrong_pk(
+) -> Result<()> {
+    use azure_data_cosmos::models::{ContainerProperties, TimeToLive};
+
+    let (database, source) = source_fixture::database_and_source().await?;
+
+    database
+        .create_container(
+            ContainerProperties::new("leases-ttl-off", "/id".into()),
+            None,
+        )
+        .await?;
+    let disabled_client = database.container_client("leases-ttl-off", None).await?;
+    let proc_disabled = ChangeFeedProcessorBuilder::new(
+        ChangeFeedMode::LatestVersion,
+        source.clone(),
+        LeaseStoreOptions::CosmosDb {
+            lease_container: disabled_client,
+        },
+        "ttl-off",
+        "worker",
+        handle_changes,
+    )
+    .build()?;
+    proc_disabled.start().await?;
+    proc_disabled.stop().await?;
+
+    database
+        .create_container(
+            ContainerProperties::new("leases-ttl-minus-one", "/id".into())
+                .with_default_ttl(TimeToLive::NoDefault),
+            None,
+        )
+        .await?;
+    let no_default_client = database
+        .container_client("leases-ttl-minus-one", None)
+        .await?;
+    let proc_no_default = ChangeFeedProcessorBuilder::new(
+        ChangeFeedMode::LatestVersion,
+        source.clone(),
+        LeaseStoreOptions::CosmosDb {
+            lease_container: no_default_client,
+        },
+        "ttl-minus-one",
+        "worker",
+        handle_changes,
+    )
+    .build()?;
+    proc_no_default.start().await?;
+    proc_no_default.stop().await?;
+
+    database
+        .create_container(
+            ContainerProperties::new("leases-ttl-positive", "/id".into())
+                .with_default_ttl(TimeToLive::Seconds(60)),
+            None,
+        )
+        .await?;
+    let positive_client = database
+        .container_client("leases-ttl-positive", None)
+        .await?;
+    let proc_positive = ChangeFeedProcessorBuilder::new(
+        ChangeFeedMode::LatestVersion,
+        source.clone(),
+        LeaseStoreOptions::CosmosDb {
+            lease_container: positive_client,
+        },
+        "ttl-positive",
+        "worker",
+        handle_changes,
+    )
+    .build()?;
+    let error = proc_positive.start().await.unwrap_err();
+    assert!(error.to_string().contains("positive default TTL"));
+
+    database
+        .create_container(
+            ContainerProperties::new("leases-wrong-pk", "/pk".into()),
+            None,
+        )
+        .await?;
+    let wrong_pk_client = database.container_client("leases-wrong-pk", None).await?;
+    let proc_wrong_pk = ChangeFeedProcessorBuilder::new(
+        ChangeFeedMode::LatestVersion,
+        source,
+        LeaseStoreOptions::CosmosDb {
+            lease_container: wrong_pk_client,
+        },
+        "wrong-pk",
+        "worker",
+        handle_changes,
+    )
+    .build()?;
+    let error = proc_wrong_pk.start().await.unwrap_err();
+    assert!(error.to_string().contains("/id partitioning"));
     Ok(())
 }

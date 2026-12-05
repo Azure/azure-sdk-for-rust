@@ -25,7 +25,7 @@ use azure_core::{
 use azure_data_cosmos_driver::{
     change_feed::{
         self as driver,
-        bootstrap::{test_support::InitializationTestContext, WorkloadInitializationOptions},
+        bootstrap::{test_support::BootstrapTestContext, BootstrapOptions},
         ChangeFeedLeaseStore, CosmosLeaseStore, LeaseStoreEntry, LeaseStoreErrorClassification,
         LeaseStoreMutation, LeaseStorePage, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
     },
@@ -90,7 +90,7 @@ impl MapStore {
 impl ChangeFeedLeaseStore for MapStore {
     fn classify_error(&self, _: &CosmosError) -> LeaseStoreErrorClassification {
         LeaseStoreErrorClassification {
-            retry_disposition: LeaseStoreRetryDisposition::NonRetryable,
+            retry_disposition: LeaseStoreRetryDisposition::NonRetriable,
             write_outcome: LeaseStoreWriteOutcome::Unknown,
         }
     }
@@ -475,9 +475,9 @@ fn ranges(split: bool) -> Vec<PartitionKeyRange> {
         .collect()
 }
 
-fn context() -> InitializationTestContext {
+fn context() -> BootstrapTestContext {
     let workload = format!("orders-{}", uuid::Uuid::new_v4().simple());
-    InitializationTestContext::new(
+    BootstrapTestContext::new(
         &workload,
         "EXAMPLE.documents.azure.com",
         "database-rid",
@@ -530,8 +530,8 @@ async fn drive_until<F: Future<Output = Result<()>>>(
     })?
 }
 
-fn options(worker: &str) -> WorkloadInitializationOptions {
-    WorkloadInitializationOptions {
+fn options(worker: &str) -> BootstrapOptions {
+    BootstrapOptions {
         workload_name: "orders".into(),
         worker_name: worker.into(),
         feed_mode: ChangeFeedMode::LatestVersion,
@@ -761,14 +761,14 @@ async fn provider_races(store: &dyn driver::ChangeFeedLeaseStore, ns: &str) -> R
 fn assert_leases(records: &[driver::LeaseStoreEntry], ns: &str) {
     let leases: Vec<_> = records
         .iter()
-        .filter(|entry| entry.id.starts_with("lease."))
+        .filter(|entry| !entry.id.starts_with('.'))
         .collect();
     assert_eq!(
         leases
             .iter()
             .map(|entry| entry.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["lease..40", "lease.40.80", "lease.80.C0", "lease.C0.FF"]
+        vec!["-40", "40-80", "80-C0", "C0-FF"]
     );
     for lease in leases {
         let value = body(lease);
@@ -781,8 +781,6 @@ fn assert_leases(records: &[driver::LeaseStoreEntry], ns: &str) {
             "continuation_token",
             "last_heartbeat_at",
             "processed_at",
-            "created_by_handoff_id",
-            "pending_handoff_id",
         ] {
             assert_eq!(
                 value.get(field),

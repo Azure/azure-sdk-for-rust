@@ -21,7 +21,7 @@ use std::{
 };
 use time::OffsetDateTime;
 
-const IDS: [&str; 3] = ["lease..40", "lease.40.80", "lease.80.FF"];
+const IDS: [&str; 3] = ["-40", "40-80", "80-FF"];
 
 async fn prepare(cosmos: bool) -> Result<(Setup, Arc<dyn ChangeFeedLeaseStore>, String)> {
     let setup = Setup::new(cosmos).await?;
@@ -441,7 +441,7 @@ async fn six_call_retry_limit_unknown_writes_and_failed_release() -> Result<()> 
         observed.fault(
             IDS[0],
             5,
-            LeaseStoreRetryDisposition::Retryable,
+            LeaseStoreRetryDisposition::Retriable,
             LeaseStoreWriteOutcome::NotApplied,
         );
         let acquisition = clock
@@ -454,7 +454,7 @@ async fn six_call_retry_limit_unknown_writes_and_failed_release() -> Result<()> 
         observed.fault(
             IDS[0],
             6,
-            LeaseStoreRetryDisposition::Retryable,
+            LeaseStoreRetryDisposition::Retriable,
             LeaseStoreWriteOutcome::NotApplied,
         );
         assert!(acquisition.heartbeat().await.is_err());
@@ -465,7 +465,7 @@ async fn six_call_retry_limit_unknown_writes_and_failed_release() -> Result<()> 
         observed.fault(
             IDS[1],
             1,
-            LeaseStoreRetryDisposition::Retryable,
+            LeaseStoreRetryDisposition::Retriable,
             LeaseStoreWriteOutcome::Unknown,
         );
         assert!(clock
@@ -489,7 +489,7 @@ async fn six_call_retry_limit_unknown_writes_and_failed_release() -> Result<()> 
         observed.fault(
             IDS[2],
             1,
-            LeaseStoreRetryDisposition::Retryable,
+            LeaseStoreRetryDisposition::Retriable,
             LeaseStoreWriteOutcome::Unknown,
         );
         assert!(release.release().await.is_err());
@@ -539,7 +539,7 @@ async fn acquisition_requires_completion_and_a_single_conditional_winner() -> Re
 }
 
 #[tokio::test]
-async fn non_retryable_unknown_renewal_deadlines_and_cancellation_never_extend_validity(
+async fn non_retriable_unknown_renewal_deadlines_and_cancellation_never_extend_validity(
 ) -> Result<()> {
     for cosmos in [false, true] {
         let (setup, store, ns) = prepare(cosmos).await?;
@@ -560,7 +560,7 @@ async fn non_retryable_unknown_renewal_deadlines_and_cancellation_never_extend_v
             observed.fault(
                 IDS[index],
                 1,
-                LeaseStoreRetryDisposition::NonRetryable,
+                LeaseStoreRetryDisposition::NonRetriable,
                 outcome,
             );
             assert!(acquisition.heartbeat().await.is_err());
@@ -609,7 +609,7 @@ async fn retry_waits_remain_serialized_and_ownership_deadline_stops_early() -> R
         observed.fault(
             IDS[0],
             6,
-            LeaseStoreRetryDisposition::Retryable,
+            LeaseStoreRetryDisposition::Retriable,
             LeaseStoreWriteOutcome::NotApplied,
         );
         let mut renewal = Box::pin(acquisition.heartbeat());
@@ -651,7 +651,7 @@ async fn release_retries_only_known_not_applied_writes_with_retained_version() -
         observed.fault(
             IDS[0],
             5,
-            LeaseStoreRetryDisposition::Retryable,
+            LeaseStoreRetryDisposition::Retriable,
             LeaseStoreWriteOutcome::NotApplied,
         );
         let mut release = Box::pin(acquisition.release());
@@ -770,7 +770,7 @@ async fn uncertain_heartbeat_ends_only_its_acquisition_and_release_is_not_claime
         observed.fault(
             IDS[0],
             1,
-            LeaseStoreRetryDisposition::Retryable,
+            LeaseStoreRetryDisposition::Retriable,
             LeaseStoreWriteOutcome::Unknown,
         );
         wait_until(|| clock.timers_due_in(Duration::from_secs(10)) == 3).await?;
@@ -833,7 +833,7 @@ async fn periodic_persisted_observation_uses_real_scheduler_and_reports_each_sam
                             return Err(error);
                         }
                     };
-                    let leases: Vec<_> = records.into_iter().filter(|entry| entry.id.starts_with("lease.")).collect();
+                    let leases: Vec<_> = records.into_iter().filter(|entry| !entry.id.starts_with('.')).collect();
                     if leases.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>() != IDS {
                         eprintln!("ownership observation incomplete: start={started}, end={ended}");
                         return Err(test_error("periodic observation did not return exactly the three owned leases"));

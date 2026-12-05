@@ -5,19 +5,19 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
 use super::{
-    lease_coverage, match_ranges, workload_identity, Bounds, ChangeFeedMode, Lease, LeaseFeedRange,
-    LeaseRecordType,
+    lease_coverage, lease_id, lease_range, match_ranges, workload_identity, ChangeFeedMode,
+    LeaseDocument, LeaseRecordType,
 };
 
 #[test]
 fn identity_is_account_id_case_insensitive_and_escapes_component_separators() {
-    let expected = "orders%7C50%25|example|db%7C%25|container";
+    let expected = "orders%5F50%25_example_db%5F%25_container";
     assert_eq!(
-        workload_identity("orders|50%", "EXAMPLE", "db|%", "container"),
+        workload_identity("orders_50%", "EXAMPLE", "db_%", "container"),
         expected
     );
     assert_eq!(
-        workload_identity("orders|50%", "example", "db|%", "container"),
+        workload_identity("orders_50%", "example", "db_%", "container"),
         expected
     );
     let source = workload_identity("orders", "example", "database", "container");
@@ -30,12 +30,12 @@ fn identity_is_account_id_case_insensitive_and_escapes_component_separators() {
         assert_ne!(source, changed);
     }
     assert_ne!(
-        workload_identity("a|b", "c", "d", "e"),
-        workload_identity("a", "b|c", "d", "e")
+        workload_identity("a_b", "c", "d", "e"),
+        workload_identity("a", "b_c", "d", "e")
     );
     assert_ne!(
-        workload_identity("%7C", "c", "d", "e"),
-        workload_identity("|", "c", "d", "e")
+        workload_identity("%5F", "c", "d", "e"),
+        workload_identity("_", "c", "d", "e")
     );
 }
 
@@ -48,24 +48,22 @@ fn persisted_ranges_reject_invalid_or_empty_intervals() {
         ("GG", "FF"),
         ("", "FFFF"),
     ] {
-        assert!(Bounds::new(min, max).is_err());
+        assert!(lease_range(min, max).is_err());
     }
 
-    let range = Bounds::new("c0", "ff").unwrap();
-    assert_eq!(range.id(), "lease.C0.FF");
+    let range = lease_range("c0", "ff").unwrap();
+    assert_eq!(lease_id(&range), "C0-FF");
 }
 
-fn lease(min: &str, max: &str) -> Lease {
-    let range = Bounds::new(min, max).unwrap();
-    Lease {
-        id: range.id(),
+fn lease(min: &str, max: &str) -> LeaseDocument {
+    let feed_range = lease_range(min, max).unwrap();
+    LeaseDocument {
+        id: lease_id(&feed_range),
         record_type: LeaseRecordType::Lease,
         workload_identity: "test".into(),
         feed_mode: ChangeFeedMode::LatestVersion,
-        feed_range: LeaseFeedRange { range },
+        feed_range,
         owner: None,
-        created_by_handoff_id: None,
-        pending_handoff_id: None,
         continuation_token: None,
         last_heartbeat_at: None,
         processed_at: None,
@@ -91,7 +89,7 @@ async fn linear_matching_counts_real_forward_only_comparisons_across_many_separa
             leases.push(lease(&boundary(start), &boundary(start + 6)));
             for child in 0..3 {
                 discovered.push(
-                    Bounds::new(
+                    lease_range(
                         &boundary(start + child * 2),
                         &boundary(start + (child + 1) * 2),
                     )
@@ -103,7 +101,7 @@ async fn linear_matching_counts_real_forward_only_comparisons_across_many_separa
             } else {
                 boundary(start + 8)
             };
-            let gap = Bounds::new(&boundary(start + 6), &gap_max).unwrap();
+            let gap = lease_range(&boundary(start + 6), &gap_max).unwrap();
             discovered.push(gap.clone());
             expected.push(gap);
         }
@@ -134,7 +132,7 @@ async fn coverage_combines_only_adjacent_leases_and_rejects_all_distinct_overlap
     let adjacent = [lease("", "20"), lease("20", "40")];
     assert_eq!(
         lease_coverage(&adjacent, &cancellation).await.unwrap(),
-        vec![Bounds::new("", "40").unwrap()]
+        vec![lease_range("", "40").unwrap()]
     );
     for children in [
         vec![lease("", "20")],
@@ -147,7 +145,7 @@ async fn coverage_combines_only_adjacent_leases_and_rejects_all_distinct_overlap
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("lease..40"));
+        assert!(error.contains("-40"));
         assert!(error.contains(&records[1].id));
     }
 }

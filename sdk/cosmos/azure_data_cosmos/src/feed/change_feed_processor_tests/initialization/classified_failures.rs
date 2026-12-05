@@ -5,7 +5,7 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
 use super::super::{
-    body, cleanup, driver, entries, options, ranges, test_error, InitializationTestContext,
+    body, cleanup, driver, entries, options, ranges, test_error, BootstrapTestContext,
     LeaseStoreErrorClassification, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome, NonZeroU32,
     NonZeroUsize, Result, Setup,
 };
@@ -212,10 +212,10 @@ fn classification(
     }
 }
 
-fn context(real: bool) -> InitializationTestContext {
+fn context(real: bool) -> BootstrapTestContext {
     let workload = format!("classified-{}", uuid::Uuid::new_v4().simple());
     if real {
-        InitializationTestContext::with_real_time(
+        BootstrapTestContext::with_real_time(
             &workload,
             "example.documents.azure.com",
             "db",
@@ -223,7 +223,7 @@ fn context(real: bool) -> InitializationTestContext {
             ranges(false),
         )
     } else {
-        InitializationTestContext::new(
+        BootstrapTestContext::new(
             &workload,
             "example.documents.azure.com",
             "db",
@@ -242,7 +242,7 @@ async fn classified_retries_and_exhaustion_preserve_slots_versions_and_original_
         for (operation, id) in [
             (Operation::Read, ".info"),
             (Operation::List, ""),
-            (Operation::Create, "lease..40"),
+            (Operation::Create, "-40"),
         ] {
             let inner = setup.provider().await?;
             let ctx = context(true);
@@ -252,7 +252,7 @@ async fn classified_retries_and_exhaustion_preserve_slots_versions_and_original_
                 id,
                 3,
                 classification(
-                    LeaseStoreRetryDisposition::Retryable,
+                    LeaseStoreRetryDisposition::Retriable,
                     LeaseStoreWriteOutcome::NotApplied,
                 ),
                 false,
@@ -269,10 +269,10 @@ async fn classified_retries_and_exhaustion_preserve_slots_versions_and_original_
         let exhausted = FaultStore::new(
             inner.clone(),
             Operation::Create,
-            "lease..40",
+            "-40",
             usize::MAX,
             classification(
-                LeaseStoreRetryDisposition::Retryable,
+                LeaseStoreRetryDisposition::Retriable,
                 LeaseStoreWriteOutcome::NotApplied,
             ),
             false,
@@ -294,10 +294,10 @@ async fn classified_retries_and_exhaustion_preserve_slots_versions_and_original_
         let store = FaultStore::new(
             inner.clone(),
             Operation::Create,
-            "lease..40",
+            "-40",
             usize::MAX,
             classification(
-                LeaseStoreRetryDisposition::Retryable,
+                LeaseStoreRetryDisposition::Retriable,
                 LeaseStoreWriteOutcome::NotApplied,
             ),
             false,
@@ -338,7 +338,7 @@ async fn unknown_claim_acquisition_never_grants_or_releases_unconfirmed_authorit
                 ".lock",
                 1,
                 classification(
-                    LeaseStoreRetryDisposition::Retryable,
+                    LeaseStoreRetryDisposition::Retriable,
                     LeaseStoreWriteOutcome::Unknown,
                 ),
                 true,
@@ -361,7 +361,7 @@ async fn unknown_claim_acquisition_never_grants_or_releases_unconfirmed_authorit
 async fn unknown_lease_and_completion_create_reconcile_without_repeating_writes() -> Result<()> {
     for cosmos in [false, true] {
         let setup = Setup::new(cosmos).await?;
-        for id in ["lease..40", ".info"] {
+        for id in ["-40", ".info"] {
             let inner = setup.provider().await?;
             let ctx = context(true);
             let store = FaultStore::new(
@@ -370,7 +370,7 @@ async fn unknown_lease_and_completion_create_reconcile_without_repeating_writes(
                 id,
                 1,
                 classification(
-                    LeaseStoreRetryDisposition::Retryable,
+                    LeaseStoreRetryDisposition::Retriable,
                     LeaseStoreWriteOutcome::Unknown,
                 ),
                 true,
@@ -391,7 +391,7 @@ async fn unknown_lease_and_completion_create_reconcile_without_repeating_writes(
                 id,
                 1,
                 classification(
-                    LeaseStoreRetryDisposition::Retryable,
+                    LeaseStoreRetryDisposition::Retriable,
                     LeaseStoreWriteOutcome::Unknown,
                 ),
                 false,
@@ -426,14 +426,11 @@ async fn unknown_lease_and_completion_create_reconcile_without_repeating_writes(
 }
 
 #[tokio::test]
-async fn non_retryable_unknown_and_unknown_cleanup_surface_without_mutation_retries() -> Result<()>
+async fn non_retriable_unknown_and_unknown_cleanup_surface_without_mutation_retries() -> Result<()>
 {
     for cosmos in [false, true] {
         let setup = Setup::new(cosmos).await?;
-        for (operation, id) in [
-            (Operation::Create, "lease..40"),
-            (Operation::Delete, ".lock"),
-        ] {
+        for (operation, id) in [(Operation::Create, "-40"), (Operation::Delete, ".lock")] {
             let inner = setup.provider().await?;
             let ctx = context(true);
             let store = FaultStore::new(
@@ -443,9 +440,9 @@ async fn non_retryable_unknown_and_unknown_cleanup_surface_without_mutation_retr
                 1,
                 classification(
                     if operation == Operation::Delete {
-                        LeaseStoreRetryDisposition::Retryable
+                        LeaseStoreRetryDisposition::Retriable
                     } else {
-                        LeaseStoreRetryDisposition::NonRetryable
+                        LeaseStoreRetryDisposition::NonRetriable
                     },
                     LeaseStoreWriteOutcome::Unknown,
                 ),
@@ -486,7 +483,7 @@ async fn conditional_retries_keep_the_observed_version() -> Result<()> {
             ".lock",
             3,
             classification(
-                LeaseStoreRetryDisposition::Retryable,
+                LeaseStoreRetryDisposition::Retriable,
                 LeaseStoreWriteOutcome::NotApplied,
             ),
             false,
@@ -503,7 +500,7 @@ async fn conditional_retries_keep_the_observed_version() -> Result<()> {
 async fn unknown_creation_does_not_accept_incompatible_or_unreadable_readback() -> Result<()> {
     for cosmos in [false, true] {
         let setup = Setup::new(cosmos).await?;
-        for id in ["lease..40", ".info"] {
+        for id in ["-40", ".info"] {
             for unreadable in [false, true] {
                 let inner = setup.provider().await?;
                 let ctx = context(true);
@@ -513,7 +510,7 @@ async fn unknown_creation_does_not_accept_incompatible_or_unreadable_readback() 
                     id,
                     1,
                     classification(
-                        LeaseStoreRetryDisposition::Retryable,
+                        LeaseStoreRetryDisposition::Retriable,
                         LeaseStoreWriteOutcome::Unknown,
                     ),
                     true,

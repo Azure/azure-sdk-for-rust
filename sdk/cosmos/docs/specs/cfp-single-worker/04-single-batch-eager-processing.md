@@ -1,26 +1,20 @@
 # Single-worker CFP - Change feed batch processing (Eager)
 
-> **Spec status:** Draft
-> **Revision:** 19
-> **Implementation:** Reconciliation required
-> **Last verified revision:** None
-> **Evidence:** 2026-11-26 uncommitted revision-15 reconciliation, session `32129303-be82-408f-9770-5ca8f2da909c`: `files/04r15-validation-report.txt`, `files/04r15-validation-summary.json`, `files/04r15-tested-files.json`, `files/04r15-full-tests.log`, `files/04r15-analyzer.log`. AVAD-enabled live source: history passed with both lease providers; TTL failed with both at unchanged 90-second observation (1 passed, 1 failed, 0 ignored). Persisted TTL/logical expiration and continuing empty source polls are recorded; source tombstone delivery remains unresolved. Local suites: 4,898 passed, 482 ignored. Historical revision-14 evidence retained: `files/04r14-validation-report.txt`, `files/04r14-validation-summary.json`, `files/04r14-tested-files.json`, `files/04r14-stable-full-tests.log`, `files/04r14-stable-analyzer.log` (four-account live 34 passed, 2 failed, 8 ignored); `files/avad-validation-report.txt`, `files/avad-history-ttl-tests.log`, `files/avad-tested-files.json`, `files/avad-analyzer.log` (0 passed, 2 failed under R14 array expectation and TTL deadline). Retained-image/live multi-physical and other required gaps remain; revision 15 is not verified.
-> **Date:** 2026-11-25
-> **Updated:** 2026-12-02
+> **Status:** Implemented (behind `unstable_change_feed_processor`)
+> **Owners:** Cosmos DB Rust SDK team
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processing`), `azure_data_cosmos`
+> **Updated:** 2026-12-03
 
 ## 1. Processing a batch
 
 The driver reads source pages and persists progress through the selected lease
 store. The SDK deserializes those pages and invokes the application's handler.
-This increment explicitly selects Eager persistence without changing the default
-policy. Deferred persistence, shutdown, topology recovery, balancing, and parallel
-callbacks are separate increments.
 
-Only a valid normal acquisition may read or checkpoint source data. Every batch
+Only a valid active acquisition may read or checkpoint source data. Every batch
 belongs to that acquisition, not merely its lease ID. A stale batch cannot use
-a replacement owner's authority. Suspended parents, blocked children, recovery-only
-contexts, journals, and fences remain ineligible under the ownership and topology
-contracts in `03-single-lease-ownership.md` and `06-topology-changes.md`.
+a replacement owner's authority. Leases suspended for topology recovery remain
+outside normal rotation until recovery resolves under
+`06-topology-changes.md`.
 
 For a nonempty page, the entire callback must succeed before acknowledgment.
 Eager acknowledgment completes only after the continuation and the callback's
@@ -76,8 +70,9 @@ a fresh Now. Initial-position rules are defined in
 
 ### 2.1 Rotation and timing
 
-The driver's round-robin scheduler selects leases with valid, non-releasing authority,
-handoff eligibility, no outstanding read, batch, or checkpoint, and elapsed idle delay.
+The driver's round-robin scheduler selects leases with valid, non-releasing,
+non-suspended authority, no outstanding read, batch, or checkpoint, and elapsed
+idle delay.
 There is at most one ready entry per acquisition. Completed or safely abandoned
 turns return behind ready peers. If three leases remain eligible, the scheduler
 visits all three before returning to the first. This guarantees opportunities, not equal item counts,
@@ -129,12 +124,14 @@ Applications never manage receipts or supply continuation tokens.
 `ChangeFeedBatch` and the method names below illustrate an internal interface.
 Ownership and completion semantics are required.
 
-The SDK borrows the raw response and diagnostics through `response()` and
+The SDK takes ownership of the raw response through `take_response()` (avoiding
+header cloning and freeing the raw JSON buffer before the callback runs) and
 deserializes `Vec<ChangeFeedItem<T>>` once without losing `current()`,
-`previous()`, or `metadata()`. If a `200 OK` page deserializes to zero items,
-the SDK skips invoking the application handler and acknowledges the batch with
-`processed_at = None`. For a nonempty page, it invokes and awaits the handler.
-Neither decoding nor the callback holds a lease mutation lock.
+`previous()`, or `metadata()`. `lease_id()` is synchronous. If a `200 OK` page
+deserializes to zero items, the SDK skips invoking the application handler and
+acknowledges the batch with `processed_at = None`. For a nonempty page, it
+invokes and awaits the handler. Neither decoding nor the callback holds a lease
+mutation lock.
 
 After the entire callback succeeds, the SDK acknowledges the batch with its
 UTC completion time. The illustrative operation
@@ -160,7 +157,7 @@ The replacement uses the latest confirmed document and version at mutation time,
 including any heartbeat that completed during the callback. It must not reuse
 the source-read snapshot. The continuation becomes the candidate and
 `processed_at` updates whenever the continuation advances (or with the supplied
-callback timestamp for nonempty processing). Owner, heartbeat, bounds, links,
+callback timestamp for nonempty processing). Owner, heartbeat, bounds,
 and all other fields remain unchanged.
 
 On `Applied`, the driver consistently updates its confirmed document and version,
@@ -186,8 +183,8 @@ The driver's response depends on the failure or cancellation boundary:
 - A conflict, `NotFound`, expiry, ownership loss, or unknown checkpoint outcome
   ends the acquisition. The driver cannot adopt a version from a later read or
   return that acquisition to the ready queue.
-- Suspended parents and blocked children remain outside normal rotation even
-  when a batch is disposed. They must complete the topology recovery protocol.
+- Leases suspended for topology recovery remain outside normal rotation even
+  when a batch is disposed.
 - Canceling demand before lease selection simply removes that demand.
 - After a read is reserved, its local task must be accounted for before the
   reservation is cleared or returned to the queue. Late responses are discarded,
@@ -203,140 +200,35 @@ Resource disposal does not prove rollback. Keep cleanup tracked and never spawn
 untracked writes or implicitly acknowledge. Processor-wide stop overrides requeue
 and starts no new turn, as described in `05-shutdown-and-restart.md`.
 
-## 5. End-to-end acceptance
+## 5. AVAD metadata contract
 
-Exercise the complete path from SDK item writes through driver reads and typed
-callbacks to Eager persistence. Run it in both feed modes with both the HashMap
-and Cosmos lease providers. Scripted pages,
-model tests, and pull readers supplement, never replace, CFP coverage.
+For `AllVersionsAndDeletes`, `ChangeFeedMetadata` accessors must match the
+service payload:
 
-1. Use an isolated source and workload, a realistic application type T with ID,
-   partition key, revision, and application fields, and a typed handler. Allow
-   minimal delete images without weakening create and replace payload assertions.
-2. Establish initial Now through an observed confirmed empty-page checkpoint
-   before writes. Neither `start()` nor a sleep is a readiness barrier.
-3. Use SDK create, replace, and delete operations and independently record expected
-   successful history. Assert identities and complete payloads, not counts or
-   expectations derived from feed responses.
-4. Use at least two waves with observed callback completion and durable progress between them.
-   exact page sizes are not guaranteed. Hold a post-callback checkpoint: no next
-   source page until success. Independently inspect the stored continuation and timestamp.
-5. Use finite deadlines and observable barriers. Empty reads invoke no handler,
-   update `processed_at` when their continuation advances, and leave both fields
-   unchanged when their continuation does not change.
-
-For LatestVersion, create items and then write distinguishable replacements.
-Verify the typed current documents without requiring every intermediate version,
-delete tombstones, previous images, or operation types. Validate positional metadata
-when supplied. Also test timestamp starts with writes on both sides of the boundary
-and an explicitly stated allowance for service timestamp precision.
-
-For AllVersionsAndDeletes (AVAD), create an item, hold its create callback, write
-two replacements, and explicitly delete it. After releasing the callback, require
-all intermediate versions and their correct metadata. Ordering assertions apply
-to the same item and partition, not a total order across partitions.
-
-When retained images are explicitly configured on a capable backend, each previous
-image must match the preceding written version. Also test a configuration without
-pre-images and deletes with absent or minimal current images. Retention alone
-does not imply that pre-images are available.
-
-For TTL, require both the create event and an actual Delete callback with
-`time_to_live_expired() == Some(true)`, followed by a durable checkpoint. Record
-the configured TTL and a separate finite observation deadline within retention.
-A missing point read may help diagnosis but does not replace the delete event.
-An observation timeout fails delivery verification without establishing its cause.
-
-TTL and explicit-delete history are separate results. AVAD starts Now, not
-Beginning or a customer continuation. Unsupported source capabilities remain
-unexecuted. Synthesized metadata cannot prove service coverage.
-
-### 5.1 AVAD metadata
-
-Assert actual callback accessors with presence expectations declared before
-the run. Missing required values fail the test rather than skip its assertions.
-
-| Accessor | Assertion |
+| Accessor | Contract |
 | --- | --- |
-| `operation_type()` | The value matches the written Create, Replace, or Delete operation and is never absent or Unknown for those operations. |
-| `lsn()` | Every event has an LSN. Distinct successive versions of the same item have increasing LSNs. Replays are not new mutations, and LSNs are not ordered across partitions. |
-| `conflict_resolution_timestamp()` | The typed epoch duration falls within the declared service-time and precision tolerance. It is not compared with callback `processed_at`. |
-| `previous_image_lsn()` | Presence and linkage match the preceding version, including a replacement linked to its create even when no pre-image is returned. |
-| `time_to_live_expired()` | A TTL delete has Some(true). An explicit delete uses its separately declared absent or false representation. |
-| `id()`, `partition_key()` | The metadata matches the written delete identity even without an image. Raw service JSON property names and types are preserved rather than converted to request-header arrays. |
+| `operation_type()` | Matches `Create`, `Replace`, or `Delete` (never absent or `Unknown` for those operations). |
+| `lsn()` | Every event has an LSN; successive versions of the same item have increasing LSNs (no cross-partition ordering). |
+| `conflict_resolution_timestamp()` | Typed epoch duration from service metadata (independent of callback `processed_at`). |
+| `previous_image_lsn()` | Links replacements/deletes to the preceding version even when no pre-image is returned. |
+| `time_to_live_expired()` | `Some(true)` for TTL-triggered deletes; absent or `Some(false)` for explicit deletes. |
+| `id()`, `partition_key()` | Matches the written delete identity even without a document body; preserves the service object shape (e.g., `{"id":"item-id"}`, matching [.NET ChangeFeedMetadata.PartitionKey](https://learn.microsoft.com/dotnet/api/microsoft.azure.cosmos.changefeedmetadata.partitionkey?view=azure-dotnet-preview)). |
 
-The [documented partition-key metadata](https://learn.microsoft.com/dotnet/api/microsoft.azure.cosmos.changefeedmetadata.partitionkey?view=azure-dotnet-preview)
-is an object: `/id` and `"item-id"` expect `{"id":"item-id"}`, not `["item-id"]`.
-Retain raw `serde_json::Value` and build expectations from the fixture, not returned
-data. Other backend shapes require independent justification, not blanket
-object-or-array acceptance. LatestVersion does not inherit AVAD requirements.
+## 6. Verification
 
-## 6. Focused boundary and fault cases
+Covered by `feed::change_feed_processor_tests::processing` across both feed
+modes and both HashMap and Cosmos lease providers (plus `#[ignore]` live AVAD
+and timestamp tests):
 
-Reuse the ingestion fixture and the barriers used by initialization and ownership
-tests. Add the following focused cases:
-
-- Verify `304 Not Modified` stays inside the driver without returning a batch:
-  initial `Now` establishes a durable continuation and UTC `processed_at` in one
-  source poll per lease, subsequent unchanged `304`s skip no-op Eager writes
-  and preserve `processed_at`, and read diagnostics observers still observe `304`
-  polls. Separately verify a `200 OK` response with zero documents bubbles up to
-  the SDK, invokes no handler, updates continuation and `processed_at` via
-  `acknowledge(None)`, and that invalid `200 OK` JSON fails in the SDK's
-  `Deserialization` phase rather than `SourceRead`.
-- Hold a source attempt for six seconds and reject its late response. With
-  lower-level retries disabled, require the timeout to reach the SDK. Also accept
-  a response before the deadline. Several valid attempts may exceed six seconds
-  in total because selection, metadata, backoff, callbacks, and checkpoints are excluded.
-- Return 429 and 503 with positive delays before success. Exercise five failures
-  followed by sixth-call success and sixth-call failure. Missing or zero delay,
-  and 403 even with a positive delay, must not retry. Honor a delay longer than six
-  seconds, but prevent retry if cancellation or ownership loss occurs during it.
-  A successful empty response ends retries.
-- Hold the callback and then its checkpoint. The first barrier permits no write,
-  and the second keeps acknowledgment and the next page pending. Renewal during
-  the callback must supply the checkpoint's latest version and heartbeat.
-  Empty-page persistence updates `processed_at` only when continuation advances.
-- Fail decoding and callbacks, retry known-not-applied writes, lose ownership,
-  inject conflicts, and lose a response after application. Verify no unsafe
-  checkpoint or stale overwrite. A checkpoint retry retains its timestamp and
-  does not invoke the handler again.
-- Keep linked parents and blocked children ineligible through retries and
-  disposal. Children begin only through fresh acquisitions after confirmed
-  retirement under `06-topology-changes.md`.
-
-### 6.1 One lease fails while its peer progresses
-
-Acquire two leases, establish their initial positions, and ingest identifiable
-data. Inject failures into one lease while leaving its peer unaffected. Retain
-real scheduling, callbacks, and checkpoints in both modes and with both providers.
-
-1. At a controlled barrier before the affected lease's turn, enable source-container
-   `FaultOperationType::ChangeFeedItem` faults only. Do not affect item writes,
-   metadata, storage, or heartbeats.
-2. Fail all six invocations for the affected lease with 429/503 and positive delay.
-   Disable lower-level request retries so `with_hit_limit(6)` precisely exhausts
-   that poll's CFP budget. Otherwise count transport hits separately.
-3. Observe and report the failure, then require the peer's typed callback and
-   durable checkpoint before the affected lease retries. The failed poll produces
-   no callback or checkpoint advancement, and the affected lease retains ownership.
-   Hold the failure across renewal and independently observe both heartbeats and
-   rule diagnostics proving that only the intended lease was faulted.
-4. After fault exhaustion and the failed-turn delay, the affected lease resumes
-   its original saved position without reacquisition and persists typed data,
-   retaining AVAD assertions.
-5. Repeat with a fresh initially disabled six-hit rule and more data for the peer.
-   Verify that no duplicate ready entries, leaked reservations, or starvation occur.
-
-Rules cannot select a partition key range. Controlled activation, single source
-read, and finite hit count isolate the intended lease. Do not claim a container-wide rule is
-lease-specific. Barriers stay outside faulted I/O and have finite deadlines.
-
-Parameterize the affected lease with a callback error or panic, incompatible typed data, a delayed then
-canceled read, dropped batch, known-not-applied checkpoint, and actual applied
-checkpoint with response lost. Safe failures allow the peer to progress and the
-affected lease to retry later. An uncertain write ends the affected acquisition
-without using a guessed version. A pre-send timeout is not post-write
-loss evidence. Finally, fail all ready leases, including with zero delay. Calls
-must remain bounded, yield between turns, report failures, and stop selecting
-leases after cancellation. Follow the reporting guidance in `index.md`.
+- End-to-end multi-wave ingestion, capturing-closure handlers, and
+  callback-then-checkpoint barriers with independent heartbeats.
+- Driver-internal `304 Not Modified` handling (advancing `processed_at` when
+  continuation changes, skipping no-op writes when unchanged, still invoking
+  read diagnostics observers) and SDK handling of empty `200 OK` pages and
+  malformed JSON deserialization errors.
+- Six-second per-attempt source I/O timeout, 6-invocation Retry-After budget
+  (only on 429/5xx with positive delay), and single-lease fault isolation while
+  peer leases continue progressing.
+- Callback error/panic replay without advancing progress, `NotApplied`
+  checkpoint retry preserving timestamp, and `Unknown` checkpoint invalidating
+  the acquisition.

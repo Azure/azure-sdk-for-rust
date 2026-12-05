@@ -64,12 +64,14 @@ impl CosmosLeaseStore {
         Self { driver, container }
     }
 
-    /// Validates container partitioning and TTL.
+    /// Validates container partitioning and TTL safety.
     ///
     /// # Errors
     ///
     /// Returns storage errors or invalid configuration if the container does
-    /// not use `/id` partitioning and default TTL `-1`. Does not impose lease-specific
+    /// not use `/id` partitioning or sets a positive default TTL (which would
+    /// expire persisted lease documents). Accepts TTL disabled (`defaultTtl`
+    /// absent or `null`) and `defaultTtl == -1`, without imposing lease-specific
     /// consistency, region, or account write-mode requirements.
     pub async fn validate(&self) -> Result<()> {
         let response = self
@@ -84,11 +86,13 @@ impl CosmosLeaseStore {
             .into_body()
             .into_single()
             .map_err(|error| tag_failure(error, false))?;
-        if properties["partitionKey"]["paths"] != serde_json::json!(["/id"])
-            || properties["defaultTtl"] != -1
-        {
+        let valid_ttl = match properties.get("defaultTtl") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(value) => value.as_i64() == Some(-1),
+        };
+        if properties["partitionKey"]["paths"] != serde_json::json!(["/id"]) || !valid_ttl {
             return Err(invalid(
-                "Cosmos lease storage requires /id partitioning and default TTL -1",
+                "Cosmos lease storage requires /id partitioning and must not set a positive default TTL",
             ));
         }
         Ok(())
@@ -116,7 +120,7 @@ impl ChangeFeedLeaseStore for CosmosLeaseStore {
             source = cause.source();
         }
         LeaseStoreErrorClassification {
-            retry_disposition: LeaseStoreRetryDisposition::NonRetryable,
+            retry_disposition: LeaseStoreRetryDisposition::NonRetriable,
             write_outcome: LeaseStoreWriteOutcome::Unknown,
         }
     }
@@ -379,7 +383,7 @@ impl Error for ProviderFailure {
 }
 
 fn tag_failure(error: CosmosError, mutation: bool) -> CosmosError {
-    let retryable = error.status()
+    let retriable = error.status()
         != crate::error::status_codes::SERIALIZATION_RESPONSE_BODY_INVALID
         && error.status() != crate::error::status_codes::SERIALIZATION_REQUEST_BODY_INVALID
         && matches!(
@@ -401,10 +405,10 @@ fn tag_failure(error: CosmosError, mutation: bool) -> CosmosError {
                 })
         });
     let classification = LeaseStoreErrorClassification {
-        retry_disposition: if retryable {
-            LeaseStoreRetryDisposition::Retryable
+        retry_disposition: if retriable {
+            LeaseStoreRetryDisposition::Retriable
         } else {
-            LeaseStoreRetryDisposition::NonRetryable
+            LeaseStoreRetryDisposition::NonRetriable
         },
         write_outcome: if not_applied {
             LeaseStoreWriteOutcome::NotApplied

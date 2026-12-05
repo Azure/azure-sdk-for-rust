@@ -34,12 +34,12 @@ use time::OffsetDateTime;
 use crate::{
     change_feed::{
         bootstrap::{
-            initialize_with_identity, validate_completion, validate_lease, Lease,
-            WorkloadInitializationOptions,
+            bootstrap_with_identity, validate_lease, validate_marker, BootstrapOptions,
+            LeaseDocument,
         },
         cancellation::RunCancellation,
         ChangeFeedLeaseStore, LeaseStoreMutation, LeaseStoreRetryDisposition,
-        LeaseStoreWriteOutcome,
+        LeaseStoreWriteOutcome, LEASE_OPERATION_TIMEOUT,
     },
     models::{ChangeFeedMode, ContainerReference},
     CosmosDriver, CosmosError, CosmosErrorBuilder, CosmosStatus, Result,
@@ -47,8 +47,6 @@ use crate::{
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const EXPIRATION: time::Duration = time::Duration::seconds(90);
-pub(super) const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod persistence;
 
@@ -59,7 +57,7 @@ pub(crate) trait Clock: Send + Sync {
     async fn sleep(&self, duration: Duration);
 }
 
-struct SystemClock;
+pub(crate) struct SystemClock;
 #[async_trait]
 impl Clock for SystemClock {
     fn utc_now(&self) -> OffsetDateTime {
@@ -199,7 +197,7 @@ where
                     error = RunCancellation::unconfirmed(error);
                 }
                 if attempt + 1 == attempts
-                    || classification.retry_disposition == LeaseStoreRetryDisposition::NonRetryable
+                    || classification.retry_disposition == LeaseStoreRetryDisposition::NonRetriable
                     || (mutation && classification.write_outcome == LeaseStoreWriteOutcome::Unknown)
                     || clock.now() >= deadline
                     || cancellation.is_some_and(RunCancellation::is_requested)
@@ -222,7 +220,7 @@ where
 }
 
 pub(super) struct State {
-    pub(super) lease: Lease,
+    pub(super) lease: LeaseDocument,
     pub(super) version: String,
     next_renewal: Instant,
 }
@@ -235,10 +233,9 @@ pub(crate) struct Acquisition {
     pub(super) active: AtomicBool,
     pub(super) releasing: AtomicBool,
     pub(super) suspended: AtomicBool,
+    pub(super) splitting: AtomicBool,
     pub(super) retired: AtomicBool,
-    pub(super) initial_start: Option<crate::models::ChangeFeedStartFrom>,
     pub(super) cancellation: Arc<RunCancellation>,
-    release_deadline: std::sync::Mutex<Option<Instant>>,
     termination: std::sync::Mutex<Option<CosmosError>>,
     checkpoints:
         std::sync::Mutex<std::collections::HashMap<u64, Shared<BoxFuture<'static, Result<()>>>>>,
@@ -272,7 +269,6 @@ impl Acquisition {
             .await
     }
 
-    #[cfg(feature = "__internal_mocking")]
     async fn acquire_with_cancellation(
         store: Arc<dyn ChangeFeedLeaseStore>,
         clock: Arc<dyn Clock>,
@@ -282,28 +278,6 @@ impl Acquisition {
         id: &str,
         cancellation: Arc<RunCancellation>,
     ) -> Result<Arc<Self>> {
-        Self::acquire_from_target(
-            store,
-            clock,
-            identity,
-            worker,
-            mode,
-            (id, None),
-            cancellation,
-        )
-        .await
-    }
-
-    async fn acquire_from_target(
-        store: Arc<dyn ChangeFeedLeaseStore>,
-        clock: Arc<dyn Clock>,
-        identity: &str,
-        worker: &str,
-        mode: ChangeFeedMode,
-        target: (&str, Option<&super::topology::Inventory>),
-        cancellation: Arc<RunCancellation>,
-    ) -> Result<Arc<Self>> {
-        let (id, proof) = target;
         let mut diagnostic = Phase::new(
             cancellation.diagnostics(),
             DiagnosticPhase::Acquisition,
@@ -317,7 +291,7 @@ impl Acquisition {
                         "worker name must not be blank",
                     ));
                 }
-                let deadline = clock.now() + OPERATION_TIMEOUT;
+                let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
                 let info = retry(
                     store.as_ref(),
                     clock.as_ref(),
@@ -334,7 +308,7 @@ impl Acquisition {
                         "workload initialization is incomplete",
                     )
                 })?;
-                validate_completion(&info, identity, mode)?;
+                validate_marker(&info, identity, mode)?;
                 let entry = retry(
                     store.as_ref(),
                     clock.as_ref(),
@@ -352,50 +326,6 @@ impl Acquisition {
                     )
                 })?;
                 let mut lease = validate_lease(&entry, identity, mode)?;
-                if lease.pending_handoff_id.is_some() {
-                    return Err(failure(
-                        StatusCode::Conflict,
-                        "suspended handoff parent cannot be acquired normally",
-                    ));
-                }
-                let mut initial_start = None;
-                if let Some(id) = &lease.created_by_handoff_id {
-                    let validated;
-                    let view = match proof {
-                        Some(view) => view,
-                        None => {
-                            validated = super::topology::inventory(
-                                store.as_ref(),
-                                clock.as_ref(),
-                                identity,
-                                mode,
-                                &cancellation,
-                            )
-                            .await?;
-                            &validated
-                        }
-                    };
-                    if !view.eligible.contains(&lease.id) {
-                        return Err(failure(
-                            StatusCode::Conflict,
-                            "child handoff is not eligible",
-                        ));
-                    }
-                    let journal = view
-                        .journals
-                        .get(id)
-                        .ok_or_else(|| failure(StatusCode::Conflict, "child journal missing"))?;
-                    if proof.is_none() {
-                        super::topology::confirm_fence(
-                            journal,
-                            store.as_ref(),
-                            clock.as_ref(),
-                            &cancellation,
-                        )
-                        .await?;
-                    }
-                    initial_start = Some(journal.start_from.clone());
-                }
                 if lease.owner.is_some() {
                     return Err(failure(
                         StatusCode::Conflict,
@@ -432,7 +362,6 @@ impl Acquisition {
                     lease,
                     version,
                     cancellation,
-                    initial_start,
                 ))
             })
             .await;
@@ -448,12 +377,10 @@ impl Acquisition {
         store: Arc<dyn ChangeFeedLeaseStore>,
         clock: Arc<dyn Clock>,
         identity: &str,
-        lease: Lease,
+        lease: LeaseDocument,
         version: String,
         cancellation: Arc<RunCancellation>,
-        initial_start: Option<crate::models::ChangeFeedStartFrom>,
     ) -> Arc<Self> {
-        let suspended = lease.pending_handoff_id.is_some();
         let next_renewal = clock.now() + HEARTBEAT_INTERVAL;
         let progress = persistence::Progress::new(&lease);
         Arc::new(Self {
@@ -467,11 +394,10 @@ impl Acquisition {
             }),
             active: AtomicBool::new(true),
             releasing: AtomicBool::new(false),
-            suspended: AtomicBool::new(suspended),
+            suspended: AtomicBool::new(false),
+            splitting: AtomicBool::new(false),
             retired: AtomicBool::new(false),
-            initial_start,
             cancellation,
-            release_deadline: std::sync::Mutex::new(None),
             termination: std::sync::Mutex::new(None),
             checkpoints: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_checkpoint: AtomicU64::new(0),
@@ -516,7 +442,7 @@ impl Acquisition {
     }
 
     async fn heartbeat_mutation(&self, draining: bool) -> Result<()> {
-        let operation_deadline = self.clock.now() + OPERATION_TIMEOUT;
+        let operation_deadline = self.clock.now() + LEASE_OPERATION_TIMEOUT;
         let lock = bounded(self.clock.as_ref(), operation_deadline, async {
             Ok(self.state.lock().await)
         });
@@ -538,7 +464,7 @@ impl Acquisition {
             active: &self.active,
             confirmed: false,
         };
-        let deadline = operation_deadline.min(self.deadline(&state, OPERATION_TIMEOUT)?);
+        let deadline = operation_deadline.min(self.deadline(&state, LEASE_OPERATION_TIMEOUT)?);
         let mut lease = state.lease.clone();
         lease.last_heartbeat_at = Some(self.clock.utc_now());
         let payload = serde_json::to_vec(&lease)?;
@@ -637,7 +563,7 @@ impl Acquisition {
                 "cannot release an ended acquisition",
             ));
         }
-        let deadline = deadline.min(self.deadline(&state, CLEANUP_TIMEOUT)?);
+        let deadline = deadline.min(self.deadline(&state, LEASE_OPERATION_TIMEOUT)?);
         let mut lease = state.lease.clone();
         lease.owner = None;
         let payload = serde_json::to_vec(&lease)?;
@@ -670,7 +596,7 @@ impl Acquisition {
                 return self.finish_run().await;
             }
             if self.releasing.load(Ordering::SeqCst) {
-                return self.release(self.cleanup_deadline()?).await;
+                return self.release_now().await;
             }
             let due = match self
                 .cancellation
@@ -694,7 +620,7 @@ impl Acquisition {
                     if self.cancellation.is_requested() {
                         return self.finish_run().await;
                     }
-                    return self.release(self.cleanup_deadline()?).await;
+                    return self.release_now().await;
                 }
                 Either::Left(_) => {}
             }
@@ -714,7 +640,7 @@ impl Acquisition {
                         return self.finish_run().await;
                     }
                     if self.releasing.load(Ordering::SeqCst) && self.active.load(Ordering::SeqCst) {
-                        return self.release(self.cleanup_deadline()?).await;
+                        return self.release_now().await;
                     }
                     result?;
                 }
@@ -733,9 +659,8 @@ impl Acquisition {
                         }
                         return self.finish_run().await;
                     }
-                    let deadline = self.cleanup_deadline()?;
-                    bounded(self.clock.as_ref(), deadline, heartbeat).await?;
-                    return self.release(deadline).await;
+                    heartbeat.await?;
+                    return self.release_now().await;
                 }
             }
         }
@@ -788,34 +713,22 @@ impl Acquisition {
         };
         let state = bounded(
             self.clock.as_ref(),
-            self.clock.now() + OPERATION_TIMEOUT,
+            self.clock.now() + LEASE_OPERATION_TIMEOUT,
             async { Ok(self.state.lock().await) },
         )
         .await?;
         drop(state);
         guard.confirmed = true;
-        self.release(self.cleanup_deadline()?).await
+        self.release_now().await
     }
 
     fn request_release(&self) {
-        let mut deadline = self
-            .release_deadline
-            .lock()
-            .expect("lease cleanup deadline mutex");
-        deadline.get_or_insert_with(|| self.clock.now() + CLEANUP_TIMEOUT);
         self.releasing.store(true, Ordering::SeqCst);
     }
 
-    fn cleanup_deadline(&self) -> Result<Instant> {
-        self.release_deadline
-            .lock()
-            .expect("lease cleanup deadline mutex")
-            .ok_or_else(|| {
-                failure(
-                    StatusCode::InternalServerError,
-                    "release request has no cleanup deadline",
-                )
-            })
+    async fn release_now(&self) -> Result<()> {
+        self.release(self.clock.now() + LEASE_OPERATION_TIMEOUT)
+            .await
     }
 }
 
@@ -968,7 +881,10 @@ impl LeaseOwnershipRuntime {
         cancellation: Arc<RunCancellation>,
     ) -> Result<Self> {
         if cancellation.diagnostics().is_none() {
-            let workload = identity.split('|').next().unwrap_or(&identity);
+            let workload = identity
+                .split(super::bootstrap::WORKLOAD_IDENTITY_SEPARATOR)
+                .next()
+                .unwrap_or(&identity);
             cancellation.initialize_diagnostics(workload, &worker);
         }
         let runtime = Self {
@@ -983,7 +899,7 @@ impl LeaseOwnershipRuntime {
             deferred_interval: std::sync::Mutex::new(None),
         };
         let result = async {
-            let deadline = clock.now() + OPERATION_TIMEOUT;
+            let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
             let info = retry(
                 store.as_ref(),
                 clock.as_ref(),
@@ -1000,8 +916,8 @@ impl LeaseOwnershipRuntime {
                     "workload initialization is incomplete",
                 )
             })?;
-            validate_completion(&info, &identity, mode)?;
-            runtime.reconcile_handoffs().await?;
+            validate_marker(&info, &identity, mode)?;
+            runtime.acquire_unowned().await?;
             Ok(())
         }
         .await;
@@ -1031,8 +947,8 @@ impl LeaseOwnershipRuntime {
     /// Flushes required Deferred progress, then stops renewal and releases leases.
     ///
     /// Deferred draining retains necessary ownership maintenance and the bounded
-    /// checkpoint retry policy. Each release has a five-second cleanup budget.
-    /// Independent acquisitions drain and release concurrently.
+    /// checkpoint retry policy. Each release receives the 30-second lease-operation budget
+    /// after prior in-flight work settles. Independent acquisitions drain and release concurrently.
     ///
     /// # Errors
     ///
@@ -1091,135 +1007,43 @@ impl LeaseOwnershipRuntime {
         !self.stopped.load(Ordering::SeqCst) && !self.cancellation.is_requested()
     }
 
-    pub(super) async fn reconcile_handoffs(&self) -> Result<Vec<Arc<Acquisition>>> {
-        let view = super::topology::inventory(
+    pub(super) async fn acquire_unowned(&self) -> Result<Vec<Arc<Acquisition>>> {
+        let view = super::topology::list_leases(
             self.store.as_ref(),
             self.clock.as_ref(),
             &self.identity,
             self.mode,
             &self.cancellation,
+            self.clock.now() + LEASE_OPERATION_TIMEOUT,
+            false,
         )
         .await?;
-        for id in &view.pending {
-            let journal = &view.journals[id];
-            let mut diagnostic = Phase::new(
-                self.cancellation.diagnostics(),
-                DiagnosticPhase::TopologyRecovery,
-                Some(journal.parent.id.clone()),
-            );
-            let result = diagnostic
-                .scope(async {
-                    let parent = match view.entries.get(&journal.parent.id) {
-                        Some(entry)
-                            if super::topology::record_type(entry)?
-                                == super::bootstrap::LeaseRecordType::Lease =>
-                        {
-                            let mut lease = validate_lease(entry, &self.identity, self.mode)?;
-                            lease.owner = Some(self.worker.clone());
-                            lease.last_heartbeat_at = Some(self.clock.utc_now());
-                            let payload = serde_json::to_vec(&lease)?;
-                            let version = applied(
-                                retry(
-                                    self.store.as_ref(),
-                                    self.clock.as_ref(),
-                                    self.clock.now() + OPERATION_TIMEOUT,
-                                    true,
-                                    Some(
-                                        lease.last_heartbeat_at.expect("handoff fencing heartbeat")
-                                            + EXPIRATION,
-                                    ),
-                                    Some(&self.cancellation),
-                                    || {
-                                        self.store.replace(
-                                            &self.identity,
-                                            &lease.id,
-                                            &entry.version,
-                                            payload.clone(),
-                                        )
-                                    },
-                                )
-                                .await?,
-                            )?;
-                            let acquired = Acquisition::confirmed(
-                                self.store.clone(),
-                                self.clock.clone(),
-                                &self.identity,
-                                lease,
-                                version,
-                                self.cancellation.clone(),
-                                None,
-                            );
-                            self.track(acquired.clone(), journal.parent.id.clone());
-                            Some(acquired)
-                        }
-                        _ => None,
-                    };
-                    super::topology::complete(
-                        journal,
-                        parent.as_ref(),
-                        self.store.as_ref(),
-                        self.clock.as_ref(),
-                        &self.cancellation,
-                    )
-                    .await
-                })
-                .await;
-            diagnostic.finish(&result,"Handoff restart recovery failed; the parent and successors remain gated until durable retirement can be confirmed.",true);
-            result?;
-        }
-        let view = super::topology::inventory(
-            self.store.as_ref(),
-            self.clock.as_ref(),
-            &self.identity,
-            self.mode,
-            &self.cancellation,
-        )
-        .await?;
-        for journal in view.journals.values() {
-            if view.entries.get(&journal.parent.id).is_some_and(|entry| {
-                serde_json::from_slice::<serde_json::Value>(&entry.payload).is_ok_and(|value| {
-                    value["record_type"] == "retirement_fence" && value["handoff_id"] == journal.id
-                })
-            }) {
-                super::topology::confirm_fence(
-                    journal,
-                    self.store.as_ref(),
-                    self.clock.as_ref(),
-                    &self.cancellation,
-                )
-                .await?;
-            }
-        }
         let mut added = Vec::new();
-        for id in &view.eligible {
+        for lease in &view.leases {
             self.cancellation.check()?;
+            if lease.owner.is_some() {
+                continue;
+            }
             if self.acquisitions().iter().any(|acquisition| {
                 acquisition.active.load(Ordering::SeqCst)
                     && acquisition
                         .state
                         .try_lock()
-                        .is_some_and(|state| state.lease.id == *id)
+                        .is_some_and(|state| state.lease.id == lease.id)
             }) {
                 continue;
             }
-            let entry = &view.entries[id];
-            if validate_lease(entry, &self.identity, self.mode)?
-                .owner
-                .is_some()
-            {
-                continue;
-            }
-            let acquisition = Acquisition::acquire_from_target(
+            let acquisition = Acquisition::acquire_with_cancellation(
                 self.store.clone(),
                 self.clock.clone(),
                 &self.identity,
                 &self.worker,
                 self.mode,
-                (id, Some(&view)),
+                &lease.id,
                 self.cancellation.clone(),
             )
             .await?;
-            self.track(acquisition.clone(), id.clone());
+            self.track(acquisition.clone(), lease.id.clone());
             added.push(acquisition);
             self.cancellation.check()?;
         }
@@ -1229,11 +1053,7 @@ impl LeaseOwnershipRuntime {
         acquisition.diagnostic_event(
             "cfp.ownership_changed",
             DiagnosticPhase::Acquisition,
-            if acquisition.suspended.load(Ordering::SeqCst) {
-                "Handoff-only authority confirmed; normal parent processing remains blocked."
-            } else {
-                "Lease acquisition confirmed; normal processing is eligible."
-            },
+            "Lease acquisition confirmed; normal processing is eligible.",
         );
         if let Some(interval) = *self
             .deferred_interval
@@ -1264,7 +1084,7 @@ pub async fn start_lease_ownership(
     driver: Arc<CosmosDriver>,
     container: ContainerReference,
     store: Arc<dyn ChangeFeedLeaseStore>,
-    options: WorkloadInitializationOptions,
+    options: BootstrapOptions,
 ) -> Result<LeaseOwnershipRuntime> {
     start_lease_ownership_with_cancellation(driver, container, store, options, Arc::default()).await
 }
@@ -1273,19 +1093,19 @@ pub async fn start_lease_ownership(
 ///
 /// # Errors
 ///
-/// Returns canceled startup, initialization/acquisition failures, or conditional cleanup failures.
+/// Returns canceled startup, bootstrap/acquisition failures, or conditional cleanup failures.
 pub async fn start_lease_ownership_with_cancellation(
     driver: Arc<CosmosDriver>,
     container: ContainerReference,
     store: Arc<dyn ChangeFeedLeaseStore>,
-    options: WorkloadInitializationOptions,
+    options: BootstrapOptions,
     cancellation: Arc<RunCancellation>,
 ) -> Result<LeaseOwnershipRuntime> {
     cancellation.initialize_diagnostics(&options.workload_name, &options.worker_name);
     let worker = options.worker_name.clone();
     let mode = options.feed_mode;
     let identity =
-        initialize_with_identity(driver, container, store.clone(), options, &cancellation).await?;
+        bootstrap_with_identity(driver, container, store.clone(), options, &cancellation).await?;
     LeaseOwnershipRuntime::start_with_cancellation(
         store,
         Arc::new(SystemClock),
@@ -1416,7 +1236,7 @@ async fn checkpoint_inner(
     let mut observation = persistence::CheckpointObservation::NotIssued;
     let result = diagnostic
         .scope(async {
-            let deadline = acquisition.clock.now() + OPERATION_TIMEOUT;
+            let deadline = acquisition.clock.now() + LEASE_OPERATION_TIMEOUT;
             let mut state = acquisition
                 .cancellation
                 .wait(bounded(acquisition.clock.as_ref(), deadline, async {
@@ -1432,7 +1252,7 @@ async fn checkpoint_inner(
                     "checkpoint acquisition is no longer active",
                 ));
             }
-            let deadline = deadline.min(acquisition.deadline(&state, OPERATION_TIMEOUT)?);
+            let deadline = deadline.min(acquisition.deadline(&state, LEASE_OPERATION_TIMEOUT)?);
             let continuation_changed =
                 state.lease.continuation_token.as_deref() != Some(continuation);
             if processed_at.is_none() && !continuation_changed {
@@ -1477,7 +1297,7 @@ struct CheckpointWrite<'a> {
 async fn write_checkpoint(
     acquisition: &Acquisition,
     state: &mut State,
-    lease: Lease,
+    lease: LeaseDocument,
     payload: Vec<u8>,
     deadline: Instant,
     tracking: CheckpointWrite<'_>,
@@ -1607,7 +1427,7 @@ async fn write_checkpoint(
                     return Err(error);
                 }
                 if attempt == 5
-                    || classification.retry_disposition == LeaseStoreRetryDisposition::NonRetryable
+                    || classification.retry_disposition == LeaseStoreRetryDisposition::NonRetriable
                 {
                     return Err(error);
                 }

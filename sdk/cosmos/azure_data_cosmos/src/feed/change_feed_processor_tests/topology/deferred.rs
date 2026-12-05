@@ -2,104 +2,23 @@
 // Licensed under the MIT License.
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
 
-use super::super::deferred::{controlled, in_lease, process, write_and_read};
-use super::{
-    body, entries, fixture, split, until, Arc, ChangeFeedMode, Fixture, Ordering, Result, Stage,
+use super::{body, entries, fixture, split, until, ChangeFeedMode, Fixture, Result, Stage};
+use crate::{
+    feed::change_feed_processor_tests::deferred::in_lease, options::ChangeFeedCheckpointPolicy,
 };
-use crate::options::ChangeFeedCheckpointPolicy;
-use azure_data_cosmos_driver::change_feed::ownership::test_support::settle_checkpoints;
 use futures::FutureExt;
-use serde_json::Value;
-use std::{sync::atomic::AtomicBool, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 #[tokio::test]
-async fn deferred_canceling_a_not_applied_link_retry_wait_still_flushes_the_parent() -> Result<()> {
-    for cosmos in [false, true] {
-        for mode in [
-            ChangeFeedMode::LatestVersion,
-            ChangeFeedMode::AllVersionsAndDeletes,
-        ] {
-            let (fixture, store) = fixture(cosmos).await?;
-            let base = azure_core::time::OffsetDateTime::now_utc();
-            let (driver, clock, runtime) = controlled(&fixture, mode, base).await?;
-            let driver = Arc::new(driver);
-            let parent = entries(store.inner.as_ref(), &fixture.namespace)
-                .await?
-                .into_iter()
-                .find(|entry| {
-                    entry.id.starts_with("lease.")
-                        && body(entry)["feed_range"]["range"]["min"] == ""
-                })
-                .unwrap();
-            let baseline = in_lease(&fixture, &body(&parent), "baseline");
-            process(
-                write_and_read(&fixture, &driver, &baseline).await?,
-                mode,
-                &baseline,
-                base,
-            )
-            .await?;
-            settle_checkpoints(&runtime).await?;
-            let durable = store
-                .inner
-                .read(&fixture.namespace, &parent.id)
-                .await?
-                .unwrap();
-            let pending = in_lease(&fixture, &body(&parent), "pending-before-retry");
-            process(
-                write_and_read(&fixture, &driver, &pending).await?,
-                mode,
-                &pending,
-                base + time::Duration::seconds(1),
-            )
-            .await?;
-            settle_checkpoints(&runtime).await?;
-            let release = store.hold_not_applied_link();
-            split(&fixture).await?;
-            let polling = driver.clone();
-            let reading = tokio::spawn(async move {
-                loop {
-                    match polling.next_batch().await {
-                        Ok(batch) => {
-                            if let Err(error) = batch.acknowledge(None).await {
-                                return Err::<(), _>(error);
-                            }
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            });
-            until(|| async { Ok(store.held.load(Ordering::SeqCst) == 1) }).await?;
-            release.send(()).unwrap();
-            until(|| async { Ok(clock.timers_due_in(Duration::from_millis(100)) >= 1) }).await?;
-            driver.stop().await?;
-            assert!(reading.await.unwrap().is_err());
-            let flushed = store
-                .inner
-                .read(&fixture.namespace, &parent.id)
-                .await?
-                .unwrap();
-            assert_ne!(
-                body(&flushed)["continuation_token"],
-                body(&durable)["continuation_token"]
-            );
-            assert!(body(&flushed)["pending_handoff_id"].is_null());
-            assert!(body(&flushed)["owner"].is_null());
-            assert!(store
-                .events
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|event| event.stage != Stage::Child));
-            fixture.cleanup().await?;
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn deferred_split_settles_an_issued_checkpoint_before_journal_snapshotting() -> Result<()> {
+async fn deferred_split_settles_an_issued_checkpoint_before_child_creation() -> Result<()> {
     for cosmos in [false, true] {
         for mode in [
             ChangeFeedMode::LatestVersion,
@@ -119,8 +38,7 @@ async fn deferred_split_settles_an_issued_checkpoint_before_journal_snapshotting
                 .await?
                 .into_iter()
                 .find(|entry| {
-                    entry.id.starts_with("lease.")
-                        && body(entry)["feed_range"]["range"]["min"] == ""
+                    !entry.id.starts_with('.') && body(entry)["feed_range"]["Range"]["min"] == ""
                 })
                 .unwrap();
             let baseline = in_lease(&fixture, &body(&parent), "baseline");
@@ -174,7 +92,7 @@ async fn deferred_split_settles_an_issued_checkpoint_before_journal_snapshotting
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|event| event.stage != Stage::Journal));
+                .all(|event| event.stage != Stage::Child));
             release.send(()).unwrap();
             until(|| async {
                 Ok(store
@@ -182,22 +100,21 @@ async fn deferred_split_settles_an_issued_checkpoint_before_journal_snapshotting
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|event| event.stage == Stage::Fence))
+                    .any(|event| event.stage == Stage::Delete))
             })
             .await?;
-            let records = entries(store.inner.as_ref(), &fixture.namespace).await?;
-            let journal = records
+            let child_events: Vec<_> = store
+                .events
+                .lock()
+                .unwrap()
                 .iter()
-                .find(|entry| body(entry)["record_type"] == "handoff")
-                .unwrap();
-            assert_eq!(
-                body(journal)["parent"]["continuation_token"],
-                snapshot["continuation_token"]
-            );
-            assert_eq!(
-                body(journal)["parent"]["processed_at"],
-                snapshot["processed_at"]
-            );
+                .filter(|event| event.stage == Stage::Child)
+                .cloned()
+                .collect();
+            assert_eq!(child_events.len(), 2);
+            for child in &child_events {
+                assert_eq!(child.payload["processed_at"], snapshot["processed_at"]);
+            }
             until(|| async {
                 Ok(fixture
                     .app
@@ -211,8 +128,17 @@ async fn deferred_split_settles_an_issued_checkpoint_before_journal_snapshotting
             })
             .await?;
             processor.stop().await?;
-            assert_eq!(store.checkpoints.lock().unwrap().iter().filter(|event| event.id == parent.id).count(), baseline_checkpoints + 1,
-                "the issued write settles, but the handoff does not flush the newer pending parent position");
+            assert_eq!(
+                store
+                    .checkpoints
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.id == parent.id)
+                    .count(),
+                baseline_checkpoints + 1,
+                "the issued write settles, but the split does not flush the newer pending parent position"
+            );
             fixture.cleanup().await?;
         }
     }
@@ -246,21 +172,14 @@ async fn accepted(
 }
 
 #[tokio::test]
-async fn deferred_split_inherits_only_persisted_progress_and_obeys_the_link_cancellation_boundary(
+async fn deferred_split_inherits_only_persisted_progress_and_resumes_after_cancellation(
 ) -> Result<()> {
     for cosmos in [false, true] {
         for mode in [
             ChangeFeedMode::LatestVersion,
             ChangeFeedMode::AllVersionsAndDeletes,
         ] {
-            // None continues through the actual split; the others stop at existing handoff barriers.
-            for boundary in [
-                None,
-                Some((Stage::Journal, false)),
-                Some((Stage::Link, false)),
-                Some((Stage::Link, true)),
-                Some((Stage::Child, false)),
-            ] {
+            for cancel_during_child in [false, true] {
                 let (fixture, store) = fixture(cosmos).await?;
                 let processor = fixture.processor_with_policy(
                     mode,
@@ -273,8 +192,8 @@ async fn deferred_split_inherits_only_persisted_progress_and_obeys_the_link_canc
                     .await?
                     .into_iter()
                     .find(|entry| {
-                        entry.id.starts_with("lease.")
-                            && body(entry)["feed_range"]["range"]["min"] == ""
+                        !entry.id.starts_with('.')
+                            && body(entry)["feed_range"]["Range"]["min"] == ""
                     })
                     .unwrap();
                 let durable = store
@@ -305,27 +224,9 @@ async fn deferred_split_inherits_only_persisted_progress_and_obeys_the_link_canc
                     .iter()
                     .filter(|event| event.stage == Stage::Checkpoint && event.id == parent.id)
                     .count();
-                let release = match boundary {
-                    Some((Stage::Link, false)) => store.hold_not_applied_link(),
-                    Some((stage, unknown)) => store.hold(stage, unknown),
-                    None => store.hold(Stage::Child, false),
-                };
+                let release = store.hold(Stage::Child, false);
                 split(&fixture).await?;
                 until(|| async { Ok(store.held.load(Ordering::SeqCst) == 1) }).await?;
-                let records = entries(store.inner.as_ref(), &fixture.namespace).await?;
-                let journal = records
-                    .iter()
-                    .find(|entry| body(entry)["record_type"] == "handoff")
-                    .unwrap();
-                let manifest = body(journal);
-                assert_eq!(
-                    manifest["parent"]["continuation_token"],
-                    body(&durable)["continuation_token"]
-                );
-                assert_eq!(
-                    manifest["parent"]["processed_at"],
-                    body(&durable)["processed_at"]
-                );
                 assert_eq!(
                     store
                         .checkpoints
@@ -337,87 +238,53 @@ async fn deferred_split_inherits_only_persisted_progress_and_obeys_the_link_canc
                     checkpoints,
                     "no split-triggered parent flush"
                 );
-                for child in records
-                    .iter()
-                    .filter(|entry| body(entry)["created_by_handoff_id"] == journal.id)
-                {
-                    let value = body(child);
-                    let seed = manifest["children"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|seed| seed["id"] == child.id)
-                        .unwrap();
-                    assert_eq!(value["continuation_token"], seed["continuation_token"]);
-                    assert_eq!(value["processed_at"], body(&durable)["processed_at"]);
-                    assert!(value["owner"].is_null());
-                }
-                assert!(store
+                let created_children: Vec<_> = store
                     .events
                     .lock()
                     .unwrap()
                     .iter()
-                    .all(|event| event.stage != Stage::Acquire));
-                if boundary.is_some() {
+                    .filter(|event| event.stage == Stage::Child)
+                    .cloned()
+                    .collect();
+                assert!(!created_children.is_empty());
+                for child in &created_children {
+                    assert_eq!(
+                        child.payload["processed_at"],
+                        body(&durable)["processed_at"]
+                    );
+                    assert!(child.payload["owner"].is_null());
+                }
+                if cancel_during_child {
                     let mut stop = Box::pin(processor.stop());
                     assert!(futures::poll!(stop.as_mut()).is_pending());
                     release.send(()).unwrap();
-                    let stopped = stop.await;
-                    assert_eq!(stopped.is_err(), boundary == Some((Stage::Link, true)));
-                    let parent = store
+                    stop.await?;
+                    // Parent was not flushed once child creation began; restart finishes the split.
+                    let parent_after = store
                         .inner
                         .read(&fixture.namespace, &parent.id)
                         .await?
                         .unwrap();
-                    let linked = body(&parent)["pending_handoff_id"].is_string();
                     assert_eq!(
-                        linked,
-                        matches!(
-                            boundary,
-                            Some((Stage::Child, _)) | Some((Stage::Link, true))
-                        )
+                        body(&parent_after)["continuation_token"],
+                        body(&durable)["continuation_token"]
                     );
-                    if linked {
-                        assert_eq!(
-                            body(&parent)["continuation_token"],
-                            body(&durable)["continuation_token"]
-                        );
-                        assert_eq!(
-                            body(&parent)["processed_at"],
-                            body(&durable)["processed_at"]
-                        );
-                    } else {
-                        assert_ne!(
-                            body(&parent)["continuation_token"],
-                            body(&durable)["continuation_token"],
-                            "before a committed link, stop must flush pending progress"
-                        );
-                    }
+                    assert_eq!(
+                        body(&parent_after)["processed_at"],
+                        body(&durable)["processed_at"]
+                    );
                     processor.start().await?;
                 } else {
                     release.send(()).unwrap();
                 }
                 until(|| async {
                     let records = entries(store.inner.as_ref(), &fixture.namespace).await?;
-                    let retired = records
-                        .iter()
-                        .any(|entry| body(entry)["record_type"] == "retirement_fence");
-                    Ok(
-                        if boundary == Some((Stage::Journal, false))
-                            || boundary == Some((Stage::Link, false))
-                        {
-                            // On restart against an already-split source, parent starts unlinked
-                            // and may retire to children immediately on its first poll.
-                            retired
-                                || records.iter().any(|entry| {
-                                    entry.id == parent.id
-                                        && body(entry)["pending_handoff_id"].is_null()
-                                        && body(entry)["owner"].is_string()
-                                })
-                        } else {
-                            retired
-                        },
-                    )
+                    Ok(!records.iter().any(|entry| entry.id == parent.id)
+                        && records
+                            .iter()
+                            .filter(|entry| body(entry)["record_type"] == "lease")
+                            .count()
+                            == 3)
                 })
                 .await?;
                 until(|| async {
@@ -430,14 +297,11 @@ async fn deferred_split_inherits_only_persisted_progress_and_obeys_the_link_canc
                         .any(|entry| entry.current.as_ref() == Some(&pending)))
                 })
                 .await?;
-                let active = entries(store.inner.as_ref(), &fixture.namespace)
+                let active: Vec<_> = entries(store.inner.as_ref(), &fixture.namespace)
                     .await?
                     .into_iter()
-                    .filter(|entry| {
-                        body(entry)["record_type"] == "lease"
-                            && body(entry)["pending_handoff_id"].is_null()
-                    })
-                    .collect::<Vec<_>>();
+                    .filter(|entry| body(entry)["record_type"] == "lease")
+                    .collect();
                 let mut expected = Vec::new();
                 for leaf in active {
                     let item =
@@ -457,18 +321,10 @@ async fn deferred_split_inherits_only_persisted_progress_and_obeys_the_link_canc
                     .filter(|entry| entry.current.as_ref() == Some(&pending))
                     .count()
                     - 1;
-                eprintln!("Deferred split: cosmos={cosmos},mode={mode:?},boundary={boundary:?},pending_replays={replay}");
-                if boundary.is_none()
-                    || matches!(
-                        boundary,
-                        Some((Stage::Child, _)) | Some((Stage::Link, true))
-                    )
-                {
-                    assert!(
-                        replay >= 1,
-                        "unsaved immutable parent item must replay through children"
-                    );
-                }
+                assert!(
+                    replay >= 1,
+                    "unsaved immutable parent item must replay through children"
+                );
                 if mode == ChangeFeedMode::AllVersionsAndDeletes {
                     for delivery in deliveries.iter().filter(|entry| entry.current.is_some()) {
                         let metadata = delivery.metadata.as_ref().unwrap();
@@ -476,29 +332,11 @@ async fn deferred_split_inherits_only_persisted_progress_and_obeys_the_link_canc
                             metadata.operation_type(),
                             Some(crate::models::ChangeFeedOperationType::Create)
                         );
-                        assert!(
-                            metadata.lsn().is_none(),
-                            "local create-only metadata contract"
-                        );
-                        let timestamp = metadata
-                            .conflict_resolution_timestamp()
-                            .expect("local _ts-derived timestamp")
-                            .as_secs();
-                        assert!(
-                            i128::from(timestamp)
-                                >= i128::from(delivery.completed_at.unix_timestamp()) - 30
-                        );
-                        assert!(
-                            i128::from(timestamp)
-                                <= i128::from(delivery.completed_at.unix_timestamp()) + 2
-                        );
+                        assert!(metadata.conflict_resolution_timestamp().is_some());
+                        assert!(metadata.previous_image_lsn().is_none());
+                        assert_ne!(metadata.time_to_live_expired(), Some(true));
                     }
                 }
-                let records = entries(store.inner.as_ref(), &fixture.namespace).await?;
-                assert!(records
-                    .iter()
-                    .filter(|entry| body(entry)["record_type"] == "lease")
-                    .all(|entry| body(entry)["owner"] == Value::Null));
                 fixture.cleanup().await?;
             }
         }

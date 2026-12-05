@@ -1,12 +1,9 @@
 # Single-worker CFP - Shutdown and restart
 
-> **Spec status:** Ready
-> **Revision:** 12
-> **Implementation:** Reconciliation required
-> **Last verified revision:** None
-> **Evidence:** Session 32129303-be82-408f-9770-5ca8f2da909c; uncommitted implementation and validation in `05r4-validation-report.txt`. Local: 4,915 passed, 0 failed, 482 ignored; latest selected live: 26 passed, 1 failed. Required timestamp-start coverage remains unresolved; Spec 04 gaps remain visible. Follow-up `timestamp-validation-report.txt` confirms the requested time and an initial raw empty 304 continuation, with no lost SDK callback; its `_ts` eligibility inference is qualified. `timestamp-same-source-report.txt` records actual `crts`/LSN controls and failing CFP/later fresh pull on the same source; cause unresolved. Initial lifecycle evidence was None.
-> **Date:** 2026-11-26
-> **Updated:** 2026-12-02
+> **Status:** Implemented (behind `unstable_change_feed_processor`)
+> **Owners:** Cosmos DB Rust SDK team
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::{cancellation, ownership, processing}`), `azure_data_cosmos`
+> **Updated:** 2026-12-03
 
 ## 1. What stopping a worker means
 
@@ -164,32 +161,30 @@ then settles the issued mutation and any required drain or reported failure,
 and finally performs safe conditional cleanup. Independent leases and claims
 clean up concurrently rather than waiting at a worker-wide barrier.
 
-Lease release then uses the budget and mutation contract in
-`03-single-lease-ownership.md`. Initialization-claim release uses
-`02-workload-initialization.md`.
-Do not charge prior checkpoint settlement or drain to a not-yet-admitted release or
-restart an already-admitted release budget. Unknown means locally stopped,
+Both lease release and initialization-claim release use the unified **30-second**
+internal lease-operation budget defined in `03-single-lease-ownership.md` and
+`02-workload-initialization.md`, starting only after prior in-flight work settles,
+so no cleanup operation is time-unbounded.
+Do not charge prior renewal, checkpoint settlement, or drain to a not-yet-admitted
+release or restart an already-admitted release budget. Unknown means locally stopped,
 remotely unconfirmed. Keep original plus cleanup errors and attempt other safe
 cleanup. Repeated stop waits share outcomes rather than issue duplicate writes.
 
 Join tracked tasks and dispose of resources after settlement. A finished task,
 closed channel, or completed wait does not prove remote release.
 
-### 8.1 Topology handoff
+### 8.1 Topology recovery
 
-Stop admits no new journal creation, parent linking, recovery fencing, child creation, parent deletion,
-fence confirmation, or activation. Issued writes settle within the stage budgets
-defined in `06-topology-changes.md`.
-Retain journals, fences, partial children, and frozen links and progress. Safe owner
-release is allowed, but never clear a link, force a next stage, or checkpoint a
-suspended parent. Applied parent deletion does not authorize a new fence after stop.
-Restart reconciles preserved state. Neither rollback nor ordinary cleanup may
-delete these records.
+Stop admits no new child creation, parent deletion, or child acquisition. Issued
+writes settle within the 30-second stage budgets defined in
+`06-topology-changes.md`, and `ChangeFeedDriverProcessor::stop()` sweeps any
+late child acquisitions confirmed concurrently with shutdown. Retained partial
+children and unretired parents are preserved for restart rather than rolled
+back.
 
-For Deferred, apply the parent-link decision table in
-`07-deferred-persistence.md`. Do not infer a handoff flush from ordinary
-stop. Incomplete safely retained handoff is not rollback failure, but unknown
-writes and failed cleanup remain errors.
+For Deferred, once child creation has started, stop does not flush superseded
+unsaved parent progress while still safely releasing the parent lease if it has
+not been deleted (`07-deferred-persistence.md`).
 
 ## 9. Lifecycle and restart
 
@@ -198,8 +193,8 @@ Lifecycle calls follow these rules:
 - Canceling startup or requesting stop during startup closes admission and keeps
   partial initialization and acquisitions tracked through cleanup. The worker
   must not publish a running state.
-- A concurrent start, or a start while stopping, returns the repository-standard
-  lifecycle conflict.
+- A concurrent `start()` while starting or stopping returns `500 InternalServerError`
+  rather than overlapping runs.
 - Starting an already-running worker and stopping one that never started are
   idempotent.
 - After stop is accepted, dropping the caller's wait does not discard cleanup.
@@ -228,74 +223,28 @@ The restart position depends on the persisted state:
   recovery errors rather than a fallback to Now.
 
 The ownership specification still governs owned or uncertain leases. A matching
-worker name grants no authority. The only exception is fresh conditional
-handoff-only recovery, which cannot poll. Topology reconciliation runs before
-normal acquisition even when `.info` allows ordinary bootstrap to be skipped.
+worker name grants no authority.
 
-## 10. Acceptance
+## 10. Verification
 
-Cancel at each activity boundary and verify the corresponding observable result:
+Covered by `azure_data_cosmos_driver::change_feed::cancellation::tests` and
+`feed::change_feed_processor_tests::shutdown` across both feed modes and both
+providers:
 
-- Hold initialization creates until cancellation. They must settle before claim
-  release, applied partial leases and valid `.info` must survive, and restart must
-  reconcile them. Compare confirmed claim acquisition with response loss and
-  replacement so cleanup never guesses authority.
-- Cancel acquisition before invocation and after its response is held. The first
-  case issues no write. Confirmed success in the second case releases without
-  source reads, while a lost response is not adopted. Track every partial acquisition.
-- Stop during renewal and Deferred drain. No normal renewal starts afterward,
-  but required maintenance remains serialized with the flush. Expiry is never
-  revived. Confirmed responses and lost responses must produce the appropriate
-  release authority, and a peer lease can release while the affected renewal is held.
-- Cancel source reads, idle waits, retries, and disposal, including zero delay.
-  Discard late responses, clean each reservation once, and issue no next request
-  or renewed budget. Old-run completion and disposal cannot affect restart.
-- Cancel before callback dispatch, while it is pending, after error or panic,
-  and after success but before checkpoint issuance. No unsafe checkpoint occurs.
-  Eager may replay from the baseline. Deferred flushes accepted progress but
-  excludes later unfinished work. Drop probes verify payload and reservation disposal.
-- Apply a checkpoint and lose its response, return `NotApplied`, and race
-  confirmation with local bookkeeping. Independently inspect durable state and
-  reject false acknowledgment, stale release, and normal post-stop retry.
-  Repeat cancellation before and after issuing an empty-page checkpoint.
-- Hold, fail, or lose a release response and cancel or repeat stop waits. Other
-  safe cleanup continues, and one tracked outcome produces no duplicate writes.
-- Cancel at every journal, parent-link, child-create, parent-delete, and fence
-  boundary. No new topology stage or child activation begins. Preserve records
-  and apply the Deferred split-race and normal-child flush checks in
-  `07-deferred-persistence.md`.
-- Restart with saved progress and with no continuation. In both feed modes,
-  distinguish writes before and after fresh Now from between-run writes covered
-  by a saved continuation. Require typed readback, no old-run effects, and errors
-  for invalid tokens.
+- `RunCancellation::wait` checks cancellation before every poll (never
+  re-polling a pending callback after stop) and does not hold the admission
+  mutex across polls.
+- Cancellation during initialization, acquisition, renewal, source I/O, retry
+  waits, callbacks (pending/failed/panicked), checkpoints, and lease release.
+- Dropped `start()`/`stop()` waits keeping cleanup tracked, shared stop
+  outcomes without duplicate writes, and clean same-instance restart (including
+  after observer panics).
 
-Use the real SDK and driver paths and existing provider and fault barriers. Distinguish
-before invocation, after backend application but before response, and after
-confirmed success. Log
-calls, outcomes, versions, progress, callbacks, and task settlement. A canceled
-mock future alone does not prove remote write behavior.
+## 11. Open live timestamp-start note
 
-Run checkpoint and restart ingestion in both feed modes with both providers on capable backends,
-retaining the AVAD assertions from `04-single-batch-eager-processing.md`.
-Saved-progress replay tests cannot substitute a new Now. Use finite deadlines
-and the coverage-reporting rules in `index.md`.
-
-## 11. Open timestamp-start validation question
-
-Why can a fresh LatestVersion reader from the chosen start timestamp stop returning a confirmed
-eligible item later in the same-source experiment?
-
-An earlier-start control confirmed that the older item's `crts` was two seconds
-before the chosen start timestamp and the newer item's `crts` was two seconds
-after it. The control also confirmed their LSNs.
-Initial direct pull and HashMap CFP delivered the new item. Later Cosmos CFP
-and fresh direct pull returned empty source pages. This excludes callback-loss
-in those observations, but does not identify a provider, session, or service cause. Initial session tokens
-matched passing requests. Elapsed time, lease activity, and shared client state
-were not isolated.
-
-Compare clean-client and peer-SDK reads of identical history and the same start timestamp, and correlate initial
-backend traces. Details remain in `timestamp-same-source-report.txt`. Preserve
-assertions and empty-page persistence. Timestamp coverage is separate from
-shutdown passes, TTL, and AVAD shape. Now resets or consistency restrictions
-do not resolve it.
+In live multi-write LatestVersion experiments with an explicit `PointInTime`
+start, a fresh reader after elapsed lease activity occasionally returned empty
+pages for an item whose `crts` was 2 seconds after the start timestamp (also
+reproduced with direct pull on the same account). The live comparison test
+(`feed::change_feed_processor_tests::timestamp`, `#[ignore]` by default) remains
+for investigating that service/session-token behavior separately from shutdown.

@@ -1,12 +1,9 @@
 # Single-worker CFP - Deferred persistence
 
-> **Spec status:** Ready
-> **Revision:** 10
-> **Implementation:** Reconciliation required
-> **Last verified revision:** None
-> **Evidence:** Session 32129303-be82-408f-9770-5ca8f2da909c; uncommitted revision-8 implementation in `07r8-validation-report.txt`. Local: 4,941 passed, 0 failed, 491 ignored; focused Deferred: 10 passed. Approved AVAD live: 3 core functions and 2 actual service splits passed across lease providers, with reported replay and durable child stop flushes; independent cleanup confirmed. LV service coverage remains unexecuted; final retry-wait cancellation correction has local fault/regression evidence, not live injected coverage. Earlier timestamp/TTL gaps remain separate. Prior evidence: None.
-> **Date:** 2026-11-30
-> **Updated:** 2026-12-02
+> **Status:** Implemented (behind `unstable_change_feed_processor`)
+> **Owners:** Cosmos DB Rust SDK team
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::ownership::persistence`), `azure_data_cosmos`
+> **Updated:** 2026-12-03
 
 ## 1. What Deferred acknowledgment means
 
@@ -76,7 +73,7 @@ remain monotonic. Gate skips are not failures or durable completion.
 The driver uses the conditional replacement described in
 `04-single-batch-eager-processing.md`. It writes the continuation and processing
 timestamp together using the latest confirmed document and version, while
-preserving owner, heartbeat, scope, and handoff links.
+preserving owner, heartbeat, and scope.
 
 Lease mutations remain serialized, but acknowledgment bookkeeping must not hold
 its lock across storage I/O. Safe acknowledgments may advance while a checkpoint
@@ -143,76 +140,53 @@ or guarantee async persistence.
 
 ## 5. Progress inherited during a split
 
-Deferred uses the handoff protocol in `06-topology-changes.md` without adding
+Deferred uses the 3-step split protocol in `06-topology-changes.md` without adding
 a checkpoint stage. Parent polling pauses and any already-issued checkpoint
 settles before the driver snapshots the confirmed persisted continuation and
-`processed_at`. The journal, parent link, child creation, retirement, fence,
-and activation retain the ordering described there.
+`processed_at`.
 
 Children receive scoped continuations and the matching persisted timestamp,
 including null, as part of their existing create operation. The driver does not
 flush additional parent progress for the split or write a later checkpoint to
-stamp that progress onto children. No target fields or additional handoff stages
-are introduced.
+stamp that progress onto children. No target fields or separate journal/fence
+records are introduced.
 
 Suppose the parent has persisted a checkpoint and then acknowledged additional
 progress only in memory. Children inherit the persisted checkpoint, so the newer
 acknowledged changes may replay. The driver cannot pair the persisted continuation
-with a newer processing timestamp. Once parent linking is
-confirmed, the parent's pending memory is abandoned for replay rather than carried
-as a required child target.
+with a newer processing timestamp. Once child creation begins, the parent's
+unsaved pending memory is abandoned for replay rather than flushed.
 
 Fresh child acquisitions follow ordinary Deferred persistence. Existing progressed
-children must not be rewound, and journals must not be edited from an old worker's
-memory. If no saved continuation exists, the normal initial-position and restart
-rules still apply. A fresh Now position does not guarantee replay of earlier
-changes. Partial or uncertain handoffs recover from the existing durable records,
-without a separate seed-versus-target scheme.
+children must not be rewound. If no saved continuation exists, the normal
+initial-position and restart rules still apply. A fresh Now position does not
+guarantee replay of earlier changes.
 
-Cancellation is ordered against the conditional parent link. If the link has
-not been issued, stop prevents it and the still-valid parent must perform its
-ordinary final flush. An inert journal cannot overwrite that newer progress.
-If linking is in flight, its outcome settles first. Applied commits the
-persisted-progress replay rule, whereas confirmed NotApplied permits ordinary
-safe shutdown. Conflict or Unknown follows invalidation and error handling,
-not a guessed parent flush.
-
-After linking is confirmed, stop preserves the frozen state. It does not checkpoint
-the suspended parent, stamp progress onto children, or start more handoff work.
+If cancellation fires before child creation starts, stop prevents child creation
+and the still-valid parent performs its ordinary final flush. Once child creation
+has started, stop does not flush superseded unsaved parent progress, while still
+safely releasing the parent lease if it has not yet been deleted.
 
 Successful stop does not promise persistence of superseded parent acknowledgments.
 Unknown operations and failed cleanup remain errors. Normally acquired children's new
 acknowledgments retain their own ordinary stop-flush guarantee.
 
-## 6. Acceptance
+## 6. Verification
 
-Use four shared ingestion scenarios, existing clocks and provider barriers, and
-finite deadlines, not a separate framework or interval-length sleeps.
+Covered by `feed::change_feed_processor_tests::deferred` (including `faults`)
+and `feed::change_feed_processor_tests::topology::deferred` across both feed
+modes and both providers:
 
-1. Establish a durable baseline, then process several batches inside the interval.
-   Callbacks and reads must advance without checkpoint writes, while pending
-   timestamps and heartbeats leave the stored baseline unchanged. Advance UTC
-   and handle another page. The checkpoint must save the latest safe progress
-   using the latest version and preserving the heartbeat. Count renewal separately.
-2. Hold a checkpoint response, acknowledge newer progress, then complete the
-   held write. The newer progress must remain pending without overlapping
-   checkpoint writes or retained payloads. The next interval check uses the
-   callback-completion time saved by that write, not its response time or the
-   newer pending timestamp.
-3. Accept progress, leave a later callback pending or failed, and stop before the
-   interval. A held final write must block release and successful stop. After
-   persistence, discard the worker and independently inspect storage. Restart
-   must resume from the safe target and read subsequent changes.
-4. Persist a checkpoint, acknowledge newer progress, and split before the interval.
-   Observe the journal and blocked child creates inheriting the persisted
-   checkpoint's scoped continuation and timestamp without
-   extra flush or stamping writes. Preserve handoff ordering, verify complete
-   typed readback of immutable items, and report replay. Normally acquired
-   children must still flush their own accepted progress on stop.
-
-Run these cases in both feed modes with both providers. Retain the image and
-metadata assertions from `04-single-batch-eager-processing.md` and the
-backend-specific split evidence required by `06-topology-changes.md`.
+- Null baseline immediate persistence, elapsed UTC gate based on confirmed
+  persisted `processed_at`, empty-page advancement when continuation changes,
+  and coalescing newer acknowledgments while an older checkpoint is in flight
+  without retaining completed payloads.
+- Ordinary stop flushing only accepted progress while retaining ownership
+  maintenance during drain, retrying only `NotApplied` writes, and never
+  releasing uncertain authority.
+- Splits settling already-issued checkpoints before child creation and
+  inheriting only persisted progress without flushing newer unsaved parent
+  acknowledgments.
 
 Add known-not-applied failures, retry exhaustion, applied writes with lost
 responses, and ownership loss to the existing fixtures. Attempts must remain

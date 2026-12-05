@@ -93,8 +93,8 @@ pub(super) async fn controlled(
 
 pub(super) fn in_lease(fixture: &Fixture, lease: &Value, suffix: &str) -> Order {
     let (_, source) = fixture.source.change_feed_source();
-    let min = lease["feed_range"]["range"]["min"].as_str().unwrap();
-    let max = lease["feed_range"]["range"]["max"].as_str().unwrap();
+    let min = lease["feed_range"]["Range"]["min"].as_str().unwrap();
+    let max = lease["feed_range"]["Range"]["max"].as_str().unwrap();
     for index in 0..10000 {
         let order = fixture.order(&format!("{suffix}-{index}"), index);
         let point = FeedRange::for_partition(
@@ -195,7 +195,7 @@ async fn deferred_processes_now_and_preserves_newer_acknowledgment_during_an_old
                 let lease = entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .into_iter()
-                    .find(|entry| entry.id.starts_with("lease."))
+                    .find(|entry| !entry.id.starts_with('.'))
                     .unwrap();
                 let id = lease.id;
                 let bounds = body(&fixture.store.read(&fixture.namespace, &id).await?.unwrap());
@@ -219,7 +219,7 @@ async fn deferred_processes_now_and_preserves_newer_acknowledgment_during_an_old
                 let leases = entries(fixture.store.as_ref(), &fixture.namespace)
                     .await?
                     .iter()
-                    .filter(|entry| entry.id.starts_with("lease."))
+                    .filter(|entry| !entry.id.starts_with('.'))
                     .count();
                 until(|| async { Ok(clock.timers_due_in(Duration::from_secs(10)) == leases) })
                     .await?;
@@ -327,9 +327,7 @@ async fn deferred_stop_flushes_only_accepted_progress_and_tracks_dropped_stop_wa
             let lease = entries(fixture.store.as_ref(), &fixture.namespace)
                 .await?
                 .into_iter()
-                .find(|entry| {
-                    entry.id.starts_with("lease.") && body(entry)["processed_at"].is_string()
-                })
+                .find(|entry| !entry.id.starts_with('.') && body(entry)["processed_at"].is_string())
                 .unwrap();
             let accepted = in_lease(&fixture, &body(&lease), "accepted");
             fixture
@@ -411,7 +409,7 @@ async fn deferred_checkpoint_gate_uses_null_utc_boundaries_empty_pages_and_chang
                 .await?
                 .iter()
                 .any(|entry| {
-                    entry.id.starts_with("lease.") && body(entry)["continuation_token"].is_string()
+                    !entry.id.starts_with('.') && body(entry)["continuation_token"].is_string()
                 }))
         })
         .await?;
@@ -419,7 +417,7 @@ async fn deferred_checkpoint_gate_uses_null_utc_boundaries_empty_pages_and_chang
             .await?
             .into_iter()
             .find(|entry| {
-                entry.id.starts_with("lease.") && body(entry)["continuation_token"].is_string()
+                !entry.id.starts_with('.') && body(entry)["continuation_token"].is_string()
             })
             .unwrap()
             .id;
@@ -438,7 +436,7 @@ async fn deferred_checkpoint_gate_uses_null_utc_boundaries_empty_pages_and_chang
         let lease = entries(fixture.store.as_ref(), &fixture.namespace)
             .await?
             .into_iter()
-            .find(|entry| entry.id.starts_with("lease."))
+            .find(|entry| !entry.id.starts_with('.'))
             .unwrap();
         let bounds = body(&lease);
         let item = in_lease(&fixture, &bounds, "null-baseline");

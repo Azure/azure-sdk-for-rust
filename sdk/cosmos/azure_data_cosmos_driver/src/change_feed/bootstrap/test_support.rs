@@ -11,12 +11,13 @@ use std::{num::NonZeroUsize, sync::Mutex};
 use futures::channel::oneshot;
 
 use super::{
-    invalid, validate_options, workload_identity, ChangeFeedLeaseStore, Duration, Environment,
-    Initializer, Instant, OffsetDateTime, PartitionKeyRange, Result, WorkloadInitializationOptions,
+    invalid, validate_options, workload_identity, BootstrapOptions, Bootstrapper,
+    ChangeFeedLeaseStore, Clock, Duration, Environment, Instant, OffsetDateTime, PartitionKeyRange,
+    Result,
 };
 
 /// Shared manual UTC/monotonic clock and scripted topology discovery.
-pub struct InitializationTestContext {
+pub struct BootstrapTestContext {
     identity: String,
     state: Mutex<State>,
 }
@@ -30,7 +31,7 @@ struct State {
     real_time: bool,
 }
 
-impl InitializationTestContext {
+impl BootstrapTestContext {
     /// Creates controls for one namespace without performing source or storage I/O.
     pub fn new(
         workload: &str,
@@ -117,21 +118,21 @@ impl InitializationTestContext {
         })
     }
 
-    /// Executes the real initializer with a test-only create-concurrency limit.
+    /// Executes the real bootstrapper with a test-only create-concurrency limit.
     pub async fn run(
         &self,
         store: &dyn ChangeFeedLeaseStore,
-        options: &WorkloadInitializationOptions,
+        options: &BootstrapOptions,
         limit: NonZeroUsize,
     ) -> Result<()> {
         self.run_with_cancellation(store, options, limit, &super::RunCancellation::default())
             .await
     }
-    /// Runs the actual initializer with run-scoped cancellation.
+    /// Runs the actual bootstrapper with run-scoped cancellation.
     pub async fn run_with_cancellation(
         &self,
         store: &dyn ChangeFeedLeaseStore,
-        options: &WorkloadInitializationOptions,
+        options: &BootstrapOptions,
         limit: NonZeroUsize,
         cancellation: &super::RunCancellation,
     ) -> Result<()> {
@@ -140,7 +141,7 @@ impl InitializationTestContext {
             .now()
             .checked_add(options.bootstrap_timeout)
             .ok_or_else(|| invalid("bootstrap deadline overflow"))?;
-        Initializer {
+        Bootstrapper {
             store,
             environment: self,
             options,
@@ -155,7 +156,7 @@ impl InitializationTestContext {
 }
 
 #[async_trait::async_trait]
-impl Environment for InitializationTestContext {
+impl Clock for BootstrapTestContext {
     fn utc_now(&self) -> OffsetDateTime {
         let state = self.state.lock().unwrap();
         if state.real_time {
@@ -188,6 +189,10 @@ impl Environment for InitializationTestContext {
         }
         let _ = receiver.await;
     }
+}
+
+#[async_trait::async_trait]
+impl Environment for BootstrapTestContext {
     async fn ranges(&self) -> Result<Vec<PartitionKeyRange>> {
         let state = self.state.lock().unwrap();
         if state.discovery_fails {
