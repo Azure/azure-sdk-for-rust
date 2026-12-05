@@ -7,15 +7,15 @@ use azure_data_cosmos_driver::models::{MaxItemCountHint, SessionToken};
 use azure_data_cosmos_driver::options::OperationOptions;
 
 use crate::feed::ContinuationToken;
-use crate::options::FeedOptions;
+use crate::options::{ContinuationTokenVersion, FeedOptions};
 
 /// Determines where the change feed starts reading from.
 ///
 /// There is no default: callers pass this explicitly to
 /// [`ContainerClient::query_change_feed()`](crate::clients::ContainerClient::query_change_feed).
-/// It is only consulted when no continuation token is provided. If a
-/// continuation token is set, it carries its own position and this value is
-/// ignored.
+/// A continuation token's saved position takes precedence over this value.
+/// Legacy single-partition tokens saved before the first page do not contain a
+/// position; pass the original start position when resuming those tokens.
 ///
 /// Re-exported from the driver, which owns the mapping from each start position
 /// to its wire header and persists the position in the continuation token.
@@ -68,8 +68,9 @@ pub enum ChangeFeedMode {
 /// The start position is **not** part of these options: it is a required
 /// argument of
 /// [`ContainerClient::query_change_feed()`](crate::clients::ContainerClient::query_change_feed).
-/// When a continuation token is set, that start position is ignored because the
-/// token carries its own.
+/// A continuation token's saved position takes precedence. For legacy
+/// single-partition tokens saved before the first page, pass the original start
+/// position again.
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct ChangeFeedOptions {
@@ -89,6 +90,15 @@ pub struct ChangeFeedOptions {
 }
 
 impl ChangeFeedOptions {
+    /// Sets the format used when saving change-feed continuation tokens.
+    ///
+    /// Defaults to [`ContinuationTokenVersion::V1`]. Opt in to
+    /// [`ContinuationTokenVersion::V2`] only after all token readers support it.
+    pub fn with_continuation_token_version(mut self, version: ContinuationTokenVersion) -> Self {
+        self.feed = self.feed.with_continuation_token_version(version);
+        self
+    }
+
     /// Sets which change feed mode to read.
     pub fn with_mode(mut self, mode: ChangeFeedMode) -> Self {
         self.mode = mode;
@@ -124,9 +134,11 @@ impl ChangeFeedOptions {
 
     /// Sets a continuation token to resume the change feed at a previous position.
     ///
-    /// When continuation is set, the `start_from` argument to
-    /// [`query_change_feed`](crate::clients::ContainerClient::query_change_feed)
-    /// is ignored because the token carries its own position.
+    /// The token's saved position takes precedence over the `start_from`
+    /// argument to
+    /// [`query_change_feed()`](crate::clients::ContainerClient::query_change_feed).
+    /// Legacy single-partition tokens saved before the first page require the
+    /// original start position again.
     pub fn with_continuation_token(mut self, token: ContinuationToken) -> Self {
         self.feed = self.feed.with_continuation_token(token);
         self

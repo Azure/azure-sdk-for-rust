@@ -295,8 +295,15 @@ impl<T: Send + DeserializeOwned + 'static> ChangeFeedPageIterator<T> {
     /// Creating a token does not change the iterator or send requests to the
     /// service. The iterator can continue reading pages after the token is saved.
     ///
-    /// A token can also be saved before reading the first page. In that case,
-    /// it preserves the requested start position, not a position established
+    /// Tokens use the original format by default. This retains legacy behavior:
+    /// a resumed feed starts polling at the first partition, and a single-partition
+    /// token saved before the first page requires the original start position again.
+    ///
+    /// Select [`ContinuationTokenVersion::V2`](crate::options::ContinuationTokenVersion::V2)
+    /// with [`ChangeFeedOptions::with_continuation_token_version()`](crate::options::ChangeFeedOptions::with_continuation_token_version)
+    /// after all token readers support it to preserve the next partition to poll
+    /// and the original start position, including before the first page.
+    /// An unpolled token preserves the requested start, not a position established
     /// by reading changes. For example, with
     /// [`ChangeFeedStartFrom::Now`](crate::options::ChangeFeedStartFrom::Now),
     /// resuming such a token starts from when the resumed feed sends its

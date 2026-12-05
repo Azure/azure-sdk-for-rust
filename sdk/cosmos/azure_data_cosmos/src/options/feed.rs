@@ -13,6 +13,47 @@ use crate::{
     options::{FullTextScoreScope, QueryPlanMode},
 };
 
+/// Format used when saving query and change-feed continuation tokens.
+///
+/// Both supported formats can be read regardless of the selected emission
+/// format. Keep the default until every process that may read a token,
+/// including rollback deployments, supports the newer format.
+///
+/// The selected format does not add support for operations that an older SDK
+/// cannot resume, such as hierarchical-prefix change feeds.
+///
+/// # Examples
+///
+/// After upgrading all token readers, explicitly select the newer format for
+/// each query or change feed:
+///
+/// ```
+/// use azure_data_cosmos::options::{
+///     ChangeFeedOptions, ContinuationTokenVersion, QueryOptions,
+/// };
+///
+/// let query_options = QueryOptions::default()
+///     .with_continuation_token_version(ContinuationTokenVersion::V2);
+/// let change_feed_options = ChangeFeedOptions::default()
+///     .with_continuation_token_version(ContinuationTokenVersion::V2);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContinuationTokenVersion {
+    /// Emit the original format for compatibility with older SDKs.
+    ///
+    /// This retains legacy change-feed checkpoint limitations: a resumed feed
+    /// starts polling at the first partition, and a single-partition checkpoint
+    /// does not save its original start position before the first page is read.
+    #[default]
+    V1,
+    /// Emit the newer format, retaining change-feed starts and polling progress.
+    ///
+    /// Enable this only after all token readers have been upgraded. SDKs that
+    /// only support the original format cannot read these tokens.
+    V2,
+}
+
 /// Options that apply to feed-style operations (paged reads, queries, etc.).
 ///
 /// These settings control paging behavior — how many items the service should
@@ -28,6 +69,15 @@ use crate::{
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct FeedOptions {
+    /// Format to emit when saving a continuation token.
+    ///
+    /// Defaults to [`ContinuationTokenVersion::V1`] for rolling-upgrade and
+    /// rollback compatibility. Opt in to [`ContinuationTokenVersion::V2`] only
+    /// after every process that reads these tokens supports it. This also applies
+    /// when resuming an existing token: its format does not select the format
+    /// of newly emitted tokens.
+    pub continuation_token_version: ContinuationTokenVersion,
+
     /// Maximum number of items the service should return per page
     /// (`x-ms-max-item-count`).
     ///
@@ -71,6 +121,15 @@ pub struct FeedOptions {
 }
 
 impl FeedOptions {
+    /// Sets the format used when saving query or change-feed continuation tokens.
+    ///
+    /// See [`continuation_token_version`](Self::continuation_token_version)
+    /// for rollout guidance.
+    pub fn with_continuation_token_version(mut self, version: ContinuationTokenVersion) -> Self {
+        self.continuation_token_version = version;
+        self
+    }
+
     /// Sets the maximum number of items the service should return per page.
     ///
     /// Pass [`MaxItemCountHint::Limit`] with a concrete page size, or
@@ -107,7 +166,17 @@ impl FeedOptions {
             None | Some(0) => DEFAULT_MAX_FAN_OUT,
             Some(n) => n,
         };
-        PlanOptions::default().with_max_fan_out(max_fan_out)
+        let version = match self.continuation_token_version {
+            ContinuationTokenVersion::V1 => {
+                azure_data_cosmos_driver::options::ContinuationTokenVersion::V1
+            }
+            ContinuationTokenVersion::V2 => {
+                azure_data_cosmos_driver::options::ContinuationTokenVersion::V2
+            }
+        };
+        PlanOptions::default()
+            .with_max_fan_out(max_fan_out)
+            .with_continuation_token_version(version)
     }
 }
 
@@ -189,6 +258,15 @@ impl Default for QueryOptions {
 }
 
 impl QueryOptions {
+    /// Sets the format used when saving query continuation tokens.
+    ///
+    /// Defaults to [`ContinuationTokenVersion::V1`]. Opt in to
+    /// [`ContinuationTokenVersion::V2`] only after all token readers support it.
+    pub fn with_continuation_token_version(mut self, version: ContinuationTokenVersion) -> Self {
+        self.feed = self.feed.with_continuation_token_version(version);
+        self
+    }
+
     /// Sets the partitions used for ranked full-text statistics.
     pub fn with_full_text_score_scope(mut self, scope: FullTextScoreScope) -> Self {
         self.full_text_score_scope = scope;
@@ -271,7 +349,46 @@ impl QueryOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::{FeedOptions, QueryOptions, QueryPlanMode, DEFAULT_MAX_FAN_OUT};
+    use super::{
+        ContinuationTokenVersion, FeedOptions, PlanOptions, QueryOptions, QueryPlanMode,
+        DEFAULT_MAX_FAN_OUT,
+    };
+    use crate::options::ChangeFeedOptions;
+    use azure_data_cosmos_driver::options::ContinuationTokenVersion as DriverVersion;
+
+    #[test]
+    fn token_emission_policy_is_forwarded_without_changing_driver_default() {
+        assert_eq!(
+            PlanOptions::default().continuation_token_version,
+            DriverVersion::V2
+        );
+        assert_eq!(
+            FeedOptions::default()
+                .to_plan_options()
+                .continuation_token_version,
+            DriverVersion::V1
+        );
+        for (version, expected) in [
+            (ContinuationTokenVersion::V1, DriverVersion::V1),
+            (ContinuationTokenVersion::V2, DriverVersion::V2),
+        ] {
+            assert_eq!(
+                QueryOptions::default()
+                    .with_continuation_token_version(version)
+                    .to_plan_options()
+                    .continuation_token_version,
+                expected
+            );
+            assert_eq!(
+                ChangeFeedOptions::default()
+                    .with_continuation_token_version(version)
+                    .feed
+                    .to_plan_options()
+                    .continuation_token_version,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn query_plan_options_preserve_defaults() {

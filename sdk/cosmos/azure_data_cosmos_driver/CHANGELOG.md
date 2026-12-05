@@ -4,6 +4,8 @@
 
 ### Features Added
 
+- Added `PlanOptions::continuation_token_version` to select legacy or newer continuation-token emission independently of reading either format; the driver default remains unchanged. ([#5714](https://github.com/Azure/azure-sdk-for-rust/pull/5714))
+
 ### Breaking Changes
 
 ### Bugs Fixed

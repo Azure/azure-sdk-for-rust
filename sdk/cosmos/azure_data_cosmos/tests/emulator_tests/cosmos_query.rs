@@ -1024,27 +1024,27 @@ pub async fn single_partition_query_resumes_with_raw_server_token() -> Result<()
             drop(pages);
 
             assert!(
-                raw.starts_with("c2."),
-                "expected SDK to emit a c2.-prefixed token, got: {raw}"
+                raw.starts_with("c1."),
+                "expected SDK to emit a c1.-prefixed token by default, got: {raw}"
             );
 
             // Crack the SDK token open. We deliberately couple this test
             // to the on-the-wire format so we can recover the underlying
             // server continuation without exposing extra public APIs.
             //
-            // Format: `c2.` + base64url-no-pad(JSON envelope). The envelope
+            // Format: `c1.` + base64url-no-pad(JSON envelope). The envelope
             // is shaped like `{"op":"Query","rid":"<rid>","root":<node>}`,
             // and for a trivial single-partition query the `root` node is
             // `{"kind":"request","server_continuation":"<token>"}`.
-            let payload = raw.strip_prefix("c2.").unwrap();
+            let payload = raw.strip_prefix("c1.").unwrap();
             let json_bytes = URL_SAFE_NO_PAD
                 .decode(payload)
-                .expect("c2. payload must be valid base64url-no-pad");
+                .expect("c1. payload must be valid base64url-no-pad");
             let envelope: serde_json::Value = serde_json::from_slice(&json_bytes)
-                .expect("decoded c2. payload must be valid JSON");
+                .expect("decoded c1. payload must be valid JSON");
             let snapshot = envelope
                 .get("root")
-                .expect("c2. envelope must contain a `root` node");
+                .expect("c1. envelope must contain a `root` node");
             assert_eq!(
                 snapshot.get("kind").and_then(|v| v.as_str()),
                 Some("request"),
@@ -1096,18 +1096,18 @@ pub async fn single_partition_query_resumes_with_raw_server_token() -> Result<()
                 let raw_next = next_token.as_str().to_owned();
                 drop(pages);
 
-                // Subsequent SDK-issued tokens must still be `c2.`-prefixed.
+                // Subsequent SDK-issued tokens must still use the legacy default.
                 assert!(
-                    raw_next.starts_with("c2."),
-                    "follow-up token must remain c2.-prefixed, got: {raw_next}"
+                    raw_next.starts_with("c1."),
+                    "follow-up token must remain c1.-prefixed, got: {raw_next}"
                 );
 
                 // Decode again to detect end-of-stream: when the inner
                 // snapshot is `{"kind":"drained"}` we are done.
-                let payload = raw_next.strip_prefix("c2.").unwrap();
+                let payload = raw_next.strip_prefix("c1.").unwrap();
                 let json_bytes = URL_SAFE_NO_PAD
                     .decode(payload)
-                    .expect("c2. payload must be valid base64url-no-pad");
+                    .expect("c1. payload must be valid base64url-no-pad");
                 let envelope: serde_json::Value =
                     serde_json::from_slice(&json_bytes).expect("payload must be valid JSON");
                 let kind = envelope
