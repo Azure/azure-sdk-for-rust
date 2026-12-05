@@ -3,7 +3,7 @@
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
 > **Target crates:** `azure_data_cosmos_driver` (`change_feed::ownership`), `azure_data_cosmos`
-> **Updated:** 2026-12-04
+> **Updated:** 2026-12-05
 
 ## 1. Lease ownership
 
@@ -126,8 +126,25 @@ threads. No particular single-task or FuturesUnordered design is required.
 
 Within one acquisition, heartbeat, checkpoint, and release mutations never
 overlap, including their retry waits. Each mutation prepares its payload and
-version when it starts. Release closes renewal admission and settles the current
-mutation before proceeding.
+optimistic concurrency token (the provider's opaque `version`, e.g., Cosmos DB
+`_etag`) under the lease's async state lock (`OwnedLeaseState`), which is held
+across the remote write so concurrent tasks cannot race on a stale token.
+Release closes renewal admission and settles the current mutation before
+proceeding.
+
+Each `OwnedLease` tracks its synchronous lifecycle outside the async state lock
+in a single lock-free state machine (`LeaseLifecycle`) so `Drop` guards,
+shutdown coordination, and ready-queue checks stay non-blocking while remote
+I/O is in flight and impossible flag combinations cannot be constructed:
+
+| Lifecycle state | Meaning and allowed transitions |
+| --- | --- |
+| `Active` | Confirmed ownership; eligible for polling, heartbeats, and checkpoints. Transitions to `Suspended`, `Releasing`, or `Ended`. |
+| `Suspended` | Polling and non-draining Deferred checkpoints paused while resolving a `410 Gone` topology event. Returns to `Active` on physical merge, or advances to `Splitting`, `Releasing`, or `Ended`. |
+| `Splitting` | Confirmed multi-child split creating children from persisted parent progress; heartbeats continue until parent deletion while polling and Deferred parent checkpoints are frozen. Advances to `Retired`, `Releasing`, or `Ended`. |
+| `Releasing` | Graceful release requested; no new polls, heartbeats, or Eager checkpoints are admitted, while confirmed authority is retained until conditional release completes (`Ended`). |
+| `Retired` | Terminal state after confirmed split parent deletion; the renewal task exits `Ok(())` without issuing a release, and cannot be overwritten by `Ended`. |
+| `Ended` | Terminal state after expiry, ownership loss, unconfirmed failure, abort, or release; cannot be revived. |
 
 ## 4. Verification
 

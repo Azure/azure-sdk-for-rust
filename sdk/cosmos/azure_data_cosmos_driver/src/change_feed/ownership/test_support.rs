@@ -9,8 +9,8 @@
 use std::sync::Mutex;
 
 use super::{
-    Acquisition, Arc, ChangeFeedLeaseStore, ChangeFeedMode, Clock, Duration, Instant,
-    LeaseOwnershipManager, OffsetDateTime, Result, LEASE_OPERATION_TIMEOUT,
+    Arc, ChangeFeedLeaseStore, ChangeFeedMode, Clock, Duration, Instant, LeaseOwnershipManager,
+    OffsetDateTime, OwnedLease, Result, LEASE_OPERATION_TIMEOUT,
 };
 use futures::channel::oneshot;
 
@@ -90,28 +90,33 @@ impl OwnershipTestClock {
     /// Starts the real per-acquisition scheduler against an initialized workload.
     pub async fn start(
         self: &Arc<Self>,
-        store: Arc<dyn ChangeFeedLeaseStore>,
-        identity: &str,
+        lease_store: Arc<dyn ChangeFeedLeaseStore>,
+        workload_identity: &str,
         worker: &str,
     ) -> Result<LeaseOwnershipManager> {
-        self.start_with_mode(store, identity, worker, ChangeFeedMode::LatestVersion)
-            .await
+        self.start_with_mode(
+            lease_store,
+            workload_identity,
+            worker,
+            ChangeFeedMode::LatestVersion,
+        )
+        .await
     }
 
     /// Starts the real ownership manager for either feed mode using this controlled clock.
     pub async fn start_with_mode(
         self: &Arc<Self>,
-        store: Arc<dyn ChangeFeedLeaseStore>,
-        identity: &str,
+        lease_store: Arc<dyn ChangeFeedLeaseStore>,
+        workload_identity: &str,
         worker: &str,
-        mode: ChangeFeedMode,
+        change_feed_mode: ChangeFeedMode,
     ) -> Result<LeaseOwnershipManager> {
         LeaseOwnershipManager::start(
-            store,
+            lease_store,
             self.clone(),
-            identity.into(),
+            workload_identity.into(),
             worker.into(),
-            mode,
+            change_feed_mode,
             Arc::default(),
         )
         .await
@@ -120,16 +125,16 @@ impl OwnershipTestClock {
     /// Acquires one existing unowned lease through the real conditional lifecycle.
     pub async fn acquire(
         self: &Arc<Self>,
-        store: Arc<dyn ChangeFeedLeaseStore>,
-        identity: &str,
+        lease_store: Arc<dyn ChangeFeedLeaseStore>,
+        workload_identity: &str,
         worker: &str,
         id: &str,
-    ) -> Result<TestAcquisition> {
-        Ok(TestAcquisition {
-            inner: Acquisition::acquire(
-                store,
+    ) -> Result<TestOwnedLease> {
+        Ok(TestOwnedLease {
+            inner: OwnedLease::acquire(
+                lease_store,
                 self.clone(),
-                identity,
+                workload_identity,
                 worker,
                 ChangeFeedMode::LatestVersion,
                 id,
@@ -172,11 +177,11 @@ impl Clock for OwnershipTestClock {
     }
 }
 
-/// Test access to a real acquisition, without a replacement lifecycle.
-pub struct TestAcquisition {
-    inner: Arc<Acquisition>,
+/// Test access to a real owned lease, without a replacement lifecycle.
+pub struct TestOwnedLease {
+    inner: Arc<OwnedLease>,
 }
-impl TestAcquisition {
+impl TestOwnedLease {
     /// Runs one serialized renewal.
     pub async fn heartbeat(&self) -> Result<()> {
         self.inner.heartbeat().await
@@ -187,24 +192,21 @@ impl TestAcquisition {
             .release(self.inner.clock.now() + LEASE_OPERATION_TIMEOUT)
             .await
     }
-    /// Returns locally confirmed heartbeat and opaque version.
+    /// Returns locally confirmed heartbeat and optimistic concurrency token.
     pub async fn confirmed(&self) -> (OffsetDateTime, String) {
         let state = self.inner.state.lock().await;
         (
             state.lease.last_heartbeat_at.unwrap(),
-            state.version.clone(),
+            state.optimistic_concurrency_token.clone(),
         )
     }
     /// Checks local use and expiration without mutating persisted storage.
     pub async fn is_owned(&self) -> bool {
-        if !self.inner.active.load(super::Ordering::SeqCst)
-            || self.inner.releasing.load(super::Ordering::SeqCst)
-        {
+        if !self.inner.can_mutate() {
             return false;
         }
         let state = self.inner.state.lock().await;
-        self.inner.active.load(super::Ordering::SeqCst)
-            && self.inner.deadline(&state, LEASE_OPERATION_TIMEOUT).is_ok()
+        self.inner.has_authority() && self.inner.deadline(&state, LEASE_OPERATION_TIMEOUT).is_ok()
     }
     /// Returns remaining monotonic time to the next scheduled renewal.
     pub async fn renewal_due_in(&self) -> Duration {
@@ -218,31 +220,28 @@ impl TestAcquisition {
 }
 
 /// Requests one lease's release while other scheduled acquisitions keep running.
-pub async fn release_lease(manager: &LeaseOwnershipManager, id: &str) -> Result<()> {
-    let lease = manager
-        .leases
+pub async fn release_lease(
+    lease_ownership_manager: &LeaseOwnershipManager,
+    id: &str,
+) -> Result<()> {
+    let lease_renewal_task = lease_ownership_manager
+        .lease_renewal_tasks
         .lock()
-        .expect("ownership leases mutex")
+        .expect("ownership lease_renewal_tasks mutex")
         .iter()
-        .find(|lease| lease.id == id)
+        .find(|task| task.id == id)
         .cloned()
         .ok_or_else(|| super::failure(super::StatusCode::NotFound, "owned lease not found"))?;
-    lease.request_stop();
-    lease.completion.clone().await
+    lease_renewal_task.request_stop();
+    lease_renewal_task.completion.clone().await
 }
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
 /// Waits for currently tracked checkpoints without scheduling or changing progress.
-pub async fn settle_checkpoints(manager: &LeaseOwnershipManager) -> Result<()> {
-    for acquisition in manager.acquisitions() {
-        let tasks: Vec<_> = acquisition
-            .checkpoints
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
-        for task in tasks {
+pub async fn settle_checkpoints(lease_ownership_manager: &LeaseOwnershipManager) -> Result<()> {
+    for owned_lease in lease_ownership_manager.owned_leases() {
+        let task = owned_lease.progress.lock().unwrap().in_flight_task.clone();
+        if let Some(task) = task {
             task.await?;
         }
     }

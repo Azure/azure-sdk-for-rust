@@ -18,7 +18,7 @@ use super::{
 
 /// Shared manual UTC/monotonic clock and scripted topology discovery.
 pub struct BootstrapTestContext {
-    identity: String,
+    workload_identity: String,
     state: Mutex<State>,
 }
 
@@ -42,7 +42,7 @@ impl BootstrapTestContext {
         utc: OffsetDateTime,
     ) -> Self {
         Self {
-            identity: workload_identity(workload, account_id, database, container),
+            workload_identity: workload_identity(workload, account_id, database, container),
             state: Mutex::new(State {
                 utc,
                 instant: Instant::now(),
@@ -79,7 +79,7 @@ impl BootstrapTestContext {
 
     /// Returns the namespace constructed by the production identity encoder.
     pub fn namespace(&self) -> &str {
-        &self.identity
+        &self.workload_identity
     }
 
     /// Advances time and wakes elapsed timers.
@@ -121,17 +121,22 @@ impl BootstrapTestContext {
     /// Executes the real bootstrapper with a test-only create-concurrency limit.
     pub async fn run(
         &self,
-        store: &dyn ChangeFeedLeaseStore,
+        lease_store: &dyn ChangeFeedLeaseStore,
         options: &BootstrapOptions,
         limit: NonZeroUsize,
     ) -> Result<()> {
-        self.run_with_cancellation(store, options, limit, &super::RunCancellation::default())
-            .await
+        self.run_with_cancellation(
+            lease_store,
+            options,
+            limit,
+            &super::RunCancellation::default(),
+        )
+        .await
     }
     /// Runs the actual bootstrapper with run-scoped cancellation.
     pub async fn run_with_cancellation(
         &self,
-        store: &dyn ChangeFeedLeaseStore,
+        lease_store: &dyn ChangeFeedLeaseStore,
         options: &BootstrapOptions,
         limit: NonZeroUsize,
         cancellation: &super::RunCancellation,
@@ -142,10 +147,10 @@ impl BootstrapTestContext {
             .checked_add(options.bootstrap_timeout)
             .ok_or_else(|| invalid("bootstrap deadline overflow"))?;
         Bootstrapper {
-            store,
+            lease_store,
             environment: self,
             options,
-            identity: self.identity.clone(),
+            workload_identity: self.workload_identity.clone(),
             deadline,
             limit: limit.get(),
             cancellation,

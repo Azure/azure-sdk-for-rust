@@ -201,7 +201,7 @@ where
     /// only without calling the provider, authenticating, or performing I/O.
     /// [`ChangeFeedProcessor::start()`] performs initialization.
     pub fn new<F, Fut>(
-        mode: ChangeFeedMode,
+        change_feed_mode: ChangeFeedMode,
         monitored_container: ContainerClient,
         lease_store: LeaseStoreOptions,
         workload_name: impl Into<String>,
@@ -228,7 +228,7 @@ where
                 monitored_container,
                 lease_storage: storage,
                 handler,
-                mode,
+                change_feed_mode,
                 workload_name: workload_name.into(),
                 worker_name: worker_name.into(),
                 start: ChangeFeedStartFrom::Now,
@@ -318,7 +318,7 @@ where
         validate_name(&self.config.worker_name, "worker_name")?;
         match &self.config.start {
             ChangeFeedStartFrom::PointInTime(_)
-                if self.config.mode == ChangeFeedMode::AllVersionsAndDeletes =>
+                if self.config.change_feed_mode == ChangeFeedMode::AllVersionsAndDeletes =>
             {
                 return Err(invalid_configuration(
                     "AllVersionsAndDeletes supports only starting from now",
@@ -345,7 +345,7 @@ struct WorkerConfig<T> {
     monitored_container: ContainerClient,
     lease_storage: LeaseStorage,
     handler: BoxedChangeFeedHandler<T>,
-    mode: ChangeFeedMode,
+    change_feed_mode: ChangeFeedMode,
     workload_name: String,
     worker_name: String,
     start: ChangeFeedStartFrom,
@@ -362,7 +362,7 @@ impl<T> Clone for WorkerConfig<T> {
             monitored_container: self.monitored_container.clone(),
             lease_storage: self.lease_storage.clone(),
             handler: self.handler.clone(),
-            mode: self.mode,
+            change_feed_mode: self.change_feed_mode,
             workload_name: self.workload_name.clone(),
             worker_name: self.worker_name.clone(),
             start: self.start.clone(),
@@ -482,7 +482,7 @@ fn configure_driver_processor<T>(
         bootstrap: BootstrapOptions {
             workload_name: config.workload_name.clone(),
             worker_name: config.worker_name.clone(),
-            feed_mode: config.mode,
+            feed_mode: config.change_feed_mode,
             bootstrap_timeout: config.bootstrap_timeout,
             verify_lease_coverage: config.lease_verification_enabled_on_restart,
         },

@@ -285,7 +285,7 @@ async fn classified_retries_and_exhaustion_preserve_slots_versions_and_original_
             )
             .await
             .unwrap_err();
-        assert_eq!(exhausted.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(exhausted.calls.load(Ordering::SeqCst), 6);
         assert!(error.to_string().contains("classified provider failure"));
         assert!(inner.read(ctx.namespace(), ".info").await?.is_none());
         assert!(inner.read(ctx.namespace(), ".lock").await?.is_none());

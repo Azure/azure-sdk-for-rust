@@ -233,7 +233,7 @@ pub mod change_feed {
         async fn replace(&self, namespace: &str, id: &str, expected_version: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
     }
     pub mod bootstrap {
-        pub async fn bootstrap_workload(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: BootstrapOptions) -> crate::Result<()>;
+        pub async fn bootstrap_workload(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, lease_store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: BootstrapOptions) -> crate::Result<()>;
         pub struct BootstrapOptions {
             pub workload_name: String,
             pub worker_name: String,
@@ -340,7 +340,7 @@ pub mod change_feed {
             pub fn is_canceled(&self) -> bool;
             pub fn is_canceled_error(error: &CosmosError) -> bool;
             pub fn is_processing_stopped(&self) -> bool;
-            pub fn new(source: Arc<CosmosDriver>, container: ContainerReference, ownership: Arc<LeaseOwnershipManager>, options: ChangeFeedProcessingOptions) -> Result<Self>;
+            pub fn new(source: Arc<CosmosDriver>, container: ContainerReference, lease_ownership_manager: Arc<LeaseOwnershipManager>, options: ChangeFeedProcessingOptions) -> Result<Self>;
             pub async fn next_batch(&self) -> Result<ChangeFeedBatch>;
             pub fn report_stopped(&self, result: &Result<()>);
             pub async fn start(&self) -> Result<()>;

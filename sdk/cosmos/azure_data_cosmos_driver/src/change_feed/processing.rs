@@ -22,7 +22,7 @@ use super::diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase};
 use futures::{
     channel::mpsc,
     future::{select, BoxFuture, Shared},
-    FutureExt, StreamExt,
+    StreamExt,
 };
 use time::OffsetDateTime;
 
@@ -35,7 +35,7 @@ use crate::{
         cancellation::RunCancellation,
         checkpoint::checkpoint,
         diagnostics::ChangeFeedProcessorDiagnostics,
-        ownership::{Acquisition, LeaseOwnershipManager, SystemClock},
+        ownership::{spawn_shared_task, LeaseOwnershipManager, OwnedLease, SystemClock},
         ChangeFeedLeaseStore, CosmosLeaseStore,
     },
     diagnostics::DiagnosticsContext,
@@ -75,7 +75,7 @@ pub struct ChangeFeedProcessingOptions {
 }
 
 struct Ready {
-    acquisition: Arc<Acquisition>,
+    owned_lease: Arc<OwnedLease>,
     due: Instant,
 }
 struct SharedState {
@@ -84,17 +84,14 @@ struct SharedState {
     cancellation: Arc<RunCancellation>,
 }
 impl SharedState {
-    fn finish(&self, acquisition: Arc<Acquisition>, delay: Duration) {
+    fn finish(&self, owned_lease: Arc<OwnedLease>, delay: Duration) {
         let _ = self.cancellation.admit(|| {
-            if acquisition.active.load(Ordering::SeqCst)
-                && !acquisition.releasing.load(Ordering::SeqCst)
-                && !acquisition.suspended.load(Ordering::SeqCst)
-            {
-                let due = acquisition.clock.now() + delay;
+            if owned_lease.can_poll() {
+                let due = owned_lease.clock.now() + delay;
                 self.ready
                     .lock()
                     .expect("processing ready queue")
-                    .push_back(Ready { acquisition, due });
+                    .push_back(Ready { owned_lease, due });
             }
         });
         let _ = self.wake.unbounded_send(());
@@ -102,7 +99,7 @@ impl SharedState {
 }
 
 struct Turn {
-    acquisition: Arc<Acquisition>,
+    owned_lease: Arc<OwnedLease>,
     shared: Arc<SharedState>,
     delay: Duration,
     finished: bool,
@@ -114,14 +111,14 @@ impl Turn {
     fn finish(&mut self, delay: Duration) {
         if !self.finished {
             self.finished = true;
-            self.shared.finish(self.acquisition.clone(), delay);
+            self.shared.finish(self.owned_lease.clone(), delay);
         }
     }
 }
 impl Drop for Turn {
     fn drop(&mut self) {
         if !self.finished {
-            self.acquisition.diagnostic_event("cfp.phase_completed",DiagnosticPhase::Acknowledgment,
+            self.owned_lease.diagnostic_event("cfp.phase_completed",DiagnosticPhase::Acknowledgment,
                 "Batch abandoned without accepting new progress; safe saved or acknowledged progress remains available for replay.");
         }
         self.finish(self.delay);
@@ -146,9 +143,9 @@ impl ChangeFeedBatch {
     pub fn take_response(&mut self) -> Option<CosmosResponse> {
         self.response.take()
     }
-    /// Returns the originating acquisition's lease ID for diagnostics.
+    /// Returns the originating owned lease's ID for diagnostics.
     pub fn lease_id(&self) -> String {
-        self.turn.acquisition.lease_id()
+        self.turn.owned_lease.lease_id()
     }
     /// Accepts safe progress under the configured checkpoint policy.
     ///
@@ -165,7 +162,7 @@ impl ChangeFeedBatch {
     /// Returns storage, ownership, or uncertain-write errors; only known
     /// not-applied failures preserve eligibility for later replay.
     pub async fn acknowledge(mut self, processed_at: Option<OffsetDateTime>) -> Result<()> {
-        acknowledge_turn(&self.turn.acquisition, &self.continuation, processed_at).await?;
+        acknowledge_turn(&self.turn.owned_lease, &self.continuation, processed_at).await?;
         let delay = if processed_at.is_none() {
             self.turn.delay
         } else {
@@ -184,7 +181,7 @@ impl ChangeFeedBatch {
         lease_id: &str,
         future: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
-        match self.turn.acquisition.cancellation.diagnostics() {
+        match self.turn.owned_lease.cancellation.diagnostics() {
             Some(reader) => {
                 reader
                     .observe_adapter(DiagnosticPhase::Deserialization, lease_id, future)
@@ -199,7 +196,7 @@ impl ChangeFeedBatch {
         lease_id: &str,
         future: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
-        let cancellation = &self.turn.acquisition.cancellation;
+        let cancellation = &self.turn.owned_lease.cancellation;
         let cancellable = cancellation.wait(future);
         match cancellation.diagnostics() {
             Some(reader) => {
@@ -213,19 +210,19 @@ impl ChangeFeedBatch {
 }
 
 async fn acknowledge_turn(
-    acquisition: &Arc<Acquisition>,
+    owned_lease: &Arc<OwnedLease>,
     continuation: &str,
     processed_at: Option<OffsetDateTime>,
 ) -> Result<()> {
     let mut diagnostic = Phase::new(
-        acquisition.cancellation.diagnostics(),
+        owned_lease.cancellation.diagnostics(),
         DiagnosticPhase::Acknowledgment,
-        Some(acquisition.lease_id()),
+        Some(owned_lease.lease_id()),
     );
-    let result = checkpoint(acquisition, continuation, processed_at).await;
+    let result = checkpoint(owned_lease, continuation, processed_at).await;
     // Checkpoint failures belong to persistence, not to a second failure slot.
     if result.is_err() {
-        if acquisition.is_deferred() {
+        if owned_lease.is_deferred() {
             diagnostic.finish(
                 &result,
                 "Deferred acknowledgment was rejected because normal processing authority ended; this batch did not advance accepted progress.",
@@ -241,10 +238,10 @@ async fn acknowledge_turn(
         "Acknowledgment failed; progress was not accepted.",
         false,
     );
-    acquisition.diagnostic_event(
+    owned_lease.diagnostic_event(
         "cfp.progress_acknowledged",
         DiagnosticPhase::Acknowledgment,
-        if acquisition.is_deferred() {
+        if owned_lease.is_deferred() {
             "Safe progress accepted in memory under Deferred; this is not confirmation of persistence."
         } else {
             "Safe progress acknowledged after confirmed Eager persistence."
@@ -260,15 +257,15 @@ struct DriverStartup {
     bootstrap: BootstrapOptions,
 }
 
-/// Driver-owned round-robin demand and turn tracking over retained acquisitions.
+/// Driver-owned round-robin demand and turn tracking over retained owned leases.
 pub struct ChangeFeedDriverProcessor {
     source: Arc<CosmosDriver>,
     container: ContainerReference,
-    mode: ChangeFeedMode,
+    change_feed_mode: ChangeFeedMode,
     options: ChangeFeedProcessingOptions,
     deferred_interval: Option<Duration>,
     startup: Mutex<Option<DriverStartup>>,
-    ownership: Mutex<Option<Arc<LeaseOwnershipManager>>>,
+    lease_ownership_manager: Mutex<Option<Arc<LeaseOwnershipManager>>>,
     shared: Arc<SharedState>,
     wake: futures::lock::Mutex<mpsc::UnboundedReceiver<()>>,
     demanding: AtomicBool,
@@ -307,9 +304,9 @@ impl ChangeFeedDriverProcessor {
         lease_store: ChangeFeedLeaseStoreTarget,
         options: ChangeFeedDriverStartOptions,
     ) -> Result<Self> {
-        let mode = options.bootstrap.feed_mode;
+        let change_feed_mode = options.bootstrap.feed_mode;
         validate_bootstrap_options(&options.bootstrap)?;
-        validate_processing_options(mode, &options.processing)?;
+        validate_processing_options(change_feed_mode, &options.processing)?;
         let cancellation = Arc::new(RunCancellation::default());
         cancellation.initialize_diagnostics(
             &options.bootstrap.workload_name,
@@ -319,14 +316,14 @@ impl ChangeFeedDriverProcessor {
         Ok(Self {
             source,
             container,
-            mode,
+            change_feed_mode,
             options: options.processing,
             deferred_interval: None,
             startup: Mutex::new(Some(DriverStartup {
                 lease_store,
                 bootstrap: options.bootstrap,
             })),
-            ownership: Mutex::new(None),
+            lease_ownership_manager: Mutex::new(None),
             shared: Arc::new(SharedState {
                 ready: Mutex::new(VecDeque::new()),
                 wake: send,
@@ -348,35 +345,35 @@ impl ChangeFeedDriverProcessor {
     pub fn new(
         source: Arc<CosmosDriver>,
         container: ContainerReference,
-        ownership: Arc<LeaseOwnershipManager>,
+        lease_ownership_manager: Arc<LeaseOwnershipManager>,
         options: ChangeFeedProcessingOptions,
     ) -> Result<Self> {
-        if !ownership.is_running() {
+        if !lease_ownership_manager.is_running() {
             return Err(error(
                 StatusCode::BadRequest,
                 "invalid processing ownership, idle delay, or start configuration",
             ));
         }
-        let mode = ownership.mode();
-        validate_processing_options(mode, &options)?;
+        let change_feed_mode = lease_ownership_manager.change_feed_mode();
+        validate_processing_options(change_feed_mode, &options)?;
         let (send, receive) = mpsc::unbounded();
-        let cancellation = ownership.cancellation();
-        let ready = ownership
-            .acquisitions()
+        let cancellation = lease_ownership_manager.cancellation();
+        let ready = lease_ownership_manager
+            .owned_leases()
             .into_iter()
-            .map(|acquisition| Ready {
-                due: acquisition.clock.now(),
-                acquisition,
+            .map(|owned_lease| Ready {
+                due: owned_lease.clock.now(),
+                owned_lease,
             })
             .collect();
         Ok(Self {
             source,
             container,
-            mode,
+            change_feed_mode,
             options,
             deferred_interval: None,
             startup: Mutex::new(None),
-            ownership: Mutex::new(Some(ownership)),
+            lease_ownership_manager: Mutex::new(Some(lease_ownership_manager)),
             shared: Arc::new(SharedState {
                 ready: Mutex::new(ready),
                 wake: send,
@@ -401,7 +398,7 @@ impl ChangeFeedDriverProcessor {
     /// Returns validation, timeout, initialization, acquisition, or cancellation errors.
     pub async fn start(&self) -> Result<()> {
         let Some(startup) = self.startup.lock().expect("driver startup mutex").take() else {
-            if self.ownership().is_some() {
+            if self.lease_ownership_manager().is_some() {
                 return Ok(());
             }
             return Err(error(
@@ -411,13 +408,13 @@ impl ChangeFeedDriverProcessor {
         };
         let cancellation = self.shared.cancellation.clone();
         let options = startup.bootstrap;
-        let ownership = Box::pin(cancellation.observe_lifecycle(
+        let lease_ownership_manager = Box::pin(cancellation.observe_lifecycle(
             DiagnosticPhase::Initialization,
             async {
                 cancellation.check()?;
                 let worker = options.worker_name.clone();
-                let mode = options.feed_mode;
-                let (store, identity) = bootstrap_with_identity(
+                let change_feed_mode = options.feed_mode;
+                let (lease_store, workload_identity) = bootstrap_with_identity(
                     self.source.clone(),
                     self.container.clone(),
                     startup.lease_store,
@@ -425,33 +422,36 @@ impl ChangeFeedDriverProcessor {
                     &cancellation,
                 )
                 .await?;
-                let ownership = Arc::new(
+                let lease_ownership_manager = Arc::new(
                     LeaseOwnershipManager::start(
-                        store,
+                        lease_store,
                         Arc::new(SystemClock),
-                        identity,
+                        workload_identity,
                         worker,
-                        mode,
+                        change_feed_mode,
                         cancellation.clone(),
                     )
                     .await?,
                 );
-                Ok::<_, CosmosError>(ownership)
+                Ok::<_, CosmosError>(lease_ownership_manager)
             },
         ))
         .await?;
         if let Some(max_interval) = self.deferred_interval {
-            ownership.set_deferred(max_interval);
+            lease_ownership_manager.set_deferred(max_interval);
         }
-        let ready: Vec<Ready> = ownership
-            .acquisitions()
+        let ready: Vec<Ready> = lease_ownership_manager
+            .owned_leases()
             .into_iter()
-            .map(|acquisition| Ready {
-                due: acquisition.clock.now(),
-                acquisition,
+            .map(|owned_lease| Ready {
+                due: owned_lease.clock.now(),
+                owned_lease,
             })
             .collect();
-        *self.ownership.lock().expect("driver ownership mutex") = Some(ownership);
+        *self
+            .lease_ownership_manager
+            .lock()
+            .expect("driver ownership mutex") = Some(lease_ownership_manager);
         self.shared
             .ready
             .lock()
@@ -461,8 +461,8 @@ impl ChangeFeedDriverProcessor {
         Ok(())
     }
 
-    fn ownership(&self) -> Option<Arc<LeaseOwnershipManager>> {
-        self.ownership
+    fn lease_ownership_manager(&self) -> Option<Arc<LeaseOwnershipManager>> {
+        self.lease_ownership_manager
             .lock()
             .expect("driver ownership mutex")
             .clone()
@@ -552,8 +552,8 @@ impl ChangeFeedDriverProcessor {
             ));
         }
         self.deferred_interval = Some(max_interval);
-        if let Some(ownership) = self.ownership() {
-            ownership.set_deferred(max_interval);
+        if let Some(lease_ownership_manager) = self.lease_ownership_manager() {
+            lease_ownership_manager.set_deferred(max_interval);
         }
         Ok(self)
     }
@@ -608,7 +608,7 @@ impl ChangeFeedDriverProcessor {
                 .cancellation
                 .wait(async { Ok(self.wake.lock().await) })
                 .await?;
-            let acquisition = loop {
+            let owned_lease = loop {
                 if self.shared.cancellation.is_requested() {
                     return Err(error(
                         StatusCode::Conflict,
@@ -616,23 +616,25 @@ impl ChangeFeedDriverProcessor {
                     ));
                 }
                 let mut acquire_wait = None;
-                if let Some(runtime) = self.ownership() {
-                    if let Some(due) = runtime.next_acquire_check() {
-                        let now = runtime.clock().now();
+                if let Some(lease_ownership_manager) = self.lease_ownership_manager() {
+                    if let Some(due) = lease_ownership_manager.next_acquire_check() {
+                        let now = lease_ownership_manager.clock().now();
                         if due <= now {
-                            match runtime.acquire_available().await {
+                            match lease_ownership_manager.acquire_available().await {
                                 Ok(added) => {
                                     for child in added {
                                         self.shared.finish(child, Duration::ZERO);
                                     }
                                 }
                                 Err(err) if RunCancellation::is_canceled(&err) => return Err(err),
-                                Err(_) => runtime.defer_acquire_check(),
+                                Err(_) => lease_ownership_manager.defer_acquire_check(),
                             }
                         }
-                        if let Some(next_due) = runtime.next_acquire_check() {
+                        if let Some(next_due) = lease_ownership_manager.next_acquire_check() {
                             acquire_wait =
-                                Some(next_due.saturating_duration_since(runtime.clock().now()));
+                                Some(next_due.saturating_duration_since(
+                                    lease_ownership_manager.clock().now(),
+                                ));
                         }
                     }
                 }
@@ -642,17 +644,14 @@ impl ChangeFeedDriverProcessor {
                     let mut wait = acquire_wait;
                     for _ in 0..ready.len() {
                         let item = ready.pop_front().expect("ready entry");
-                        if !item.acquisition.active.load(Ordering::SeqCst)
-                            || item.acquisition.releasing.load(Ordering::SeqCst)
-                            || item.acquisition.suspended.load(Ordering::SeqCst)
-                        {
+                        if !item.owned_lease.can_poll() {
                             continue;
                         }
                         let remaining = item
                             .due
-                            .saturating_duration_since(item.acquisition.clock.now());
+                            .saturating_duration_since(item.owned_lease.clock.now());
                         if remaining.is_zero() {
-                            selected = Some(item.acquisition);
+                            selected = Some(item.owned_lease);
                             break;
                         }
                         wait = Some(wait.map_or(remaining, |prior: Duration| prior.min(remaining)));
@@ -660,8 +659,8 @@ impl ChangeFeedDriverProcessor {
                     }
                     (selected, wait)
                 })?;
-                if let Some(acquisition) = selected {
-                    break acquisition;
+                if let Some(owned_lease) = selected {
+                    break owned_lease;
                 }
                 // This is eligibility waiting, outside the source I/O timeout.
                 let timer = azure_core::sleep(
@@ -678,7 +677,7 @@ impl ChangeFeedDriverProcessor {
             };
             drop(receiver);
             let mut turn = Turn {
-                acquisition: acquisition.clone(),
+                owned_lease: owned_lease.clone(),
                 shared: self.shared.clone(),
                 delay: self.options.idle_delay,
                 finished: false,
@@ -686,14 +685,14 @@ impl ChangeFeedDriverProcessor {
             let mut diagnostic = Phase::new(
                 self.shared.cancellation.diagnostics(),
                 DiagnosticPhase::SourceRead,
-                Some(acquisition.lease_id()),
+                Some(owned_lease.lease_id()),
             );
             let mut topology = false;
             let mut error_diagnostics: Option<Arc<DiagnosticsContext>> = None;
             let result: Result<PollOutcome> = diagnostic.scope(async {
-            let (range, saved) = acquisition.read_progress()?;
+            let (range, saved) = owned_lease.read_progress()?;
             let start = self.options.start.clone();
-            acquisition.diagnostic_event("cfp.start_position_selected",DiagnosticPhase::SourceRead,
+            owned_lease.diagnostic_event("cfp.start_position_selected",DiagnosticPhase::SourceRead,
                 if saved.is_some() {
                     "Resuming acknowledged progress, initialized from the saved checkpoint for this acquisition."
                 } else {
@@ -701,7 +700,7 @@ impl ChangeFeedDriverProcessor {
                         ChangeFeedStartFrom::PointInTime(at) => {
                             // The timestamp is an explicit customer start, not an opaque token.
                             if let Some(reader)=self.shared.cancellation.diagnostics() {
-                                reader.event("cfp.start_position_selected",Some(DiagnosticPhase::SourceRead),Some(&acquisition.lease_id()),
+                                reader.event("cfp.start_position_selected",Some(DiagnosticPhase::SourceRead),Some(&owned_lease.lease_id()),
                                     &format!("Starting from configured timestamp {at} because no saved continuation exists."));
                             }
                             "A configured timestamp was selected."
@@ -709,7 +708,7 @@ impl ChangeFeedDriverProcessor {
                         _ => "Starting from Now because this lease has no saved continuation; earlier changes may be excluded.",
                     }
                 });
-            let mut operation = match self.mode {
+            let mut operation = match self.change_feed_mode {
                 ChangeFeedMode::LatestVersion => {
                     CosmosOperation::change_feed(self.container.clone(), Some(range))
                 }
@@ -724,11 +723,7 @@ impl ChangeFeedDriverProcessor {
             .with_max_item_count(self.options.max_item_count);
             operation.change_feed_processing = true;
             for attempt in 0_u32..6 {
-                if self.shared.cancellation.is_requested()
-                    || !acquisition.active.load(Ordering::SeqCst)
-                    || acquisition.releasing.load(Ordering::SeqCst)
-                    || acquisition.suspended.load(Ordering::SeqCst)
-                {
+                if self.shared.cancellation.is_requested() || !owned_lease.can_poll() {
                     return Err(error(
                         StatusCode::Conflict,
                         "processing acquisition has ended",
@@ -738,7 +733,7 @@ impl ChangeFeedDriverProcessor {
                 {
                     let observer = self.before_read.lock().expect("read observer").clone();
                     if let Some(observer) = observer {
-                        let id = acquisition.lease_id();
+                        let id = owned_lease.lease_id();
                         self.shared
                             .cancellation
                             .wait(async {
@@ -748,7 +743,7 @@ impl ChangeFeedDriverProcessor {
                             .await?;
                     }
                 }
-                acquisition.read_progress()?;
+                owned_lease.read_progress()?;
                 let token = saved
                     .as_ref()
                     .map(|value| ContinuationToken::from_string(value.clone()));
@@ -788,18 +783,14 @@ impl ChangeFeedDriverProcessor {
                 {
                     let observer = self.after_read.lock().expect("page observer").clone();
                     if let Some(observer) = observer {
-                        let id = acquisition.lease_id();
+                        let id = owned_lease.lease_id();
                         observer(&id, saved.as_deref(), &result);
                     }
                 }
                 match result {
                     Ok((response, continuation)) => {
-                        acquisition.read_progress()?;
-                        if !acquisition.active.load(Ordering::SeqCst)
-                            || acquisition.releasing.load(Ordering::SeqCst)
-                            || acquisition.suspended.load(Ordering::SeqCst)
-                            || self.shared.cancellation.is_requested()
-                        {
+                        owned_lease.read_progress()?;
+                        if !owned_lease.can_poll() || self.shared.cancellation.is_requested() {
                             return Err(error(
                                 StatusCode::Conflict,
                                 "response belongs to ended acquisition",
@@ -823,50 +814,36 @@ impl ChangeFeedDriverProcessor {
                         if super::topology::is_topology_event(&error) {
                             topology = true;
                             error_diagnostics = error.diagnostics();
-                            acquisition.suspended.store(true, Ordering::SeqCst);
+                            owned_lease.suspend();
                             let source = self.source.clone();
                             let container = self.container.clone();
-                            let acquired = acquisition.clone();
-                            let Some(runtime) = self.ownership() else {
+                            let recovered_lease = owned_lease.clone();
+                            let Some(lease_ownership_manager) = self.lease_ownership_manager() else {
                                 return Err(self::error(
                                     StatusCode::InternalServerError,
-                                    "change feed ownership runtime is not active",
+                                    "change feed ownership manager is not active",
                                 ));
                             };
                             let shared = self.shared.clone();
                             let event = error.clone();
                             let reported = event.clone();
-                            let (send, receive) = futures::channel::oneshot::channel();
-                            let task = azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
-                                acquired.diagnostic_event("cfp.topology_decision",DiagnosticPhase::TopologyRecovery,"Source topology changed. Parent polling is suspended while resolving replacement ranges.");
-                                let result = async {
-                                    super::topology::recover(&source, &container, &acquired).await?;
-                                    if acquired.active.load(Ordering::SeqCst) && !acquired.suspended.load(Ordering::SeqCst) {
-                                        shared.finish(acquired.clone(), Duration::ZERO);
-                                    } else {
-                                        let before = runtime.acquisitions();
-                                        let result = runtime.acquire_available().await;
-                                        for child in runtime.acquisitions() {
-                                            if !before.iter().any(|old| Arc::ptr_eq(old, &child)) {
-                                                shared.finish(child, Duration::ZERO);
-                                            }
+                            let completion = spawn_shared_task("topology", async move {
+                                recovered_lease.diagnostic_event("cfp.topology_decision",DiagnosticPhase::TopologyRecovery,"Source topology changed. Parent polling is suspended while resolving replacement ranges.");
+                                super::topology::recover(&source, &container, &recovered_lease).await?;
+                                if !recovered_lease.is_retired() {
+                                    shared.finish(recovered_lease.clone(), Duration::ZERO);
+                                } else {
+                                    let before = lease_ownership_manager.owned_leases();
+                                    let result = lease_ownership_manager.acquire_available().await;
+                                    for child in lease_ownership_manager.owned_leases() {
+                                        if !before.iter().any(|old| Arc::ptr_eq(old, &child)) {
+                                            shared.finish(child, Duration::ZERO);
                                         }
-                                        result?;
                                     }
-                                    Ok(())
-                                }.await;
-                                let _ = send.send(result);
-                            }));
-                            let completion = async move {
-                                task.await.map_err(|error| {
-                                    super::topology::failure(format!("topology task failed: {error}"))
-                                })?;
-                                receive.await.map_err(|_| {
-                                    super::topology::failure("topology task outcome unavailable")
-                                })?
-                            }
-                            .boxed()
-                            .shared();
+                                    result?;
+                                }
+                                Ok(())
+                            });
                             self.recoveries
                                 .lock()
                                 .expect("recovery tasks mutex")
@@ -891,18 +868,18 @@ impl ChangeFeedDriverProcessor {
                             || !(status == 429 || (500..600).contains(&status))
                             || delay.is_none()
                         {
-                            let id = acquisition.lease_id();
+                            let id = owned_lease.lease_id();
                             return Err(crate::CosmosErrorBuilder::from_error(error)
                                 .with_context(format!(
                                     "change feed source poll: lease={id}, workload={}, mode={:?}",
-                                    acquisition.identity, self.mode
+                                    owned_lease.workload_identity, self.change_feed_mode
                                 ))
                                 .build());
                         }
-                        acquisition.diagnostic_event("cfp.retry_scheduled",DiagnosticPhase::SourceRead,
+                        owned_lease.diagnostic_event("cfp.retry_scheduled",DiagnosticPhase::SourceRead,
                             &format!("Source read will be retried in {} ms.",delay.expect("positive retry delay")));
                         self.processing_wait(async {
-                            acquisition
+                            owned_lease
                                 .clock
                                 .sleep(Duration::from_millis(delay.expect("positive retry delay")))
                                 .await;
@@ -917,13 +894,13 @@ impl ChangeFeedDriverProcessor {
             if topology {
                 diagnostic.complete(&result);
             } else {
-                diagnostic.finish(&result,if acquisition.active.load(Ordering::SeqCst) {
+                diagnostic.finish(&result,if owned_lease.has_authority() {
                     "Source read failed; no callback or progress advancement occurred. Valid ownership retries on a later turn behind ready peers."
                 } else {
                     "Source reading stopped because the acquisition ended or expired. No callback or progress advancement occurred; this acquisition cannot resume processing."
                 },false);
-                if result.is_err() && !acquisition.active.load(Ordering::SeqCst) {
-                    acquisition.diagnostic_event("cfp.ownership_changed",DiagnosticPhase::SourceRead,"Ownership ended or expired; source processing and stale release are suppressed.");
+                if result.is_err() && !owned_lease.has_authority() {
+                    owned_lease.diagnostic_event("cfp.ownership_changed",DiagnosticPhase::SourceRead,"Ownership ended or expired; source processing and stale release are suppressed.");
                 }
             }
             match result {
@@ -940,9 +917,9 @@ impl ChangeFeedDriverProcessor {
                     mut turn,
                 }) => {
                     self.notify_read_diagnostics(&diagnostics);
-                    if acquisition.is_deferred() || saved.as_deref() != Some(continuation.as_str())
+                    if owned_lease.is_deferred() || saved.as_deref() != Some(continuation.as_str())
                     {
-                        acknowledge_turn(&acquisition, &continuation, None).await?;
+                        acknowledge_turn(&owned_lease, &continuation, None).await?;
                     }
                     turn.finish(self.options.idle_delay);
                     continue 'next_batch;
@@ -992,18 +969,14 @@ impl ChangeFeedDriverProcessor {
     /// Returns ownership cleanup or topology recovery failures.
     pub async fn stop(&self) -> Result<()> {
         self.stop_processing();
-        let Some(ownership) = self.ownership() else {
+        let Some(lease_ownership_manager) = self.lease_ownership_manager() else {
             return self.settle_recoveries().await;
         };
-        let ((settled_leases, cleanup), recovery) =
-            futures::join!(ownership.stop_from(0), self.settle_recoveries());
-        // Release any child leases registered by split recovery after the initial ownership pass.
-        let (_, late_cleanup) = ownership.stop_from(settled_leases).await;
-        let cleanup = combine_stop_errors(
-            cleanup,
-            late_cleanup,
-            "late acquisition cleanup also failed",
-        );
+        let (_, recovery) =
+            futures::join!(lease_ownership_manager.stop(), self.settle_recoveries(),);
+        // Re-run stop() to also release any child leases acquired by split recovery during join.
+        // Already-settled leases return their cached Shared completion result immediately.
+        let cleanup = lease_ownership_manager.stop().await;
         combine_stop_errors(cleanup, recovery, "topology recovery also failed")
     }
 
@@ -1045,13 +1018,13 @@ fn combine_stop_errors(primary: Result<()>, secondary: Result<()>, label: &str) 
     }
 }
 fn validate_processing_options(
-    mode: ChangeFeedMode,
+    change_feed_mode: ChangeFeedMode,
     options: &ChangeFeedProcessingOptions,
 ) -> Result<()> {
     if Instant::now().checked_add(options.idle_delay).is_none()
         || time::Duration::try_from(options.idle_delay).is_err()
         || matches!(options.start, ChangeFeedStartFrom::Beginning)
-        || (mode == ChangeFeedMode::AllVersionsAndDeletes
+        || (change_feed_mode == ChangeFeedMode::AllVersionsAndDeletes
             && matches!(options.start, ChangeFeedStartFrom::PointInTime(_)))
     {
         return Err(error(

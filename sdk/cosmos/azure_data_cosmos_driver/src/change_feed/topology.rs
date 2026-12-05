@@ -29,7 +29,7 @@ use crate::{
             LeaseDocument, LeaseRecordType,
         },
         cancellation::RunCancellation,
-        ownership::{retry, retry_limited, Acquisition, Clock, MutationGuard, EXPIRATION},
+        ownership::{retry, Clock, MutationGuard, OwnedLease, EXPIRATION},
         ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreMutation, LeaseStoreRetryDisposition,
         LeaseStoreWriteOutcome, LEASE_OPERATION_TIMEOUT,
     },
@@ -45,10 +45,6 @@ struct ChildPlan {
     feed_range: FeedRange,
     continuation_token: Option<String>,
     processed_at: Option<OffsetDateTime>,
-}
-
-pub(crate) struct LeaseInventory {
-    pub(crate) leases: Vec<LeaseDocument>,
 }
 
 pub(crate) fn failure(message: impl Into<String>) -> CosmosError {
@@ -102,13 +98,13 @@ fn decision(cancellation: &RunCancellation, parent: &str, message: &str) {
 fn validate_progress(
     value: &Option<String>,
     container_rid: &str,
-    mode: ChangeFeedMode,
+    change_feed_mode: ChangeFeedMode,
     feed_range: &FeedRange,
 ) -> Result<()> {
     if let Some(token) = value {
         ContinuationToken::from_string(token.clone()).for_cfp_range(
             container_rid,
-            mode == ChangeFeedMode::AllVersionsAndDeletes,
+            change_feed_mode == ChangeFeedMode::AllVersionsAndDeletes,
             feed_range,
             feed_range,
         )?;
@@ -116,30 +112,29 @@ fn validate_progress(
     Ok(())
 }
 
-/// Lists and validates all coordination records in `identity`, returning active leases.
+/// Lists and validates all coordination records in `workload_identity`, returning active leases.
 pub(super) async fn list_leases(
-    store: &dyn ChangeFeedLeaseStore,
+    lease_store: &dyn ChangeFeedLeaseStore,
     clock: &dyn Clock,
-    identity: &str,
-    mode: ChangeFeedMode,
+    workload_identity: &str,
+    change_feed_mode: ChangeFeedMode,
     cancellation: &RunCancellation,
     deadline: Instant,
-    bootstrap: bool,
-) -> Result<LeaseInventory> {
+) -> Result<Vec<LeaseDocument>> {
     let mut entries = BTreeMap::new();
     let mut continuation = None;
     let mut seen = BTreeSet::new();
     loop {
-        let page = retry_limited(
-            store,
+        let page = retry(
+            lease_store,
             clock,
-            (deadline, if bootstrap { 4 } else { 6 }),
+            deadline,
             false,
             None,
             Some(cancellation),
             || {
-                store.list(
-                    identity,
+                lease_store.list(
+                    workload_identity,
                     continuation.as_deref(),
                     NonZeroU32::new(1000).expect("nonzero page"),
                 )
@@ -164,14 +159,16 @@ pub(super) async fn list_leases(
     for entry in entries.values() {
         cancellation.check()?;
         match record_type(entry)? {
-            LeaseRecordType::Info => validate_marker(entry, identity, mode)?,
+            LeaseRecordType::Info => validate_marker(entry, workload_identity, change_feed_mode)?,
             LeaseRecordType::InitializationClaim => {
-                validate_lock(entry, identity, mode)?;
+                validate_lock(entry, workload_identity, change_feed_mode)?;
             }
-            LeaseRecordType::Lease => leases.push(validate_lease(entry, identity, mode)?),
+            LeaseRecordType::Lease => {
+                leases.push(validate_lease(entry, workload_identity, change_feed_mode)?)
+            }
         }
     }
-    Ok(LeaseInventory { leases })
+    Ok(leases)
 }
 
 /// Handles a partition split or merge for `acquisition`.
@@ -182,20 +179,20 @@ pub(super) async fn list_leases(
 pub(crate) async fn recover(
     source: &CosmosDriver,
     container: &ContainerReference,
-    acquisition: &Arc<Acquisition>,
+    owned_lease: &Arc<OwnedLease>,
 ) -> Result<()> {
     let mut diagnostic = Phase::new(
-        acquisition.cancellation.diagnostics(),
+        owned_lease.cancellation.diagnostics(),
         DiagnosticPhase::TopologyRecovery,
-        Some(acquisition.lease_id()),
+        Some(owned_lease.lease_id()),
     );
-    acquisition.diagnostic_event(
+    owned_lease.diagnostic_event(
         "cfp.topology_decision",
         DiagnosticPhase::TopologyRecovery,
         "Parent polling suspended. Validated successors will inherit only persisted parent progress; unsaved acknowledgments may replay.",
     );
     let result = diagnostic
-        .scope(recover_inner(source, container, acquisition))
+        .scope(recover_inner(source, container, owned_lease))
         .await;
     diagnostic.finish(
         &result,
@@ -208,27 +205,25 @@ pub(crate) async fn recover(
 async fn recover_inner(
     source: &CosmosDriver,
     container: &ContainerReference,
-    acquisition: &Arc<Acquisition>,
+    owned_lease: &Arc<OwnedLease>,
 ) -> Result<()> {
-    let clock = acquisition.clock.as_ref();
-    let cancellation = acquisition.cancellation.as_ref();
+    let clock = owned_lease.clock.as_ref();
+    let cancellation = owned_lease.cancellation.as_ref();
 
     // 1. Refresh online physical partition key ranges from Cosmos.
     let resolved = refresh_online_ranges(source, container, clock, cancellation).await?;
 
     // 2. Lock parent state (settling any in-flight renewal/checkpoint), clip intersections,
     //    and snapshot persisted parent progress.
-    let (children, mode, expires, parent_id) = {
+    let (children, change_feed_mode, expires, parent_id) = {
         let state = cancellation
             .wait(super::ownership::bounded(
                 clock,
                 clock.now() + LEASE_OPERATION_TIMEOUT,
-                async { Ok(acquisition.state.lock().await) },
+                async { Ok(owned_lease.state.lock().await) },
             ))
             .await?;
-        if !acquisition.active.load(Ordering::SeqCst)
-            || acquisition.releasing.load(Ordering::SeqCst)
-        {
+        if !owned_lease.can_mutate() {
             return Err(failure("recovery acquisition ended"));
         }
         let parent_range = &state.lease.feed_range;
@@ -277,8 +272,8 @@ async fn recover_inner(
             return Err(failure("incomplete overlapping topology"));
         }
         if children.len() == 1 {
-            acquisition.suspended.store(false, Ordering::SeqCst);
-            acquisition.diagnostic_event(
+            owned_lease.resume_after_merge();
+            owned_lease.diagnostic_event(
                 "cfp.topology_decision",
                 DiagnosticPhase::TopologyRecovery,
                 "Physical remapping retains this logical lease's bounds and independent continuation; normal processing may resume.",
@@ -287,7 +282,7 @@ async fn recover_inner(
         }
         // Mark splitting before releasing the state lock so Deferred stop will not flush
         // superseded unsaved parent progress once child creation begins.
-        acquisition.splitting.store(true, Ordering::SeqCst);
+        owned_lease.begin_split();
         let expires = state
             .lease
             .last_heartbeat_at
@@ -307,7 +302,14 @@ async fn recover_inner(
         &parent_id,
         "Replacement coverage validated. Creating child leases from persisted parent progress.",
     );
-    create_children(acquisition, container.rid(), &children, mode, expires).await?;
+    create_children(
+        owned_lease,
+        container.rid(),
+        &children,
+        change_feed_mode,
+        expires,
+    )
+    .await?;
 
     // 4. All children are durably confirmed; conditionally delete the parent lease.
     decision(
@@ -315,7 +317,7 @@ async fn recover_inner(
         &parent_id,
         "All child leases confirmed. Conditionally deleting the parent lease.",
     );
-    delete_parent(acquisition).await
+    delete_parent(owned_lease).await
 }
 
 async fn refresh_online_ranges(
@@ -375,30 +377,28 @@ async fn refresh_online_ranges(
 }
 
 async fn create_children(
-    acquisition: &Arc<Acquisition>,
+    owned_lease: &Arc<OwnedLease>,
     container_rid: &str,
     children: &[ChildPlan],
-    mode: ChangeFeedMode,
+    change_feed_mode: ChangeFeedMode,
     expires: OffsetDateTime,
 ) -> Result<()> {
-    let store = acquisition.store.as_ref();
-    let clock = acquisition.clock.as_ref();
-    let cancellation = acquisition.cancellation.as_ref();
-    let identity = &acquisition.identity;
+    let lease_store = owned_lease.lease_store.as_ref();
+    let clock = owned_lease.clock.as_ref();
+    let cancellation = owned_lease.cancellation.as_ref();
+    let workload_identity = &owned_lease.workload_identity;
     let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
 
     for child in children {
         cancellation.check()?;
-        if !acquisition.active.load(Ordering::SeqCst)
-            || acquisition.releasing.load(Ordering::SeqCst)
-        {
+        if !owned_lease.can_mutate() {
             return Err(failure("split authority ended before child creation"));
         }
         let lease = LeaseDocument {
             id: child.id.clone(),
             record_type: LeaseRecordType::Lease,
-            workload_identity: identity.clone(),
-            feed_mode: mode,
+            workload_identity: workload_identity.clone(),
+            feed_mode: change_feed_mode,
             feed_range: child.feed_range.clone(),
             owner: None,
             continuation_token: child.continuation_token.clone(),
@@ -407,25 +407,25 @@ async fn create_children(
         };
         let payload = serde_json::to_vec(&lease)?;
         match retry(
-            store,
+            lease_store,
             clock,
             deadline,
             true,
             Some(expires),
             Some(cancellation),
-            || store.create(identity, &child.id, payload.clone()),
+            || lease_store.create(workload_identity, &child.id, payload.clone()),
         )
         .await
         {
             Ok(LeaseStoreMutation::Applied(version)) if !version.is_empty() => {}
             Ok(LeaseStoreMutation::AlreadyExists) => {
                 validate_existing_child(
-                    store,
+                    lease_store,
                     clock,
                     deadline,
-                    identity,
+                    workload_identity,
                     container_rid,
-                    mode,
+                    change_feed_mode,
                     child,
                     cancellation,
                 )
@@ -433,30 +433,30 @@ async fn create_children(
             }
             Ok(_) => return Err(failure("invalid child lease create outcome")),
             Err(error)
-                if store.classify_error(&error).write_outcome
+                if lease_store.classify_error(&error).write_outcome
                     == LeaseStoreWriteOutcome::Unknown
-                    && store.classify_error(&error).retry_disposition
+                    && lease_store.classify_error(&error).retry_disposition
                         == LeaseStoreRetryDisposition::Retriable
                     && clock.now() < deadline
                     && !cancellation.is_requested() =>
             {
                 let entry = retry(
-                    store,
+                    lease_store,
                     clock,
                     deadline,
                     false,
                     None,
                     Some(cancellation),
-                    || store.read(identity, &child.id),
+                    || lease_store.read(workload_identity, &child.id),
                 )
                 .await?;
                 match entry {
                     Some(entry) => {
                         validate_existing_child_entry(
                             &entry,
-                            identity,
+                            workload_identity,
                             container_rid,
-                            mode,
+                            change_feed_mode,
                             child,
                         )?;
                     }
@@ -471,64 +471,70 @@ async fn create_children(
 
 #[allow(clippy::too_many_arguments)]
 async fn validate_existing_child(
-    store: &dyn ChangeFeedLeaseStore,
+    lease_store: &dyn ChangeFeedLeaseStore,
     clock: &dyn Clock,
     deadline: Instant,
-    identity: &str,
+    workload_identity: &str,
     container_rid: &str,
-    mode: ChangeFeedMode,
+    change_feed_mode: ChangeFeedMode,
     child: &ChildPlan,
     cancellation: &RunCancellation,
 ) -> Result<()> {
     let entry = retry(
-        store,
+        lease_store,
         clock,
         deadline,
         false,
         None,
         Some(cancellation),
-        || store.read(identity, &child.id),
+        || lease_store.read(workload_identity, &child.id),
     )
     .await?
     .ok_or_else(|| failure("child lease create conflict without a readable lease"))?;
-    validate_existing_child_entry(&entry, identity, container_rid, mode, child)
+    validate_existing_child_entry(
+        &entry,
+        workload_identity,
+        container_rid,
+        change_feed_mode,
+        child,
+    )
 }
 
 fn validate_existing_child_entry(
     entry: &LeaseStoreEntry,
-    identity: &str,
+    workload_identity: &str,
     container_rid: &str,
-    mode: ChangeFeedMode,
+    change_feed_mode: ChangeFeedMode,
     child: &ChildPlan,
 ) -> Result<()> {
-    let lease = validate_lease(entry, identity, mode)?;
+    let lease = validate_lease(entry, workload_identity, change_feed_mode)?;
     if lease.feed_range != child.feed_range {
         return Err(failure("existing child lease range mismatch"));
     }
     validate_progress(
         &lease.continuation_token,
         container_rid,
-        mode,
+        change_feed_mode,
         &child.feed_range,
     )
 }
 
-async fn delete_parent(acquisition: &Arc<Acquisition>) -> Result<()> {
-    let store = acquisition.store.as_ref();
-    let clock = acquisition.clock.as_ref();
-    let cancellation = acquisition.cancellation.as_ref();
-    let identity = &acquisition.identity;
+async fn delete_parent(owned_lease: &Arc<OwnedLease>) -> Result<()> {
+    let lease_store = owned_lease.lease_store.as_ref();
+    let clock = owned_lease.clock.as_ref();
+    let cancellation = owned_lease.cancellation.as_ref();
+    let workload_identity = &owned_lease.workload_identity;
     let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
 
     let state = cancellation
         .wait(super::ownership::bounded(clock, deadline, async {
-            Ok(acquisition.state.lock().await)
+            Ok(owned_lease.state.lock().await)
         }))
         .await?;
-    if !acquisition.active.load(Ordering::SeqCst) || acquisition.releasing.load(Ordering::SeqCst) {
+    if !owned_lease.can_mutate() {
         return Err(failure("split authority ended before parent deletion"));
     }
-    acquisition.deadline(&state, LEASE_OPERATION_TIMEOUT)?;
+    owned_lease.deadline(&state, LEASE_OPERATION_TIMEOUT)?;
     let expires = state
         .lease
         .last_heartbeat_at
@@ -536,12 +542,9 @@ async fn delete_parent(acquisition: &Arc<Acquisition>) -> Result<()> {
         + EXPIRATION;
     let invoked = AtomicBool::new(false);
     let not_applied = AtomicBool::new(false);
-    let mut guard = MutationGuard {
-        active: &acquisition.active,
-        confirmed: false,
-    };
+    let mut guard = MutationGuard::new(owned_lease);
     let outcome = retry(
-        store,
+        lease_store,
         clock,
         deadline,
         true,
@@ -550,12 +553,17 @@ async fn delete_parent(acquisition: &Arc<Acquisition>) -> Result<()> {
         || async {
             invoked.store(true, Ordering::SeqCst);
             not_applied.store(false, Ordering::SeqCst);
-            let result = store
-                .delete(identity, &state.lease.id, &state.version)
+            let result = lease_store
+                .delete(
+                    workload_identity,
+                    &state.lease.id,
+                    &state.optimistic_concurrency_token,
+                )
                 .await;
             not_applied.store(
                 result.as_ref().is_err_and(|error| {
-                    store.classify_error(error).write_outcome == LeaseStoreWriteOutcome::NotApplied
+                    lease_store.classify_error(error).write_outcome
+                        == LeaseStoreWriteOutcome::NotApplied
                 }),
                 Ordering::SeqCst,
             );
@@ -565,7 +573,7 @@ async fn delete_parent(acquisition: &Arc<Acquisition>) -> Result<()> {
     .await;
     if !invoked.load(Ordering::SeqCst)
         || outcome.as_ref().is_err_and(|error| {
-            store.classify_error(error).write_outcome == LeaseStoreWriteOutcome::NotApplied
+            lease_store.classify_error(error).write_outcome == LeaseStoreWriteOutcome::NotApplied
                 || (not_applied.load(Ordering::SeqCst) && RunCancellation::is_canceled(error))
         })
     {
@@ -574,15 +582,14 @@ async fn delete_parent(acquisition: &Arc<Acquisition>) -> Result<()> {
     match outcome {
         Ok(LeaseStoreMutation::Applied(()) | LeaseStoreMutation::NotFound) => {
             guard.confirmed = true;
-            acquisition.active.store(false, Ordering::SeqCst);
-            acquisition.releasing.store(true, Ordering::SeqCst);
-            acquisition.retired.store(true, Ordering::SeqCst);
+            owned_lease.retire();
             Ok(())
         }
         Ok(_) => Err(failure("parent lease deletion condition failed")),
         Err(error) => {
             if cancellation.is_requested()
-                && store.classify_error(&error).write_outcome == LeaseStoreWriteOutcome::NotApplied
+                && lease_store.classify_error(&error).write_outcome
+                    == LeaseStoreWriteOutcome::NotApplied
             {
                 return Err(RunCancellation::error());
             }

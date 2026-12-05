@@ -9,15 +9,14 @@
 
 use std::{
     future::Future,
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use azure_core::http::StatusCode;
 use futures::{
     channel::oneshot,
-    future::{select, AbortHandle, Abortable, Either},
-    FutureExt,
+    future::{select, AbortHandle, Abortable, BoxFuture, Either, Shared},
 };
 use time::OffsetDateTime;
 
@@ -26,7 +25,10 @@ use crate::{
         bootstrap::LeaseDocument,
         cancellation::RunCancellation,
         diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase},
-        ownership::{applied, bounded, failure, Acquisition, MutationGuard, State, EXPIRATION},
+        ownership::{
+            applied, bounded, failure, spawn_shared_task, MutationGuard, OwnedLease,
+            OwnedLeaseState, EXPIRATION,
+        },
         LeaseStoreMutation, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
         LEASE_OPERATION_TIMEOUT,
     },
@@ -54,10 +56,10 @@ pub(super) struct Progress {
     pub(super) expires: OffsetDateTime,
     pub(super) draining: bool,
     pub(super) feed_range: FeedRange,
+    pub(super) in_flight_task: Option<Shared<BoxFuture<'static, Result<()>>>>,
     acknowledged: Snapshot,
     durable_sequence: u64,
     running: bool,
-    task: Option<u64>,
     error: Option<CosmosError>,
 }
 
@@ -69,6 +71,7 @@ impl Progress {
             expires: lease.last_heartbeat_at.expect("confirmed heartbeat") + EXPIRATION,
             draining: false,
             feed_range: lease.feed_range.clone(),
+            in_flight_task: None,
             acknowledged: Snapshot {
                 continuation: lease.continuation_token.clone(),
                 processed_at: lease.processed_at,
@@ -76,7 +79,6 @@ impl Progress {
             },
             durable_sequence: 0,
             running: false,
-            task: None,
             error: None,
         }
     }
@@ -88,32 +90,30 @@ impl Progress {
     }
 }
 
-/// Persists or acknowledges processed progress according to the acquisition's checkpoint policy.
+/// Persists or acknowledges processed progress according to the lease's checkpoint policy.
 pub(super) async fn checkpoint(
-    acquisition: &Arc<Acquisition>,
+    owned_lease: &Arc<OwnedLease>,
     continuation: &str,
     processed_at: Option<OffsetDateTime>,
 ) -> Result<()> {
-    if acquisition.is_deferred() {
-        return acquisition.acknowledge_deferred(continuation, processed_at);
+    if owned_lease.is_deferred() {
+        return owned_lease.acknowledge_deferred(continuation, processed_at);
     }
-    acquisition.cancellation.check()?;
+    owned_lease.cancellation.check()?;
     let control = Arc::new(std::sync::Mutex::new(AcknowledgmentState {
         issued: false,
         abandoned: false,
     }));
     let (abort, registration) = AbortHandle::new_pair();
     let mut wait = AcknowledgmentWait {
-        acquisition: acquisition.clone(),
+        owned_lease: owned_lease.clone(),
         control: control.clone(),
         abort,
         completed: false,
     };
     let continuation = continuation.to_owned();
-    let owned = acquisition.clone();
-    let (send, receive) = oneshot::channel();
-    let id = acquisition.next_checkpoint.fetch_add(1, Ordering::SeqCst);
-    let task = azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
+    let owned = owned_lease.clone();
+    let completion = spawn_shared_task("checkpoint", async move {
         let result = match Abortable::new(
             checkpoint_inner(&owned, &continuation, processed_at, &control),
             registration,
@@ -124,43 +124,27 @@ pub(super) async fn checkpoint(
             Err(_) => Err(RunCancellation::error()),
         };
         if let Err(error) = &result {
-            if !owned.active.load(Ordering::SeqCst) {
+            if !owned.has_authority() {
                 *owned
                     .termination
                     .lock()
                     .expect("acquisition termination mutex") = Some(error.clone());
             }
         }
-        let _ = send.send(result);
-    }));
-    let completion = async move {
-        task.await.map_err(|error| {
-            failure(
-                StatusCode::InternalServerError,
-                format!("checkpoint task failed: {error}"),
-            )
-        })?;
-        receive.await.map_err(|_| {
-            failure(
-                StatusCode::Conflict,
-                "checkpoint task ended without an outcome",
-            )
-        })?
-    }
-    .boxed()
-    .shared();
-    acquisition
-        .checkpoints
+        result
+    });
+    owned_lease
+        .progress
         .lock()
-        .expect("checkpoint tasks mutex")
-        .insert(id, completion.clone());
+        .expect("safe progress mutex")
+        .in_flight_task = Some(completion.clone());
     let result = completion.await;
     wait.completed = true;
-    acquisition
-        .checkpoints
+    owned_lease
+        .progress
         .lock()
-        .expect("checkpoint tasks mutex")
-        .remove(&id);
+        .expect("safe progress mutex")
+        .in_flight_task = None;
     result
 }
 
@@ -170,7 +154,7 @@ struct AcknowledgmentState {
 }
 
 struct AcknowledgmentWait {
-    acquisition: Arc<Acquisition>,
+    owned_lease: Arc<OwnedLease>,
     control: Arc<std::sync::Mutex<AcknowledgmentState>>,
     abort: AbortHandle,
     completed: bool,
@@ -184,49 +168,46 @@ impl Drop for AcknowledgmentWait {
         let mut state = self.control.lock().expect("acknowledgment admission mutex");
         state.abandoned = true;
         if state.issued {
-            self.acquisition.active.store(false, Ordering::SeqCst);
+            self.owned_lease.end_ownership();
         } else {
             self.abort.abort();
         }
     }
 }
 
-/// Runs one Eager checkpoint write under the acquisition's state lock and 30s budget.
+/// Runs one Eager checkpoint write under the owned lease's state lock and 30s budget.
 async fn checkpoint_inner(
-    acquisition: &Acquisition,
+    owned_lease: &OwnedLease,
     continuation: &str,
     processed_at: Option<OffsetDateTime>,
     control: &std::sync::Mutex<AcknowledgmentState>,
 ) -> Result<()> {
     let mut diagnostic = Phase::new(
-        acquisition.cancellation.diagnostics(),
+        owned_lease.cancellation.diagnostics(),
         DiagnosticPhase::Checkpoint,
-        Some(acquisition.lease_id()),
+        Some(owned_lease.lease_id()),
     );
     let mut observation = CheckpointObservation::NotIssued;
     let result = diagnostic
         .scope(async {
-            let deadline = acquisition.clock.now() + LEASE_OPERATION_TIMEOUT;
-            let mut state = acquisition
+            let deadline = owned_lease.clock.now() + LEASE_OPERATION_TIMEOUT;
+            let mut state = owned_lease
                 .cancellation
-                .wait(bounded(acquisition.clock.as_ref(), deadline, async {
-                    Ok(acquisition.state.lock().await)
+                .wait(bounded(owned_lease.clock.as_ref(), deadline, async {
+                    Ok(owned_lease.state.lock().await)
                 }))
                 .await?;
-            if !acquisition.active.load(Ordering::SeqCst)
-                || acquisition.releasing.load(Ordering::SeqCst)
-                || acquisition.suspended.load(Ordering::SeqCst)
-            {
+            if !owned_lease.can_poll() {
                 return Err(failure(
                     StatusCode::Conflict,
                     "checkpoint acquisition is no longer active",
                 ));
             }
-            let deadline = deadline.min(acquisition.deadline(&state, LEASE_OPERATION_TIMEOUT)?);
+            let deadline = deadline.min(owned_lease.deadline(&state, LEASE_OPERATION_TIMEOUT)?);
             let continuation_changed =
                 state.lease.continuation_token.as_deref() != Some(continuation);
             if processed_at.is_none() && !continuation_changed {
-                acquisition.diagnostic_event(
+                owned_lease.diagnostic_event(
                     "cfp.checkpoint_decided",
                     DiagnosticPhase::Checkpoint,
                     "Checkpoint skipped because empty-page continuation has not changed.",
@@ -238,11 +219,11 @@ async fn checkpoint_inner(
             if let Some(processed_at) = processed_at {
                 lease.processed_at = Some(processed_at);
             } else if continuation_changed {
-                lease.processed_at = Some(acquisition.clock.utc_now());
+                lease.processed_at = Some(owned_lease.clock.utc_now());
             }
             let payload = serde_json::to_vec(&lease)?;
             write_checkpoint(
-                acquisition,
+                owned_lease,
                 &mut state,
                 lease,
                 payload,
@@ -255,7 +236,7 @@ async fn checkpoint_inner(
             .await
         })
         .await;
-    acquisition.complete_checkpoint_diagnostics(&mut diagnostic, &result, &observation);
+    owned_lease.complete_checkpoint_diagnostics(&mut diagnostic, &result, &observation);
     result
 }
 
@@ -266,8 +247,8 @@ struct CheckpointWrite<'a> {
 
 /// Conditionally replaces the lease document with updated progress, retrying only known-not-applied errors.
 async fn write_checkpoint(
-    acquisition: &Acquisition,
-    state: &mut State,
+    owned_lease: &OwnedLease,
+    state: &mut OwnedLeaseState,
     lease: LeaseDocument,
     payload: Vec<u8>,
     deadline: Instant,
@@ -278,35 +259,32 @@ async fn write_checkpoint(
         observation,
     } = tracking;
     let deferred = control.is_none();
-    let mut guard = MutationGuard {
-        active: &acquisition.active,
-        confirmed: true,
-    };
+    let mut guard = MutationGuard::confirmed(owned_lease);
     let expires = state.lease.last_heartbeat_at.expect("confirmed heartbeat") + EXPIRATION;
     let mut issued = false;
     for attempt in 0_u32..6 {
-        let draining = deferred && (issued || acquisition.cancellation.is_requested());
+        let draining = deferred && (issued || owned_lease.cancellation.is_requested());
         if !draining {
-            acquisition.cancellation.check()?;
+            owned_lease.cancellation.check()?;
         }
-        if acquisition.clock.utc_now() > expires {
+        if owned_lease.clock.utc_now() > expires {
             guard.confirmed = false;
             return Err(failure(
                 StatusCode::Conflict,
                 "checkpoint ownership expired",
             ));
         }
-        if acquisition.clock.now() >= deadline {
+        if owned_lease.clock.now() >= deadline {
             return Err(failure(
                 StatusCode::RequestTimeout,
                 "checkpoint operation budget expired",
             ));
         }
         let operation = async {
-            let mut operation = Box::pin(acquisition.store.replace(
-                &acquisition.identity,
+            let mut operation = Box::pin(owned_lease.lease_store.replace(
+                &owned_lease.workload_identity,
                 &lease.id,
-                &state.version,
+                &state.optimistic_concurrency_token,
                 payload.clone(),
             ));
             let mut invoked = false;
@@ -331,16 +309,16 @@ async fn write_checkpoint(
             .await
         };
         let result = if draining {
-            bounded(acquisition.clock.as_ref(), deadline, operation).await
+            bounded(owned_lease.clock.as_ref(), deadline, operation).await
         } else {
             bounded(
-                acquisition.clock.as_ref(),
+                owned_lease.clock.as_ref(),
                 deadline,
-                acquisition.cancellation.issued(operation),
+                owned_lease.cancellation.issued(operation),
             )
             .await
         };
-        let draining = deferred && (issued || acquisition.cancellation.is_requested());
+        let draining = deferred && (issued || owned_lease.cancellation.is_requested());
         match result {
             Ok(outcome) => {
                 *observation = if matches!(&outcome, LeaseStoreMutation::Applied(_)) {
@@ -350,24 +328,22 @@ async fn write_checkpoint(
                 };
                 let mut admission =
                     control.map(|control| control.lock().expect("acknowledgment admission mutex"));
-                let version = applied(outcome)?;
-                if !acquisition.active.load(Ordering::SeqCst)
-                    || acquisition.clock.utc_now() > expires
-                {
+                let optimistic_concurrency_token = applied(outcome)?;
+                if !owned_lease.has_authority() || owned_lease.clock.utc_now() > expires {
                     return Err(failure(
                         StatusCode::Conflict,
                         "late checkpoint cannot revive ended acquisition",
                     ));
                 }
                 state.lease = lease;
-                state.version = version;
-                let mut progress = acquisition.progress.lock().expect("safe progress mutex");
+                state.optimistic_concurrency_token = optimistic_concurrency_token;
+                let mut progress = owned_lease.progress.lock().expect("safe progress mutex");
                 if progress.interval.is_none() {
                     progress.confirm_eager(&state.lease);
                 }
                 drop(progress);
                 guard.confirmed = true;
-                acquisition.diagnostic_event(
+                owned_lease.diagnostic_event(
                     "cfp.phase_completed",
                     DiagnosticPhase::Checkpoint,
                     "Checkpoint persistence confirmed for the selected safe snapshot.",
@@ -378,10 +354,10 @@ async fn write_checkpoint(
                 return Ok(());
             }
             Err(error) => {
-                if acquisition.clock.now() >= deadline {
+                if owned_lease.clock.now() >= deadline {
                     return Err(error);
                 }
-                let classification = acquisition.store.classify_error(&error);
+                let classification = owned_lease.lease_store.classify_error(&error);
                 if classification.write_outcome == LeaseStoreWriteOutcome::Unknown {
                     return Err(error);
                 }
@@ -394,7 +370,7 @@ async fn write_checkpoint(
                         .expect("acknowledgment admission mutex")
                         .issued = false;
                 }
-                if !draining && acquisition.cancellation.is_requested() {
+                if !draining && owned_lease.cancellation.is_requested() {
                     return Err(error);
                 }
                 if attempt == 5
@@ -402,7 +378,7 @@ async fn write_checkpoint(
                 {
                     return Err(error);
                 }
-                acquisition.diagnostic_event(
+                owned_lease.diagnostic_event(
                     "cfp.retry_scheduled",
                     DiagnosticPhase::Checkpoint,
                     &format!(
@@ -410,8 +386,8 @@ async fn write_checkpoint(
                         100_u64 << attempt
                     ),
                 );
-                let wait = bounded(acquisition.clock.as_ref(), deadline, async {
-                    acquisition
+                let wait = bounded(owned_lease.clock.as_ref(), deadline, async {
+                    owned_lease
                         .clock
                         .sleep(Duration::from_millis(100 << attempt))
                         .await;
@@ -420,9 +396,9 @@ async fn write_checkpoint(
                 let wait = if draining {
                     wait.await
                 } else {
-                    acquisition.cancellation.wait(wait).await
+                    owned_lease.cancellation.wait(wait).await
                 };
-                if acquisition.clock.utc_now() > expires {
+                if owned_lease.clock.utc_now() > expires {
                     guard.confirmed = false;
                 }
                 wait?;
@@ -432,7 +408,7 @@ async fn write_checkpoint(
     unreachable!("bounded checkpoint attempts")
 }
 
-impl Acquisition {
+impl OwnedLease {
     fn complete_checkpoint_diagnostics(
         &self,
         diagnostic: &mut Phase,
@@ -444,7 +420,7 @@ impl Acquisition {
             result,
             if unknown {
                 "Checkpoint failed. Whether the write was saved is unknown. This worker stopped processing the lease; release through uncertain authority is suppressed."
-            } else if !self.active.load(Ordering::SeqCst) {
+            } else if !self.has_authority() {
                 "Checkpoint failed because confirmed ownership ended or the condition no longer matched. This worker stopped processing the lease; no stale release is permitted."
             } else if self.is_deferred() {
                 "Checkpoint was not applied. The bounded persistence attempt failed; this worker stopped processing the lease. Shutdown reports the failure and attempts safe cleanup."
@@ -453,7 +429,7 @@ impl Acquisition {
             },
             false,
         );
-        if result.is_err() && !self.active.load(Ordering::SeqCst) {
+        if result.is_err() && !self.has_authority() {
             self.diagnostic_event(
                 "cfp.ownership_changed",
                 DiagnosticPhase::Checkpoint,
@@ -488,12 +464,9 @@ impl Acquisition {
 
     fn check_progress(&self, progress: &Progress) -> Result<()> {
         if self.clock.utc_now() > progress.expires {
-            self.active.store(false, Ordering::SeqCst);
+            self.end_ownership();
         }
-        if !self.active.load(Ordering::SeqCst)
-            || self.releasing.load(Ordering::SeqCst)
-            || self.suspended.load(Ordering::SeqCst)
-        {
+        if !self.can_poll() {
             return Err(failure(
                 StatusCode::Conflict,
                 "processing acquisition has ended or expired",
@@ -542,14 +515,8 @@ impl Acquisition {
                 return Ok(());
             }
             progress.running = true;
-            let id = self.next_checkpoint.fetch_add(1, Ordering::SeqCst);
-            let mut tasks = self.checkpoints.lock().expect("checkpoint tasks mutex");
-            if let Some(previous) = progress.task.replace(id) {
-                tasks.remove(&previous);
-            }
             let owned = self.clone();
-            let (send, receive) = oneshot::channel();
-            let task = azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
+            progress.in_flight_task = Some(spawn_shared_task("Deferred checkpoint", async move {
                 let result = owned.persist_deferred(false).await;
                 {
                     let mut progress = owned.progress.lock().expect("safe progress mutex");
@@ -560,27 +527,8 @@ impl Acquisition {
                     }
                     progress.running = false;
                 }
-                let _ = send.send(result);
+                result
             }));
-            tasks.insert(
-                id,
-                async move {
-                    task.await.map_err(|error| {
-                        failure(
-                            StatusCode::InternalServerError,
-                            format!("Deferred checkpoint task failed: {error}"),
-                        )
-                    })?;
-                    receive.await.map_err(|_| {
-                        failure(
-                            StatusCode::InternalServerError,
-                            "Deferred checkpoint outcome unavailable",
-                        )
-                    })?
-                }
-                .boxed()
-                .shared(),
-            );
             Ok(())
         })?
     }
@@ -613,17 +561,17 @@ impl Acquisition {
         } else {
             self.cancellation.wait(lock).await?
         };
-        if self.retired.load(Ordering::SeqCst) {
+        if self.is_retired() {
             return Ok(());
         }
-        if !self.active.load(Ordering::SeqCst) {
+        if !self.has_authority() {
             return Err(failure(
                 StatusCode::Conflict,
                 "checkpoint acquisition has ended",
             ));
         }
         // Once child creation starts for a split, children inherit persisted progress only.
-        if self.splitting.load(Ordering::SeqCst) {
+        if self.is_splitting() {
             self.diagnostic_event(
                 "cfp.checkpoint_decided",
                 DiagnosticPhase::Checkpoint,
@@ -631,7 +579,7 @@ impl Acquisition {
             );
             return Ok(());
         }
-        if !draining && self.suspended.load(Ordering::SeqCst) {
+        if !draining && self.is_suspended() {
             return Ok(());
         }
         let snapshot = {
@@ -713,14 +661,13 @@ impl Acquisition {
         let (send, receive) = oneshot::channel();
         let drain = async {
             let result = async {
-                let tasks: Vec<_> = self
-                    .checkpoints
+                let in_flight_task = self
+                    .progress
                     .lock()
-                    .expect("checkpoint tasks mutex")
-                    .values()
-                    .cloned()
-                    .collect();
-                for task in tasks {
+                    .expect("safe progress mutex")
+                    .in_flight_task
+                    .clone();
+                if let Some(task) = in_flight_task {
                     if let Err(error) = task.await {
                         if !RunCancellation::is_canceled(&error) {
                             return Err(error);
@@ -735,11 +682,11 @@ impl Acquisition {
             result
         };
         let (flushed, maintained) = futures::join!(drain, self.maintain_drain(receive));
-        if self.retired.load(Ordering::SeqCst) {
+        if self.is_retired() {
             return flushed.and(maintained);
         }
         self.request_release();
-        let released = if self.active.load(Ordering::SeqCst) {
+        let released = if self.has_authority() {
             self.release_now().await
         } else {
             Err(failure(
@@ -747,10 +694,10 @@ impl Acquisition {
                 "Deferred drain lost confirmed ownership",
             ))
         };
-        self.checkpoints
+        self.progress
             .lock()
-            .expect("checkpoint tasks mutex")
-            .clear();
+            .expect("safe progress mutex")
+            .in_flight_task = None;
         flushed.and(maintained).and(released)
     }
 

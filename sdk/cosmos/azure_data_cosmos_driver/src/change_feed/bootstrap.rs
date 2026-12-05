@@ -80,13 +80,13 @@ pub struct BootstrapOptions {
 pub async fn bootstrap_workload(
     driver: Arc<CosmosDriver>,
     container: ContainerReference,
-    store: Arc<dyn ChangeFeedLeaseStore>,
+    lease_store: Arc<dyn ChangeFeedLeaseStore>,
     options: BootstrapOptions,
 ) -> Result<()> {
     bootstrap_with_identity(
         driver,
         container,
-        ChangeFeedLeaseStoreTarget::Custom(store),
+        ChangeFeedLeaseStoreTarget::Custom(lease_store),
         options,
         &RunCancellation::default(),
     )
@@ -95,11 +95,11 @@ pub async fn bootstrap_workload(
 }
 
 /// Validates lease storage (for Cosmos), resolves source identity, runs bootstrap under `cancellation`,
-/// and returns the validated store and workload namespace.
+/// and returns the validated lease store and workload identity.
 pub(crate) async fn bootstrap_with_identity(
     driver: Arc<CosmosDriver>,
     container: ContainerReference,
-    lease_store: ChangeFeedLeaseStoreTarget,
+    lease_store_target: ChangeFeedLeaseStoreTarget,
     options: BootstrapOptions,
     cancellation: &RunCancellation,
 ) -> Result<(Arc<dyn ChangeFeedLeaseStore>, String)> {
@@ -108,14 +108,18 @@ pub(crate) async fn bootstrap_with_identity(
     let deadline = Instant::now()
         .checked_add(options.bootstrap_timeout)
         .ok_or_else(|| invalid("bootstrap timeout is not representable"))?;
-    let store: Arc<dyn ChangeFeedLeaseStore> = match lease_store {
-        ChangeFeedLeaseStoreTarget::Cosmos(store) => {
+    let lease_store: Arc<dyn ChangeFeedLeaseStore> = match lease_store_target {
+        ChangeFeedLeaseStoreTarget::Cosmos(cosmos_lease_store) => {
             cancellation
-                .wait(bounded(&SystemClock, deadline, store.validate()))
+                .wait(bounded(
+                    &SystemClock,
+                    deadline,
+                    cosmos_lease_store.validate(),
+                ))
                 .await?;
-            store
+            cosmos_lease_store
         }
-        ChangeFeedLeaseStoreTarget::Custom(store) => store,
+        ChangeFeedLeaseStoreTarget::Custom(lease_store) => lease_store,
     };
     let resolve = async {
         let container = driver
@@ -133,30 +137,30 @@ pub(crate) async fn bootstrap_with_identity(
         if account_id.is_empty() {
             return Err(invalid("source account ID is unavailable"));
         }
-        let identity = workload_identity(
+        let workload_identity = workload_identity(
             &options.workload_name,
             account_id,
             container.database_rid(),
             container.rid(),
         );
-        Ok((identity, container))
+        Ok((workload_identity, container))
     };
-    let (identity, container) = cancellation
+    let (workload_identity, container) = cancellation
         .wait(bounded(&SystemClock, deadline, resolve))
         .await?;
     let environment = SourceEnvironment { driver, container };
     Bootstrapper {
-        store: store.as_ref(),
+        lease_store: lease_store.as_ref(),
         environment: &environment,
         options: &options,
-        identity: identity.clone(),
+        workload_identity: workload_identity.clone(),
         deadline,
         limit: MAX_CONCURRENT_CREATES,
         cancellation,
     }
     .run()
     .await?;
-    Ok((store, identity))
+    Ok((lease_store, workload_identity))
 }
 
 /// Encodes the escaped `_`-joined workload namespace (`workload_account_dbrid_containerrid`).
@@ -215,10 +219,10 @@ impl RetryMode<'_> {
 }
 
 struct Bootstrapper<'a> {
-    store: &'a dyn ChangeFeedLeaseStore,
+    lease_store: &'a dyn ChangeFeedLeaseStore,
     environment: &'a dyn Environment,
     options: &'a BootstrapOptions,
-    identity: String,
+    workload_identity: String,
     deadline: Instant,
     limit: usize,
     cancellation: &'a RunCancellation,
@@ -241,7 +245,7 @@ impl Bootstrapper<'_> {
     /// Returns `true` if a valid `.info` completion marker already exists in the lease store.
     async fn is_bootstrapped(&self) -> Result<bool> {
         if let Some(entry) = self.read(INFO_RECORD_ID).await? {
-            validate_marker(&entry, &self.identity, self.options.feed_mode)?;
+            validate_marker(&entry, &self.workload_identity, self.options.feed_mode)?;
             return Ok(true);
         }
         Ok(false)
@@ -252,7 +256,7 @@ impl Bootstrapper<'_> {
         loop {
             let existing = self.read(LOCK_RECORD_ID).await?;
             if let Some(entry) = &existing {
-                let lock = validate_lock(entry, &self.identity, self.options.feed_mode)?;
+                let lock = validate_lock(entry, &self.workload_identity, self.options.feed_mode)?;
                 if lock.expires_at > self.environment.utc_now() {
                     self.bounded_wait(async {
                         self.environment.sleep(Duration::from_millis(100)).await;
@@ -265,7 +269,7 @@ impl Bootstrapper<'_> {
             let lock = LeaseStoreBootstrapLock {
                 id: LOCK_RECORD_ID.into(),
                 record_type: LeaseRecordType::InitializationClaim,
-                workload_identity: self.identity.clone(),
+                workload_identity: self.workload_identity.clone(),
                 feed_mode: self.options.feed_mode,
                 worker_name: self.options.worker_name.clone(),
                 expires_at: self
@@ -278,8 +282,8 @@ impl Bootstrapper<'_> {
             let replacing = existing.is_some();
             let outcome = if let Some(entry) = existing {
                 self.retry(self.deadline, RetryMode::Write, || {
-                    self.store.replace(
-                        &self.identity,
+                    self.lease_store.replace(
+                        &self.workload_identity,
                         LOCK_RECORD_ID,
                         &entry.version,
                         payload.clone(),
@@ -288,8 +292,11 @@ impl Bootstrapper<'_> {
                 .await?
             } else {
                 self.retry(self.deadline, RetryMode::Write, || {
-                    self.store
-                        .create(&self.identity, LOCK_RECORD_ID, payload.clone())
+                    self.lease_store.create(
+                        &self.workload_identity,
+                        LOCK_RECORD_ID,
+                        payload.clone(),
+                    )
                 })
                 .await?
             };
@@ -339,8 +346,8 @@ impl Bootstrapper<'_> {
             .checked_add(LEASE_OPERATION_TIMEOUT)
             .ok_or_else(|| invalid("cleanup deadline overflow"))?;
         self.retry(cleanup_deadline, RetryMode::LockCleanup, || {
-            self.store
-                .delete(&self.identity, LOCK_RECORD_ID, lock_version)
+            self.lease_store
+                .delete(&self.workload_identity, LOCK_RECORD_ID, lock_version)
         })
         .await
         .and_then(|outcome| match outcome {
@@ -441,7 +448,7 @@ impl Bootstrapper<'_> {
         let lease = LeaseDocument {
             id: lease_id(&feed_range),
             record_type: LeaseRecordType::Lease,
-            workload_identity: self.identity.clone(),
+            workload_identity: self.workload_identity.clone(),
             feed_mode: self.options.feed_mode,
             feed_range,
             owner: None,
@@ -458,8 +465,8 @@ impl Bootstrapper<'_> {
                     admission_open,
                 },
                 || {
-                    self.store
-                        .create(&self.identity, &lease.id, payload.clone())
+                    self.lease_store
+                        .create(&self.workload_identity, &lease.id, payload.clone())
                 },
             )
             .await
@@ -470,7 +477,7 @@ impl Bootstrapper<'_> {
                     .read(&lease.id)
                     .await?
                     .ok_or_else(|| invalid("lease create conflict without a readable lease"))?;
-                validate_lease(&entry, &self.identity, self.options.feed_mode)?;
+                validate_lease(&entry, &self.workload_identity, self.options.feed_mode)?;
                 Ok(())
             }
             Ok(_) => Err(invalid("invalid lease create outcome")),
@@ -482,7 +489,7 @@ impl Bootstrapper<'_> {
                 let Some(entry) = result? else {
                     return Err(error);
                 };
-                validate_lease(&entry, &self.identity, self.options.feed_mode)?;
+                validate_lease(&entry, &self.workload_identity, self.options.feed_mode)?;
                 Ok(())
             }
             Err(error) => Err(error),
@@ -501,8 +508,8 @@ impl Bootstrapper<'_> {
         let payload = encode(&self.bootstrap_marker())?;
         match self
             .retry(self.deadline, RetryMode::Write, || {
-                self.store
-                    .create(&self.identity, INFO_RECORD_ID, payload.clone())
+                self.lease_store
+                    .create(&self.workload_identity, INFO_RECORD_ID, payload.clone())
             })
             .await
         {
@@ -538,7 +545,7 @@ impl Bootstrapper<'_> {
             .read(LOCK_RECORD_ID)
             .await?
             .ok_or_else(|| invalid("initialization claim was lost"))?;
-        let lock = validate_lock(&entry, &self.identity, self.options.feed_mode)?;
+        let lock = validate_lock(&entry, &self.workload_identity, self.options.feed_mode)?;
         if entry.version != lock_version
             || lock.worker_name != self.options.worker_name
             || lock.expires_at <= self.environment.utc_now()
@@ -550,18 +557,15 @@ impl Bootstrapper<'_> {
 
     /// Lists and validates all existing lease documents in this workload's namespace.
     async fn list_leases(&self) -> Result<Vec<LeaseDocument>> {
-        let view = self
-            .bounded_wait(super::topology::list_leases(
-                self.store,
-                self.environment,
-                &self.identity,
-                self.options.feed_mode,
-                self.cancellation,
-                self.deadline,
-                true,
-            ))
-            .await?;
-        Ok(view.leases)
+        self.bounded_wait(super::topology::list_leases(
+            self.lease_store,
+            self.environment,
+            &self.workload_identity,
+            self.options.feed_mode,
+            self.cancellation,
+            self.deadline,
+        ))
+        .await
     }
 
     // --- Store & retry helpers ---
@@ -569,24 +573,24 @@ impl Bootstrapper<'_> {
     /// Reads one coordination record in this workload's namespace with retry.
     async fn read(&self, id: &str) -> Result<Option<LeaseStoreEntry>> {
         self.retry(self.deadline, RetryMode::Read, || {
-            self.store.read(&self.identity, id)
+            self.lease_store.read(&self.workload_identity, id)
         })
         .await
     }
 
-    /// Executes a lease-store operation with bounded exponential backoff according to `mode`.
+    /// Executes a lease-store operation with bounded exponential backoff according to `retry_mode`.
     async fn retry<T, F, Fut>(
         &self,
         deadline: Instant,
-        mode: RetryMode<'_>,
+        retry_mode: RetryMode<'_>,
         mut operation: F,
     ) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let cleanup = mode.is_cleanup();
-        let mutation = mode.is_mutation();
+        let cleanup = retry_mode.is_cleanup();
+        let mutation = retry_mode.is_mutation();
         let mut attempt = 0;
         loop {
             if !cleanup {
@@ -595,7 +599,7 @@ impl Bootstrapper<'_> {
             if let RetryMode::GuardedLeaseCreate {
                 lock_version,
                 admission_open,
-            } = mode
+            } = retry_mode
             {
                 if !admission_open.load(Ordering::SeqCst) {
                     return Err(invalid("initialization stopped admitting lease creates"));
@@ -630,7 +634,7 @@ impl Bootstrapper<'_> {
             match call {
                 Ok(value) => return Ok(value),
                 Err(mut error) => {
-                    let classification = self.store.classify_error(&error);
+                    let classification = self.lease_store.classify_error(&error);
                     if cleanup
                         || (mutation
                             && invoked.load(Ordering::SeqCst)
@@ -638,7 +642,7 @@ impl Bootstrapper<'_> {
                     {
                         error = RunCancellation::unconfirmed(error);
                     }
-                    if attempt == 3
+                    if attempt == 5
                         || classification.retry_disposition
                             == LeaseStoreRetryDisposition::NonRetriable
                         || (mutation
@@ -675,7 +679,7 @@ impl Bootstrapper<'_> {
 
     /// Returns whether an uncertain `create` error is eligible for read-back verification.
     fn can_read_back_uncertain_create(&self, error: &CosmosError) -> bool {
-        let classification = self.store.classify_error(error);
+        let classification = self.lease_store.classify_error(error);
         classification.retry_disposition == LeaseStoreRetryDisposition::Retriable
             && classification.write_outcome == LeaseStoreWriteOutcome::Unknown
             && self.environment.now() < self.deadline
@@ -687,7 +691,7 @@ impl Bootstrapper<'_> {
         LeaseStoreBootstrapMarker {
             id: INFO_RECORD_ID.into(),
             record_type: LeaseRecordType::Info,
-            workload_identity: self.identity.clone(),
+            workload_identity: self.workload_identity.clone(),
             feed_mode: self.options.feed_mode,
         }
     }
@@ -702,13 +706,13 @@ fn combine_bootstrap_and_cleanup(result: Result<()>, cleanup: Result<()>) -> Res
             if RunCancellation::is_canceled(&error) {
                 Err(
                     CosmosErrorBuilder::from_error(RunCancellation::unconfirmed(cleanup))
-                        .with_context("canceled initialization claim cleanup failed")
+                        .with_context("failed to release bootstrap lock while canceling bootstrap")
                         .build(),
                 )
             } else {
                 Err(CosmosErrorBuilder::from_error(error)
                     .with_context(format!(
-                        "initialization claim cleanup also failed: {cleanup}"
+                        "failed to release bootstrap lock after bootstrap error: {cleanup}"
                     ))
                     .build())
             }
@@ -805,8 +809,8 @@ pub(crate) fn validate_lease_range(range: &FeedRange) -> Result<()> {
 /// Decodes and validates a persisted lease document against expected identity and feed mode.
 pub(crate) fn validate_lease(
     entry: &LeaseStoreEntry,
-    identity: &str,
-    mode: ChangeFeedMode,
+    workload_identity: &str,
+    change_feed_mode: ChangeFeedMode,
 ) -> Result<LeaseDocument> {
     validate_entry(entry, &entry.id)?;
     let lease: LeaseDocument = decode(&entry.payload)?;
@@ -815,8 +819,8 @@ pub(crate) fn validate_lease(
     }
     validate_lease_range(&lease.feed_range)?;
     if lease.id != entry.id
-        || lease.workload_identity != identity
-        || lease.feed_mode != mode
+        || lease.workload_identity != workload_identity
+        || lease.feed_mode != change_feed_mode
         || lease_id(&lease.feed_range) != lease.id
         || lease
             .continuation_token
@@ -833,8 +837,8 @@ pub(crate) fn validate_lease(
 /// Decodes and validates a persisted `.info` bootstrap marker against identity and feed mode.
 pub(crate) fn validate_marker(
     entry: &LeaseStoreEntry,
-    identity: &str,
-    mode: ChangeFeedMode,
+    workload_identity: &str,
+    change_feed_mode: ChangeFeedMode,
 ) -> Result<()> {
     validate_entry(entry, INFO_RECORD_ID)?;
     let marker: LeaseStoreBootstrapMarker = decode(&entry.payload)?;
@@ -842,8 +846,8 @@ pub(crate) fn validate_marker(
         return Err(invalid("incompatible record_type in workload completion"));
     }
     if marker.id != INFO_RECORD_ID
-        || marker.workload_identity != identity
-        || marker.feed_mode != mode
+        || marker.workload_identity != workload_identity
+        || marker.feed_mode != change_feed_mode
     {
         return Err(invalid("incompatible workload completion"));
     }
@@ -853,8 +857,8 @@ pub(crate) fn validate_marker(
 /// Decodes and validates a persisted `.lock` bootstrap lock against identity and feed mode.
 pub(crate) fn validate_lock(
     entry: &LeaseStoreEntry,
-    identity: &str,
-    mode: ChangeFeedMode,
+    workload_identity: &str,
+    change_feed_mode: ChangeFeedMode,
 ) -> Result<LeaseStoreBootstrapLock> {
     validate_entry(entry, LOCK_RECORD_ID)?;
     let lock: LeaseStoreBootstrapLock = decode(&entry.payload)?;
@@ -867,13 +871,13 @@ pub(crate) fn validate_lock(
     if lock.record_type != LeaseRecordType::InitializationClaim {
         return Err(invalid(&format!("incompatible record_type in {}", lock.id)));
     }
-    if lock.workload_identity != identity {
+    if lock.workload_identity != workload_identity {
         return Err(invalid(&format!(
             "workload identity mismatch in {}",
             lock.id
         )));
     }
-    if lock.feed_mode != mode {
+    if lock.feed_mode != change_feed_mode {
         return Err(invalid(&format!("feed mode mismatch in {}", lock.id)));
     }
     if lock.worker_name.trim().is_empty() {
@@ -898,10 +902,10 @@ mod feed_mode_serde {
     use crate::models::ChangeFeedMode;
 
     pub(super) fn serialize<S: Serializer>(
-        mode: &ChangeFeedMode,
+        change_feed_mode: &ChangeFeedMode,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let value = match mode {
+        let value = match change_feed_mode {
             ChangeFeedMode::LatestVersion => "LatestVersion",
             ChangeFeedMode::AllVersionsAndDeletes => "AllVersionsAndDeletes",
         };
