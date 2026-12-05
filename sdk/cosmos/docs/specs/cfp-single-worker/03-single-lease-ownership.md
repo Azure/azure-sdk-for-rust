@@ -3,24 +3,34 @@
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
 > **Target crates:** `azure_data_cosmos_driver` (`change_feed::ownership`), `azure_data_cosmos`
-> **Updated:** 2026-12-03
+> **Updated:** 2026-12-04
 
 ## 1. Lease ownership
 
-After workload initialization, the driver acquires, renews, and releases leases
+After workload bootstrap, the driver acquires, renews, and releases leases
 through the retained provider described in `01a-lease-store-abstraction.md`.
-An initialization claim is not ownership of a partition. Batch processing is
-described in `04-single-batch-eager-processing.md`. Balancing and generic takeover
-remain out of scope.
+A bootstrap lock is not ownership of a partition. Batch processing is
+described in `04-single-batch-eager-processing.md`. Cross-worker load balancing
+and active (non-expired) lease stealing remain out of scope; **expired-lease
+takeover** is supported so a restarted or replacement worker can recover after
+a hard crash.
 
-A lease is unowned when its owner is null. Its historical heartbeat and progress
-do not grant authority. Acquisition requires a confirmed conditional write that
-sets the owner and heartbeat and returns a version. Reading a record that already
+A lease is eligible for acquisition when its `owner` is `null` **or** its
+ownership has expired (`current UTC > last_heartbeat_at + 90 seconds`). Exactly
+90 seconds is not expired. Active leases owned by a live worker
+(`current UTC <= last_heartbeat_at + 90 seconds`) are never taken over.
+Acquisition requires a confirmed conditional `replace` (`If-Match` on the
+observed version) that sets `owner` to the acquiring worker and
+`last_heartbeat_at` to `current UTC`, while preserving `feed_range`,
+`continuation_token`, and `processed_at`. Reading a record that already
 contains the worker's name is not equivalent to acquiring it.
 
-Ownership expires when `current UTC > last_heartbeat_at + 90 seconds`. Exactly
-90 seconds is not expired. Expiry neither clears the stored owner nor transfers
-authority to another worker.
+When a worker starts while some leases are still owned and not yet expired
+(for example, a replacement pod starts seconds after a hard crash), the worker
+acquires any immediately eligible leases and periodically re-scans (at most
+every `ACQUIRE_INTERVAL` = **10 seconds**, or sooner when the earliest known
+lease expiry is due) until every lease is acquired. Once all leases are owned
+by the worker, no periodic acquisition listing is issued.
 
 ## 2. Ownership transitions
 
@@ -29,23 +39,27 @@ version, and heartbeat validity belong to one acquisition. Reusing a name or ID
 never lets an old context borrow a replacement owner's authority.
 
 Discovery uses paginated `list` and optional `read`. Driver-owned payload updates
-use conditional `replace`. A successful acquisition sets owner and UTC
-`last_heartbeat_at` and retains the returned version. Renewal updates only the
-heartbeat and version. Release clears only the owner and ends the local context.
-It preserves the last heartbeat and does not delete saved progress.
+use conditional `replace`. A successful acquisition (of either an unowned or an
+expired lease) sets `owner` and UTC `last_heartbeat_at` and retains the returned
+version. Renewal updates only the heartbeat and version. Release clears only the
+owner and ends the local context. It preserves the last heartbeat and does not
+delete saved progress.
 
 All three mutations preserve the EPK bounds, continuation, and `processed_at`.
 Expiry or ownership loss ends local use without overwriting a replacement
-owner's state.
+owner's state. When two workers race to take over the same expired lease, the
+conditional `replace` permits at most one winner; the loser receives a version
+mismatch and leaves the winner's record untouched.
 
-Default heartbeat interval is **10 seconds**, ownership expiration **90 seconds**.
-These are starting defaults, not measured optima. The approximate number of
-dedicated heartbeat writes per second is the lease count divided by ten.
-The stored field is `last_heartbeat_at`,
-not `heartbeat_at`. Monotonic clocks schedule renewals and retries, while UTC
-evaluates stored expiry. Only
-confirmed renewal extends local validity. `processed_at` is never a liveness
-indicator. The 600-second initialization claim has a separate purpose and lifetime.
+Default heartbeat interval is **10 seconds**, ownership expiration **90 seconds**,
+and expired-lease re-acquisition scan interval **10 seconds** (only while
+unacquired owned leases remain). These are starting defaults, not measured
+optima. The approximate number of dedicated heartbeat writes per second is the
+lease count divided by ten. The stored field is `last_heartbeat_at`, not
+`heartbeat_at`. Monotonic clocks schedule renewals, re-acquisition scans, and
+retries, while UTC evaluates stored expiry. Only confirmed renewal extends local
+validity. `processed_at` is never a liveness indicator. The 600-second bootstrap
+lock has a separate purpose and lifetime.
 
 ## 3. Operation bounds and independent maintenance
 

@@ -17,6 +17,9 @@ pub use cosmos_lease_store::CosmosLeaseStore;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/03-single-lease-ownership.md
 pub mod ownership;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/04-single-batch-eager-processing.md
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
+pub(crate) mod checkpoint;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/04-single-batch-eager-processing.md
 pub mod processing;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/05-shutdown-and-restart.md
 pub mod cancellation;

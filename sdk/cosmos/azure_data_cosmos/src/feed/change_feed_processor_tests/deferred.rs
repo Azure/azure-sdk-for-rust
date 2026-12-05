@@ -19,7 +19,7 @@ use azure_data_cosmos_driver::{
     change_feed::{
         ownership::{
             test_support::{settle_checkpoints, OwnershipTestClock},
-            LeaseOwnershipRuntime,
+            LeaseOwnershipManager,
         },
         processing::{ChangeFeedBatch, ChangeFeedDriverProcessor, ChangeFeedProcessingOptions},
     },
@@ -48,7 +48,7 @@ pub(super) async fn controlled(
 ) -> Result<(
     ChangeFeedDriverProcessor,
     Arc<OwnershipTestClock>,
-    Arc<LeaseOwnershipRuntime>,
+    Arc<LeaseOwnershipManager>,
 )> {
     let init = fixture.driver_processor(mode, Duration::ZERO).await?;
     init.stop().await?;

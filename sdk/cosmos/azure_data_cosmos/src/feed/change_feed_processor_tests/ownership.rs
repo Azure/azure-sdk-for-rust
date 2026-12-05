@@ -504,24 +504,10 @@ async fn six_call_retry_limit_unknown_writes_and_failed_release() -> Result<()> 
 }
 
 #[tokio::test]
-async fn acquisition_requires_completion_and_a_single_conditional_winner() -> Result<()> {
+async fn acquisition_permits_a_single_conditional_winner() -> Result<()> {
     for cosmos in [false, true] {
         let (setup, store, ns) = prepare(cosmos).await?;
         let clock = OwnershipTestClock::real_time();
-        let info = store.read(&ns, ".info").await?.unwrap();
-        assert_eq!(
-            store.delete(&ns, ".info", &info.version).await?,
-            LeaseStoreMutation::Applied(())
-        );
-        assert!(clock
-            .acquire(store.clone(), &ns, "worker", IDS[0])
-            .await
-            .is_err());
-        assert!(body(&store.read(&ns, IDS[0]).await?.unwrap())["owner"].is_null());
-        assert!(matches!(
-            store.create(&ns, ".info", info.payload).await?,
-            LeaseStoreMutation::Applied(_)
-        ));
         let (a, b) = futures::join!(
             clock.acquire(store.clone(), &ns, "worker-A", IDS[0]),
             clock.acquire(store.clone(), &ns, "worker-B", IDS[0])
@@ -903,6 +889,79 @@ async fn periodic_persisted_observation_uses_real_scheduler_and_reports_each_sam
             setup.assert_no_feed_polls();
             cleanup(store.as_ref(), &ns).await?;
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_lease_takeover_recovers_crashed_worker_and_preserves_progress() -> Result<()> {
+    for cosmos in [false, true] {
+        let (setup, store, ns) = prepare(cosmos).await?;
+        let clock = OwnershipTestClock::new(OffsetDateTime::UNIX_EPOCH);
+
+        // Seed saved continuation + processed_at before worker-a acquires.
+        let initial = store.read(&ns, IDS[0]).await?.unwrap();
+        let mut seeded = body(&initial);
+        seeded["continuation_token"] = json!("saved-checkpoint");
+        seeded["processed_at"] = json!("2026-11-20T18:39:00Z");
+        assert!(matches!(
+            store
+                .replace(&ns, IDS[0], &initial.version, serde_json::to_vec(&seeded)?)
+                .await?,
+            LeaseStoreMutation::Applied(_)
+        ));
+
+        let crashed = clock
+            .acquire(store.clone(), &ns, "worker-a", IDS[0])
+            .await?;
+
+        // At exact +90s boundary, lease is NOT expired yet: worker-b cannot take over.
+        clock.advance(Duration::from_secs(90));
+        assert!(crashed.is_owned().await);
+        assert_eq!(
+            clock
+                .acquire(store.clone(), &ns, "worker-b", IDS[0])
+                .await
+                .err()
+                .unwrap()
+                .status()
+                .status_code(),
+            StatusCode::Conflict
+        );
+
+        // At +90s + 1ns, lease is expired: racing two replacement workers produces one winner.
+        clock.advance(Duration::from_nanos(1));
+        assert!(!crashed.is_owned().await);
+        let (b, c) = futures::join!(
+            clock.acquire(store.clone(), &ns, "worker-b", IDS[0]),
+            clock.acquire(store.clone(), &ns, "worker-c", IDS[0]),
+        );
+        let (winner_name, winner, loser) = match (b, c) {
+            (Ok(w), Err(e)) => ("worker-b", w, e),
+            (Err(e), Ok(w)) => ("worker-c", w, e),
+            (Ok(_), Ok(_)) => panic!("at most one worker may win expired lease takeover"),
+            (Err(e1), Err(e2)) => panic!("one worker must win expired takeover: {e1}; {e2}"),
+        };
+        assert!(matches!(
+            loser.status().status_code(),
+            StatusCode::Conflict | StatusCode::PreconditionFailed
+        ));
+
+        // Winner owns the lease with a fresh heartbeat and untouched progress.
+        let taken = store.read(&ns, IDS[0]).await?.unwrap();
+        let doc = body(&taken);
+        assert_eq!(doc["owner"], winner_name);
+        assert_eq!(doc["continuation_token"], "saved-checkpoint");
+        assert_eq!(doc["processed_at"], "2026-11-20T18:39:00Z");
+
+        // Crashed worker waking up late fails closed and cannot overwrite winner.
+        assert!(crashed.heartbeat().await.is_err());
+        assert!(crashed.release().await.is_err());
+        assert_eq!(store.read(&ns, IDS[0]).await?.unwrap(), taken);
+
+        winner.release().await?;
+        setup.assert_no_feed_polls();
+        cleanup(store.as_ref(), &ns).await?;
     }
     Ok(())
 }

@@ -309,11 +309,9 @@ pub mod change_feed {
         }
     }
     pub mod ownership {
-        pub async fn start_lease_ownership(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::bootstrap::BootstrapOptions) -> crate::Result<LeaseOwnershipRuntime>;
-        pub async fn start_lease_ownership_with_cancellation(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: crate::change_feed::bootstrap::BootstrapOptions, cancellation: std::sync::Arc<crate::change_feed::cancellation::RunCancellation>) -> crate::Result<LeaseOwnershipRuntime>;
-        pub struct LeaseOwnershipRuntime {
+        pub struct LeaseOwnershipManager {
         }
-        impl LeaseOwnershipRuntime {
+        impl LeaseOwnershipManager {
             pub fn cancellation(&self) -> Arc<RunCancellation>;
             pub fn is_running(&self) -> bool;
             pub async fn stop(&self) -> Result<()>;
@@ -342,7 +340,7 @@ pub mod change_feed {
             pub fn is_canceled(&self) -> bool;
             pub fn is_canceled_error(error: &CosmosError) -> bool;
             pub fn is_processing_stopped(&self) -> bool;
-            pub fn new(source: Arc<CosmosDriver>, container: ContainerReference, ownership: Arc<LeaseOwnershipRuntime>, options: ChangeFeedProcessingOptions) -> Result<Self>;
+            pub fn new(source: Arc<CosmosDriver>, container: ContainerReference, ownership: Arc<LeaseOwnershipManager>, options: ChangeFeedProcessingOptions) -> Result<Self>;
             pub async fn next_batch(&self) -> Result<ChangeFeedBatch>;
             pub fn report_stopped(&self, result: &Result<()>);
             pub async fn start(&self) -> Result<()>;

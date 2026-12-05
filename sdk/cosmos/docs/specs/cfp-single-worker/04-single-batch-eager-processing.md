@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processing`), `azure_data_cosmos`
-> **Updated:** 2026-12-03
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processing`, `change_feed::checkpoint`), `azure_data_cosmos`
+> **Updated:** 2026-12-04
 
 ## 1. Processing a batch
 

@@ -3,12 +3,12 @@
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
 > **Target crates:** `azure_data_cosmos`, `azure_data_cosmos_driver`, `azure_data_cosmos_driver_native`
-> **Updated:** 2026-12-03
+> **Updated:** 2026-12-04
 
 These specifications describe the single-worker Cosmos DB Change Feed Processor
-(CFP) where one worker processes all leases for a workload. Cross-worker
-balancing, generic takeover, and native/Go processor bindings remain deferred
-to later iterations.
+(CFP) where one worker processes all leases for a workload (including crash
+recovery via expired-lease takeover). Cross-worker balancing, active lease
+stealing, and native/Go processor bindings remain deferred to later iterations.
 
 ## Architecture overview
 
@@ -23,7 +23,8 @@ azure_data_cosmos::feed::change_feed_processor
 azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor
   │  configure() -> start() -> next_batch() / acknowledge() -> stop()
   ├── bootstrap   (workload identity, .lock claim, lease coverage, .info marker)
-  ├── ownership   (conditional acquire, 10s heartbeat, 90s expiry, Eager/Deferred checkpoints)
+  ├── ownership   (conditional acquire, expired takeover, 10s heartbeat, 90s expiry, release)
+  ├── checkpoint  (Eager & Deferred checkpoint persistence, coalesced progress, shutdown flush)
   ├── topology    (410/1002 & 410/1007 3-step splits: create children -> delete parent; merges)
   ├── cancellation (cooperative run cancellation & ordered mutation admission)
   └── diagnostics (per-phase latest failure snapshot + structured tracing events)
@@ -48,6 +49,7 @@ tagged JSON schema with `record_type`:
 | `bootstrap_timeout` | `120s` (default, configurable) | End-to-end bootstrap (validation, claim wait, discovery, creates, `.info`). |
 | `CLAIM_DURATION` | `600s` | UTC expiry of `.lock` during bootstrap. |
 | `HEARTBEAT_INTERVAL` | `10s` | Monotonic per-lease renewal interval. |
+| `ACQUIRE_INTERVAL` | `10s` | Max monotonic re-scan interval while unacquired owned leases remain (capped by earliest known expiry). |
 | `EXPIRATION` | `90s` | UTC ownership validity window (`last_heartbeat_at + 90s`). |
 | `LEASE_OPERATION_TIMEOUT` | `30s` | Unified monotonic bound for all internal lease-store operations & cleanup (acquire, renew, checkpoint, release, `.lock` cleanup, topology stages). |
 | `SOURCE_IO_TIMEOUT` | `6s` | Monotonic per-attempt bound for source change feed I/O. |

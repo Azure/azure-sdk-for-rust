@@ -28,12 +28,14 @@ use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
-        bootstrap::BootstrapOptions,
-        cancellation::RunCancellation,
-        diagnostics::ChangeFeedProcessorDiagnostics,
-        ownership::{
-            checkpoint, start_lease_ownership_with_cancellation, Acquisition, LeaseOwnershipRuntime,
+        bootstrap::{
+            bootstrap_with_identity, validate_options as validate_bootstrap_options,
+            BootstrapOptions,
         },
+        cancellation::RunCancellation,
+        checkpoint::checkpoint,
+        diagnostics::ChangeFeedProcessorDiagnostics,
+        ownership::{Acquisition, LeaseOwnershipManager, SystemClock},
         ChangeFeedLeaseStore, CosmosLeaseStore,
     },
     diagnostics::DiagnosticsContext,
@@ -45,7 +47,6 @@ use crate::{
     CosmosDriver, CosmosError, CosmosStatus, Result,
 };
 use azure_core::http::StatusCode;
-use futures::future::Either;
 
 /// Lease storage target used by [`ChangeFeedDriverProcessor::configure`].
 pub enum ChangeFeedLeaseStoreTarget {
@@ -267,7 +268,7 @@ pub struct ChangeFeedDriverProcessor {
     options: ChangeFeedProcessingOptions,
     deferred_interval: Option<Duration>,
     startup: Mutex<Option<DriverStartup>>,
-    ownership: Mutex<Option<Arc<LeaseOwnershipRuntime>>>,
+    ownership: Mutex<Option<Arc<LeaseOwnershipManager>>>,
     shared: Arc<SharedState>,
     wake: futures::lock::Mutex<mpsc::UnboundedReceiver<()>>,
     demanding: AtomicBool,
@@ -307,17 +308,8 @@ impl ChangeFeedDriverProcessor {
         options: ChangeFeedDriverStartOptions,
     ) -> Result<Self> {
         let mode = options.bootstrap.feed_mode;
+        validate_bootstrap_options(&options.bootstrap)?;
         validate_processing_options(mode, &options.processing)?;
-        let timeout = options.bootstrap.bootstrap_timeout;
-        if timeout.is_zero()
-            || Instant::now().checked_add(timeout).is_none()
-            || time::Duration::try_from(timeout).is_err()
-        {
-            return Err(error(
-                StatusCode::BadRequest,
-                "invalid bootstrap timeout configuration",
-            ));
-        }
         let cancellation = Arc::new(RunCancellation::default());
         cancellation.initialize_diagnostics(
             &options.bootstrap.workload_name,
@@ -356,7 +348,7 @@ impl ChangeFeedDriverProcessor {
     pub fn new(
         source: Arc<CosmosDriver>,
         container: ContainerReference,
-        ownership: Arc<LeaseOwnershipRuntime>,
+        ownership: Arc<LeaseOwnershipManager>,
         options: ChangeFeedProcessingOptions,
     ) -> Result<Self> {
         if !ownership.is_running() {
@@ -418,61 +410,35 @@ impl ChangeFeedDriverProcessor {
             ));
         };
         let cancellation = self.shared.cancellation.clone();
-        let mut options = startup.bootstrap;
-        let ownership = Box::pin(
-            cancellation.observe_lifecycle(DiagnosticPhase::Initialization, async {
+        let options = startup.bootstrap;
+        let ownership = Box::pin(cancellation.observe_lifecycle(
+            DiagnosticPhase::Initialization,
+            async {
                 cancellation.check()?;
-                let deadline = Instant::now()
-                    .checked_add(options.bootstrap_timeout)
-                    .ok_or_else(|| error(StatusCode::BadRequest, "bootstrap deadline overflow"))?;
-                let store: Arc<dyn ChangeFeedLeaseStore> = match startup.lease_store {
-                    ChangeFeedLeaseStoreTarget::Cosmos(store) => {
-                        let timer = azure_core::sleep(
-                            azure_core::time::Duration::try_from(options.bootstrap_timeout)
-                                .map_err(|err| {
-                                    error(
-                                        StatusCode::BadRequest,
-                                        &format!("invalid bootstrap timer: {err}"),
-                                    )
-                                })?,
-                        );
-                        cancellation
-                            .wait(async {
-                                match select(Box::pin(store.validate()), Box::pin(timer)).await {
-                                    Either::Left((result, _)) => result,
-                                    Either::Right(_) => Err(error(
-                                        StatusCode::RequestTimeout,
-                                        "timed out validating the lease container within bootstrap_timeout",
-                                    )),
-                                }
-                            })
-                            .await?;
-                        store
-                    }
-                    ChangeFeedLeaseStoreTarget::Custom(store) => store,
-                };
-                options.bootstrap_timeout = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|duration| !duration.is_zero())
-                    .ok_or_else(|| {
-                        error(
-                            StatusCode::RequestTimeout,
-                            "change feed processor initialization timed out within bootstrap_timeout",
-                        )
-                    })?;
+                let worker = options.worker_name.clone();
+                let mode = options.feed_mode;
+                let (store, identity) = bootstrap_with_identity(
+                    self.source.clone(),
+                    self.container.clone(),
+                    startup.lease_store,
+                    options,
+                    &cancellation,
+                )
+                .await?;
                 let ownership = Arc::new(
-                    start_lease_ownership_with_cancellation(
-                        self.source.clone(),
-                        self.container.clone(),
+                    LeaseOwnershipManager::start(
                         store,
-                        options,
+                        Arc::new(SystemClock),
+                        identity,
+                        worker,
+                        mode,
                         cancellation.clone(),
                     )
                     .await?,
                 );
                 Ok::<_, CosmosError>(ownership)
-            }),
-        )
+            },
+        ))
         .await?;
         if let Some(max_interval) = self.deferred_interval {
             ownership.set_deferred(max_interval);
@@ -495,7 +461,7 @@ impl ChangeFeedDriverProcessor {
         Ok(())
     }
 
-    fn ownership(&self) -> Option<Arc<LeaseOwnershipRuntime>> {
+    fn ownership(&self) -> Option<Arc<LeaseOwnershipManager>> {
         self.ownership
             .lock()
             .expect("driver ownership mutex")
@@ -649,10 +615,31 @@ impl ChangeFeedDriverProcessor {
                         "change feed processing is stopped",
                     ));
                 }
+                let mut acquire_wait = None;
+                if let Some(runtime) = self.ownership() {
+                    if let Some(due) = runtime.next_acquire_check() {
+                        let now = runtime.clock().now();
+                        if due <= now {
+                            match runtime.acquire_available().await {
+                                Ok(added) => {
+                                    for child in added {
+                                        self.shared.finish(child, Duration::ZERO);
+                                    }
+                                }
+                                Err(err) if RunCancellation::is_canceled(&err) => return Err(err),
+                                Err(_) => runtime.defer_acquire_check(),
+                            }
+                        }
+                        if let Some(next_due) = runtime.next_acquire_check() {
+                            acquire_wait =
+                                Some(next_due.saturating_duration_since(runtime.clock().now()));
+                        }
+                    }
+                }
                 let (selected, wait) = self.shared.cancellation.admit(|| {
                     let mut ready = self.shared.ready.lock().expect("processing ready queue");
                     let mut selected = None;
-                    let mut wait = None;
+                    let mut wait = acquire_wait;
                     for _ in 0..ready.len() {
                         let item = ready.pop_front().expect("ready entry");
                         if !item.acquisition.active.load(Ordering::SeqCst)
@@ -858,7 +845,7 @@ impl ChangeFeedDriverProcessor {
                                         shared.finish(acquired.clone(), Duration::ZERO);
                                     } else {
                                         let before = runtime.acquisitions();
-                                        let result = runtime.acquire_unowned().await;
+                                        let result = runtime.acquire_available().await;
                                         for child in runtime.acquisitions() {
                                             if !before.iter().any(|old| Arc::ptr_eq(old, &child)) {
                                                 shared.finish(child, Duration::ZERO);

@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use super::{
     Acquisition, Arc, ChangeFeedLeaseStore, ChangeFeedMode, Clock, Duration, Instant,
-    LeaseOwnershipRuntime, OffsetDateTime, Result, LEASE_OPERATION_TIMEOUT,
+    LeaseOwnershipManager, OffsetDateTime, Result, LEASE_OPERATION_TIMEOUT,
 };
 use futures::channel::oneshot;
 
@@ -93,21 +93,28 @@ impl OwnershipTestClock {
         store: Arc<dyn ChangeFeedLeaseStore>,
         identity: &str,
         worker: &str,
-    ) -> Result<LeaseOwnershipRuntime> {
+    ) -> Result<LeaseOwnershipManager> {
         self.start_with_mode(store, identity, worker, ChangeFeedMode::LatestVersion)
             .await
     }
 
-    /// Starts the real ownership runtime for either feed mode using this controlled clock.
+    /// Starts the real ownership manager for either feed mode using this controlled clock.
     pub async fn start_with_mode(
         self: &Arc<Self>,
         store: Arc<dyn ChangeFeedLeaseStore>,
         identity: &str,
         worker: &str,
         mode: ChangeFeedMode,
-    ) -> Result<LeaseOwnershipRuntime> {
-        LeaseOwnershipRuntime::start(store, self.clone(), identity.into(), worker.into(), mode)
-            .await
+    ) -> Result<LeaseOwnershipManager> {
+        LeaseOwnershipManager::start(
+            store,
+            self.clone(),
+            identity.into(),
+            worker.into(),
+            mode,
+            Arc::default(),
+        )
+        .await
     }
 
     /// Acquires one existing unowned lease through the real conditional lifecycle.
@@ -211,8 +218,8 @@ impl TestAcquisition {
 }
 
 /// Requests one lease's release while other scheduled acquisitions keep running.
-pub async fn release_lease(runtime: &LeaseOwnershipRuntime, id: &str) -> Result<()> {
-    let lease = runtime
+pub async fn release_lease(manager: &LeaseOwnershipManager, id: &str) -> Result<()> {
+    let lease = manager
         .leases
         .lock()
         .expect("ownership leases mutex")
@@ -226,8 +233,8 @@ pub async fn release_lease(runtime: &LeaseOwnershipRuntime, id: &str) -> Result<
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
 /// Waits for currently tracked checkpoints without scheduling or changing progress.
-pub async fn settle_checkpoints(runtime: &LeaseOwnershipRuntime) -> Result<()> {
-    for acquisition in runtime.acquisitions() {
+pub async fn settle_checkpoints(manager: &LeaseOwnershipManager) -> Result<()> {
+    for acquisition in manager.acquisitions() {
         let tasks: Vec<_> = acquisition
             .checkpoints
             .lock()

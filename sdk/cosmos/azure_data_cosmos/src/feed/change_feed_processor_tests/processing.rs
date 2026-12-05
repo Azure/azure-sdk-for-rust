@@ -933,12 +933,21 @@ impl Fixture {
         delay: Duration,
         policy: ChangeFeedCheckpointPolicy,
     ) -> Result<Processor> {
+        self.processor_with_worker(mode, "worker", delay, policy)
+    }
+    pub(super) fn processor_with_worker(
+        &self,
+        mode: ChangeFeedMode,
+        worker: &str,
+        delay: Duration,
+        policy: ChangeFeedCheckpointPolicy,
+    ) -> Result<Processor> {
         let mut builder = ChangeFeedProcessorBuilder::new(
             mode,
             self.source.clone(),
             crate::options::LeaseStoreOptions::DriverConfigured,
             &self.run,
-            "worker",
+            worker,
             handle,
         );
         builder = builder
@@ -1546,33 +1555,33 @@ impl Fixture {
         idle_delay: Duration,
     ) -> Result<azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor> {
         let (driver, container) = self.source.change_feed_source();
-        let ownership = Arc::new(
-            azure_data_cosmos_driver::change_feed::ownership::start_lease_ownership(
-                driver.clone(),
-                container.clone(),
-                self.store.clone(),
-                super::driver::bootstrap::BootstrapOptions {
-                    workload_name: self.run.clone(),
-                    worker_name: "worker".into(),
-                    feed_mode: mode,
-                    bootstrap_timeout: Duration::from_secs(120),
-                    verify_lease_coverage: false,
-                },
-            )
-            .await?,
-        );
-        azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor::new(
-            driver,
-            container,
-            ownership,
-            azure_data_cosmos_driver::change_feed::processing::ChangeFeedProcessingOptions {
-                start: crate::options::ChangeFeedStartFrom::Now,
-                max_item_count: crate::options::MaxItemCountHint::Limit(
-                    NonZeroU32::new(100).unwrap(),
+        let processor =
+            azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor::configure(
+                driver,
+                container,
+                azure_data_cosmos_driver::change_feed::processing::ChangeFeedLeaseStoreTarget::Custom(
+                    self.store.clone(),
                 ),
-                idle_delay,
-            },
-        )
+                azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverStartOptions {
+                    bootstrap: super::driver::bootstrap::BootstrapOptions {
+                        workload_name: self.run.clone(),
+                        worker_name: "worker".into(),
+                        feed_mode: mode,
+                        bootstrap_timeout: Duration::from_secs(120),
+                        verify_lease_coverage: false,
+                    },
+                    processing:
+                        azure_data_cosmos_driver::change_feed::processing::ChangeFeedProcessingOptions {
+                            start: crate::options::ChangeFeedStartFrom::Now,
+                            max_item_count: crate::options::MaxItemCountHint::Limit(
+                                NonZeroU32::new(100).unwrap(),
+                            ),
+                            idle_delay,
+                        },
+                },
+            )?;
+        processor.start().await?;
+        Ok(processor)
     }
 }
 
@@ -2287,4 +2296,115 @@ async fn sdk_avad_ttl_ingestion_observes_service_expiration_and_durable_progress
         }
     }
     failure.map_or(Ok(()), Err)
+}
+
+#[tokio::test]
+async fn crashed_worker_lease_is_taken_over_by_replacement_processor_after_expiry() -> Result<()> {
+    for cosmos in [false, true] {
+        let fixture = Fixture::new(cosmos, Vec::new()).await?;
+        let first = fixture.processor(ChangeFeedMode::LatestVersion)?;
+        first.start().await?;
+        fixture.ready().await?;
+
+        // Ingest and checkpoint baseline items across partitions under the first worker.
+        let baseline: Vec<_> = (0..6)
+            .map(|index| fixture.order(&format!("pre-crash-{index}"), index))
+            .collect();
+        for item in &baseline {
+            fixture
+                .source
+                .create_item(&item.id, &item.id, item, None)
+                .await?;
+        }
+        fixture.written_and_persisted(&baseline).await?;
+        first.stop().await?;
+
+        // Simulate a hard crash by marking all leases owned by "crashed-worker":
+        // lease 0 is already expired (>90s old); lease 1 expires ~400ms after replacement starts.
+        let leases: Vec<_> = entries(fixture.store.as_ref(), &fixture.namespace)
+            .await?
+            .into_iter()
+            .filter(|entry| !entry.id.starts_with('.'))
+            .collect();
+        assert!(
+            leases.len() >= 2,
+            "fixture should have at least two partitions"
+        );
+        let now = azure_core::time::OffsetDateTime::now_utc();
+        for (index, lease) in leases.iter().enumerate() {
+            let mut value = body(lease);
+            value["owner"] = json!("crashed-worker");
+            let hb = if index == 0 {
+                now - time::Duration::seconds(95)
+            } else {
+                now - time::Duration::milliseconds(89_600)
+            };
+            value["last_heartbeat_at"] = json!(hb
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap());
+            assert!(matches!(
+                fixture
+                    .store
+                    .replace(
+                        &fixture.namespace,
+                        &lease.id,
+                        &lease.version,
+                        serde_json::to_vec(&value)?,
+                    )
+                    .await?,
+                LeaseStoreMutation::Applied(_)
+            ));
+        }
+        fixture.app.delivered.lock().unwrap().clear();
+
+        // Start a replacement processor with a different worker name; it must take over
+        // lease 0 immediately and lease 1 automatically once its expiry elapses.
+        let replacement = fixture.processor_with_worker(
+            ChangeFeedMode::LatestVersion,
+            "replacement-worker",
+            Duration::from_millis(10),
+            ChangeFeedCheckpointPolicy::Eager,
+        )?;
+        replacement.start().await?;
+        until(|| async {
+            let current = entries(fixture.store.as_ref(), &fixture.namespace).await?;
+            let owned = current
+                .iter()
+                .filter(|entry| !entry.id.starts_with('.'))
+                .all(|entry| body(entry)["owner"] == "replacement-worker");
+            Ok(owned)
+        })
+        .await?;
+
+        // New items across all partitions are delivered without replaying baseline items.
+        let after: Vec<_> = (0..6)
+            .map(|index| fixture.order(&format!("post-crash-{index}"), 100 + index))
+            .collect();
+        for item in &after {
+            fixture
+                .source
+                .create_item(&item.id, &item.id, item, None)
+                .await?;
+        }
+        fixture.written_and_persisted(&after).await?;
+        let delivered_ids: Vec<String> = fixture
+            .app
+            .delivered
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| event.current.as_ref().map(|order| order.id.clone()))
+            .collect();
+        for item in &baseline {
+            assert!(
+                !delivered_ids.contains(&item.id),
+                "pre-crash checkpointed item {} must not replay after takeover",
+                item.id
+            );
+        }
+
+        replacement.stop().await?;
+        fixture.cleanup().await?;
+    }
+    Ok(())
 }
