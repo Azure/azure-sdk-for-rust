@@ -694,6 +694,8 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientCreateOptions<'a> {
         pub access: Option<super::PublicAccessType>,
+        pub blob_access_point_configuration_name: Option<String>,
+        pub blob_access_point_configuration_unique_id: Option<String>,
         pub default_encryption_scope: Option<String>,
         pub metadata: Option<std::collections::HashMap<String, String>>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
@@ -1317,6 +1319,10 @@ pub mod models {
     #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
     #[non_exhaustive]
     pub struct ContainerProperties {
+        #[serde(rename = "BlobAccessPointConfigurationName", skip_serializing_if = "Option::is_none")]
+        pub blob_access_point_configuration_name: Option<String>,
+        #[serde(rename = "BlobAccessPointConfigurationUniqueId", skip_serializing_if = "Option::is_none")]
+        pub blob_access_point_configuration_unique_id: Option<String>,
         #[serde(rename = "DefaultEncryptionScope", skip_serializing_if = "Option::is_none")]
         pub default_encryption_scope: Option<String>,
         #[serde(default, rename = "DeletedTime", skip_serializing_if = "Option::is_none", with = "azure_core::time::rfc7231::option")]
@@ -1327,6 +1333,8 @@ pub mod models {
         pub has_immutability_policy: Option<bool>,
         #[serde(rename = "HasLegalHold", skip_serializing_if = "Option::is_none")]
         pub has_legal_hold: Option<bool>,
+        #[serde(rename = "IsBlobAccessPointContainer", skip_serializing_if = "Option::is_none")]
+        pub is_blob_access_point_container: Option<bool>,
         #[serde(rename = "ImmutableStorageWithVersioningEnabled", skip_serializing_if = "Option::is_none")]
         pub is_immutable_storage_with_versioning_enabled: Option<bool>,
         #[serde(default, rename = "Last-Modified", skip_serializing_if = "Option::is_none", with = "azure_core::time::rfc7231::option")]
@@ -2408,6 +2416,8 @@ pub mod models {
         AuthorizationResourceTypeMismatch,
         AuthorizationServiceMismatch,
         AuthorizationSourceIPMismatch,
+        BlobAccessPointConfigurationNameNotFound,
+        BlobAccessPointConfigurationUniqueIdMismatch,
         BlobAccessTierNotSupportedForAccountType,
         BlobAlreadyExists,
         BlobArchived,
@@ -2488,6 +2498,7 @@ pub mod models {
         NoAuthenticationInformation,
         NoPendingCopyOperation,
         OperationNotAllowedOnIncrementalCopyBlob,
+        OperationNotSupportedForBlobAccessPoint,
         OperationTimedOut,
         OutOfRangeInput,
         OutOfRangeQueryParameterValue,
@@ -2683,11 +2694,14 @@ pub mod models {
     }
     pub trait BlobContainerClientGetPropertiesResultHeaders: private::Sealed {
         fn access(&self) -> Result<Option<PublicAccessType>>;
+        fn blob_access_point_configuration_name(&self) -> Result<Option<String>>;
+        fn blob_access_point_configuration_unique_id(&self) -> Result<Option<String>>;
         fn default_encryption_scope(&self) -> Result<Option<String>>;
         fn duration(&self) -> Result<Option<LeaseDuration>>;
         fn etag(&self) -> Result<Option<Etag>>;
         fn has_immutability_policy(&self) -> Result<Option<bool>>;
         fn has_legal_hold(&self) -> Result<Option<bool>>;
+        fn is_blob_access_point_container(&self) -> Result<Option<bool>>;
         fn is_immutable_storage_with_versioning_enabled(&self) -> Result<Option<bool>>;
         fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
         fn lease_state(&self) -> Result<Option<LeaseState>>;
