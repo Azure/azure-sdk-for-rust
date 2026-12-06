@@ -51,7 +51,7 @@ The in-process emulator does not cover full All Versions and Deletes (AVAD) hist
    cargo test -p azure_data_cosmos --all-features --test split cfp_service_split_latest_ -- --ignored --nocapture --test-threads=1
    ```
 
-5. **Ignored scale tests**: `live_1000_lease_initialization_pilot` and `live_100000_lease_initialization_timing` (pass `-- --ignored --nocapture --test-threads=1` against a temporary 10,000 RU/s shared database).
+5. **Public-API E2E suite** (`tests/change_feed_processor_e2e.rs`, 14 tests covering processor + estimator across `InMemory` and `CosmosContainer` lease stores): runs against the in-memory emulator by default, or against a live Cosmos DB account when `AZURE_COSMOS_TEST_MODE=required` and `AZURE_COSMOS_CONNECTION_STRING` are set.
 6. Delete temporary databases afterward (including after failed runs) and unset `AZURE_COSMOS_CFP_LIVE`.
 
 ### Common Issues

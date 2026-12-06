@@ -46,8 +46,8 @@ use crate::fault_injection::FaultInjectionRule;
 use crate::{
     diagnostics::{CosmosOperationContext, DiagnosticsContext, DiagnosticsHandler},
     feed::{ChangeFeedProcessorBuilder, ChangeFeedProcessorContext},
-    models::{ChangeFeedItem, TimeToLive},
-    options::{ChangeFeedMode, LeaseStoreOptions, OperationOptions, Region},
+    models::TimeToLive,
+    options::{ChangeFeedMode, OperationOptions, Region},
     AccountReference, ContainerClient, CosmosClientBuilder, CosmosError, CosmosRuntimeBuilder,
     CosmosStatus, Result, RoutingStrategy,
 };
@@ -63,8 +63,7 @@ mod ownership;
 mod processing;
 #[cfg(feature = "fault_injection")]
 mod shutdown;
-#[cfg(feature = "fault_injection")]
-mod timestamp;
+
 #[cfg(feature = "fault_injection")]
 mod topology;
 

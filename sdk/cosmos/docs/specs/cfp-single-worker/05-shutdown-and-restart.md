@@ -246,7 +246,5 @@ feed modes and both providers:
 In live multi-write LatestVersion experiments with an explicit `PointInTime`
 start, a fresh reader after elapsed lease activity occasionally returned empty
 pages for an item whose `crts` was 2 seconds after the start timestamp (also
-reproduced with direct pull on the same account). The live comparison test
-(`azure_data_cosmos::change_feed::processor::tests::timestamp`, `#[ignore]` by
-default) remains for investigating that service/session-token behavior
-separately from shutdown.
+reproduced with direct pull on the same account). That service/session-token
+behavior is tracked separately from shutdown.

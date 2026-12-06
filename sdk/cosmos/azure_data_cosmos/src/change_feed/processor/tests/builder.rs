@@ -306,17 +306,9 @@ async fn build_and_unavailable_stop_do_not_issue_requests_or_invoke_handler() ->
         result?;
         assert!(!processor.is_started());
     }
-    assert_eq!(HANDLER_CALLS.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.requests.0.load(Ordering::SeqCst), before);
-    Ok(())
-}
-
-#[tokio::test]
-async fn accepts_capturing_closure_and_erases_future_type() -> crate::Result<()> {
-    let fixture = Fixture::new().await?;
     let captured = Arc::new(AtomicUsize::new(0));
     let counter = captured.clone();
-    let processor: super::super::ChangeFeedProcessor<serde_json::Value> =
+    let closure_processor: super::super::ChangeFeedProcessor<serde_json::Value> =
         ChangeFeedProcessorBuilder::new(
             ChangeFeedMode::LatestVersion,
             fixture.source.clone(),
@@ -335,7 +327,9 @@ async fn accepts_capturing_closure_and_erases_future_type() -> crate::Result<()>
             },
         )
         .build()?;
-    assert!(!processor.is_started());
+    assert!(!closure_processor.is_started());
     assert_eq!(captured.load(Ordering::SeqCst), 0);
+    assert_eq!(HANDLER_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.requests.0.load(Ordering::SeqCst), before);
     Ok(())
 }

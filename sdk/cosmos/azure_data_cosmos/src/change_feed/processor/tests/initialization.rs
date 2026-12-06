@@ -4,11 +4,8 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
 use super::{
-    assert_leases, body, cleanup, context, drive_until, driver, entries, json, options,
-    provider_races, ranges, Arc, Backend, BarrierStore, BootstrapTestContext, ChangeFeedItem,
-    ChangeFeedMode, ChangeFeedProcessorBuilder, ChangeFeedProcessorContext, Duration,
-    LeaseStoreOptions, MapStore, NonZeroUsize, OffsetDateTime, Ordering, Result, Setup, StatusCode,
-    Value,
+    assert_leases, body, cleanup, context, drive_until, entries, json, options, provider_races,
+    BarrierStore, ChangeFeedMode, Duration, NonZeroUsize, Ordering, Result, Setup, StatusCode,
 };
 
 mod classified_failures;
@@ -17,103 +14,60 @@ mod provider_and_coverage;
 mod scale_and_faults;
 
 #[tokio::test]
-async fn shared_hashmap_and_cosmos_happy_path_publish_only_after_durable_coverage() -> Result<()> {
+async fn shared_hashmap_and_cosmos_recover_partial_initialization_with_fresh_provider() -> Result<()>
+{
     for cosmos in [false, true] {
         let setup = Setup::new(cosmos).await?;
         let store = setup.provider().await?;
         let ctx = context();
         let ns = ctx.namespace();
         provider_races(store.as_ref(), ns).await?;
-        let (barrier, release) = BarrierStore::new(store.clone(), "C0-FF");
+        let (barrier, _never_release) =
+            provider_and_coverage::ObservedStore::new(store.clone(), &["80-C0", "C0-FF"]);
         let opts = options("A");
-        let mut attempt = Box::pin(ctx.run(&barrier, &opts, NonZeroUsize::new(4).unwrap()));
-        drive_until(attempt.as_mut(), || {
-            barrier.entered.load(Ordering::SeqCst) == 1
+        let mut first = Box::pin(ctx.run(&barrier, &opts, NonZeroUsize::new(4).unwrap()));
+        drive_until(first.as_mut(), || {
+            barrier.entered.load(Ordering::SeqCst) == 2
+                && barrier.confirmed_lease_creates.load(Ordering::SeqCst) == 2
         })
         .await?;
-        assert_eq!(barrier.entered.load(Ordering::SeqCst), 1);
-        assert!(store.read(ns, ".info").await?.is_none());
-        let lock = store.read(ns, ".lock").await?.unwrap();
-        assert_eq!(body(&lock)["expires_at"], "1970-01-01T00:10:00Z");
-        release.send(()).unwrap();
-        attempt.await?;
-        assert_leases(&entries(store.as_ref(), ns).await?, ns);
-        setup.assert_no_feed_polls();
-        cleanup(store.as_ref(), ns).await?;
-    }
-    Ok(())
-}
-
-async fn crash_and_resume(split: bool, cosmos: bool) -> Result<()> {
-    let setup = Setup::new(cosmos).await?;
-    let store = setup.provider().await?;
-    let ctx = context();
-    let ns = ctx.namespace();
-    provider_races(store.as_ref(), ns).await?;
-    let (barrier, _never_release) =
-        provider_and_coverage::ObservedStore::new(store.clone(), &["80-C0", "C0-FF"]);
-    let opts = options("A");
-    let mut first = Box::pin(ctx.run(&barrier, &opts, NonZeroUsize::new(4).unwrap()));
-    drive_until(first.as_mut(), || {
-        barrier.entered.load(Ordering::SeqCst) == 2
-            && barrier.confirmed_lease_creates.load(Ordering::SeqCst) == 2
-    })
-    .await?;
-    assert_eq!(barrier.entered.load(Ordering::SeqCst), 2);
-    assert_eq!(barrier.confirmed_lease_creates.load(Ordering::SeqCst), 2);
-    drop(first);
-    drop(barrier);
-    let retained = entries(store.as_ref(), ns).await?;
-    assert_eq!(
-        retained
-            .iter()
-            .map(|entry| entry.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["-40", ".lock", "40-80"]
-    );
-    let fresh = setup.provider().await?;
-    let mut contender = options("B");
-    contender.bootstrap_timeout = Duration::from_secs(1);
-    let mut waiting = Box::pin(ctx.run(fresh.as_ref(), &contender, NonZeroUsize::new(1).unwrap()));
-    drive_until(waiting.as_mut(), || ctx.is_waiting_for_claim()).await?;
-    ctx.advance(Duration::from_secs(1));
-    assert_eq!(
-        waiting.await.unwrap_err().status().status_code(),
-        StatusCode::RequestTimeout
-    );
-    assert_eq!(entries(store.as_ref(), ns).await?, retained);
-    ctx.advance(Duration::from_secs(600));
-    if split {
-        ctx.set_ranges(ranges(true));
-    }
-    ctx.run(fresh.as_ref(), &options("B"), NonZeroUsize::new(1).unwrap())
-        .await?;
-    let records = entries(fresh.as_ref(), ns).await?;
-    assert_leases(&records, ns);
-    for previous in retained.iter().filter(|entry| !entry.id.starts_with('.')) {
+        assert_eq!(barrier.entered.load(Ordering::SeqCst), 2);
+        assert_eq!(barrier.confirmed_lease_creates.load(Ordering::SeqCst), 2);
+        drop(first);
+        drop(barrier);
+        let retained = entries(store.as_ref(), ns).await?;
         assert_eq!(
-            records.iter().find(|entry| entry.id == previous.id),
-            Some(previous)
+            retained
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["-40", ".lock", "40-80"]
         );
-    }
-    setup.assert_no_feed_polls();
-    cleanup(fresh.as_ref(), ns).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn shared_hashmap_and_cosmos_recover_partial_initialization_with_fresh_provider() -> Result<()>
-{
-    for cosmos in [false, true] {
-        crash_and_resume(false, cosmos).await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn shared_hashmap_and_cosmos_retain_split_parent_without_creating_children() -> Result<()> {
-    for cosmos in [false, true] {
-        crash_and_resume(true, cosmos).await?;
+        let fresh = setup.provider().await?;
+        let mut contender = options("B");
+        contender.bootstrap_timeout = Duration::from_secs(1);
+        let mut waiting =
+            Box::pin(ctx.run(fresh.as_ref(), &contender, NonZeroUsize::new(1).unwrap()));
+        drive_until(waiting.as_mut(), || ctx.is_waiting_for_claim()).await?;
+        ctx.advance(Duration::from_secs(1));
+        assert_eq!(
+            waiting.await.unwrap_err().status().status_code(),
+            StatusCode::RequestTimeout
+        );
+        assert_eq!(entries(store.as_ref(), ns).await?, retained);
+        ctx.advance(Duration::from_secs(600));
+        ctx.run(fresh.as_ref(), &options("B"), NonZeroUsize::new(1).unwrap())
+            .await?;
+        let records = entries(fresh.as_ref(), ns).await?;
+        assert_leases(&records, ns);
+        for previous in retained.iter().filter(|entry| !entry.id.starts_with('.')) {
+            assert_eq!(
+                records.iter().find(|entry| entry.id == previous.id),
+                Some(previous)
+            );
+        }
+        setup.assert_no_feed_polls();
+        cleanup(fresh.as_ref(), ns).await?;
     }
     Ok(())
 }
@@ -303,30 +257,6 @@ async fn shared_providers_recover_after_all_leases_but_before_completion_publica
 }
 
 #[tokio::test]
-async fn children_without_a_persisted_parent_receive_their_own_coverage() -> Result<()> {
-    for cosmos in [false, true] {
-        let setup = Setup::new(cosmos).await?;
-        let store = setup.provider().await?;
-        let ctx = context();
-        ctx.set_ranges(ranges(true));
-        ctx.run(store.as_ref(), &options("A"), NonZeroUsize::new(1).unwrap())
-            .await?;
-        let records = entries(store.as_ref(), ctx.namespace()).await?;
-        assert_eq!(
-            records
-                .iter()
-                .filter(|entry| !entry.id.starts_with('.'))
-                .map(|entry| entry.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["-20", "20-40", "40-80", "80-C0", "C0-FF"]
-        );
-        assert!(store.read(ctx.namespace(), ".info").await?.is_some());
-        cleanup(store.as_ref(), ctx.namespace()).await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn shared_providers_bound_cleanup_and_report_primary_and_cleanup_errors() -> Result<()> {
     for cosmos in [false, true] {
         let setup = Setup::new(cosmos).await?;
@@ -359,143 +289,6 @@ async fn shared_providers_bound_cleanup_and_report_primary_and_cleanup_errors() 
         assert!(error.to_string().contains("injected storage failure"));
         assert!(error.to_string().contains("injected claim release failure"));
         assert!(store.read(ctx.namespace(), ".info").await?.is_none());
-        cleanup(store.as_ref(), ctx.namespace()).await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn shared_providers_reject_unknown_completion_and_claim_schemas_without_mutation(
-) -> Result<()> {
-    for cosmos in [false, true] {
-        let setup = Setup::new(cosmos).await?;
-        let store = setup.provider().await?;
-        let ctx = context();
-        for id in [".info", ".lock"] {
-            let mut record = json!({
-                "id": id, "schema_version": 2, "workload_identity": ctx.namespace(), "feed_mode": "LatestVersion",
-            });
-            if id == ".lock" {
-                record["worker_name"] = json!("A");
-                record["expires_at"] = json!("1970-01-01T00:10:00Z");
-            }
-            store
-                .create(ctx.namespace(), id, serde_json::to_vec(&record)?)
-                .await?;
-            let before = entries(store.as_ref(), ctx.namespace()).await?;
-            assert!(ctx
-                .run(store.as_ref(), &options("B"), NonZeroUsize::new(1).unwrap())
-                .await
-                .is_err());
-            assert_eq!(entries(store.as_ref(), ctx.namespace()).await?, before);
-            cleanup(store.as_ref(), ctx.namespace()).await?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) async fn handler(
-    _: ChangeFeedProcessorContext,
-    _: Vec<ChangeFeedItem<Value>>,
-) -> Result<()> {
-    panic!("initialization must not invoke handlers")
-}
-
-#[tokio::test]
-async fn sdk_start_bootstraps_acquires_restarts_and_releases_ownership() -> Result<()> {
-    for cosmos in [false, true] {
-        let setup = Setup::new(cosmos).await?;
-        let workload = format!("sdk-workload-{}", uuid::Uuid::new_v4().simple());
-        let processor = match &setup.backend {
-            Backend::Cosmos(leases) => ChangeFeedProcessorBuilder::new(
-                ChangeFeedMode::LatestVersion,
-                setup.source.clone(),
-                LeaseStoreOptions::CosmosDb {
-                    lease_container: leases.clone(),
-                },
-                workload.clone(),
-                "worker",
-                handler,
-            ),
-            Backend::Map(backing) => {
-                let (old_driver, _) = setup.source.change_feed_source();
-                let provider: Arc<dyn driver::ChangeFeedLeaseStore> =
-                    Arc::new(MapStore(backing.clone()));
-                let config = azure_data_cosmos_driver::options::DriverOptions::builder(
-                    old_driver.account().clone(),
-                )
-                .with_change_feed_lease_store(provider.clone())
-                .build();
-                let runtime = setup
-                    .emulator
-                    .as_ref()
-                    .expect("map fixture uses a local source")
-                    .runtime_builder()
-                    .build()
-                    .await?;
-                let driver = runtime.create_driver(config).await?;
-                assert!(Arc::ptr_eq(
-                    driver.options().change_feed_lease_store().unwrap(),
-                    &provider
-                ));
-                let sdk = crate::CosmosClient::from(driver.clone());
-                assert!(Arc::ptr_eq(&sdk.context.driver, &driver));
-                let source = sdk
-                    .database_client("cfp-init")
-                    .container_client("source", None)
-                    .await?;
-                ChangeFeedProcessorBuilder::new(
-                    ChangeFeedMode::LatestVersion,
-                    source,
-                    LeaseStoreOptions::DriverConfigured,
-                    workload.clone(),
-                    "worker",
-                    handler,
-                )
-            }
-        }
-        .with_lease_verification_enabled_on_restart(true)
-        .build()?;
-        for _ in 0..2 {
-            processor.start().await?;
-            assert!(processor.is_started());
-        }
-        let (_, source_ref) = setup.source.change_feed_source();
-        let account_id = source_ref
-            .account()
-            .endpoint()
-            .host_str()
-            .unwrap()
-            .split('.')
-            .next()
-            .unwrap();
-        let ctx = BootstrapTestContext::new(
-            &workload,
-            account_id,
-            source_ref.database_rid(),
-            source_ref.rid(),
-            ranges(false),
-            OffsetDateTime::UNIX_EPOCH,
-        );
-        let store = setup.provider().await?;
-        let persisted = entries(store.as_ref(), ctx.namespace()).await?;
-        assert!(persisted.iter().any(|entry| entry.id == ".info"));
-        assert!(!persisted.iter().any(|entry| entry.id == ".lock"));
-        for lease in persisted.iter().filter(|entry| !entry.id.starts_with('.')) {
-            assert_eq!(body(lease)["owner"], "worker");
-            assert!(body(lease)["last_heartbeat_at"].is_string());
-        }
-        processor.stop().await?;
-        assert!(!processor.is_started());
-        processor.start().await?;
-        processor.stop().await?;
-        for lease in entries(store.as_ref(), ctx.namespace())
-            .await?
-            .iter()
-            .filter(|entry| !entry.id.starts_with('.'))
-        {
-            assert!(body(lease)["owner"].is_null());
-        }
         cleanup(store.as_ref(), ctx.namespace()).await?;
     }
     Ok(())

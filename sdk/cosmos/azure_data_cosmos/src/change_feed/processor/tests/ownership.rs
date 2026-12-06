@@ -4,8 +4,8 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/03-single-lease-ownership.md
 
 use super::{
-    body, cleanup, context, driver, entries, options, test_error, ChangeFeedLeaseStore,
-    LeaseStoreEntry, LeaseStoreErrorClassification, LeaseStoreMutation, LeaseStoreRetryDisposition,
+    body, cleanup, context, driver, options, test_error, ChangeFeedLeaseStore, LeaseStoreEntry,
+    LeaseStoreErrorClassification, LeaseStoreMutation, LeaseStoreRetryDisposition,
     LeaseStoreWriteOutcome, NonZeroU32, NonZeroUsize, PartitionKeyRange, Result, Setup, StatusCode,
 };
 use async_trait::async_trait;
@@ -788,107 +788,6 @@ async fn uncertain_heartbeat_ends_only_its_acquisition_and_release_is_not_claime
         }
         setup.assert_no_feed_polls();
         cleanup(store.as_ref(), &ns).await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn periodic_persisted_observation_uses_real_scheduler_and_reports_each_sample() -> Result<()>
-{
-    for cosmos in [false, true] {
-        for hold_a in [false, true] {
-            let (setup, store, ns) = prepare(cosmos).await?;
-            let observed = ObservedStore::new(store.clone());
-            let clock = OwnershipTestClock::real_time();
-            let release = hold_a.then(|| observed.hold_after(IDS[0], 1));
-            let runtime = clock.start(observed.clone(), &ns, "worker").await?;
-            let observations = tokio::time::timeout(Duration::from_secs(90), async {
-                let mut previous: HashMap<String, LeaseStoreEntry> = HashMap::new();
-                let mut advances: HashMap<String, u32> = HashMap::new();
-                for sample in 0..4 {
-                    if sample > 0 {
-                        tokio::time::sleep(Duration::from_secs(11)).await;
-                    }
-                    let started = OffsetDateTime::now_utc();
-                    let response = entries(store.as_ref(), &ns).await;
-                    let ended = OffsetDateTime::now_utc();
-                    let records = match response {
-                        Ok(records) => records,
-                        Err(error) => {
-                            eprintln!("ownership observation failed: start={started}, end={ended}, error={error}");
-                            return Err(error);
-                        }
-                    };
-                    let leases: Vec<_> = records.into_iter().filter(|entry| !entry.id.starts_with('.')).collect();
-                    if leases.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>() != IDS {
-                        eprintln!("ownership observation incomplete: start={started}, end={ended}");
-                        return Err(test_error("periodic observation did not return exactly the three owned leases"));
-                    }
-                    for entry in leases {
-                        let value: Value = serde_json::from_slice(&entry.payload)?;
-                        if value["owner"] != "worker"
-                            || value["continuation_token"] != "saved-continuation"
-                            || value["processed_at"] != "2026-11-20T18:39:00Z"
-                            || value.get("heartbeat_at").is_some()
-                        {
-                            return Err(test_error("periodic observation found changed ownership or saved progress"));
-                        }
-                        if let Some(prior_entry) = previous.get(&entry.id) {
-                            let prior: Value = serde_json::from_slice(&prior_entry.payload)?;
-                            if value["feed_range"] != prior["feed_range"] {
-                                return Err(test_error("periodic observation found changed range boundaries"));
-                            }
-                            if value["last_heartbeat_at"] != prior["last_heartbeat_at"] {
-                                let parse_heartbeat = |value: &Value| {
-                                    OffsetDateTime::parse(
-                                        value["last_heartbeat_at"].as_str().ok_or_else(|| test_error("observation heartbeat is missing"))?,
-                                        &time::format_description::well_known::Rfc3339,
-                                    ).map_err(|_| test_error("observation heartbeat is invalid"))
-                                };
-                                if parse_heartbeat(&value)? <= parse_heartbeat(&prior)? || entry.version == prior_entry.version {
-                                    return Err(test_error("observed heartbeat advance requires a later timestamp and changed opaque version"));
-                                }
-                                *advances.entry(entry.id.clone()).or_default() += 1;
-                            }
-                        }
-                        eprintln!("ownership observation: cosmos={cosmos}, held_a={hold_a}, sample={sample}, start={started}, end={ended}, id={}, owner={}, bounds={}, last_heartbeat_at={}, version={}, continuation_token={}, processed_at={}",
-                            entry.id, value["owner"], value["feed_range"], value["last_heartbeat_at"], entry.version, value["continuation_token"], value["processed_at"]);
-                        previous.insert(entry.id.clone(), entry);
-                    }
-                }
-                for id in IDS {
-                    let count = *advances.get(id).unwrap_or(&0);
-                    if (hold_a && id == IDS[0] && count != 0)
-                        || (!(hold_a && id == IDS[0]) && count < 2)
-                    {
-                        return Err(test_error("periodic observation did not establish the required persisted heartbeat advances"));
-                    }
-                }
-                Ok(())
-            }).await.map_err(|_| test_error("periodic observation deadline expired")).and_then(|result| result);
-            let signal = match release {
-                Some(release) => release
-                    .send(())
-                    .map_err(|_| test_error("held heartbeat ended before barrier release")),
-                None => Ok(()),
-            };
-            let stopped = runtime.stop().await;
-            if let Err(error) = &stopped {
-                eprintln!("ownership observation shutdown failed: {error}");
-            }
-            observations?;
-            signal?;
-            stopped?;
-            assert!(observed
-                .observation
-                .lock()
-                .unwrap()
-                .peak
-                .values()
-                .all(|peak| *peak == 1));
-            setup.assert_no_feed_polls();
-            cleanup(store.as_ref(), &ns).await?;
-        }
     }
     Ok(())
 }

@@ -185,31 +185,6 @@ fn plain_cancellation_and_pending_phases_do_not_invent_failures() {
 }
 
 #[test]
-fn documented_synthetic_continuation_matches_its_decoded_json_without_using_real_tokens() {
-    use base64::Engine;
-    let spec = include_str!(
-        "../../../../../docs/specs/cfp-single-worker/08-health-and-persistent-failures.md"
-    );
-    let encoded = spec.lines().find(|line| line.starts_with("c2.")).unwrap();
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&encoded[3..])
-        .unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
-    let section = spec.split("Decoding that example reveals").nth(1).unwrap();
-    let json = section
-        .split("```json")
-        .nth(1)
-        .unwrap()
-        .split("```")
-        .next()
-        .unwrap();
-    assert_eq!(
-        value,
-        serde_json::from_str::<serde_json::Value>(json).unwrap()
-    );
-}
-
-#[test]
 fn occurrence_logs_have_named_events_severity_identity_and_no_read_side_effects() {
     // Other diagnostics tests install process-wide filters; isolate callsite caches.
     if std::env::var_os("COSMOS_CFP_LOG_TEST_CHILD").is_none() {

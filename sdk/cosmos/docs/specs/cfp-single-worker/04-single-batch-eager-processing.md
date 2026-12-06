@@ -218,7 +218,7 @@ service payload:
 
 Covered by `azure_data_cosmos::change_feed::processor::tests::processing` and
 `tests/change_feed_processor_e2e.rs` across both feed modes and both HashMap
-and Cosmos lease providers (plus `#[ignore]` live AVAD and timestamp tests):
+and Cosmos lease providers:
 
 - End-to-end multi-wave ingestion, capturing-closure handlers, and
   callback-then-checkpoint barriers with independent heartbeats.

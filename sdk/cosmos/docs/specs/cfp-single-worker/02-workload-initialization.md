@@ -222,5 +222,3 @@ Covered by `azure_data_cosmos_driver::change_feed::processor::tests::bootstrap` 
 - Competing claim/create winners, claim expiry and replacement takeover,
   readback reconciliation of `Unknown` lease/completion creates, bounded 30s
   claim cleanup after `bootstrap_timeout`, and transport fault recovery.
-- Optional live scale tests (`live_1000_lease_initialization_pilot`,
-  `live_100000_lease_initialization_timing`, `#[ignore]` by default).

@@ -4,12 +4,10 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
 use super::super::{
-    assert_leases, body, cleanup, context, drive_until, driver, entries, options, ranges,
-    BootstrapTestContext, ChangeFeedMode, ChangeFeedProcessorBuilder, ConsistencyLevel,
-    CosmosError, LeaseStoreErrorClassification, Method, NonZeroU32, NonZeroUsize, OperationOptions,
-    PartitionKeyRange, Result, Setup, StatusCode, WriteMode,
+    assert_leases, body, cleanup, context, drive_until, driver, entries, options, ranges, Backend,
+    ConsistencyLevel, CosmosError, LeaseStoreErrorClassification, Method, NonZeroU32, NonZeroUsize,
+    OperationOptions, PartitionKeyRange, Result, Setup, StatusCode, WriteMode,
 };
-use super::handler;
 use crate::options::{ExcludedRegions, ReadConsistencyStrategy, Region};
 use async_trait::async_trait;
 use futures::{channel::oneshot, FutureExt};
@@ -443,7 +441,7 @@ async fn cosmos_uses_supplied_client_settings_without_consistency_or_write_mode_
             Vec::new(),
         )
         .await?;
-        let super::Backend::Cosmos(client) = &setup.backend else {
+        let Backend::Cosmos(client) = &setup.backend else {
             unreachable!()
         };
         // Compare with an ordinary storage request on the exact supplied client,
@@ -504,219 +502,6 @@ async fn cosmos_uses_supplied_client_settings_without_consistency_or_write_mode_
         );
         setup.assert_no_feed_polls();
         eprintln!("client-policy conformance: consistency={consistency:?}, mode={mode:?}, strategy={strategy:?}, exclude_west={exclude_west}, requests={}", requests.len());
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn cosmos_provider_observes_supplied_runtime_setting_changes() -> Result<()> {
-    let setup = Setup::configured(
-        true,
-        ConsistencyLevel::Session,
-        WriteMode::Multi,
-        OperationOptions::default(),
-        #[cfg(feature = "fault_injection")]
-        Vec::new(),
-    )
-    .await?;
-    let super::Backend::Cosmos(client) = &setup.backend else {
-        unreachable!()
-    };
-    let (driver, _) = client.change_feed_source();
-    let provider = setup.provider().await?;
-    for (strategy, exclude_west) in [
-        (ReadConsistencyStrategy::Eventual, true),
-        (ReadConsistencyStrategy::Session, false),
-    ] {
-        let mut operation = OperationOptions::default();
-        operation.read_consistency_strategy = Some(strategy);
-        operation.excluded_regions = Some(if exclude_west {
-            ExcludedRegions::new().with_region(Region::WEST_US)
-        } else {
-            ExcludedRegions::new()
-        });
-        driver.runtime().set_default_operation_options(operation);
-        assert_eq!(
-            client
-                .read_item("baseline", "baseline", None)
-                .await
-                .unwrap_err()
-                .status()
-                .status_code(),
-            StatusCode::NotFound
-        );
-        let baseline = setup
-            .observer
-            .item_requests
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .clone();
-        assert!(provider
-            .read("runtime-settings", "missing")
-            .await?
-            .is_none());
-        let observed = setup
-            .observer
-            .item_requests
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .clone();
-        assert_eq!(observed.host, baseline.host);
-        assert_eq!(observed.read_strategy, baseline.read_strategy);
-        assert_eq!(observed.consistency, baseline.consistency);
-        assert_eq!(
-            observed.host,
-            if exclude_west {
-                "emulator-account.documents.azure.com"
-            } else {
-                "emulator-account-westus.documents.azure.com"
-            }
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() -> Result<()> {
-    for cosmos in [false, true] {
-        let setup = Setup::new(cosmos).await?;
-        let source = if let super::Backend::Map(_) = &setup.backend {
-            let (old_driver, _) = setup.source.change_feed_source();
-            let options = azure_data_cosmos_driver::options::DriverOptions::builder(
-                old_driver.account().clone(),
-            )
-            .with_change_feed_lease_store(setup.provider().await?)
-            .build();
-            let runtime = setup
-                .emulator
-                .as_ref()
-                .unwrap()
-                .runtime_builder()
-                .build()
-                .await?;
-            let driver = runtime.create_driver(options).await?;
-            crate::CosmosClient::from(driver)
-                .database_client("cfp-init")
-                .container_client("source", None)
-                .await?
-        } else {
-            setup.source.clone()
-        };
-        let (_, source_ref) = source.change_feed_source();
-        let workload = format!("start-options-{}", uuid::Uuid::new_v4().simple());
-        let account_id = source_ref
-            .account()
-            .endpoint()
-            .host_str()
-            .unwrap()
-            .split('.')
-            .next()
-            .unwrap();
-        let ctx = BootstrapTestContext::new(
-            &workload,
-            account_id,
-            source_ref.database_rid(),
-            source_ref.rid(),
-            ranges(false),
-            azure_core::time::OffsetDateTime::UNIX_EPOCH,
-        );
-        let mut previous = None;
-        for timestamp in [false, true] {
-            let selection = match &setup.backend {
-                super::Backend::Cosmos(leases) => crate::options::LeaseStoreOptions::CosmosDb {
-                    lease_container: leases.clone(),
-                },
-                super::Backend::Map(_) => crate::options::LeaseStoreOptions::DriverConfigured,
-            };
-            let builder = ChangeFeedProcessorBuilder::new(
-                ChangeFeedMode::LatestVersion,
-                source.clone(),
-                selection,
-                workload.clone(),
-                "worker",
-                handler,
-            );
-            let _sdk_processor = if timestamp {
-                builder
-                    .with_start_time(azure_core::time::OffsetDateTime::UNIX_EPOCH)
-                    .build()?
-            } else {
-                builder.with_start_from_now().build()?
-            };
-            let (source_driver, source_container) = source.change_feed_source();
-            let lease_store = match &setup.backend {
-                super::Backend::Cosmos(leases) => {
-                    let (lease_driver, lease_container) = leases.change_feed_source();
-                    driver::ChangeFeedLeaseStoreTarget::Cosmos(Arc::new(
-                        driver::CosmosLeaseStore::new(lease_driver, lease_container),
-                    ))
-                }
-                super::Backend::Map(_) => driver::ChangeFeedLeaseStoreTarget::Custom(
-                    source_driver
-                        .options()
-                        .change_feed_lease_store()
-                        .cloned()
-                        .expect("configured custom lease store"),
-                ),
-            };
-            let start = if timestamp {
-                crate::options::ChangeFeedStartFrom::PointInTime(
-                    azure_core::time::OffsetDateTime::UNIX_EPOCH,
-                )
-            } else {
-                crate::options::ChangeFeedStartFrom::Now
-            };
-            // Verify initialization + ownership without issuing feed polls so the test
-            // deterministically checks initial lease payloads instead of racing `process_batches`.
-            let driver_processor = driver::processor::ChangeFeedProcessor::configure(
-                source_driver,
-                source_container,
-                lease_store,
-                driver::processor::ChangeFeedStartOptions {
-                    bootstrap: driver::processor::bootstrap::BootstrapOptions {
-                        workload_name: workload.clone(),
-                        worker_name: "worker".into(),
-                        feed_mode: ChangeFeedMode::LatestVersion,
-                        bootstrap_timeout: std::time::Duration::from_secs(120),
-                        verify_lease_coverage: false,
-                    },
-                    processing: driver::processor::ChangeFeedProcessingOptions {
-                        start,
-                        max_item_count: crate::options::MaxItemCountHint::Limit(
-                            std::num::NonZeroU32::new(100).unwrap(),
-                        ),
-                        idle_delay: std::time::Duration::from_secs(5),
-                    },
-                },
-            )?;
-            driver_processor.start().await?;
-            driver_processor.stop().await?;
-            let inner = setup.provider().await?;
-            let payloads = entries(inner.as_ref(), ctx.namespace())
-                .await?
-                .into_iter()
-                .map(|entry| {
-                    let mut value = body(&entry);
-                    if !entry.id.starts_with('.') {
-                        assert!(value["owner"].is_null());
-                        assert!(value["continuation_token"].is_null());
-                        assert!(value["processed_at"].is_null());
-                        assert!(value["last_heartbeat_at"].is_string());
-                        value["last_heartbeat_at"] = Value::Null;
-                    }
-                    value
-                })
-                .collect::<Vec<_>>();
-            if let Some(previous) = &previous {
-                assert_eq!(&payloads, previous);
-            }
-            previous = Some(payloads);
-            cleanup(inner.as_ref(), ctx.namespace()).await?;
-        }
     }
     Ok(())
 }

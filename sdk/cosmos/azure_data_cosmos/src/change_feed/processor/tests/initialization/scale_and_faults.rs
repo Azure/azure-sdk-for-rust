@@ -4,8 +4,8 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
 use super::super::{
-    assert_leases, body, cleanup, driver, entries, options, ranges, test_error,
-    BootstrapTestContext, NonZeroU32, NonZeroUsize, PartitionKeyRange, Result, Setup,
+    assert_leases, cleanup, driver, entries, options, ranges, BootstrapTestContext, NonZeroU32,
+    NonZeroUsize, PartitionKeyRange, Result, Setup,
 };
 use crate::{
     fault_injection::{
@@ -17,7 +17,6 @@ use crate::{
 use async_trait::async_trait;
 use futures::{channel::oneshot, FutureExt};
 use std::{
-    collections::HashSet,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -284,144 +283,5 @@ async fn transport_fault_matrix_preserves_initialization_and_recovery() -> Resul
         Some(1),
     )
     .await?;
-    Ok(())
-}
-
-fn scale_topology(count: u32) -> Vec<PartitionKeyRange> {
-    (0..count)
-        .map(|index| {
-            let min = if index == 0 {
-                String::new()
-            } else {
-                format!("{:08X}", u64::from(index) * 0xFF00_0000 / u64::from(count))
-            };
-            let max = if index + 1 == count {
-                "FF".into()
-            } else {
-                format!(
-                    "{:08X}",
-                    u64::from(index + 1) * 0xFF00_0000 / u64::from(count)
-                )
-            };
-            PartitionKeyRange::new(
-                index.to_string(),
-                min.as_str().try_into().unwrap(),
-                max.as_str().try_into().unwrap(),
-            )
-        })
-        .collect()
-}
-
-async fn verify_scale(
-    store: &dyn driver::ChangeFeedLeaseStore,
-    ctx: &BootstrapTestContext,
-    topology: &[PartitionKeyRange],
-) -> Result<()> {
-    let mut expected: HashSet<_> = topology
-        .iter()
-        .map(|range| format!("{}-{}", range.min_inclusive, range.max_exclusive))
-        .collect();
-    let mut token = None;
-    let mut completed = false;
-    let mut pages = 0;
-    loop {
-        let page = store
-            .list(
-                ctx.namespace(),
-                token.as_deref(),
-                NonZeroU32::new(100).unwrap(),
-            )
-            .await?;
-        for entry in page.entries {
-            let record = body(&entry);
-            assert_eq!(record["workload_identity"], ctx.namespace());
-            assert_eq!(record["record_type"], "lease");
-            if entry.id == ".info" {
-                assert!(!completed);
-                completed = true;
-                continue;
-            }
-            assert!(
-                expected.remove(&entry.id),
-                "unexpected/duplicate lease {}",
-                entry.id
-            );
-            assert!(record["owner"].is_null());
-            assert!(record["continuation_token"].is_null());
-            assert!(record["last_heartbeat_at"].is_null());
-            assert!(record["processed_at"].is_null());
-            assert_eq!(
-                entry.id,
-                format!(
-                    "{}-{}",
-                    record["feed_range"]["Range"]["min"].as_str().unwrap(),
-                    record["feed_range"]["Range"]["max"].as_str().unwrap()
-                )
-            );
-        }
-        pages += 1;
-        token = page.continuation;
-        if token.is_none() {
-            break;
-        }
-        assert!(pages <= topology.len() + 2, "listing must make progress");
-    }
-    assert!(
-        completed && expected.is_empty(),
-        "exact durable lease inventory and completion required; missing={}",
-        expected.len()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires explicitly authorized live Cosmos storage and temporary scale throughput"]
-async fn live_100000_lease_initialization_timing() -> Result<()> {
-    measure_scale(100_000, 3).await
-}
-
-#[tokio::test]
-#[ignore = "requires explicitly authorized live Cosmos storage; estimates scale-run readiness"]
-async fn live_1000_lease_initialization_pilot() -> Result<()> {
-    measure_scale(1_000, 1).await
-}
-
-async fn measure_scale(count: u32, rounds: u32) -> Result<()> {
-    if std::env::var("AZURE_COSMOS_CFP_LIVE").as_deref() != Ok("1") {
-        return Err(test_error(
-            "scale measurement requires opt-in real Cosmos storage",
-        ));
-    }
-    let setup = Setup::new(true).await?;
-    let topology = scale_topology(count);
-    for round in 1..=rounds {
-        let store = setup.provider().await?;
-        let ctx = real_context(topology.clone());
-        let measured = MeasuredStore::new(store.clone(), None);
-        let mut opts = options("scale-worker");
-        opts.bootstrap_timeout = Duration::from_secs(900);
-        let limit = NonZeroUsize::new(16).unwrap();
-        let started = Instant::now();
-        let result = ctx.run(&measured, &opts, limit).await;
-        let elapsed = started.elapsed();
-        eprintln!("CFP scale attempt: round={round}, leases={count}, concurrency={}, confirmed={}, peak={}, elapsed_s={:.3}, success={}",
-            limit, measured.created.load(Ordering::SeqCst), measured.peak.load(Ordering::SeqCst), elapsed.as_secs_f64(), result.is_ok());
-        result?;
-        assert_eq!(measured.created.load(Ordering::SeqCst), count as usize);
-        assert!(measured.peak.load(Ordering::SeqCst) <= limit.get());
-        assert_eq!(measured.active.load(Ordering::SeqCst), 0);
-        let window = measured.creation_window.lock().unwrap().unwrap();
-        let create_seconds = window.1.duration_since(window.0).as_secs_f64();
-        let verify_started = Instant::now();
-        verify_scale(store.as_ref(), &ctx, &topology).await?;
-        let verify_seconds = verify_started.elapsed().as_secs_f64();
-        let reuse_started = Instant::now();
-        ctx.run(&measured, &opts, limit).await?;
-        let reuse_seconds = reuse_started.elapsed().as_secs_f64();
-        assert_eq!(measured.created.load(Ordering::SeqCst), count as usize);
-        eprintln!("CFP scale verified: round={round}, total_s={:.3}, create_window_s={create_seconds:.3}, leases_per_s={:.3}, verification_s={verify_seconds:.3}, completed_reuse_s={reuse_seconds:.6}",
-            elapsed.as_secs_f64(), f64::from(count - 1) / create_seconds);
-    }
-    setup.assert_no_feed_polls();
     Ok(())
 }

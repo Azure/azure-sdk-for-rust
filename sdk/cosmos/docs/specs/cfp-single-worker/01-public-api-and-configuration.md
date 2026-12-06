@@ -81,7 +81,6 @@ cancellation but cannot promise confirmed asynchronous cleanup.
 ## 4. Verification
 
 Covered by `azure_data_cosmos::change_feed::processor::tests::builder`,
-`azure_data_cosmos::change_feed::processor::tests::processing::capturing_closure_handler_receives_typed_batches_without_globals`,
 `azure_data_cosmos_driver::change_feed::processor::tests::estimator`,
 `tests/change_feed_lease_store.rs`, and `tests/change_feed_processor_e2e.rs`:
 

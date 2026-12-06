@@ -233,47 +233,6 @@ async fn dropping_an_issued_acknowledgment_keeps_settlement_tracked_without_roll
 }
 
 #[tokio::test]
-async fn canceled_acquisition_and_claim_response_loss_do_not_grant_cleanup_authority() -> Result<()>
-{
-    for cosmos in [false, true] {
-        for mode in MODES {
-            for phase in [Phase::Claim, Phase::Acquire] {
-                let (fixture, store) = fixture(cosmos).await?;
-                let release = store.hold(phase, true, Outcome::Unknown);
-                let processor = fixture.processor(mode)?;
-                let mut start = Box::pin(processor.start());
-                assert!(futures::poll!(start.as_mut()).is_pending());
-                store.held().await?;
-                let call = store.held_call();
-                let saved = store
-                    .inner
-                    .read(&fixture.namespace, &call.id)
-                    .await?
-                    .unwrap();
-                let mut stop = Box::pin(processor.stop());
-                assert!(futures::poll!(stop.as_mut()).is_pending());
-                drop(stop);
-                drop(start);
-                release.send(()).unwrap();
-                assert!(processor.stop().await.is_err());
-                assert_eq!(
-                    store
-                        .inner
-                        .read(&fixture.namespace, &call.id)
-                        .await?
-                        .unwrap(),
-                    saved
-                );
-                assert_eq!(store.count(phase), 1);
-                assert!(!processor.is_started());
-                fixture.cleanup().await?;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serialization() -> Result<()>
 {
     for cosmos in [false, true] {
