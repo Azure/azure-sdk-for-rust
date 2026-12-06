@@ -60,6 +60,7 @@ impl NonStreamingOrderedMerge {
             Some(MaxItemCountHint::ServerDecides) | None => DEFAULT_PAGE_SIZE,
         };
 
+        let exhausted = child.fan_out_width() == 0;
         Self {
             child,
             directions: directions.into(),
@@ -74,7 +75,7 @@ impl NonStreamingOrderedMerge {
             aggregator: Some(PageAggregator::new(emit_binary)),
             session_token: None,
             buffering_complete: false,
-            exhausted: false,
+            exhausted,
         }
     }
 

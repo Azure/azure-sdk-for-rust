@@ -149,7 +149,9 @@ fn generate_c_header() {
             "operation_options_builder_t".into(),
         ),
         ("FeedRange".into(), "feed_range_t".into()),
-        ("FeedRangeHandle".into(), "feed_range_t".into()),
+        ("CosmosFeedRange".into(), "feed_range_t".into()),
+        ("CosmosFeedRangeList".into(), "feed_range_list_t".into()),
+        ("CosmosFeedRangeOwned".into(), "feed_range_owned_t".into()),
         ("DiagnosticsContext".into(), "diagnostics_t".into()),
         ("CosmosDiagnostics".into(), "diagnostics_t".into()),
         // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md

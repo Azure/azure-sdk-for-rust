@@ -17,7 +17,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use azure_core::http::Url;
+use azure_core::{http::Url, time::OffsetDateTime};
 
 use azure_data_cosmos_driver::in_memory_emulator::{
     ConsistencyLevel, InMemoryEmulatorHttpClient, VirtualAccountConfig, VirtualRegion,
@@ -69,7 +69,7 @@ async fn aborted_operation_error_carries_operation_diagnostics() {
 
     let db_ref = DatabaseReference::from_name(driver.account().clone(), "nonexistent".to_string());
 
-    let before = SystemTime::now();
+    let before = OffsetDateTime::from(SystemTime::now());
     let err = driver
         .execute_operation(
             CosmosOperation::read_database(db_ref),
@@ -83,7 +83,7 @@ async fn aborted_operation_error_carries_operation_diagnostics() {
         .expect("aborted operation error must carry the operation's DiagnosticsContext");
 
     assert!(diagnostics.start_time() >= before);
-    assert!(diagnostics.start_time() <= SystemTime::now());
+    assert!(diagnostics.start_time() <= OffsetDateTime::from(SystemTime::now()));
     let json: serde_json::Value =
         serde_json::from_str(diagnostics.to_json_string(Some(DiagnosticsVerbosity::Detailed)))
             .unwrap();
@@ -96,10 +96,8 @@ async fn aborted_operation_error_carries_operation_diagnostics() {
         assert!(request.start_time() >= diagnostics.start_time());
         assert!(json["start_time_utc"].as_str().unwrap().ends_with('Z'));
         for event in request.events() {
-            let wall_elapsed = event
-                .timestamp_utc()
-                .duration_since(request.start_time())
-                .unwrap();
+            let wall_elapsed =
+                Duration::try_from(event.timestamp_utc() - request.start_time()).unwrap();
             let monotonic_elapsed = event.timestamp().duration_since(request.started_at());
             // Windows SystemTime arithmetic has 100 ns precision.
             assert!(wall_elapsed.abs_diff(monotonic_elapsed) <= Duration::from_nanos(100));

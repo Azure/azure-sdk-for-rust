@@ -1,13 +1,27 @@
 # Release History
 
-## 1.1.0-beta.3 (Unreleased)
+## 1.2.0-beta.1 (Unreleased)
 
 ### Features Added
 
 - Added single-worker change feed processing, lag estimation (`ChangeFeedEstimator`), pluggable lease storage (`ChangeFeedLeaseStore` and `CosmosLeaseStore`), topology recovery, and processor diagnostics behind the off-by-default `unstable_change_feed_processor` feature.
+
+### Breaking Changes
+
+### Bugs Fixed
+
+- The in-memory emulator now negotiates binary responses when the `CosmosBinary` format token carries `+feature` suffixes, such as `CosmosBinary+Base64Strings+NumberArrays+UInt64`. ([#5717](https://github.com/Azure/azure-sdk-for-rust/pull/5717))
+
+### Other Changes
+
+## 1.1.0 (2026-12-03)
+
+### Features Added
+
+- Added `models::partition_key_bounds` to compute EPK bounds for a complete key or MultiHash prefix and reject invalid key arity. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Enforce `PlanOptions::max_buffered_query_window` as a runtime cap on unique groups retained by cross-partition `GROUP BY` (default 1000); exceeding it returns 400/20130 before partial results are emitted. ([#5684](https://github.com/Azure/azure-sdk-for-rust/pull/5684))
 - Added the container-scoped `CosmosOperation::delete_by_partition_key` operation and in-memory emulator support. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
-- Added UTC timestamps to operation, attempt, and event diagnostics, with `SystemTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
+- Added UTC timestamps to operation, attempt, and event diagnostics, with `azure_core::time::OffsetDateTime` getters and timestamp ranges for compacted retry runs. ([#5630](https://github.com/Azure/azure-sdk-for-rust/pull/5630))
 - Added local planning for `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, and dotted-path `GROUP BY` over simple container roots and validated array JOINs without a Gateway query-plan request. ([#5664](https://github.com/Azure/azure-sdk-for-rust/pull/5664))
 - Added in-memory emulator service-style aggregate, GROUP BY, and canonical distinct-count plans and split-safe partition partials for account-free testing of the production query pipeline. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))
 - Added client-side merging of cross-partition aggregates, `GROUP BY`, and distinct counts from native or Gateway query plans, preserving live iteration and split recovery. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
@@ -22,14 +36,19 @@
 
 ### Bugs Fixed
 
+- The in-memory emulator now reports container `backupPolicy` for accounts configured with continuous backup. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
+- Scoped queries no longer fail with `500/20302` when every partition-key predicate range falls outside the requested EPK bounds. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Keep shared partition-key-range fills running when an initiating caller times out or cancels, preserving pagination progress for other callers. Dropping the final external driver owner aborts pending fills, including overlapping fills for different containers. Token acquisition remains unbounded while the driver is owned. ([#5603](https://github.com/Azure/azure-sdk-for-rust/pull/5603))
+- `FeedRange::is_subset_of` and `FeedRange::overlaps` now treat equal-bound ranges, including complete logical-partition ranges, as single EPK points under half-open `[min, max)` containment. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Fall back to native/Gateway planning for derived-table and nested document sources, standalone array iterators, and source-less aggregates; prevent JOIN aliases from being mistaken for partition keys, reject unescaped keyword aliases, and use parsed clause boundaries for query rewrites. ([#5664](https://github.com/Azure/azure-sdk-for-rust/pull/5664))
+- Fixed metadata writes such as container delete, container replace, and offer replace failing with HTTP 500 or 404 by sending `Prefer: return=minimal` only for item writes, not for database, container, script, or offer operations. ([#5673](https://github.com/Azure/azure-sdk-for-rust/pull/5673))
 - Retain partition-key-range pages across 429 retries regardless of throttling caps, until success, a non-429 result, deadline, or cancellation; persistent throttling can wait indefinitely without a deadline or cancellation. ([#5595](https://github.com/Azure/azure-sdk-for-rust/pull/5595))
 - Preserve complete single-partition emulator aggregate, GROUP BY, and DISTINCT results across pages, and retain quoted aliases and floating-point literals in query rewrites. ([#5552](https://github.com/Azure/azure-sdk-for-rust/pull/5552))
 - Apply `DISTINCT` to completed `GROUP BY` projections before result windows, preserving identical partition-local aggregate contributions and deduplicating equal final projections. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
 - Preserve session tokens from query pages suppressed by `DISTINCT` or `OFFSET`, including terminal distinct-count results and empty-page flushes. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
 - Normalize native query-plan partition bounds using the container's partition key kind and version, preventing malformed EPK errors during cross-partition queries. ([#5541](https://github.com/Azure/azure-sdk-for-rust/pull/5541))
 - Gateway V2 now loads lazy partition topology on demand to scope explicit compound session tokens; topology-loading failures propagate, while unavailable safe scoping omits the token and downgrades Session consistency to Eventual for that attempt, without a read-your-writes guarantee. ([#5585](https://github.com/Azure/azure-sdk-for-rust/pull/5585))
+- Gateway now scopes explicit compound session tokens to each request's resolved physical partition key range. Without a resolved range, Gateway sends the original token. If scoping is unsafe, Gateway omits the token without changing consistency; Gateway V2 retains its Session-to-Eventual fallback. Both record the omission in request diagnostics. The omitted token cannot guarantee read-your-writes for that attempt. ([#5683](https://github.com/Azure/azure-sdk-for-rust/pull/5683))
 - Replace stale change-feed start headers, retain starts and polling positions in checkpoints, and preserve hierarchical-prefix leaf bounds on both gateway transports. Invalid keyed change feeds return errors instead of panicking during planning. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 - A checkpoint's saved start takes precedence over a newly supplied change-feed start. Omit the continuation token to start a new feed. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 

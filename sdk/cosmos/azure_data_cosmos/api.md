@@ -364,6 +364,8 @@ pub mod clients {
         pub fn with_partition_failover_options(self, options: PartitionFailoverOptions) -> Self;
         pub fn with_resource_name_validation(self, enabled: bool) -> Self;
         pub fn with_runtime(self, runtime: CosmosRuntime) -> Self;
+        #[cfg(feature = "__internal_transport_observer")]
+        pub fn with_transport_observer(self, observer: Arc<dyn azure_data_cosmos_driver::transport_observer::TransportObserver>) -> Self;
         pub fn with_user_agent_suffix(self, suffix: UserAgentSuffix) -> Self;
     }
     pub struct DatabaseClient {
@@ -641,7 +643,7 @@ pub mod diagnostics {
         pub fn requests(&self) -> Arc<Vec<RequestDiagnostics>>;
         pub fn responded_regions(&self) -> Vec<&Region>;
         pub fn retained_request_count(&self) -> usize;
-        pub fn start_time(&self) -> SystemTime;
+        pub fn start_time(&self) -> OffsetDateTime;
         pub fn status(&self) -> Option<&CosmosStatus>;
         pub fn threshold_breach_for(&self, thresholds: &DiagnosticsThresholds, operation_name: Option<&str>) -> Option<ThresholdBreach>;
         pub fn to_json_string(&self, verbosity: Option<DiagnosticsVerbosity>) -> &str;

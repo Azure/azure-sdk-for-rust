@@ -12,8 +12,9 @@ queries, and change feed requests without redundant backend EPK range filtering.
    it returns. Removing a filter must not remove required Gateway V2 routing.
 - Prefer a complete partition key over a partial hierarchical key, and either
    over a redundant EPK range filter.
-- Complete PK and backend EPK filtering are mutually exclusive. PPK may
-   accompany start/end EPK filtering.
+- Complete PK and backend EPK filtering are mutually exclusive. PPK queries
+   include a full-prefix start/end EPK fallback until PPK is honored everywhere;
+   never clip this fallback to physical partitions.
 - Complete-PK requests SHOULD include physical PKRID when the partition-range
    cache is available; only these requests may omit it when the cache is
    unavailable. All other data requests MUST include PKRID.
@@ -27,8 +28,8 @@ queries, and change feed requests without redundant backend EPK range filtering.
 ## User and problem
 
 An application asks for one item, query results, or changes within a chosen
-scope. The driver must reach the right partitions without adding an EPK range
-filter already enforced by the partition key, physical partition, or SQL.
+scope. The driver must reach the right partitions without imposing redundant
+EPK filtering already enforced by the partition key, physical partition, or SQL.
 For example, `WHERE c.tenantId = "abc"` can filter through the partition-key
 path index rather than through an additional EPK range filter.
 
@@ -37,19 +38,20 @@ alone does not separate independently paged slices on the same partition.
 
 ## Scope and non-goals
 
-This is the Rust driver contract for Gateway V1 and Gateway V2, including point
-operations, queries, query-plan requests, change feed, and their range handling
-during pagination and topology recovery. Direct mode is out of scope and is
-not implemented by the Rust SDK. Java and .NET are precedents, not normative
-contracts for Rust.
+The header-selection rules are a shared SDK contract. This document describes
+their Rust driver projection for Gateway V1 and Gateway V2, including point
+operations, queries, query-plan requests, change feed, and range handling during
+pagination and topology recovery. SDK-specific supplements cover additional
+transports and integration details; Rust does not implement Direct mode.
 
 ## Key decisions and unresolved questions
 
 The decisions are to remove only redundant backend filtering, keep proxy
 routing independent, and preserve existing incomplete-header transmission
 behavior. A complete PK takes precedence over PPK; PPK is a query filter, not
-a change-feed filter (yet). These decisions apply even where Rust implementation
-gaps remain.
+a change-feed filter (yet). PPK queries retain the full-prefix EPK fallback for
+backends that do not honor PPK. These decisions apply even where Rust
+implementation gaps remain.
 
 - **[OPEN QUESTION]** What exact live service result and status do requests
    with only one range bound or with missing range key type produce? The
@@ -124,9 +126,9 @@ sequenceDiagram
 ```
 
 For an HPK container, the difference is concrete: a point request uses the full
-key, a query for tenant `abc` can use PPK `["abc"]` or SQL, and change feed for
-the same prefix uses an EPK range. The requirements below define the filters
-and the exceptions; protocol encodings are at the end.
+key, a query for tenant `abc` can use PPK `["abc"]` with its EPK fallback or SQL
+alone, and change feed for the same prefix uses an EPK range. The requirements
+below define the filters and exceptions; protocol encodings are at the end.
 
 ## Functional requirements by user goal
 
@@ -154,7 +156,10 @@ when cached topology is available. Full-container, partial-HPK, and
 range-scoped queries still load the topology needed to include PKRID:
 
 - **No scope or full container:** SQL alone supplies document filtering.
-- **Complete PK or partial HPK:** emit PK or PPK respectively, alongside SQL.
+- **Complete PK:** emit PK alongside SQL, without backend EPK filtering.
+- **Partial HPK:** emit PPK and the full-prefix EPK fallback alongside SQL;
+   retain a narrower range only when needed for explicit scope or independent
+   execution progress.
 - **EPK FeedRange:** enforce the range alongside SQL, subject to the redundancy
    rules below.
 - **Whole physical partition:** PKRID supplies the physical scope; SQL filters
@@ -167,7 +172,8 @@ must consume that plan rather than independently parse SQL. **Synthesizing PK or
 PPK headers from SQL values is not required.**
 
 When no explicit or correctness-required range needs enforcement, prefer SQL
-filtering over an EPK range filter. For example, a WHERE-only tenant equality
+filtering over an EPK range filter, except for the PPK compatibility fallback.
+For example, a WHERE-only tenant equality
 uses the plan to find partitions and SQL to filter documents. Internally
 combined PK/PPK and explicit FeedRange inputs must also follow the business
 rules below.
@@ -186,9 +192,9 @@ reads retain their existing topology requirements.
    topology is available.
 - Currently, a partial HPK must become an EPK range, not a PPK header. Assert
    equivalent scoped results and the range headers; query PPK use instead
-   asserts the query scope and PPK header. There is ongoing work to also
-   add support for the PPK header in the changefeed API in the service. Once
-   this change is deployed globally, the SDK should switch to that model.
+   asserts the query scope, PPK header, and full-prefix fallback. There is
+   ongoing work to add PPK support to the service's change-feed API. Once this
+   change is deployed globally, the SDK should switch to that model.
 - Full-container and whole-physical-partition reads use PKRID per leaf
    without backend EPK filtering for full-partition leaves. Splits and merges
    must still be handled without missing or duplicate data.
@@ -218,6 +224,16 @@ PK and PPK are available, emit PK and omit PPK rather than rejecting the input.
 Retain an additional EPK range needed for correctness or a narrower scope
 with PPK or PKRID, not alongside a complete PK filter.
 
+Until PPK is honored everywhere, every PPK data query MUST also send start/end
+EPK and the range key type. When no stricter execution slice is required, use
+the **full PPK-prefix range on every leaf**, not its intersection with the
+physical partition. A PPK-aware backend prefers PPK and ignores an equal or
+containing EPK fallback; an older backend still enforces the prefix. Clipping
+the fallback can prevent that preference and restore expensive EPK filtering.
+PKRID and Gateway V2 proxy hashes still target the individual physical leaf.
+Preserve narrower explicit/continuation slices rather than broadening their
+work to the full prefix.
+
 The backend rejects `x-ms-documentdb-partitionkey` together with
 `x-ms-start-epk` / `x-ms-end-epk`, regardless of their range relationship.
 This is different from the Gateway V2 PK-derived proxy-routing EPK, which
@@ -235,7 +251,7 @@ redundancy, and evaluate redundancy before the one-EPK case.
 
 | Relationship                         | Physical route    | Backend decision and outcome                                                                  |
 | ------------------------------------ | ----------------- | --------------------------------------------------------------------------------------------- |
-| `F == S`, or `S` strictly inside `F` | Partitions of `S` | Keep PK, PPK, or PKRID; omit redundant start/end and key type. Results are unchanged.         |
+| `F == S`, or `S` strictly inside `F` | Partitions of `S` | Keep PK or PKRID without redundant EPK filtering; with PPK, retain the full-prefix EPK fallback. Results are unchanged. |
 | `F` strictly inside `S`              | Overlap           | For PPK or PKRID, retain the EPK range; return the narrower scope.                            |
 | Partial overlap                      | Overlap           | For PPK or PKRID, retain the EPK range; return the intersection.                              |
 | Disjoint                             | Partitions of `S` | For PPK or PKRID, send both constraints; no documents match, but an aggregate may emit a row. |
@@ -250,8 +266,9 @@ client-side validation rule or a customer-facing feature flag.
 The one-EPK case is reserved for an application explicitly constructing an EPK
 `FeedRange` for a single logical partition. An in-memory `FeedRange` created
 from a `PartitionKey` must retain that identity: prefer PK for complete keys,
-PPK for query prefixes, and EPK-R for change-feed prefixes. Serialization retains
-only EPK bounds; a deserialized range must not be treated as recoverable PK scope.
+PPK with full-prefix fallback for query prefixes, and EPK-R for change-feed
+prefixes. Serialization retains only EPK bounds; a deserialized range must not
+be treated as recoverable PK scope.
 
 Every necessary one-EPK filter remains a range rather than becoming an equality
 filter. PKRID alone suffices only for the whole physical partition, not a
@@ -264,7 +281,10 @@ short EPK values below illustrate relationships, not real hashes.
    start/end or key type. A raw request carrying both PK and disjoint
    `[90, A0)` is rejected by the backend, not evaluated as an empty scope.
 - PPK `["abc"]` covering `[30, 30FF)` makes a containing range redundant;
-   a strict `[3040, 3050)` still needs PPK and the range filter.
+   send PPK plus `[30, 30FF)` as fallback. If physical partitions divide at
+   `3080`, both leaves still send `[30, 30FF)` with distinct PKRIDs and
+   physical-leaf proxy hashes, not clipped backend bounds. A strict
+   `[3040, 3050)` still needs PPK and that narrower range filter.
 - FeedRange `[20, 80)` needs only PKRID `7` for backend scope; `[30, 50)`
    needs PKRID `7` plus start/end and range key type. Gateway V2 routing remains
    present in both cases.
@@ -322,8 +342,9 @@ applies to queries):
 5. Select the semantic filter: PK, then PPK, then EPK range.
 6. Preserve correctness-required boundaries of independent fresh/resumed leaves.
 7. Remove other EPK filters only when another backend constraint fully enforces
-   them; overlap alone is insufficient. Do not generate PK plus backend EPK
-   range filtering; PPK plus a necessary EPK range is permitted.
+   them; overlap alone is insufficient. Retain the full-prefix PPK fallback
+   when no stricter slice is required, without clipping it to physical routing.
+   Do not generate PK plus backend EPK range filtering.
 8. Retain `[X, successor(X))` for a necessary one-EPK range filter.
 9. Project routing to the chosen gateway independently of backend filtering.
 
@@ -363,7 +384,7 @@ filter. Query-plan requests retain their separate no-data-route rules.
 | Header or token                                          | Wire form                   | Gateway / Proxy use          | Backend use                             | Function and constraint                                                                   |
 | -------------------------------------------------------- | --------------------------- | ---------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `x-ms-documentdb-partitionkey`                           | HTTP; RNTBD `0x002B` String | No: forward unchanged        | Yes: complete-PK filter                 | Prefer over PPK. Backend rejects combination with start/end EPK.                          |
-| `x-ms-documentdb-partialpartitionkey`                    | HTTP; RNTBD `0x0108` String | No: forward unchanged        | Yes: HPK-prefix query filter            | Backend rejects non-HPK use. May accompany start/end EPK.                                 |
+| `x-ms-documentdb-partialpartitionkey`                    | HTTP; RNTBD `0x0108` String | No: forward unchanged        | Yes: HPK-prefix query filter            | Backend rejects non-HPK use. SDK data queries also send full-prefix EPK fallback or a necessary stricter range. |
 | `x-ms-documentdb-partitionkeyrangeid`                    | HTTP; RNTBD `0x002C` String | Yes: V1/V2 physical routing  | Yes: validate target physical partition | Required except complete PK: SHOULD send when cached; MAY omit only if cache unavailable. |
 | `x-ms-effective-partition-key`                           | HTTP; RNTBD `0x005A` Bytes  | Yes: V2 proxy point routing  | No, in this contract                    | Complete-PK routing EPK; accompanies PK, not a backend EPK filter.                        |
 | `x-ms-start-epk`, `x-ms-end-epk`                         | HTTP                        | No: forward unchanged        | Yes: EPK range filter                   | SDK-generated EPK-R filters use both bounds and range key type.                           |
@@ -388,9 +409,9 @@ requires PKRID. Proxy-routing metadata never broadens the omission exception.
 | Backend header set                                                     | Contract                                                                                  |
 | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `x-ms-documentdb-partitionkey`                                         | Complete logical partition; omit PPK and backend start/end EPK.                           |
-| `x-ms-documentdb-partialpartitionkey`                                  | HPK prefix for queries; omit PK.                                                          |
+| `x-ms-documentdb-partialpartitionkey`                                  | PPK-only protocol request; no compatibility fallback. SDK-generated data queries use the combined set below. |
 | `x-ms-start-epk` + `x-ms-end-epk` + `x-ms-read-key-type`               | Required EPK range; omit PK.                                                              |
-| `x-ms-documentdb-partialpartitionkey` + start/end EPK + range key type | Valid HPK query intersection; retain both constraints when the range is not redundant.    |
+| `x-ms-documentdb-partialpartitionkey` + start/end EPK + range key type | HPK query with full-prefix compatibility fallback, or a necessary stricter/intersection filter; omit PK. |
 | No PK, PPK, or EPK filter                                              | Whole physical partition; SQL may still filter a query.                                   |
 | `x-ms-documentdb-partitionkey` + `x-ms-start-epk` / `x-ms-end-epk`     | Backend-rejected combination, even with PKRID; not a successful combined-filter strategy. |
 
@@ -416,9 +437,14 @@ below can use this omission exception; other routing metadata remains required:
    `PartitionKey` plus PKRID, not TC-R or backend start/end. The client computes
    the proxy EPK; it does not require backend `ReadFeedKeyType`.
 - **Partial HPK query:** send backend `PartialPartitionKey` and PKRID with
-   proxy `StartEpkHash`/`EndEpkHash`. Retain backend start/end and range key
-   type only for an additional required EPK-R. Change feed currently uses
-   EPK-R instead of `PartialPartitionKey`.
+   backend full-prefix start/end and range key type. Use physical-leaf
+   `StartEpkHash`/`EndEpkHash` for proxy dispatch, independently of that fallback.
+   Only a necessary stricter execution slice narrows the backend range. For
+   explicit PPK data queries, this rule supersedes the range-only projection in
+   `0011-gateway-v2.md`, including on Gateway V1 fallback, retries, and resumed
+   pages. SQL-derived prefix ranges alone do not add PPK or its compatibility
+   fallback.
+   Change feed currently uses EPK-R instead of `PartialPartitionKey`.
 - **Whole physical partition:** send PKRID and proxy `StartEpkHash`/
    `EndEpkHash`, without backend start/end.
 - **Required EPK-R, including one EPK:** Gateway V1 sends start/end, range key
@@ -462,7 +488,14 @@ This contract remains normative where current Rust differs:
 - Query leaves currently emit narrow start/end filters for many planner-derived
    ranges.
 - Gateway V2 currently prefers public start/end headers for routing hashes;
-   those hashes must survive removal of redundant backend filters.
+   routing must be decoupled from full-prefix PPK fallback and remain
+   physical-leaf-specific.
+
+A current Gateway V2 service bug rewrites backend filters, violating the
+forwarding contract above and preventing efficient PPK fallback execution.
+Do not broaden proxy hashes to the full prefix as a workaround; this can fail
+with `410`. Track affected live qualification separately and re-enable it
+after the service fix is deployed.
 
 Related designs: `0007-partition-key-range-cache.md`, `0011-gateway-v2.md`,
 `0012-feed-operations-and-dataflow.md`, and `0013-query-engine.md`.
