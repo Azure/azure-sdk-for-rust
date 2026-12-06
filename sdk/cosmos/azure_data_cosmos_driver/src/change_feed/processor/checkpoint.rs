@@ -22,13 +22,14 @@ use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
-        bootstrap::LeaseDocument,
         processor::{
             cancellation::RunCancellation,
-            diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase},
+            diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, DiagnosticEvent, Phase},
+            errors::with_status as failure,
+            lease_store::LeaseDocument,
             ownership::{
-                applied, bounded, failure, spawn_shared_task, MutationGuard, OwnedLease,
-                OwnedLeaseState, EXPIRATION,
+                applied, bounded, spawn_shared_task, MutationGuard, OwnedLease, OwnedLeaseState,
+                EXPIRATION,
             },
         },
         LeaseStoreMutation, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
@@ -198,7 +199,7 @@ async fn checkpoint_inner(
             let deadline = owned_lease.clock.now() + LEASE_OPERATION_TIMEOUT;
             let mut state = owned_lease
                 .cancellation
-                .wait(bounded(owned_lease.clock.as_ref(), deadline, async {
+                .wait(bounded(&owned_lease.clock, deadline, async {
                     Ok(owned_lease.state.lock().await)
                 }))
                 .await?;
@@ -213,7 +214,7 @@ async fn checkpoint_inner(
                 state.lease.continuation_token.as_deref() != Some(continuation);
             if processed_at.is_none() && !continuation_changed {
                 owned_lease.diagnostic_event(
-                    "cfp.checkpoint_decided",
+                    DiagnosticEvent::CheckpointDecided,
                     DiagnosticPhase::Checkpoint,
                     "Checkpoint skipped because empty-page continuation has not changed.",
                 );
@@ -314,10 +315,10 @@ async fn write_checkpoint(
             .await
         };
         let result = if draining {
-            bounded(owned_lease.clock.as_ref(), deadline, operation).await
+            bounded(&owned_lease.clock, deadline, operation).await
         } else {
             bounded(
-                owned_lease.clock.as_ref(),
+                &owned_lease.clock,
                 deadline,
                 owned_lease.cancellation.issued(operation),
             )
@@ -352,7 +353,7 @@ async fn write_checkpoint(
                 drop(checkpoint_state);
                 guard.confirmed = true;
                 owned_lease.diagnostic_event(
-                    "cfp.phase_completed",
+                    DiagnosticEvent::PhaseCompleted,
                     DiagnosticPhase::Checkpoint,
                     "Checkpoint persistence confirmed for the selected safe snapshot.",
                 );
@@ -387,14 +388,14 @@ async fn write_checkpoint(
                     return Err(error);
                 }
                 owned_lease.diagnostic_event(
-                    "cfp.retry_scheduled",
+                    DiagnosticEvent::RetryScheduled,
                     DiagnosticPhase::Checkpoint,
                     &format!(
                         "Confirmed-not-applied checkpoint will be retried in {} ms.",
                         100_u64 << attempt
                     ),
                 );
-                let wait = bounded(owned_lease.clock.as_ref(), deadline, async {
+                let wait = bounded(&owned_lease.clock, deadline, async {
                     owned_lease
                         .clock
                         .sleep(Duration::from_millis(100 << attempt))
@@ -439,7 +440,7 @@ impl OwnedLease {
         );
         if result.is_err() && !self.has_authority() {
             self.diagnostic_event(
-                "cfp.ownership_changed",
+                DiagnosticEvent::OwnershipChanged,
                 DiagnosticPhase::Checkpoint,
                 "Lease processing ended; no guessed-version release is permitted.",
             );
@@ -583,15 +584,13 @@ impl OwnedLease {
         observation: &mut CheckpointObservation,
     ) -> Result<()> {
         let deadline = self.clock.now() + LEASE_OPERATION_TIMEOUT;
-        let lock = bounded(self.clock.as_ref(), deadline, async {
-            Ok(self.state.lock().await)
-        });
+        let lock = bounded(&self.clock, deadline, async { Ok(self.state.lock().await) });
         let mut state = if draining {
             lock.await?
         } else {
             self.cancellation.wait(lock).await?
         };
-        if self.is_retired() {
+        if self.is_deleted() {
             return Ok(());
         }
         if !self.has_authority() {
@@ -603,7 +602,7 @@ impl OwnedLease {
         // Once child creation starts for a split, children inherit persisted progress only.
         if self.is_splitting() {
             self.diagnostic_event(
-                "cfp.checkpoint_decided",
+                DiagnosticEvent::CheckpointDecided,
                 DiagnosticPhase::Checkpoint,
                 "Checkpoint skipped: split children inherit persisted progress only; unsaved parent acknowledgments may replay.",
             );
@@ -624,7 +623,7 @@ impl OwnedLease {
             {
                 drop(checkpoint_state);
                 self.diagnostic_event(
-                    "cfp.checkpoint_decided",
+                    DiagnosticEvent::CheckpointDecided,
                     DiagnosticPhase::Checkpoint,
                     "Checkpoint skipped because safe progress has not changed.",
                 );
@@ -644,7 +643,7 @@ impl OwnedLease {
                 // Emit after releasing acknowledgment bookkeeping.
                 drop(checkpoint_state);
                 self.diagnostic_event(
-                    "cfp.checkpoint_decided",
+                    DiagnosticEvent::CheckpointDecided,
                     DiagnosticPhase::Checkpoint,
                     "Checkpoint persistence deferred because the UTC interval since persisted processing time has not elapsed.",
                 );
@@ -654,7 +653,7 @@ impl OwnedLease {
         };
         let deadline = deadline.min(self.deadline(&state, LEASE_OPERATION_TIMEOUT)?);
         self.diagnostic_event(
-            "cfp.checkpoint_decided",
+            DiagnosticEvent::CheckpointDecided,
             DiagnosticPhase::Checkpoint,
             if draining {
                 "Checkpoint required for the frozen ordinary shutdown target, bypassing the interval."
@@ -724,7 +723,7 @@ impl OwnedLease {
             result
         };
         let (flushed, maintained) = futures::join!(drain, self.maintain_drain(receive));
-        if self.is_retired() {
+        if self.is_deleted() {
             return flushed.and(maintained);
         }
         self.request_release();

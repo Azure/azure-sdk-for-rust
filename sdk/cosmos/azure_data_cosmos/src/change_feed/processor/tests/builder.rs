@@ -4,7 +4,7 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01-public-api-and-configuration.md
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
-use super::{
+use super::super::{
     ChangeFeedCheckpointPolicy, ChangeFeedItem, ChangeFeedMode, ChangeFeedProcessorBuilder,
     ChangeFeedProcessorContext, ChangeFeedStartFrom, Duration, LeaseStoreOptions, MaxItemCountHint,
 };
@@ -162,9 +162,14 @@ async fn validates_effective_start_after_last_setter() -> crate::Result<()> {
         let builder = || fixture.builder(mode, "orders", "worker");
         builder()
             .with_start_time(time)
+            .with_start_from_beginning()
             .with_start_from_now()
             .build()?;
-        for candidate in [builder().with_start_from_now().with_start_time(time)] {
+        for candidate in [
+            builder().with_start_from_now().with_start_time(time),
+            builder().with_start_from_now().with_start_from_beginning(),
+            builder().with_start_time(time).with_start_from_beginning(),
+        ] {
             if mode == ChangeFeedMode::AllVersionsAndDeletes {
                 assert_rejected(candidate, StatusCode::BadRequest, "AllVersionsAndDeletes");
             } else {
@@ -174,12 +179,21 @@ async fn validates_effective_start_after_last_setter() -> crate::Result<()> {
     }
     let processor = fixture
         .latest()
-        .with_start_from_now()
+        .with_start_from_beginning()
         .with_start_time(time)
         .build()?;
     assert!(matches!(
         processor.configuration.start,
         ChangeFeedStartFrom::PointInTime(value) if value == time
+    ));
+    let beginning = fixture
+        .latest()
+        .with_start_time(time)
+        .with_start_from_beginning()
+        .build()?;
+    assert!(matches!(
+        beginning.configuration.start,
+        ChangeFeedStartFrom::Beginning
     ));
     Ok(())
 }
@@ -302,24 +316,25 @@ async fn accepts_capturing_closure_and_erases_future_type() -> crate::Result<()>
     let fixture = Fixture::new().await?;
     let captured = Arc::new(AtomicUsize::new(0));
     let counter = captured.clone();
-    let processor: super::ChangeFeedProcessor<serde_json::Value> = ChangeFeedProcessorBuilder::new(
-        ChangeFeedMode::LatestVersion,
-        fixture.source.clone(),
-        LeaseStoreOptions::CosmosDb {
-            lease_container: fixture.leases.clone(),
-        },
-        "orders",
-        "worker-closure",
-        move |_context: ChangeFeedProcessorContext,
-              changes: Vec<ChangeFeedItem<serde_json::Value>>| {
-            let counter = counter.clone();
-            async move {
-                counter.fetch_add(changes.len(), Ordering::SeqCst);
-                Ok(())
-            }
-        },
-    )
-    .build()?;
+    let processor: super::super::ChangeFeedProcessor<serde_json::Value> =
+        ChangeFeedProcessorBuilder::new(
+            ChangeFeedMode::LatestVersion,
+            fixture.source.clone(),
+            LeaseStoreOptions::CosmosDb {
+                lease_container: fixture.leases.clone(),
+            },
+            "orders",
+            "worker-closure",
+            move |_context: ChangeFeedProcessorContext,
+                  changes: Vec<ChangeFeedItem<serde_json::Value>>| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(changes.len(), Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .build()?;
     assert!(!processor.is_started());
     assert_eq!(captured.load(Ordering::SeqCst), 0);
     Ok(())

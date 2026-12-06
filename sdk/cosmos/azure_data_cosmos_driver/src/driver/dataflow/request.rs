@@ -238,7 +238,9 @@ impl PipelineNode for Request {
             #[cfg(feature = "unstable_change_feed_processor")]
             Err(error)
                 if self.operation.change_feed_processing
-                    && crate::change_feed::topology::is_partition_split_or_merge(&error) =>
+                    && crate::change_feed::processor::processor_topology::is_partition_split_or_merge(
+                        &error,
+                    ) =>
             {
                 Err(crate::CosmosErrorBuilder::from_error(error)
                     .with_context(format!("CFP topology target: {:?}", self.target))

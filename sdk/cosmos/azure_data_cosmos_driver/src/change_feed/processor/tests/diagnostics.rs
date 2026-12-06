@@ -3,8 +3,18 @@
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
 
-use super::{ChangeFeedProcessorDiagnostics, ChangeFeedProcessorPhase as P, Phase};
-use crate::{diagnostics::DiagnosticsContext, models::ActivityId, CosmosError, CosmosStatus};
+use crate::{
+    change_feed::processor::{
+        cancellation::RunCancellation,
+        diagnostics::{
+            current, ChangeFeedProcessorDiagnostics, ChangeFeedProcessorPhase as P,
+            DiagnosticEvent, Phase,
+        },
+    },
+    diagnostics::DiagnosticsContext,
+    models::ActivityId,
+    CosmosError, CosmosStatus,
+};
 use azure_core::http::StatusCode;
 
 fn error() -> CosmosError {
@@ -143,7 +153,7 @@ async fn scoped_association_preserves_request_facts_does_not_leak_and_restores_a
     let _ = std::panic::AssertUnwindSafe(reader.scope(async { panic!("test unwind") }))
         .catch_unwind()
         .await;
-    assert!(super::current().is_none());
+    assert!(current().is_none());
 }
 
 #[test]
@@ -167,7 +177,7 @@ fn plain_cancellation_and_pending_phases_do_not_invent_failures() {
     let reader = ChangeFeedProcessorDiagnostics::new("one".into(), "worker".into());
     let mut observation = Phase::new(Some(reader.clone()), P::SourceRead, Some("lease".into()));
     assert!(reader.snapshot().unwrap().failures().is_empty());
-    observation.finish::<()>(&Err(super::RunCancellation::error()), "", false);
+    observation.finish::<()>(&Err(RunCancellation::error()), "", false);
     assert!(reader.snapshot().unwrap().failures().is_empty());
     assert!(reader
         .record_adapter_failure(P::Checkpoint, "lease", &error())
@@ -204,7 +214,7 @@ fn occurrence_logs_have_named_events_severity_identity_and_no_read_side_effects(
     // Other diagnostics tests install process-wide filters; isolate callsite caches.
     if std::env::var_os("COSMOS_CFP_LOG_TEST_CHILD").is_none() {
         let output=std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["change_feed::processor::diagnostics::tests::occurrence_logs_have_named_events_severity_identity_and_no_read_side_effects","--exact","--nocapture"])
+            .args(["change_feed::processor::tests::diagnostics::occurrence_logs_have_named_events_severity_identity_and_no_read_side_effects","--exact","--nocapture"])
             .env("COSMOS_CFP_LOG_TEST_CHILD","1").output().unwrap();
         assert!(
             output.status.success(),
@@ -262,13 +272,13 @@ fn occurrence_logs_have_named_events_severity_identity_and_no_read_side_effects(
             false,
         );
         reader.event(
-            "cfp.retry_scheduled",
+            DiagnosticEvent::RetryScheduled,
             Some(P::SourceRead),
             Some("lease"),
             "Source read will be retried in 500 ms.",
         );
         reader.event(
-            "cfp.checkpoint_decided",
+            DiagnosticEvent::CheckpointDecided,
             Some(P::Checkpoint),
             Some("lease"),
             "Checkpoint deferred because the interval has not elapsed.",

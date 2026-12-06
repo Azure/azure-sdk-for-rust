@@ -1273,7 +1273,7 @@ pub(crate) async fn build_unordered_merge(
     // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
     #[cfg(feature = "unstable_change_feed_processor")]
     if operation.change_feed_processing && resolved.len() > 1 {
-        return Err(crate::change_feed::topology::planning_split());
+        return Err(crate::change_feed::processor::errors::split_recovery_required());
     }
 
     let mut request_nodes: Vec<Box<dyn PipelineNode>> = Vec::new();

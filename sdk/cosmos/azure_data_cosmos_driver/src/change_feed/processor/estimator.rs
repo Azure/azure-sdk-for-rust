@@ -3,7 +3,7 @@
 
 //! Read-only change feed lag estimation over persisted processor leases.
 
-use std::{num::NonZeroU32, sync::Arc, time::Instant};
+use std::{num::NonZeroU32, sync::Arc};
 
 use azure_core::{fmt::SafeDebug, http::StatusCode};
 use futures::future::try_join_all;
@@ -11,19 +11,22 @@ use serde::Deserialize;
 
 use crate::{
     change_feed::{
-        bootstrap::{resolve_workload_identity, LeaseDocument},
         processor::{
+            bootstrap::resolve_workload_identity,
             cancellation::RunCancellation,
-            ownership::{bounded, SystemClock},
+            errors::bad_request,
+            lease_store::{list_leases, LeaseDocument},
+            ownership::bounded,
+            processor_topology::is_partition_split_or_merge,
         },
-        topology::{is_partition_split_or_merge, list_leases},
         ChangeFeedLeaseStore, ChangeFeedLeaseStoreTarget, LEASE_OPERATION_TIMEOUT,
     },
+    clock::Clock,
     models::{
         ChangeFeedMode, ContainerReference, ContinuationToken, CosmosOperation, MaxItemCountHint,
     },
     options::{OperationOptions, PlanOptions},
-    CosmosDriver, CosmosError, CosmosStatus, Result,
+    CosmosDriver, Result,
 };
 
 /// Estimated pending work and ownership snapshot for one change feed lease.
@@ -77,10 +80,7 @@ impl ChangeFeedEstimator {
     ) -> Result<Self> {
         let workload_name = workload_name.into();
         if workload_name.trim().is_empty() {
-            return Err(CosmosError::builder()
-                .with_status(CosmosStatus::new(StatusCode::BadRequest))
-                .with_message("workload name must not be blank")
-                .build());
+            return Err(bad_request("workload name must not be blank"));
         }
         Ok(Self {
             source,
@@ -105,17 +105,18 @@ impl ChangeFeedEstimator {
     ///
     /// Returns container resolution, lease-store validation/listing, or source read errors.
     pub async fn current_state(&self) -> Result<Vec<ChangeFeedProcessorState>> {
-        let deadline = Instant::now() + LEASE_OPERATION_TIMEOUT;
+        let clock = Clock::default();
+        let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
         let lease_store: Arc<dyn ChangeFeedLeaseStore> = match &self.lease_store_target {
             ChangeFeedLeaseStoreTarget::Cosmos(cosmos_lease_store) => {
-                bounded(&SystemClock, deadline, cosmos_lease_store.validate()).await?;
+                bounded(&clock, deadline, cosmos_lease_store.validate()).await?;
                 cosmos_lease_store.clone()
             }
             ChangeFeedLeaseStoreTarget::Custom(lease_store) => lease_store.clone(),
         };
 
         let (workload_identity, resolved_container) = bounded(
-            &SystemClock,
+            &clock,
             deadline,
             resolve_workload_identity(&self.source, &self.container, &self.workload_name),
         )
@@ -124,11 +125,11 @@ impl ChangeFeedEstimator {
         let cancellation = RunCancellation::default();
         let leases = list_leases(
             lease_store.as_ref(),
-            &SystemClock,
+            &clock,
             &workload_identity,
             self.change_feed_mode,
             &cancellation,
-            Instant::now() + LEASE_OPERATION_TIMEOUT,
+            clock.now() + LEASE_OPERATION_TIMEOUT,
         )
         .await?;
 
@@ -281,7 +282,7 @@ async fn estimate_lease_lag(
 ///
 /// Supports both V2 (`{pkrange}:{version}#{global_lsn}#{region}={local_lsn}`) and V1
 /// (`{pkrange}:{lsn}` / `{pkrange}:-1#{lsn}`) formats.
-fn extract_lsn_from_session_token(session_token: &str) -> Option<u64> {
+pub(super) fn extract_lsn_from_session_token(session_token: &str) -> Option<u64> {
     let first_range = session_token.split(',').next()?.trim();
     if first_range.is_empty() {
         return None;
@@ -295,7 +296,7 @@ fn extract_lsn_from_session_token(session_token: &str) -> Option<u64> {
 
 /// Extracts the LSN from a flat change feed document (`_lsn`) or a structured
 /// `SeparateMetadataWithCrts` envelope (`metadata.lsn` or `current._lsn`).
-fn extract_first_item_lsn(document: &serde_json::Value) -> Option<u64> {
+pub(super) fn extract_first_item_lsn(document: &serde_json::Value) -> Option<u64> {
     let value = document
         .get("_lsn")
         .or_else(|| document.get("metadata").and_then(|m| m.get("lsn")))
@@ -303,46 +304,4 @@ fn extract_first_item_lsn(document: &serde_json::Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str().and_then(|s| s.parse::<u64>().ok()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{extract_first_item_lsn, extract_lsn_from_session_token};
-    use serde_json::json;
-
-    #[test]
-    fn parses_v1_and_v2_session_token_lsns() {
-        assert_eq!(extract_lsn_from_session_token("0:1#100#0=100"), Some(100));
-        assert_eq!(
-            extract_lsn_from_session_token("0:1#42#0=42,1:1#10#0=10"),
-            Some(42)
-        );
-        assert_eq!(extract_lsn_from_session_token("0:-1#17"), Some(17));
-        assert_eq!(extract_lsn_from_session_token("0:5"), Some(5));
-        assert_eq!(extract_lsn_from_session_token(""), None);
-        assert_eq!(extract_lsn_from_session_token("invalid"), None);
-    }
-
-    #[test]
-    fn extracts_lsn_from_latest_and_avad_documents() {
-        assert_eq!(
-            extract_first_item_lsn(&json!({ "id": "1", "_lsn": 12 })),
-            Some(12)
-        );
-        assert_eq!(
-            extract_first_item_lsn(&json!({ "id": "1", "_lsn": "15" })),
-            Some(15)
-        );
-        assert_eq!(
-            extract_first_item_lsn(&json!({ "current": { "id": "1" }, "metadata": { "lsn": 27 } })),
-            Some(27)
-        );
-        assert_eq!(
-            extract_first_item_lsn(
-                &json!({ "current": { "id": "1", "_lsn": 31 }, "metadata": {} })
-            ),
-            Some(31)
-        );
-        assert_eq!(extract_first_item_lsn(&json!({ "id": "1" })), None);
-    }
 }

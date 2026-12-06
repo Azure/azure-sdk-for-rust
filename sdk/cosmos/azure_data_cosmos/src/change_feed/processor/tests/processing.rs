@@ -471,7 +471,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
             ranges,
             azure_core::time::OffsetDateTime::UNIX_EPOCH,
         );
-        let options = super::driver::bootstrap::BootstrapOptions {
+        let options = super::driver::processor::bootstrap::BootstrapOptions {
             workload_name: fixture.run.clone(),
             worker_name: "worker".into(),
             feed_mode: ChangeFeedMode::LatestVersion,
@@ -1562,7 +1562,7 @@ impl Fixture {
                     self.store.clone(),
                 ),
                 azure_data_cosmos_driver::change_feed::processor::ChangeFeedStartOptions {
-                    bootstrap: super::driver::bootstrap::BootstrapOptions {
+                    bootstrap: super::driver::processor::bootstrap::BootstrapOptions {
                         workload_name: self.run.clone(),
                         worker_name: "worker".into(),
                         feed_mode: mode,

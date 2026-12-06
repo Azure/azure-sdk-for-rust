@@ -22,12 +22,12 @@ Change feed processor (CFP) support is gated behind the `unstable_change_feed_pr
 #### Local tests (in-process emulator)
 
 ```powershell
-cargo test -p azure_data_cosmos --all-features --lib feed::
-cargo test -p azure_data_cosmos --all-features --test change_feed_lease_store
+cargo test -p azure_data_cosmos --all-features --lib change_feed::
+cargo test -p azure_data_cosmos --all-features --test change_feed_lease_store --test change_feed_processor_e2e
 cargo test -p azure_data_cosmos_driver -p azure_data_cosmos_driver_native --all-features --lib -- change_feed diagnostics::processor
 ```
 
-Common narrower `--lib` selectors in `azure_data_cosmos`: `feed::change_feed_processor`, `feed::change_feed_processor_tests::initialization`, `feed::change_feed_processor_tests::ownership`, `feed::change_feed_processor_tests::processing`, `feed::change_feed_processor_tests::shutdown`, `feed::change_feed_processor_tests::deferred`, `feed::change_feed_processor_tests::topology`, and `feed::change_feed_processor_tests::diagnostics`.
+Common narrower `--lib` selectors in `azure_data_cosmos`: `change_feed::processor::tests::builder`, `change_feed::processor::tests::initialization`, `change_feed::processor::tests::ownership`, `change_feed::processor::tests::processing`, `change_feed::processor::tests::shutdown`, `change_feed::processor::tests::deferred`, `change_feed::processor::tests::topology`, and `change_feed::processor::tests::diagnostics`.
 
 #### Live CFP tests (real Cosmos DB account)
 
@@ -39,7 +39,7 @@ The in-process emulator does not cover full All Versions and Deletes (AVAD) hist
 
    ```powershell
    $env:AZURE_COSMOS_CFP_LIVE = '1'
-   cargo test -p azure_data_cosmos --all-features --lib feed::change_feed_processor_tests -- --nocapture --test-threads=1
+   cargo test -p azure_data_cosmos --all-features --lib change_feed::processor::tests -- --nocapture --test-threads=1
    ```
 
 4. **Ignored live split tests** (8 cases across Latest Version / AVAD, Eager / Deferred, and HashMap / Cosmos lease stores): each scales a dedicated source container above `initial_partitions * 10,000` RU/s. Select only the subset you intend to run (for example `cfp_service_split_latest_` or `cfp_service_split_deferred_avad_`):

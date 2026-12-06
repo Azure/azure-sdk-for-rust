@@ -5,8 +5,9 @@
 
 //! Change feed processor and estimator SDK facades.
 
-mod estimator;
 mod processor;
 
-pub use estimator::ChangeFeedEstimator;
-pub use processor::{ChangeFeedProcessor, ChangeFeedProcessorBuilder, ChangeFeedProcessorContext};
+pub use processor::{
+    ChangeFeedEstimator, ChangeFeedProcessor, ChangeFeedProcessorBuilder,
+    ChangeFeedProcessorContext,
+};

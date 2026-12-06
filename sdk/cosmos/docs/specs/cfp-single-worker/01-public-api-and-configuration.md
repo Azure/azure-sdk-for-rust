@@ -33,7 +33,7 @@ provides design context.
 | Source and storage | The processor retains the supplied clients. They may use different accounts or credentials. Permissions, lease partitioning, and TTL are checked at runtime. Custom providers are supplied during driver setup. |
 | Names | Workload and worker names must not be blank. Workers in a workload must have distinct names, although local validation cannot establish global uniqueness. |
 | Mode | The caller explicitly selects `LatestVersion` or `AllVersionsAndDeletes`. |
-| Start | The default is `Now`. Only LatestVersion permits a timestamp. CFP exposes neither Beginning nor a customer-supplied continuation. |
+| Start | The default is `Now`. Only LatestVersion permits `Beginning` or a timestamp. CFP does not expose a customer-supplied continuation. |
 | Checkpoint policy | An explicit Deferred interval must be positive and representable. It is a persistence threshold based on stored `processed_at`, not a timer deadline or maximum durability lag. |
 | Item count | The default hint is 100. The API reuses `MaxItemCountHint`, including `ServerDecides`. This is not a hard payload or memory limit. |
 | Idle read delay | The default is five seconds. Zero disables the delay, and unrepresentable durations are rejected. |
@@ -41,13 +41,13 @@ provides design context.
 | Restart lease verification | The default is false. Exposing this setting does not imply that runtime verification is implemented. |
 | Handler | A handler is required and accepts any `Fn(ChangeFeedProcessorContext, Vec<ChangeFeedItem<T>>) -> Fut + Send + Sync + 'static` returning `Fut: Future<Output = Result<()>> + Send + 'static` (supporting both capturing closures and `async fn` items), with `T: DeserializeOwned + Send + 'static`. |
 
-When both initial-position setters are called, the last call wins. Once saved
-progress exists, its continuation takes precedence over either initial setting.
+When multiple initial-position setters are called, the last call wins. Once saved
+progress exists, its continuation takes precedence over any initial setting.
 A valid lease without a continuation uses the configured start again. A new
-`Now` position can exclude earlier changes, whereas a timestamp retains its
-configured value. Invalid continuations and missing or damaged required state
-produce errors rather than silently falling back to `Now`. These rules concern
-CFP, not the separate pull API.
+`Now` position can exclude earlier changes, whereas `Beginning` and a timestamp
+retain their configured starting point. Invalid continuations and missing or
+damaged required state produce errors rather than silently falling back to `Now`.
+These rules concern CFP, not the separate pull API.
 
 The lease-store specification, `01a-lease-store-abstraction.md`, defines backend
 selection. `05-shutdown-and-restart.md` explains how saved state is used on restart.
@@ -85,12 +85,12 @@ and `tests/change_feed_lease_store.rs`:
 - Valid construction with either `LeaseStoreOptions` variant performs no I/O,
   launches no tasks, and invokes no handler; both capturing closures and
   `async fn` items produce `ChangeFeedProcessor<T>` with no `Fut` parameter.
-- Blank names, incompatible `AllVersionsAndDeletes` + timestamp starts, and
+- Blank names, incompatible `AllVersionsAndDeletes` + `Beginning`/timestamp starts, and
   zero/unrepresentable durations fail locally with `400 BadRequest`; zero idle
   delay is valid.
-- Calling `with_start_from_now` and `with_start_time` in either order follows
+- Calling `with_start_from_beginning`, `with_start_from_now`, and `with_start_time` in any order follows
   last-call precedence.
-- Public API review (`azure_data_cosmos/api.md`) confirms only `Now` and
-  timestamp starts are exposed, `min_scale_count`/`max_scale_count` are
-  deferred to multi-worker balancing, and SDK callers need no driver storage
-  types.
+- Public API review (`azure_data_cosmos/api.md`) confirms `Beginning`, `Now`, and
+  timestamp starts are exposed (`Beginning` and timestamp for `LatestVersion` only),
+  `min_scale_count`/`max_scale_count` are deferred to multi-worker balancing, and
+  SDK callers need no driver storage types.

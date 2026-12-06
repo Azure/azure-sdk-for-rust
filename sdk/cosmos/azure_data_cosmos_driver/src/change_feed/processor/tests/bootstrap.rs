@@ -4,9 +4,15 @@
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/05-shutdown-and-restart.md
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 
-use super::{
-    lease_coverage, lease_id, lease_range, match_ranges, workload_identity, ChangeFeedMode,
-    LeaseDocument, LeaseRecordType,
+use crate::{
+    change_feed::processor::{
+        bootstrap::{
+            lease_coverage, lease_range, match_ranges, sorted_cooperatively, workload_identity,
+        },
+        cancellation::RunCancellation,
+        lease_store::{lease_id, LeaseDocument, LeaseRecordType},
+    },
+    models::ChangeFeedMode,
 };
 
 #[test]
@@ -72,7 +78,7 @@ fn lease(min: &str, max: &str) -> LeaseDocument {
 
 #[tokio::test]
 async fn linear_matching_counts_real_forward_only_comparisons_across_many_separated_parents() {
-    let cancellation = super::RunCancellation::default();
+    let cancellation = RunCancellation::default();
     for parents in [1, 8, 64, 1024, 4096] {
         let boundary = |index: u32| {
             if index == 0 {
@@ -128,7 +134,7 @@ async fn linear_matching_counts_real_forward_only_comparisons_across_many_separa
 
 #[tokio::test]
 async fn coverage_combines_only_adjacent_leases_and_rejects_all_distinct_overlaps() {
-    let cancellation = super::RunCancellation::default();
+    let cancellation = RunCancellation::default();
     let adjacent = [lease("", "20"), lease("20", "40")];
     assert_eq!(
         lease_coverage(&adjacent, &cancellation).await.unwrap(),
@@ -152,14 +158,12 @@ async fn coverage_combines_only_adjacent_leases_and_rejects_all_distinct_overlap
 
 #[tokio::test]
 async fn large_coverage_sort_yields_and_discards_work_on_cancellation() {
-    let cancellation = super::RunCancellation::default();
-    let mut sorting = Box::pin(super::sorted_cooperatively(
+    let cancellation = RunCancellation::default();
+    let mut sorting = Box::pin(sorted_cooperatively(
         (0..100_000).rev().collect(),
         &cancellation,
     ));
     assert!(futures::poll!(sorting.as_mut()).is_pending());
     cancellation.request();
-    assert!(super::RunCancellation::is_canceled(
-        &sorting.await.unwrap_err()
-    ));
+    assert!(RunCancellation::is_canceled(&sorting.await.unwrap_err()));
 }

@@ -4964,6 +4964,39 @@ impl CosmosDriver {
         Ok(Some(ranges.to_vec()))
     }
 
+    /// Returns the partition key ranges overlapping `feed_range`.
+    ///
+    /// When `force_refresh` is `true`, the cached routing map is refreshed from the service
+    /// before slicing to the overlapping ranges in O(log n + k).
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) async fn resolve_overlapping_partition_key_ranges(
+        &self,
+        container: &ContainerReference,
+        feed_range: &crate::models::FeedRange,
+        force_refresh: bool,
+    ) -> crate::error::Result<Option<Vec<crate::models::partition_key_range::PartitionKeyRange>>>
+    {
+        let routing_map = self
+            .lookup_partition_topology(container, force_refresh, OperationOptions::default())
+            .await?;
+
+        let Some(routing_map) = routing_map else {
+            return Ok(None);
+        };
+
+        if routing_map.ranges().is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(
+            routing_map
+                .get_overlapping_ranges(feed_range.min_inclusive()..feed_range.max_exclusive())
+                .into_iter()
+                .cloned()
+                .collect(),
+        ))
+    }
+
     /// Returns the partition key ranges covering the given partition key.
     ///
     /// Handles both full keys (single range via point lookup) and prefix keys

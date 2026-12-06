@@ -6,7 +6,7 @@
 
 use super::{body, entries, fixture, split, until, ChangeFeedMode, Fixture, Result, Stage};
 use crate::{
-    feed::change_feed::processor::tests::deferred::in_lease, options::ChangeFeedCheckpointPolicy,
+    change_feed::processor::tests::deferred::in_lease, options::ChangeFeedCheckpointPolicy,
 };
 use futures::FutureExt;
 use std::{

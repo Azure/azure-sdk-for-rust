@@ -37,10 +37,9 @@ use azure_data_cosmos::{
 };
 use azure_data_cosmos_driver::{
     change_feed::{
-        bootstrap::BootstrapOptions,
         processor::{
-            ChangeFeedProcessingOptions, ChangeFeedProcessor as DriverChangeFeedProcessor,
-            ChangeFeedStartOptions,
+            bootstrap::BootstrapOptions, ChangeFeedProcessingOptions,
+            ChangeFeedProcessor as DriverChangeFeedProcessor, ChangeFeedStartOptions,
         },
         ChangeFeedLeaseStore, ChangeFeedLeaseStoreTarget, CosmosLeaseStore, LeaseStoreEntry,
         LeaseStoreErrorClassification, LeaseStoreMutation, LeaseStorePage,
@@ -1426,6 +1425,112 @@ async fn estimator_counts_pending_documents_after_checkpoint() -> Result<()> {
             0,
             "lag must return to 0 after draining wave 2 ({backend:?})"
         );
+        fixture.cleanup().await;
+    }
+    Ok(())
+}
+
+/// 1:1 port of Java `IncrementalChangeFeedProcessorTest` with `setStartFromBeginning(true)`:
+///
+/// Documents written before CFP starts are delivered when `with_start_from_beginning()` is
+/// configured for `LatestVersion`, and restarting the same workload resumes from the saved
+/// checkpoint without replaying earlier documents.
+#[tokio::test]
+async fn start_from_beginning_delivers_preexisting_documents() -> Result<()> {
+    for backend in [LeaseBackend::InMemory, LeaseBackend::CosmosContainer] {
+        let fixture = E2eFixture::new_dedicated(backend).await?;
+        let workload = fixture.workload("beginning");
+
+        // Write 3 documents BEFORE starting the processor.
+        for id in ["pre-1", "pre-2", "pre-3"] {
+            fixture.create_doc(id, "p-pre").await?;
+        }
+
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let delivered_cb = delivered.clone();
+        let processor = ChangeFeedProcessorBuilder::new(
+            ChangeFeedMode::LatestVersion,
+            fixture.monitored.clone(),
+            fixture.lease_store_options(),
+            &workload,
+            "worker-1",
+            move |_ctx: ChangeFeedProcessorContext, items: Vec<ChangeFeedItem<TestDoc>>| {
+                let delivered_cb = delivered_cb.clone();
+                async move {
+                    let mut guard = delivered_cb.lock().expect("delivered mutex");
+                    for item in items {
+                        if let Some(doc) = item.current() {
+                            guard.push(doc.id.clone());
+                        }
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .with_start_from_beginning()
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_feed_poll_delay(Duration::from_millis(25))
+        .build()?;
+
+        processor.start().await?;
+        wait_until(Duration::from_secs(30), || {
+            delivered.lock().expect("delivered mutex").len() == 3
+        })
+        .await?;
+        processor.stop().await?;
+
+        assert_eq!(
+            *delivered.lock().expect("delivered mutex"),
+            vec!["pre-1", "pre-2", "pre-3"],
+            "with_start_from_beginning must deliver pre-existing documents in order ({backend:?})"
+        );
+
+        // Restart with the same workload and `with_start_from_beginning()`: saved checkpoint
+        // must take precedence so pre-existing documents are not replayed.
+        let post_restart = Arc::new(Mutex::new(Vec::<String>::new()));
+        let post_restart_cb = post_restart.clone();
+        let restarted = ChangeFeedProcessorBuilder::new(
+            ChangeFeedMode::LatestVersion,
+            fixture.monitored.clone(),
+            fixture.lease_store_options(),
+            &workload,
+            "worker-2",
+            move |_ctx: ChangeFeedProcessorContext, items: Vec<ChangeFeedItem<TestDoc>>| {
+                let post_restart_cb = post_restart_cb.clone();
+                async move {
+                    let mut guard = post_restart_cb.lock().expect("post_restart mutex");
+                    for item in items {
+                        if let Some(doc) = item.current() {
+                            guard.push(doc.id.clone());
+                        }
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .with_start_from_beginning()
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::Eager)
+        .with_feed_poll_delay(Duration::from_millis(25))
+        .build()?;
+
+        restarted.start().await?;
+        fixture.create_doc("post-4", "p-pre").await?;
+        wait_until(Duration::from_secs(30), || {
+            post_restart
+                .lock()
+                .expect("post_restart mutex")
+                .iter()
+                .any(|id| id == "post-4")
+        })
+        .await?;
+        restarted.stop().await?;
+
+        assert_eq!(
+            *post_restart.lock().expect("post_restart mutex"),
+            vec!["post-4"],
+            "saved checkpoint must take precedence over with_start_from_beginning on restart ({backend:?})"
+        );
+
         fixture.cleanup().await;
     }
     Ok(())

@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase};
+use super::diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, DiagnosticEvent, Phase};
 use futures::{
     channel::mpsc,
     future::{select, BoxFuture, Shared},
@@ -28,25 +28,28 @@ use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
-        bootstrap::{
-            bootstrap_with_identity, validate_options as validate_bootstrap_options,
-            BootstrapOptions,
-        },
         processor::{
+            bootstrap::{
+                bootstrap_with_identity, validate_options as validate_bootstrap_options,
+                BootstrapOptions,
+            },
             cancellation::RunCancellation,
             checkpoint::checkpoint,
             diagnostics::ChangeFeedProcessorDiagnostics,
-            ownership::{spawn_shared_task, LeaseOwnershipManager, OwnedLease, SystemClock},
+            errors::with_status as error,
+            ownership::{spawn_shared_task, LeaseOwnershipManager, OwnedLease},
+            processor_topology,
         },
-        topology, ChangeFeedLeaseStoreTarget,
+        ChangeFeedLeaseStoreTarget,
     },
+    clock::Clock,
     diagnostics::DiagnosticsContext,
     models::{
         ChangeFeedMode, ChangeFeedStartFrom, ContainerReference, ContinuationToken,
         CosmosOperation, CosmosResponse, MaxItemCountHint,
     },
     options::{OperationOptions, PlanOptions},
-    CosmosDriver, CosmosError, CosmosStatus, Result,
+    CosmosDriver, CosmosError, Result,
 };
 use azure_core::http::StatusCode;
 
@@ -184,7 +187,7 @@ impl Drop for LeasePollTurn {
     fn drop(&mut self) {
         if !self.completed {
             self.owned_lease.diagnostic_event(
-                "cfp.phase_completed",
+                DiagnosticEvent::PhaseCompleted,
                 DiagnosticPhase::Acknowledgment,
                 "Batch abandoned without accepting new progress; safe saved or acknowledged progress remains available for replay.",
             );
@@ -384,7 +387,7 @@ impl ChangeFeedProcessor {
                 let lease_ownership_manager = Arc::new(
                     LeaseOwnershipManager::start(
                         lease_store,
-                        Arc::new(SystemClock),
+                        Clock::default(),
                         workload_identity,
                         worker,
                         change_feed_mode,
@@ -611,7 +614,7 @@ impl ChangeFeedProcessor {
                 );
                 if result.is_err() && !owned_lease.has_authority() {
                     owned_lease.diagnostic_event(
-                        "cfp.ownership_changed",
+                        DiagnosticEvent::OwnershipChanged,
                         DiagnosticPhase::SourceRead,
                         "Ownership ended or expired; source processing and stale release are suppressed.",
                     );
@@ -659,7 +662,7 @@ impl ChangeFeedProcessor {
         let (range, saved) = owned_lease.read_progress()?;
         let start = self.options.start.clone();
         owned_lease.diagnostic_event(
-            "cfp.start_position_selected",
+            DiagnosticEvent::StartPositionSelected,
             DiagnosticPhase::SourceRead,
             if saved.is_some() {
                 "Resuming acknowledged progress, initialized from the saved checkpoint for this acquisition."
@@ -669,7 +672,7 @@ impl ChangeFeedProcessor {
                         // The timestamp is an explicit customer start, not an opaque token.
                         if let Some(reader) = self.poll_queue.cancellation.diagnostics() {
                             reader.event(
-                                "cfp.start_position_selected",
+                                DiagnosticEvent::StartPositionSelected,
                                 Some(DiagnosticPhase::SourceRead),
                                 Some(&owned_lease.lease_id()),
                                 &format!(
@@ -678,6 +681,9 @@ impl ChangeFeedProcessor {
                             );
                         }
                         "A configured timestamp was selected."
+                    }
+                    ChangeFeedStartFrom::Beginning => {
+                        "Starting from the beginning because this lease has no saved continuation."
                     }
                     _ => "Starting from Now because this lease has no saved continuation; earlier changes may be excluded.",
                 }
@@ -753,7 +759,7 @@ impl ChangeFeedProcessor {
                     })));
                 }
                 Err(error) => {
-                    if topology::is_partition_split_or_merge(&error) {
+                    if processor_topology::is_partition_split_or_merge(&error) {
                         *topology = true;
                         *error_diagnostics = error.diagnostics();
                         return self
@@ -783,7 +789,7 @@ impl ChangeFeedProcessor {
                     }
                     let delay_ms = delay.expect("positive retry delay");
                     owned_lease.diagnostic_event(
-                        "cfp.retry_scheduled",
+                        DiagnosticEvent::RetryScheduled,
                         DiagnosticPhase::SourceRead,
                         &format!("Source read will be retried in {delay_ms} ms."),
                     );
@@ -860,12 +866,13 @@ impl ChangeFeedProcessor {
         let poll_queue = self.poll_queue.clone();
         let completion = spawn_shared_task("topology", async move {
             recovered_lease.diagnostic_event(
-                "cfp.topology_decision",
+                DiagnosticEvent::TopologyDecision,
                 DiagnosticPhase::TopologyRecovery,
                 "Source topology changed. Parent polling is suspended while resolving replacement ranges.",
             );
-            topology::recover(&source, &container, &recovered_lease).await?;
-            if !recovered_lease.is_retired() {
+            processor_topology::recover_split_or_merge(&source, &container, &recovered_lease)
+                .await?;
+            if !recovered_lease.is_deleted() {
                 poll_queue.push_pollable_lease(recovered_lease.clone(), Duration::ZERO);
             } else {
                 let before = lease_ownership_manager.owned_leases();
@@ -1132,7 +1139,7 @@ async fn acknowledge_turn(
         false,
     );
     owned_lease.diagnostic_event(
-        "cfp.progress_acknowledged",
+        DiagnosticEvent::ProgressAcknowledged,
         DiagnosticPhase::Acknowledgment,
         if owned_lease.is_deferred() {
             "Safe progress accepted in memory under Deferred; this is not confirmation of persistence."
@@ -1164,9 +1171,8 @@ fn validate_processing_options(
 ) -> Result<()> {
     if Instant::now().checked_add(options.idle_delay).is_none()
         || time::Duration::try_from(options.idle_delay).is_err()
-        || matches!(options.start, ChangeFeedStartFrom::Beginning)
         || (change_feed_mode == ChangeFeedMode::AllVersionsAndDeletes
-            && matches!(options.start, ChangeFeedStartFrom::PointInTime(_)))
+            && !matches!(options.start, ChangeFeedStartFrom::Now))
     {
         return Err(error(
             StatusCode::BadRequest,
@@ -1174,14 +1180,6 @@ fn validate_processing_options(
         ));
     }
     Ok(())
-}
-
-/// Builds a `CosmosError` with the given HTTP status code and message.
-fn error(status: StatusCode, message: &str) -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::new(status))
-        .with_message(message.to_owned())
-        .build()
 }
 
 // ============================================================================

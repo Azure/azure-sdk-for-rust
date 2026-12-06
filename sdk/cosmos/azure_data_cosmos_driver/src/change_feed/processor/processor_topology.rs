@@ -9,8 +9,6 @@
 //! Partition split and merge recovery using create-children-then-delete-parent.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroU32,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -23,38 +21,29 @@ use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
-        bootstrap::{
-            lease_id, validate_lease, validate_lease_range, validate_lock, validate_marker,
-            LeaseDocument, LeaseRecordType,
-        },
         processor::{
             cancellation::RunCancellation,
-            diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase},
-            ownership::{self, retry, Clock, MutationGuard, OwnedLease, EXPIRATION},
+            diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, DiagnosticEvent, Phase},
+            errors::conflict as topology_conflict_error,
+            lease_store::{
+                lease_id, validate_lease, validate_lease_range, LeaseDocument, LeaseRecordType,
+            },
+            ownership::{self, retry, MutationGuard, OwnedLease, EXPIRATION},
         },
         ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreMutation, LeaseStoreRetryDisposition,
         LeaseStoreWriteOutcome, LEASE_OPERATION_TIMEOUT,
     },
+    clock::Clock,
     models::{
         partition_key_range::PartitionKeyRangeStatus, ChangeFeedMode, ContainerReference,
         ContinuationToken, FeedRange,
     },
-    CosmosDriver, CosmosError, CosmosErrorBuilder, CosmosStatus, Result,
+    CosmosDriver, CosmosError, CosmosErrorBuilder, Result,
 };
 
-struct ChildPlan {
-    id: String,
-    feed_range: FeedRange,
-    continuation_token: Option<String>,
-    processed_at: Option<OffsetDateTime>,
-}
-
-pub(crate) fn failure(message: impl Into<String>) -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::new(StatusCode::Conflict))
-        .with_message(message.into())
-        .build()
-}
+// ============================================================================
+// Split/merge detection & error helpers
+// ============================================================================
 
 /// Returns whether `error` is a Cosmos DB `410 Gone` partition split/merge sub-status (`1002`/`1007`/`1008`).
 pub(crate) fn is_partition_split_or_merge(error: &CosmosError) -> bool {
@@ -65,121 +54,16 @@ pub(crate) fn is_partition_split_or_merge(error: &CosmosError) -> bool {
             .is_some_and(|value| matches!(u16::from(value), 1002 | 1007 | 1008))
 }
 
-pub(crate) fn planning_split() -> CosmosError {
-    CosmosError::builder()
-        .with_status(crate::error::status_codes::PARTITION_KEY_RANGE_GONE)
-        .with_message("CFP planning requires explicit lease split recovery")
-        .build()
-}
+// ============================================================================
+// Split & merge recovery (step 1 -> step 4)
+// ============================================================================
 
-pub(crate) fn record_type(entry: &LeaseStoreEntry) -> Result<LeaseRecordType> {
-    let value: serde_json::Value = serde_json::from_slice(&entry.payload)?;
-    serde_json::from_value(
-        value
-            .get("record_type")
-            .cloned()
-            .ok_or_else(|| failure(format!("missing record_type in {}", entry.id)))?,
-    )
-    .map_err(|error| {
-        CosmosErrorBuilder::from_error(error.into())
-            .with_context(format!("invalid record_type in {}", entry.id))
-            .build()
-    })
-}
-
-fn decision(cancellation: &RunCancellation, parent: &str, message: &str) {
-    if let Some(reader) = cancellation.diagnostics() {
-        reader.event(
-            "cfp.topology_decision",
-            Some(DiagnosticPhase::TopologyRecovery),
-            Some(parent),
-            message,
-        );
-    }
-}
-
-fn validate_progress(
-    value: &Option<String>,
-    container_rid: &str,
-    change_feed_mode: ChangeFeedMode,
-    feed_range: &FeedRange,
-) -> Result<()> {
-    if let Some(token) = value {
-        ContinuationToken::from_string(token.clone()).for_cfp_range(
-            container_rid,
-            change_feed_mode == ChangeFeedMode::AllVersionsAndDeletes,
-            feed_range,
-            feed_range,
-        )?;
-    }
-    Ok(())
-}
-
-/// Lists and validates all coordination records in `workload_identity`, returning active leases.
-pub(super) async fn list_leases(
-    lease_store: &dyn ChangeFeedLeaseStore,
-    clock: &dyn Clock,
-    workload_identity: &str,
-    change_feed_mode: ChangeFeedMode,
-    cancellation: &RunCancellation,
-    deadline: Instant,
-) -> Result<Vec<LeaseDocument>> {
-    let mut entries = BTreeMap::new();
-    let mut continuation = None;
-    let mut seen = BTreeSet::new();
-    loop {
-        let page = retry(
-            lease_store,
-            clock,
-            deadline,
-            false,
-            None,
-            Some(cancellation),
-            || {
-                lease_store.list(
-                    workload_identity,
-                    continuation.as_deref(),
-                    NonZeroU32::new(1000).expect("nonzero page"),
-                )
-            },
-        )
-        .await?;
-        for entry in page.entries {
-            if entry.version.is_empty() {
-                return Err(failure("blank record version"));
-            }
-            entries.insert(entry.id.clone(), entry);
-        }
-        match page.continuation {
-            None => break,
-            Some(token) if token.trim().is_empty() || !seen.insert(token.clone()) => {
-                return Err(failure("invalid or looping lease listing continuation"));
-            }
-            Some(token) => continuation = Some(token),
-        }
-    }
-    let mut leases = Vec::new();
-    for entry in entries.values() {
-        cancellation.check()?;
-        match record_type(entry)? {
-            LeaseRecordType::Info => validate_marker(entry, workload_identity, change_feed_mode)?,
-            LeaseRecordType::InitializationClaim => {
-                validate_lock(entry, workload_identity, change_feed_mode)?;
-            }
-            LeaseRecordType::Lease => {
-                leases.push(validate_lease(entry, workload_identity, change_feed_mode)?)
-            }
-        }
-    }
-    Ok(leases)
-}
-
-/// Handles a partition split or merge for `acquisition`.
+/// Handles a partition split or merge for `owned_lease`.
 ///
 /// - Physical merge/remap (1 intersection): clears suspension and resumes normal polling.
 /// - Partition split (2+ intersections): creates all child leases inheriting persisted parent
 ///   progress, then conditionally deletes the parent lease.
-pub(crate) async fn recover(
+pub(crate) async fn recover_split_or_merge(
     source: &CosmosDriver,
     container: &ContainerReference,
     owned_lease: &Arc<OwnedLease>,
@@ -190,12 +74,16 @@ pub(crate) async fn recover(
         Some(owned_lease.lease_id()),
     );
     owned_lease.diagnostic_event(
-        "cfp.topology_decision",
+        DiagnosticEvent::TopologyDecision,
         DiagnosticPhase::TopologyRecovery,
         "Parent polling suspended. Validated successors will inherit only persisted parent progress; unsaved acknowledgments may replay.",
     );
     let result = diagnostic
-        .scope(recover_inner(source, container, owned_lease))
+        .scope(execute_split_or_merge_recovery(
+            source,
+            container,
+            owned_lease,
+        ))
         .await;
     diagnostic.finish(
         &result,
@@ -205,20 +93,23 @@ pub(crate) async fn recover(
     result
 }
 
-async fn recover_inner(
+async fn execute_split_or_merge_recovery(
     source: &CosmosDriver,
     container: &ContainerReference,
     owned_lease: &Arc<OwnedLease>,
 ) -> Result<()> {
-    let clock = owned_lease.clock.as_ref();
+    let clock = &owned_lease.clock;
     let cancellation = owned_lease.cancellation.as_ref();
 
-    // 1. Refresh online physical partition key ranges from Cosmos.
-    let resolved = refresh_online_ranges(source, container, clock, cancellation).await?;
+    // 1. Refresh online physical partition key ranges overlapping this parent lease.
+    let parent_range = owned_lease.feed_range();
+    let resolved =
+        fetch_online_overlapping_ranges(source, container, &parent_range, clock, cancellation)
+            .await?;
 
     // 2. Lock parent state (settling any in-flight renewal/checkpoint), clip intersections,
     //    and snapshot persisted parent progress.
-    let (children, change_feed_mode, expires, parent_id) = {
+    let (children, expires, parent_id) = {
         let state = cancellation
             .wait(ownership::bounded(
                 clock,
@@ -227,7 +118,7 @@ async fn recover_inner(
             ))
             .await?;
         if !owned_lease.can_mutate() {
-            return Err(failure("recovery acquisition ended"));
+            return Err(topology_conflict_error("recovery acquisition ended"));
         }
         let parent_range = &state.lease.feed_range;
         let mut children = Vec::new();
@@ -252,10 +143,15 @@ async fn recover_inner(
                             .map(|token| token.as_str().to_owned())
                     })
                     .transpose()?;
-                children.push(ChildPlan {
+                children.push(LeaseDocument {
                     id: lease_id(&intersection),
+                    record_type: LeaseRecordType::Lease,
+                    workload_identity: owned_lease.workload_identity.clone(),
+                    feed_mode: state.lease.feed_mode,
                     feed_range: intersection,
+                    owner: None,
                     continuation_token,
+                    last_heartbeat_at: None,
                     processed_at: state.lease.processed_at,
                 });
             }
@@ -267,17 +163,19 @@ async fn recover_inner(
         let mut cursor = parent_range.min_inclusive();
         for child in &children {
             if child.feed_range.min_inclusive() != cursor {
-                return Err(failure("incomplete topology has gap/overlap"));
+                return Err(topology_conflict_error(
+                    "incomplete topology has gap/overlap",
+                ));
             }
             cursor = child.feed_range.max_exclusive();
         }
         if cursor != parent_range.max_exclusive() || children.is_empty() {
-            return Err(failure("incomplete overlapping topology"));
+            return Err(topology_conflict_error("incomplete overlapping topology"));
         }
         if children.len() == 1 {
             owned_lease.resume_after_merge();
             owned_lease.diagnostic_event(
-                "cfp.topology_decision",
+                DiagnosticEvent::TopologyDecision,
                 DiagnosticPhase::TopologyRecovery,
                 "Physical remapping retains this logical lease's bounds and independent continuation; normal processing may resume.",
             );
@@ -291,42 +189,42 @@ async fn recover_inner(
             .last_heartbeat_at
             .expect("confirmed parent heartbeat")
             + EXPIRATION;
-        (
-            children,
-            state.lease.feed_mode,
-            expires,
-            state.lease.id.clone(),
-        )
+        (children, expires, state.lease.id.clone())
     };
 
     // 3. Create (or validate existing) every child lease before deleting the parent.
-    decision(
+    log_topology_decision(
         cancellation,
         &parent_id,
         "Replacement coverage validated. Creating child leases from persisted parent progress.",
     );
-    create_children(
-        owned_lease,
-        container.rid(),
-        &children,
-        change_feed_mode,
-        expires,
-    )
-    .await?;
+    create_child_leases(owned_lease, container.rid(), &children, expires).await?;
 
     // 4. All children are durably confirmed; conditionally delete the parent lease.
-    decision(
+    log_topology_decision(
         cancellation,
         &parent_id,
         "All child leases confirmed. Conditionally deleting the parent lease.",
     );
-    delete_parent(owned_lease).await
+    delete_split_parent_lease(owned_lease).await
 }
 
-async fn refresh_online_ranges(
+fn log_topology_decision(cancellation: &RunCancellation, parent: &str, message: &str) {
+    if let Some(reader) = cancellation.diagnostics() {
+        reader.event(
+            DiagnosticEvent::TopologyDecision,
+            Some(DiagnosticPhase::TopologyRecovery),
+            Some(parent),
+            message,
+        );
+    }
+}
+
+pub(super) async fn fetch_online_overlapping_ranges(
     source: &CosmosDriver,
     container: &ContainerReference,
-    clock: &dyn Clock,
+    parent_range: &FeedRange,
+    clock: &Clock,
     cancellation: &RunCancellation,
 ) -> Result<Vec<crate::models::partition_key_range::PartitionKeyRange>> {
     let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
@@ -335,9 +233,9 @@ async fn refresh_online_ranges(
         let result = cancellation
             .wait(ownership::bounded(clock, deadline, async {
                 source
-                    .resolve_all_partition_key_ranges(container, true)
+                    .resolve_overlapping_partition_key_ranges(container, parent_range, true)
                     .await?
-                    .ok_or_else(|| failure("topology unavailable during recovery"))
+                    .ok_or_else(|| topology_conflict_error("topology unavailable during recovery"))
             }))
             .await;
         match result {
@@ -351,7 +249,7 @@ async fn refresh_online_ranges(
             }
             Ok(_) => {
                 if attempt == 5 {
-                    return Err(failure(
+                    return Err(topology_conflict_error(
                         "topology has not converged to online replacement ranges",
                     ));
                 }
@@ -376,18 +274,17 @@ async fn refresh_online_ranges(
             }
         }
     }
-    Err(failure("topology refresh exhausted"))
+    Err(topology_conflict_error("topology refresh exhausted"))
 }
 
-async fn create_children(
+async fn create_child_leases(
     owned_lease: &Arc<OwnedLease>,
     container_rid: &str,
-    children: &[ChildPlan],
-    change_feed_mode: ChangeFeedMode,
+    children: &[LeaseDocument],
     expires: OffsetDateTime,
 ) -> Result<()> {
     let lease_store = owned_lease.lease_store.as_ref();
-    let clock = owned_lease.clock.as_ref();
+    let clock = &owned_lease.clock;
     let cancellation = owned_lease.cancellation.as_ref();
     let workload_identity = &owned_lease.workload_identity;
     let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
@@ -395,20 +292,11 @@ async fn create_children(
     for child in children {
         cancellation.check()?;
         if !owned_lease.can_mutate() {
-            return Err(failure("split authority ended before child creation"));
+            return Err(topology_conflict_error(
+                "split authority ended before child creation",
+            ));
         }
-        let lease = LeaseDocument {
-            id: child.id.clone(),
-            record_type: LeaseRecordType::Lease,
-            workload_identity: workload_identity.clone(),
-            feed_mode: change_feed_mode,
-            feed_range: child.feed_range.clone(),
-            owner: None,
-            continuation_token: child.continuation_token.clone(),
-            last_heartbeat_at: None,
-            processed_at: child.processed_at,
-        };
-        let payload = serde_json::to_vec(&lease)?;
+        let payload = serde_json::to_vec(child)?;
         match retry(
             lease_store,
             clock,
@@ -422,19 +310,21 @@ async fn create_children(
         {
             Ok(LeaseStoreMutation::Applied(version)) if !version.is_empty() => {}
             Ok(LeaseStoreMutation::AlreadyExists) => {
-                validate_existing_child(
+                read_and_validate_existing_child_lease(
                     lease_store,
                     clock,
                     deadline,
-                    workload_identity,
                     container_rid,
-                    change_feed_mode,
                     child,
                     cancellation,
                 )
                 .await?;
             }
-            Ok(_) => return Err(failure("invalid child lease create outcome")),
+            Ok(_) => {
+                return Err(topology_conflict_error(
+                    "invalid child lease create outcome",
+                ));
+            }
             Err(error)
                 if lease_store.classify_error(&error).write_outcome
                     == LeaseStoreWriteOutcome::Unknown
@@ -454,15 +344,7 @@ async fn create_children(
                 )
                 .await?;
                 match entry {
-                    Some(entry) => {
-                        validate_existing_child_entry(
-                            &entry,
-                            workload_identity,
-                            container_rid,
-                            change_feed_mode,
-                            child,
-                        )?;
-                    }
+                    Some(entry) => validate_existing_child_lease(&entry, container_rid, child)?,
                     None => return Err(error),
                 }
             }
@@ -472,15 +354,12 @@ async fn create_children(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn validate_existing_child(
+async fn read_and_validate_existing_child_lease(
     lease_store: &dyn ChangeFeedLeaseStore,
-    clock: &dyn Clock,
+    clock: &Clock,
     deadline: Instant,
-    workload_identity: &str,
     container_rid: &str,
-    change_feed_mode: ChangeFeedMode,
-    child: &ChildPlan,
+    child: &LeaseDocument,
     cancellation: &RunCancellation,
 ) -> Result<()> {
     let entry = retry(
@@ -490,41 +369,54 @@ async fn validate_existing_child(
         false,
         None,
         Some(cancellation),
-        || lease_store.read(workload_identity, &child.id),
+        || lease_store.read(&child.workload_identity, &child.id),
     )
     .await?
-    .ok_or_else(|| failure("child lease create conflict without a readable lease"))?;
-    validate_existing_child_entry(
-        &entry,
-        workload_identity,
-        container_rid,
-        change_feed_mode,
-        child,
-    )
+    .ok_or_else(|| {
+        topology_conflict_error("child lease create conflict without a readable lease")
+    })?;
+    validate_existing_child_lease(&entry, container_rid, child)
 }
 
-fn validate_existing_child_entry(
+fn validate_existing_child_lease(
     entry: &LeaseStoreEntry,
-    workload_identity: &str,
     container_rid: &str,
-    change_feed_mode: ChangeFeedMode,
-    child: &ChildPlan,
+    child: &LeaseDocument,
 ) -> Result<()> {
-    let lease = validate_lease(entry, workload_identity, change_feed_mode)?;
+    let lease = validate_lease(entry, &child.workload_identity, child.feed_mode)?;
     if lease.feed_range != child.feed_range {
-        return Err(failure("existing child lease range mismatch"));
+        return Err(topology_conflict_error(
+            "existing child lease range mismatch",
+        ));
     }
-    validate_progress(
+    validate_child_continuation_token(
         &lease.continuation_token,
         container_rid,
-        change_feed_mode,
+        child.feed_mode,
         &child.feed_range,
     )
 }
 
-async fn delete_parent(owned_lease: &Arc<OwnedLease>) -> Result<()> {
+fn validate_child_continuation_token(
+    value: &Option<String>,
+    container_rid: &str,
+    change_feed_mode: ChangeFeedMode,
+    feed_range: &FeedRange,
+) -> Result<()> {
+    if let Some(token) = value {
+        ContinuationToken::from_string(token.clone()).for_cfp_range(
+            container_rid,
+            change_feed_mode == ChangeFeedMode::AllVersionsAndDeletes,
+            feed_range,
+            feed_range,
+        )?;
+    }
+    Ok(())
+}
+
+async fn delete_split_parent_lease(owned_lease: &Arc<OwnedLease>) -> Result<()> {
     let lease_store = owned_lease.lease_store.as_ref();
-    let clock = owned_lease.clock.as_ref();
+    let clock = &owned_lease.clock;
     let cancellation = owned_lease.cancellation.as_ref();
     let workload_identity = &owned_lease.workload_identity;
     let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
@@ -535,7 +427,9 @@ async fn delete_parent(owned_lease: &Arc<OwnedLease>) -> Result<()> {
         }))
         .await?;
     if !owned_lease.can_mutate() {
-        return Err(failure("split authority ended before parent deletion"));
+        return Err(topology_conflict_error(
+            "split authority ended before parent deletion",
+        ));
     }
     owned_lease.deadline(&state, LEASE_OPERATION_TIMEOUT)?;
     let expires = state
@@ -585,10 +479,12 @@ async fn delete_parent(owned_lease: &Arc<OwnedLease>) -> Result<()> {
     match outcome {
         Ok(LeaseStoreMutation::Applied(()) | LeaseStoreMutation::NotFound) => {
             guard.confirmed = true;
-            owned_lease.retire();
+            owned_lease.mark_deleted();
             Ok(())
         }
-        Ok(_) => Err(failure("parent lease deletion condition failed")),
+        Ok(_) => Err(topology_conflict_error(
+            "parent lease deletion condition failed",
+        )),
         Err(error) => {
             if cancellation.is_requested()
                 && lease_store.classify_error(&error).write_outcome

@@ -677,7 +677,7 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
                 source_container,
                 lease_store,
                 driver::processor::ChangeFeedStartOptions {
-                    bootstrap: driver::bootstrap::BootstrapOptions {
+                    bootstrap: driver::processor::bootstrap::BootstrapOptions {
                         workload_name: workload.clone(),
                         worker_name: "worker".into(),
                         feed_mode: ChangeFeedMode::LatestVersion,

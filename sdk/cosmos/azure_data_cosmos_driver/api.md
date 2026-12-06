@@ -175,94 +175,15 @@ pub mod binary_json {
 }
 #[cfg(feature = "unstable_change_feed_processor")]
 pub mod change_feed {
-    pub struct CosmosLeaseStore {
-    }
-    impl CosmosLeaseStore {
-        pub fn new(driver: Arc<CosmosDriver>, container: ContainerReference) -> Self;
-        pub async fn validate(&self) -> Result<()>;
-    }
-    #[async_trait]
-    impl ChangeFeedLeaseStore for CosmosLeaseStore {
-        fn classify_error(&self, error: &CosmosError) -> LeaseStoreErrorClassification;
-        async fn create(&self, namespace: &str, id: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
-        async fn delete(&self, namespace: &str, id: &str, expected_version: &str) -> Result<LeaseStoreMutation<()>>;
-        async fn list(&self, namespace: &str, continuation: Option<&str>, limit: NonZeroU32) -> Result<LeaseStorePage>;
-        async fn read(&self, namespace: &str, id: &str) -> Result<Option<LeaseStoreEntry>>;
-        async fn replace(&self, namespace: &str, id: &str, expected_version: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
-    }
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct LeaseStoreEntry {
-        pub id: String,
-        pub payload: Vec<u8>,
-        pub version: String,
-    }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct LeaseStoreErrorClassification {
-        pub retry_disposition: LeaseStoreRetryDisposition,
-        pub write_outcome: LeaseStoreWriteOutcome,
-    }
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct LeaseStorePage {
-        pub entries: Vec<LeaseStoreEntry>,
-        pub continuation: Option<String>,
-    }
-    pub enum ChangeFeedLeaseStoreTarget {
-        Cosmos(std::sync::Arc<CosmosLeaseStore>),
-        Custom(std::sync::Arc<dyn ChangeFeedLeaseStore>),
-    }
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub enum LeaseStoreMutation<T> {
-        Applied(T),
-        AlreadyExists,
-        NotFound,
-        VersionMismatch,
-    }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum LeaseStoreRetryDisposition {
-        Retriable,
-        NonRetriable,
-    }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum LeaseStoreWriteOutcome {
-        NotApplied,
-        Unknown,
-    }
-    #[async_trait]
-    pub trait ChangeFeedLeaseStore: Send + Sync {
-        fn classify_error(&self, error: &CosmosError) -> LeaseStoreErrorClassification;
-        async fn create(&self, namespace: &str, id: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
-        async fn delete(&self, namespace: &str, id: &str, expected_version: &str) -> Result<LeaseStoreMutation<()>>;
-        async fn list(&self, namespace: &str, continuation: Option<&str>, limit: NonZeroU32) -> Result<LeaseStorePage>;
-        async fn read(&self, namespace: &str, id: &str) -> Result<Option<LeaseStoreEntry>>;
-        async fn replace(&self, namespace: &str, id: &str, expected_version: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
-    }
-    pub mod bootstrap {
-        pub async fn bootstrap_workload(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, lease_store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: BootstrapOptions) -> crate::Result<()>;
-        pub struct BootstrapOptions {
-            pub workload_name: String,
-            pub worker_name: String,
-            pub feed_mode: crate::models::ChangeFeedMode,
-            pub bootstrap_timeout: std::time::Duration,
-            pub verify_lease_coverage: bool,
-        }
-    }
-    pub mod estimator {
-        pub struct ChangeFeedEstimator {
-        }
-        impl ChangeFeedEstimator {
-            pub async fn current_state(&self) -> Result<Vec<ChangeFeedProcessorState>>;
-            pub async fn estimated_lag(&self) -> Result<u64>;
-            pub fn new<impl Into<String>: Into<String>>(source: Arc<CosmosDriver>, container: ContainerReference, lease_store_target: ChangeFeedLeaseStoreTarget, workload_name: impl Into<String>, change_feed_mode: ChangeFeedMode) -> Result<Self>;
-        }
-        #[derive(Clone, Debug, Eq, PartialEq)]
-        pub struct ChangeFeedProcessorState {
-        }
-        impl ChangeFeedProcessorState {
-            pub fn estimated_lag(&self) -> u64;
-            pub fn lease_token(&self) -> &str;
-            pub fn owner(&self) -> Option<&str>;
-        }
-    }
+    pub use azure_data_cosmos_driver::change_feed::processor::lease_store::ChangeFeedLeaseStore;
+    pub use azure_data_cosmos_driver::change_feed::processor::lease_store::ChangeFeedLeaseStoreTarget;
+    pub use azure_data_cosmos_driver::change_feed::processor::cosmos_lease_store::CosmosLeaseStore;
+    pub use azure_data_cosmos_driver::change_feed::processor::lease_store::LeaseStoreEntry;
+    pub use azure_data_cosmos_driver::change_feed::processor::lease_store::LeaseStoreErrorClassification;
+    pub use azure_data_cosmos_driver::change_feed::processor::lease_store::LeaseStoreMutation;
+    pub use azure_data_cosmos_driver::change_feed::processor::lease_store::LeaseStorePage;
+    pub use azure_data_cosmos_driver::change_feed::processor::lease_store::LeaseStoreRetryDisposition;
+    pub use azure_data_cosmos_driver::change_feed::processor::lease_store::LeaseStoreWriteOutcome;
     pub mod processor {
         pub struct ChangeFeedBatch {
         }
@@ -274,6 +195,13 @@ pub mod change_feed {
             pub async fn observe_deserialization<T, impl std::future::Future<Output = Result<T>>: std::future::Future<Output = Result<T>>>(&self, lease_id: &str, future: impl std::future::Future<Output = Result<T>>) -> Result<T>;
             pub fn response(&self) -> Option<&CosmosResponse>;
             pub fn take_response(&mut self) -> Option<CosmosResponse>;
+        }
+        pub struct ChangeFeedEstimator {
+        }
+        impl ChangeFeedEstimator {
+            pub async fn current_state(&self) -> Result<Vec<ChangeFeedProcessorState>>;
+            pub async fn estimated_lag(&self) -> Result<u64>;
+            pub fn new<impl Into<String>: Into<String>>(source: Arc<CosmosDriver>, container: ContainerReference, lease_store_target: ChangeFeedLeaseStoreTarget, workload_name: impl Into<String>, change_feed_mode: ChangeFeedMode) -> Result<Self>;
         }
         pub struct ChangeFeedProcessingOptions {
             pub start: crate::models::ChangeFeedStartFrom,
@@ -302,9 +230,88 @@ pub mod change_feed {
         impl Drop for ChangeFeedProcessor {
             fn drop(&mut self);
         }
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct ChangeFeedProcessorState {
+        }
+        impl ChangeFeedProcessorState {
+            pub fn estimated_lag(&self) -> u64;
+            pub fn lease_token(&self) -> &str;
+            pub fn owner(&self) -> Option<&str>;
+        }
         pub struct ChangeFeedStartOptions {
-            pub bootstrap: crate::change_feed::bootstrap::BootstrapOptions,
+            pub bootstrap: crate::change_feed::processor::bootstrap::BootstrapOptions,
             pub processing: ChangeFeedProcessingOptions,
+        }
+        pub struct CosmosLeaseStore {
+        }
+        impl CosmosLeaseStore {
+            pub fn new(driver: Arc<CosmosDriver>, container: ContainerReference) -> Self;
+            pub async fn validate(&self) -> Result<()>;
+        }
+        #[async_trait]
+        impl ChangeFeedLeaseStore for CosmosLeaseStore {
+            fn classify_error(&self, error: &CosmosError) -> LeaseStoreErrorClassification;
+            async fn create(&self, namespace: &str, id: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
+            async fn delete(&self, namespace: &str, id: &str, expected_version: &str) -> Result<LeaseStoreMutation<()>>;
+            async fn list(&self, namespace: &str, continuation: Option<&str>, limit: NonZeroU32) -> Result<LeaseStorePage>;
+            async fn read(&self, namespace: &str, id: &str) -> Result<Option<LeaseStoreEntry>>;
+            async fn replace(&self, namespace: &str, id: &str, expected_version: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
+        }
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct LeaseStoreEntry {
+            pub id: String,
+            pub payload: Vec<u8>,
+            pub version: String,
+        }
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub struct LeaseStoreErrorClassification {
+            pub retry_disposition: LeaseStoreRetryDisposition,
+            pub write_outcome: LeaseStoreWriteOutcome,
+        }
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct LeaseStorePage {
+            pub entries: Vec<LeaseStoreEntry>,
+            pub continuation: Option<String>,
+        }
+        pub enum ChangeFeedLeaseStoreTarget {
+            Cosmos(std::sync::Arc<crate::change_feed::CosmosLeaseStore>),
+            Custom(std::sync::Arc<dyn ChangeFeedLeaseStore>),
+        }
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub enum LeaseStoreMutation<T> {
+            Applied(T),
+            AlreadyExists,
+            NotFound,
+            VersionMismatch,
+        }
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum LeaseStoreRetryDisposition {
+            Retriable,
+            NonRetriable,
+        }
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum LeaseStoreWriteOutcome {
+            NotApplied,
+            Unknown,
+        }
+        #[async_trait]
+        pub trait ChangeFeedLeaseStore: Send + Sync {
+            fn classify_error(&self, error: &CosmosError) -> LeaseStoreErrorClassification;
+            async fn create(&self, namespace: &str, id: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
+            async fn delete(&self, namespace: &str, id: &str, expected_version: &str) -> Result<LeaseStoreMutation<()>>;
+            async fn list(&self, namespace: &str, continuation: Option<&str>, limit: NonZeroU32) -> Result<LeaseStorePage>;
+            async fn read(&self, namespace: &str, id: &str) -> Result<Option<LeaseStoreEntry>>;
+            async fn replace(&self, namespace: &str, id: &str, expected_version: &str, payload: Vec<u8>) -> Result<LeaseStoreMutation<String>>;
+        }
+        pub mod bootstrap {
+            pub async fn bootstrap_workload(driver: std::sync::Arc<crate::CosmosDriver>, container: crate::models::ContainerReference, lease_store: std::sync::Arc<dyn ChangeFeedLeaseStore>, options: BootstrapOptions) -> crate::Result<()>;
+            pub struct BootstrapOptions {
+                pub workload_name: String,
+                pub worker_name: String,
+                pub feed_mode: crate::models::ChangeFeedMode,
+                pub bootstrap_timeout: std::time::Duration,
+                pub verify_lease_coverage: bool,
+            }
         }
         pub mod cancellation {
             pub struct RunCancellation {

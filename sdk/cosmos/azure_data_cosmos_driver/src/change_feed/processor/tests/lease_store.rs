@@ -3,11 +3,10 @@
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
 
-use super::{
-    ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreErrorClassification, LeaseStoreMutation,
-    LeaseStorePage, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
+use crate::change_feed::{
+    self as driver, ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreErrorClassification,
+    LeaseStoreMutation, LeaseStorePage, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
 };
-use crate::change_feed as driver;
 use crate::{CosmosError, CosmosStatus};
 use async_trait::async_trait;
 use azure_core::http::StatusCode;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use azure_core::http::StatusCode;
 use azure_data_cosmos_driver::change_feed::{
-    estimator::{ChangeFeedEstimator as DriverChangeFeedEstimator, ChangeFeedProcessorState},
+    processor::{ChangeFeedEstimator as DriverChangeFeedEstimator, ChangeFeedProcessorState},
     ChangeFeedLeaseStoreTarget, CosmosLeaseStore,
 };
 

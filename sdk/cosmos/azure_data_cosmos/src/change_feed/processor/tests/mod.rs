@@ -25,7 +25,7 @@ use azure_core::{
 use azure_data_cosmos_driver::{
     change_feed::{
         self as driver,
-        bootstrap::{test_support::BootstrapTestContext, BootstrapOptions},
+        processor::bootstrap::{test_support::BootstrapTestContext, BootstrapOptions},
         ChangeFeedLeaseStore, CosmosLeaseStore, LeaseStoreEntry, LeaseStoreErrorClassification,
         LeaseStoreMutation, LeaseStorePage, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
     },
@@ -52,6 +52,7 @@ use crate::{
     CosmosStatus, Result, RoutingStrategy,
 };
 
+mod builder;
 #[cfg(feature = "fault_injection")]
 mod deferred;
 #[cfg(feature = "fault_injection")]

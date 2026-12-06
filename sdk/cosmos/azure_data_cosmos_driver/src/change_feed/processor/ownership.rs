@@ -19,10 +19,9 @@ use std::{
 
 use super::{
     checkpoint::CheckpointState,
-    diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase},
+    diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, DiagnosticEvent, Phase},
 };
 use async_lock::Mutex;
-use async_trait::async_trait;
 use azure_core::{async_runtime::get_async_runtime, http::StatusCode};
 use futures::{
     channel::oneshot,
@@ -34,18 +33,23 @@ use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
-        bootstrap::{lease_id, validate_lease, LeaseDocument, WORKLOAD_IDENTITY_SEPARATOR},
-        processor::cancellation::RunCancellation,
-        topology, ChangeFeedLeaseStore, LeaseStoreMutation, LeaseStoreRetryDisposition,
+        processor::{
+            bootstrap::WORKLOAD_IDENTITY_SEPARATOR,
+            cancellation::RunCancellation,
+            errors::with_status as failure,
+            lease_store::{lease_id, list_leases, validate_lease, LeaseDocument},
+        },
+        ChangeFeedLeaseStore, LeaseStoreMutation, LeaseStoreRetryDisposition,
         LeaseStoreWriteOutcome, LEASE_OPERATION_TIMEOUT,
     },
+    clock::Clock,
     models::ChangeFeedMode,
-    CosmosError, CosmosErrorBuilder, CosmosStatus, Result,
+    CosmosError, CosmosErrorBuilder, Result,
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const ACQUIRE_INTERVAL: Duration = Duration::from_secs(10);
-pub(in crate::change_feed) const EXPIRATION: time::Duration = time::Duration::seconds(90);
+pub(super) const EXPIRATION: time::Duration = time::Duration::seconds(90);
 
 // ============================================================================
 // Ownership manager & per-lease background task
@@ -61,7 +65,7 @@ pub struct LeaseOwnershipManager {
     stopped: AtomicBool,
     cancellation: Arc<RunCancellation>,
     lease_store: Arc<dyn ChangeFeedLeaseStore>,
-    clock: Arc<dyn Clock>,
+    clock: Clock,
     workload_identity: String,
     worker: String,
     change_feed_mode: ChangeFeedMode,
@@ -74,7 +78,7 @@ impl LeaseOwnershipManager {
     /// spawning independent renewal tasks and cleaning up on startup failure.
     pub(crate) async fn start(
         lease_store: Arc<dyn ChangeFeedLeaseStore>,
-        clock: Arc<dyn Clock>,
+        clock: Clock,
         workload_identity: String,
         worker: String,
         change_feed_mode: ChangeFeedMode,
@@ -126,9 +130,9 @@ impl LeaseOwnershipManager {
 
     /// Acquires all unowned or expired leases not already actively held by this manager.
     pub(super) async fn acquire_available(&self) -> Result<Vec<Arc<OwnedLease>>> {
-        let all_lease_documents = topology::list_leases(
+        let all_lease_documents = list_leases(
             self.lease_store.as_ref(),
-            self.clock.as_ref(),
+            &self.clock,
             &self.workload_identity,
             self.change_feed_mode,
             &self.cancellation,
@@ -262,8 +266,8 @@ impl LeaseOwnershipManager {
     }
 
     /// Returns the clock used by this ownership manager.
-    pub(super) fn clock(&self) -> &dyn Clock {
-        self.clock.as_ref()
+    pub(super) fn clock(&self) -> &Clock {
+        &self.clock
     }
 
     /// Returns snapshots of all currently tracked owned leases.
@@ -315,7 +319,7 @@ impl LeaseOwnershipManager {
     /// Registers an owned lease and spawns its independent renewal task.
     fn spawn_lease_renewal(&self, owned_lease: Arc<OwnedLease>, id: String) {
         owned_lease.diagnostic_event(
-            "cfp.ownership_changed",
+            DiagnosticEvent::OwnershipChanged,
             DiagnosticPhase::Acquisition,
             "Lease acquisition confirmed; normal processing is eligible.",
         );
@@ -425,7 +429,7 @@ pub(super) enum LeaseLifecycle {
     /// admitted, while confirmed authority is retained until conditional release finishes.
     Releasing = 3,
     /// Parent lease was deleted after a split; the renewal task exits `Ok(())` without release.
-    Retired = 4,
+    Deleted = 4,
     /// Ownership ended (expired, lost, failed, aborted, or released).
     Ended = 5,
 }
@@ -437,40 +441,40 @@ impl LeaseLifecycle {
             1 => Self::Suspended,
             2 => Self::Splitting,
             3 => Self::Releasing,
-            4 => Self::Retired,
+            4 => Self::Deleted,
             _ => Self::Ended,
         }
     }
 }
 
 /// Serialized lease document, optimistic concurrency token, and next renewal deadline.
-pub(in crate::change_feed) struct OwnedLeaseState {
-    pub(in crate::change_feed) lease: LeaseDocument,
-    pub(in crate::change_feed) optimistic_concurrency_token: String,
+pub(super) struct OwnedLeaseState {
+    pub(super) lease: LeaseDocument,
+    pub(super) optimistic_concurrency_token: String,
     pub(super) next_renewal: Instant,
 }
 
 /// Confirmed ownership handle for one logical partition lease.
 pub(crate) struct OwnedLease {
-    pub(in crate::change_feed) lease_store: Arc<dyn ChangeFeedLeaseStore>,
-    pub(in crate::change_feed) clock: Arc<dyn Clock>,
-    pub(in crate::change_feed) workload_identity: String,
-    pub(in crate::change_feed) state: Mutex<OwnedLeaseState>,
+    pub(super) lease_store: Arc<dyn ChangeFeedLeaseStore>,
+    pub(super) clock: Clock,
+    pub(super) workload_identity: String,
+    pub(super) state: Mutex<OwnedLeaseState>,
     lifecycle: AtomicU8,
-    pub(in crate::change_feed) cancellation: Arc<RunCancellation>,
+    pub(super) cancellation: Arc<RunCancellation>,
     pub(super) termination: std::sync::Mutex<Option<CosmosError>>,
     pub(super) checkpoint_state: std::sync::Mutex<CheckpointState>,
 }
 
 /// Drop guard that ends ownership if an in-flight mutation is not confirmed.
-pub(in crate::change_feed) struct MutationGuard<'a> {
+pub(super) struct MutationGuard<'a> {
     owned_lease: &'a OwnedLease,
-    pub(in crate::change_feed) confirmed: bool,
+    pub(super) confirmed: bool,
 }
 
 impl<'a> MutationGuard<'a> {
     /// Creates an unconfirmed guard that will end ownership on drop unless `confirmed` is set.
-    pub(in crate::change_feed) fn new(owned_lease: &'a OwnedLease) -> Self {
+    pub(super) fn new(owned_lease: &'a OwnedLease) -> Self {
         Self {
             owned_lease,
             confirmed: false,
@@ -478,7 +482,7 @@ impl<'a> MutationGuard<'a> {
     }
 
     /// Creates an initially confirmed guard (used when a write is not yet issued).
-    pub(in crate::change_feed) fn confirmed(owned_lease: &'a OwnedLease) -> Self {
+    pub(super) fn confirmed(owned_lease: &'a OwnedLease) -> Self {
         Self {
             owned_lease,
             confirmed: true,
@@ -533,7 +537,7 @@ impl OwnedLease {
     #[cfg(feature = "__internal_mocking")]
     async fn acquire(
         lease_store: Arc<dyn ChangeFeedLeaseStore>,
-        clock: Arc<dyn Clock>,
+        clock: Clock,
         workload_identity: &str,
         worker: &str,
         change_feed_mode: ChangeFeedMode,
@@ -554,7 +558,7 @@ impl OwnedLease {
     /// Conditionally acquires an unowned or expired lease and confirms its initial heartbeat.
     async fn acquire_with_cancellation(
         lease_store: Arc<dyn ChangeFeedLeaseStore>,
-        clock: Arc<dyn Clock>,
+        clock: Clock,
         workload_identity: &str,
         worker: &str,
         change_feed_mode: ChangeFeedMode,
@@ -577,7 +581,7 @@ impl OwnedLease {
                 let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
                 let entry = retry(
                     lease_store.as_ref(),
-                    clock.as_ref(),
+                    &clock,
                     deadline,
                     false,
                     None,
@@ -604,7 +608,7 @@ impl OwnedLease {
                 let version = applied(
                     retry(
                         lease_store.as_ref(),
-                        clock.as_ref(),
+                        &clock,
                         deadline,
                         true,
                         Some(lease.last_heartbeat_at.expect("acquisition heartbeat") + EXPIRATION),
@@ -649,7 +653,7 @@ impl OwnedLease {
     /// Constructs a confirmed `OwnedLease` with its initial renewal schedule and progress state.
     fn confirmed(
         lease_store: Arc<dyn ChangeFeedLeaseStore>,
-        clock: Arc<dyn Clock>,
+        clock: Clock,
         workload_identity: &str,
         lease: LeaseDocument,
         optimistic_concurrency_token: String,
@@ -686,7 +690,7 @@ impl OwnedLease {
     }
 
     /// Returns whether this lease may perform heartbeat renewals or split recovery mutations.
-    pub(in crate::change_feed) fn can_mutate(&self) -> bool {
+    pub(super) fn can_mutate(&self) -> bool {
         matches!(
             self.lifecycle(),
             LeaseLifecycle::Active | LeaseLifecycle::Suspended | LeaseLifecycle::Splitting
@@ -720,8 +724,8 @@ impl OwnedLease {
     }
 
     /// Returns whether this parent lease was deleted after a split.
-    pub(super) fn is_retired(&self) -> bool {
-        self.lifecycle() == LeaseLifecycle::Retired
+    pub(super) fn is_deleted(&self) -> bool {
+        self.lifecycle() == LeaseLifecycle::Deleted
     }
 
     /// Suspends polling (`Active` -> `Suspended`) while resolving a `410 Gone` topology event.
@@ -735,7 +739,7 @@ impl OwnedLease {
     }
 
     /// Resumes polling (`Suspended` -> `Active`) after a physical merge preserves this lease.
-    pub(in crate::change_feed) fn resume_after_merge(&self) {
+    pub(super) fn resume_after_merge(&self) {
         let _ = self.lifecycle.compare_exchange(
             LeaseLifecycle::Suspended as u8,
             LeaseLifecycle::Active as u8,
@@ -745,7 +749,7 @@ impl OwnedLease {
     }
 
     /// Freezes parent checkpoints (`Active | Suspended` -> `Splitting`) once child creation begins.
-    pub(in crate::change_feed) fn begin_split(&self) {
+    pub(super) fn begin_split(&self) {
         let mut current = self.lifecycle.load(Ordering::SeqCst);
         while matches!(
             LeaseLifecycle::from_u8(current),
@@ -782,14 +786,14 @@ impl OwnedLease {
         }
     }
 
-    /// Marks this parent lease terminally retired after confirmed split deletion.
-    pub(in crate::change_feed) fn retire(&self) {
+    /// Marks this parent lease deleted after confirmed split deletion.
+    pub(super) fn mark_deleted(&self) {
         self.lifecycle
-            .store(LeaseLifecycle::Retired as u8, Ordering::SeqCst);
+            .store(LeaseLifecycle::Deleted as u8, Ordering::SeqCst);
     }
 
     /// Ends confirmed ownership (`Active | Suspended | Splitting | Releasing` -> `Ended`),
-    /// preserving `Retired` once a split parent has been deleted.
+    /// preserving `Deleted` once a split parent has been deleted.
     pub(super) fn end_ownership(&self) {
         let mut current = self.lifecycle.load(Ordering::SeqCst);
         while matches!(
@@ -813,10 +817,10 @@ impl OwnedLease {
 
     // --- Renewal loop & heartbeats ---
 
-    /// Drives periodic heartbeats until retired, canceled, or released.
+    /// Drives periodic heartbeats until deleted, canceled, or released.
     async fn run(&self, mut stop: oneshot::Receiver<()>) -> Result<()> {
         loop {
-            if self.is_retired() {
+            if self.is_deleted() {
                 return Ok(());
             }
             if self.cancellation.is_requested() {
@@ -852,7 +856,7 @@ impl OwnedLease {
                 Either::Left(_) => {}
             }
             let heartbeat = Box::pin(self.heartbeat());
-            if self.is_retired() {
+            if self.is_deleted() {
                 return Ok(());
             }
             let signal = async {
@@ -913,7 +917,7 @@ impl OwnedLease {
         );
         if result.is_err() && !self.has_authority() {
             self.diagnostic_event(
-                "cfp.ownership_changed",
+                DiagnosticEvent::OwnershipChanged,
                 DiagnosticPhase::Renewal,
                 "Ownership ended after renewal failure; no refreshed-version release is authorized.",
             );
@@ -924,7 +928,7 @@ impl OwnedLease {
     /// Conditionally replaces the lease with a fresh UTC `last_heartbeat_at` under `state` lock.
     async fn heartbeat_mutation(&self, draining: bool) -> Result<()> {
         let operation_deadline = self.clock.now() + LEASE_OPERATION_TIMEOUT;
-        let lock = bounded(self.clock.as_ref(), operation_deadline, async {
+        let lock = bounded(&self.clock, operation_deadline, async {
             Ok(self.state.lock().await)
         });
         let mut state = if draining {
@@ -955,7 +959,7 @@ impl OwnedLease {
         let issued = AtomicBool::new(false);
         let result = retry(
             self.lease_store.as_ref(),
-            self.clock.as_ref(),
+            &self.clock,
             deadline,
             true,
             Some(state.lease.last_heartbeat_at.expect("confirmed heartbeat") + EXPIRATION),
@@ -1013,11 +1017,7 @@ impl OwnedLease {
     }
 
     /// Computes a monotonic operation deadline capped by `EXPIRATION`, failing if already expired.
-    pub(in crate::change_feed) fn deadline(
-        &self,
-        state: &OwnedLeaseState,
-        budget: Duration,
-    ) -> Result<Instant> {
+    pub(super) fn deadline(&self, state: &OwnedLeaseState, budget: Duration) -> Result<Instant> {
         let expires = state
             .lease
             .last_heartbeat_at
@@ -1039,7 +1039,7 @@ impl OwnedLease {
 
     /// Settles in-flight checkpoints (or drains Deferred progress) and conditionally releases ownership.
     async fn finish_run(&self) -> Result<()> {
-        if self.is_retired() {
+        if self.is_deleted() {
             return Ok(());
         }
         if self.is_deferred() {
@@ -1083,7 +1083,7 @@ impl OwnedLease {
         // Account for its original settlement without extending the cleanup deadline.
         let mut guard = MutationGuard::new(self);
         let state = bounded(
-            self.clock.as_ref(),
+            &self.clock,
             self.clock.now() + LEASE_OPERATION_TIMEOUT,
             async { Ok(self.state.lock().await) },
         )
@@ -1114,7 +1114,7 @@ impl OwnedLease {
         );
         if result.is_ok() {
             self.diagnostic_event(
-                "cfp.ownership_changed",
+                DiagnosticEvent::OwnershipChanged,
                 DiagnosticPhase::Release,
                 "Conditional lease release confirmed.",
             );
@@ -1126,10 +1126,8 @@ impl OwnedLease {
     async fn release_mutation(&self, deadline: Instant) -> Result<()> {
         self.request_release();
         let _guard = MutationGuard::new(self);
-        let mut state = bounded(self.clock.as_ref(), deadline, async {
-            Ok(self.state.lock().await)
-        })
-        .await?;
+        let mut state =
+            bounded(&self.clock, deadline, async { Ok(self.state.lock().await) }).await?;
         if !self.has_authority() {
             if let Some(error) = self
                 .termination
@@ -1151,7 +1149,7 @@ impl OwnedLease {
         let optimistic_concurrency_token = applied(
             retry(
                 self.lease_store.as_ref(),
-                self.clock.as_ref(),
+                &self.clock,
                 deadline,
                 true,
                 Some(state.lease.last_heartbeat_at.expect("confirmed heartbeat") + EXPIRATION),
@@ -1177,7 +1175,7 @@ impl OwnedLease {
     /// Emits a structured diagnostic event tagged with this acquisition's lease ID.
     pub(crate) fn diagnostic_event(
         &self,
-        event: &'static str,
+        event: DiagnosticEvent,
         phase: DiagnosticPhase,
         message: &str,
     ) {
@@ -1186,46 +1184,24 @@ impl OwnedLease {
         }
     }
 
+    /// Returns this acquisition's immutable logical EPK range.
+    pub(super) fn feed_range(&self) -> crate::models::FeedRange {
+        self.checkpoint_state
+            .lock()
+            .expect("checkpoint_state mutex")
+            .feed_range
+            .clone()
+    }
+
     /// Returns this acquisition's deterministic `<min>-<max>` lease token.
     pub(crate) fn lease_id(&self) -> String {
-        lease_id(
-            &self
-                .checkpoint_state
-                .lock()
-                .expect("checkpoint_state mutex")
-                .feed_range,
-        )
+        lease_id(&self.feed_range())
     }
 }
 
 // ============================================================================
-// Shared clock, retry, and mutation helpers
+// Shared task-spawning, timeout, retry, and mutation helpers
 // ============================================================================
-
-/// Monotonic and UTC clock abstraction shared across bootstrap, ownership, checkpoint, and topology.
-#[async_trait]
-pub(crate) trait Clock: Send + Sync {
-    fn utc_now(&self) -> OffsetDateTime;
-    fn now(&self) -> Instant;
-    async fn sleep(&self, duration: Duration);
-}
-
-/// Production [`Clock`] backed by system time and `azure_core::sleep`.
-pub(crate) struct SystemClock;
-
-#[async_trait]
-impl Clock for SystemClock {
-    fn utc_now(&self) -> OffsetDateTime {
-        OffsetDateTime::now_utc()
-    }
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-    async fn sleep(&self, duration: Duration) {
-        azure_core::sleep(time::Duration::try_from(duration).expect("bounded ownership timer"))
-            .await;
-    }
-}
 
 /// Spawns a future returning `Result<()>` on `azure_core`'s `AsyncRuntime` and returns a
 /// memoized (`Shared`) join future so repeated or retried awaits observe the same outcome.
@@ -1268,7 +1244,7 @@ pub(super) fn spawn_shared_task(
 
 /// Runs `future` bounded by a monotonic `deadline` on `clock`.
 pub(in crate::change_feed) async fn bounded<T>(
-    clock: &dyn Clock,
+    clock: &Clock,
     deadline: Instant,
     future: impl Future<Output = Result<T>>,
 ) -> Result<T> {
@@ -1297,7 +1273,7 @@ pub(in crate::change_feed) async fn bounded<T>(
 /// Retries a lease-store operation up to 6 attempts with exponential backoff (100ms..1600ms).
 pub(in crate::change_feed) async fn retry<T, F, Fut>(
     lease_store: &dyn ChangeFeedLeaseStore,
-    clock: &dyn Clock,
+    clock: &Clock,
     deadline: Instant,
     mutation: bool,
     expires: Option<OffsetDateTime>,
@@ -1400,14 +1376,6 @@ pub(super) fn applied(outcome: LeaseStoreMutation<String>) -> Result<String> {
             "invalid lease replacement outcome",
         )),
     }
-}
-
-/// Builds a `CosmosError` with the given HTTP status code and message.
-pub(super) fn failure(status: StatusCode, message: impl Into<String>) -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::new(status))
-        .with_message(message.into())
-        .build()
 }
 
 #[cfg(feature = "__internal_mocking")]

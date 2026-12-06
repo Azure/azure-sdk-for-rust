@@ -5,17 +5,34 @@
 
 //! Run-bound latest failures and occurrence-time logging.
 
-use super::cancellation::RunCancellation;
-#[cfg(test)]
-mod tests;
-use crate::{CosmosError, CosmosStatus, Result};
-use azure_core::{fmt::SafeDebug, http::StatusCode};
+use super::{cancellation::RunCancellation, errors::internal as copy_error};
+use crate::{CosmosError, Result};
+use azure_core::fmt::SafeDebug;
 use std::{
     cell::RefCell,
     future::Future,
     sync::{Arc, Mutex},
 };
 use time::OffsetDateTime;
+
+/// Typed lifecycle log events emitted by the change feed processor.
+///
+/// Each variant maps to a static `tracing` event name (`cfp.*`) and fixed severity
+/// level so subscribers can filter metadata consistently without dynamic strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiagnosticEvent {
+    RunCreated,
+    StartPositionSelected,
+    OwnershipChanged,
+    TopologyDecision,
+    StopRequested,
+    RunStopped,
+    PhaseStarted,
+    PhaseCompleted,
+    ProgressAcknowledged,
+    CheckpointDecided,
+    RetryScheduled,
+}
 
 /// Lifecycle phase that owns a processor failure.
 ///
@@ -137,10 +154,10 @@ impl ChangeFeedProcessorDiagnosticsSnapshot {
     }
 }
 
-struct Store {
+pub(super) struct Store {
     workload_name: String,
     worker_name: String,
-    failures:
+    pub(super) failures:
         Mutex<std::collections::BTreeMap<ChangeFeedProcessorPhase, ChangeFeedProcessorFailure>>,
 }
 
@@ -150,20 +167,13 @@ struct Store {
 /// diagnostics, or batch payloads. Old readers remain associated with their
 /// original run after restart. Reads perform no I/O and do not clear failures.
 #[derive(Clone)]
-pub struct ChangeFeedProcessorDiagnostics(Arc<Store>);
+pub struct ChangeFeedProcessorDiagnostics(pub(super) Arc<Store>);
 impl std::fmt::Debug for ChangeFeedProcessorDiagnostics {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ChangeFeedProcessorDiagnostics")
             .finish_non_exhaustive()
     }
-}
-
-fn copy_error(message: &str) -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::new(StatusCode::InternalServerError))
-        .with_message(message.to_owned())
-        .build()
 }
 
 impl ChangeFeedProcessorDiagnostics {
@@ -174,7 +184,7 @@ impl ChangeFeedProcessorDiagnostics {
             failures: Mutex::default(),
         }));
         reader.event(
-            "cfp.run_created",
+            DiagnosticEvent::RunCreated,
             None,
             None,
             "Change feed processor run created.",
@@ -315,32 +325,56 @@ impl ChangeFeedProcessorDiagnostics {
 
     pub(crate) fn event(
         &self,
-        event: &'static str,
+        event: DiagnosticEvent,
         phase: Option<ChangeFeedProcessorPhase>,
         lease: Option<&str>,
         message: &str,
     ) {
         // Event names are static call sites so subscribers can filter metadata.
-        {
-            let phase = phase.map(ChangeFeedProcessorPhase::name);
-            macro_rules! info {($name:literal) => {tracing::info!(name: $name,workload_name=%self.0.workload_name,worker_name=%self.0.worker_name,lease_token=lease,phase, "{message}")};}
-            macro_rules! trace {($name:literal) => {tracing::trace!(name: $name,workload_name=%self.0.workload_name,worker_name=%self.0.worker_name,lease_token=lease,phase, "{message}")};}
-            match event {
-                "cfp.run_created" => info!("cfp.run_created"),
-                "cfp.start_position_selected" => info!("cfp.start_position_selected"),
-                "cfp.ownership_changed" => info!("cfp.ownership_changed"),
-                "cfp.topology_decision" => info!("cfp.topology_decision"),
-                "cfp.stop_requested" => info!("cfp.stop_requested"),
-                "cfp.run_stopped" => info!("cfp.run_stopped"),
-                "cfp.phase_started" => trace!("cfp.phase_started"),
-                "cfp.phase_completed" => trace!("cfp.phase_completed"),
-                "cfp.progress_acknowledged" => trace!("cfp.progress_acknowledged"),
-                "cfp.checkpoint_decided" => trace!("cfp.checkpoint_decided"),
-                "cfp.retry_scheduled" => {
-                    tracing::debug!(name:"cfp.retry_scheduled",workload_name=%self.0.workload_name,worker_name=%self.0.worker_name,lease_token=lease,phase,"{message}")
-                }
-                _ => unreachable!("internal diagnostic event"),
-            }
+        let phase = phase.map(ChangeFeedProcessorPhase::name);
+        macro_rules! emit_info {
+            ($name:literal) => {
+                tracing::info!(
+                    name: $name,
+                    workload_name = %self.0.workload_name,
+                    worker_name = %self.0.worker_name,
+                    lease_token = lease,
+                    phase,
+                    "{message}"
+                )
+            };
+        }
+        macro_rules! emit_trace {
+            ($name:literal) => {
+                tracing::trace!(
+                    name: $name,
+                    workload_name = %self.0.workload_name,
+                    worker_name = %self.0.worker_name,
+                    lease_token = lease,
+                    phase,
+                    "{message}"
+                )
+            };
+        }
+        match event {
+            DiagnosticEvent::RunCreated => emit_info!("cfp.run_created"),
+            DiagnosticEvent::StartPositionSelected => emit_info!("cfp.start_position_selected"),
+            DiagnosticEvent::OwnershipChanged => emit_info!("cfp.ownership_changed"),
+            DiagnosticEvent::TopologyDecision => emit_info!("cfp.topology_decision"),
+            DiagnosticEvent::StopRequested => emit_info!("cfp.stop_requested"),
+            DiagnosticEvent::RunStopped => emit_info!("cfp.run_stopped"),
+            DiagnosticEvent::PhaseStarted => emit_trace!("cfp.phase_started"),
+            DiagnosticEvent::PhaseCompleted => emit_trace!("cfp.phase_completed"),
+            DiagnosticEvent::ProgressAcknowledged => emit_trace!("cfp.progress_acknowledged"),
+            DiagnosticEvent::CheckpointDecided => emit_trace!("cfp.checkpoint_decided"),
+            DiagnosticEvent::RetryScheduled => tracing::debug!(
+                name: "cfp.retry_scheduled",
+                workload_name = %self.0.workload_name,
+                worker_name = %self.0.worker_name,
+                lease_token = lease,
+                phase,
+                "{message}"
+            ),
         }
     }
 
@@ -350,11 +384,17 @@ impl ChangeFeedProcessorDiagnostics {
         if let Err(error) = result {
             if self.failure(ChangeFeedProcessorPhase::Shutdown,None,error,
                 "Shutdown observed an originating phase or cleanup failure; consult its retained failure for confirmed versus unknown outcomes. Successful shutdown is not established.",true).is_err() {
-                tracing::error!("Processor shutdown diagnostics could not be recorded.");
+                tracing::error!(
+                    workload_name = %self.0.workload_name,
+                    worker_name = %self.0.worker_name,
+                    lease_token = Option::<&str>::None,
+                    phase = ChangeFeedProcessorPhase::Shutdown.name(),
+                    "processor shutdown diagnostics could not be recorded"
+                );
             }
         }
         self.event(
-            "cfp.phase_completed",
+            DiagnosticEvent::PhaseCompleted,
             Some(ChangeFeedProcessorPhase::Shutdown),
             None,
             if result.is_ok() {
@@ -365,19 +405,25 @@ impl ChangeFeedProcessorDiagnostics {
         );
         if result.is_ok() {
             self.event(
-                "cfp.run_stopped",
+                DiagnosticEvent::RunStopped,
                 Some(ChangeFeedProcessorPhase::Shutdown),
                 None,
                 "Shutdown succeeded; required persistence and cleanup were confirmed.",
             );
         } else {
-            tracing::error!(name:"cfp.run_stopped",workload_name=%self.0.workload_name,worker_name=%self.0.worker_name,
-                phase="shutdown","Shutdown failed; consult the originating phase failure for persistence and cleanup outcomes.");
+            tracing::error!(
+                name: "cfp.run_stopped",
+                workload_name = %self.0.workload_name,
+                worker_name = %self.0.worker_name,
+                lease_token = Option::<&str>::None,
+                phase = ChangeFeedProcessorPhase::Shutdown.name(),
+                "Shutdown failed; consult the originating phase failure for persistence and cleanup outcomes."
+            );
         }
     }
 
     #[cfg(test)]
-    async fn scope<T>(&self, future: impl Future<Output = T>) -> T {
+    pub(super) async fn scope<T>(&self, future: impl Future<Output = T>) -> T {
         let inherited = ASSOCIATION
             .with(|current| current.borrow().clone())
             .filter(|context| Arc::ptr_eq(&context.reader.0, &self.0));
@@ -431,7 +477,7 @@ pub(crate) fn current() -> Option<ChangeFeedProcessorDiagnostics> {
 pub(crate) fn retry_scheduled(delay: std::time::Duration) {
     if let Some(context) = ASSOCIATION.with(|current| current.borrow().clone()) {
         context.reader.event(
-            "cfp.retry_scheduled",
+            DiagnosticEvent::RetryScheduled,
             context.phase,
             context.lease.as_deref(),
             &format!(
@@ -472,7 +518,7 @@ impl Phase {
     ) -> Self {
         if let Some(reader) = &reader {
             reader.event(
-                "cfp.phase_started",
+                DiagnosticEvent::PhaseStarted,
                 Some(phase),
                 lease.as_deref(),
                 "Phase started.",
@@ -498,7 +544,13 @@ impl Phase {
                     )
                     .is_err()
                 {
-                    tracing::error!("Processor diagnostic failure could not be recorded.");
+                    tracing::error!(
+                        workload_name = %reader.0.workload_name,
+                        worker_name = %reader.0.worker_name,
+                        lease_token = self.lease.as_deref(),
+                        phase = self.phase.name(),
+                        "processor diagnostic failure could not be recorded"
+                    );
                 }
             }
         }
@@ -509,7 +561,7 @@ impl Phase {
         self.finished = true;
         if let Some(reader) = &self.reader {
             reader.event(
-                "cfp.phase_completed",
+                DiagnosticEvent::PhaseCompleted,
                 Some(self.phase),
                 self.lease.as_deref(),
                 if result.is_ok() {
@@ -528,7 +580,7 @@ impl Drop for Phase {
         if !self.finished {
             if let Some(reader) = &self.reader {
                 reader.event(
-                    "cfp.phase_completed",
+                    DiagnosticEvent::PhaseCompleted,
                     Some(self.phase),
                     self.lease.as_deref(),
                     "Phase canceled before an outcome was observed.",

@@ -24,10 +24,10 @@ use azure_core::{
     time::OffsetDateTime,
 };
 use azure_data_cosmos_driver::change_feed::{
-    bootstrap::BootstrapOptions,
     processor::{
-        diagnostics::ChangeFeedProcessorDiagnostics, ChangeFeedProcessingOptions,
-        ChangeFeedProcessor as DriverChangeFeedProcessor, ChangeFeedStartOptions,
+        bootstrap::BootstrapOptions, diagnostics::ChangeFeedProcessorDiagnostics,
+        ChangeFeedProcessingOptions, ChangeFeedProcessor as DriverChangeFeedProcessor,
+        ChangeFeedStartOptions,
     },
     ChangeFeedLeaseStore as DriverLeaseStore, ChangeFeedLeaseStoreTarget, CosmosLeaseStore,
 };
@@ -240,9 +240,18 @@ where
         }
     }
 
+    /// Selects changes from the beginning of the container for leases without saved progress;
+    /// Latest Version only.
+    ///
+    /// Replaces any previously selected initial position.
+    pub fn with_start_from_beginning(mut self) -> Self {
+        self.config.start = ChangeFeedStartFrom::Beginning;
+        self
+    }
+
     /// Selects the current position for leases without saved progress (the default).
     ///
-    /// Replaces any previously selected timestamp.
+    /// Replaces any previously selected initial position.
     pub fn with_start_from_now(mut self) -> Self {
         self.config.start = ChangeFeedStartFrom::Now;
         self
@@ -315,15 +324,12 @@ where
         }
         validate_name(&self.config.workload_name, "workload_name")?;
         validate_name(&self.config.worker_name, "worker_name")?;
-        match &self.config.start {
-            ChangeFeedStartFrom::PointInTime(_)
-                if self.config.change_feed_mode == ChangeFeedMode::AllVersionsAndDeletes =>
-            {
-                return Err(invalid_configuration(
-                    "AllVersionsAndDeletes supports only starting from now",
-                ));
-            }
-            _ => {}
+        if self.config.change_feed_mode == ChangeFeedMode::AllVersionsAndDeletes
+            && !matches!(self.config.start, ChangeFeedStartFrom::Now)
+        {
+            return Err(invalid_configuration(
+                "AllVersionsAndDeletes supports only starting from now",
+            ));
         }
         if let ChangeFeedCheckpointPolicy::Deferred { max_interval } = self.config.checkpoint_policy
         {
@@ -832,7 +838,8 @@ fn internal_error(message: impl Into<String>) -> CosmosError {
         .build()
 }
 
-#[cfg(all(test, feature = "__internal_in_memory_emulator"))]
-mod builder_tests;
+mod estimator;
+pub use estimator::ChangeFeedEstimator;
+
 #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
 mod tests;

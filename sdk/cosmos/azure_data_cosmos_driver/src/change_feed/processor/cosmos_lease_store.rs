@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     change_feed::{
-        ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreErrorClassification, LeaseStoreMutation,
-        LeaseStorePage, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
+        processor::errors::bad_request as invalid, ChangeFeedLeaseStore, LeaseStoreEntry,
+        LeaseStoreErrorClassification, LeaseStoreMutation, LeaseStorePage,
+        LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
     },
     diagnostics::RequestSentStatus,
     models::{
@@ -421,12 +422,5 @@ fn tag_failure(error: CosmosError, mutation: bool) -> CosmosError {
             classification,
             cause: error,
         })
-        .build()
-}
-
-fn invalid(message: &str) -> CosmosError {
-    CosmosError::builder()
-        .with_status(CosmosStatus::new(StatusCode::BadRequest))
-        .with_message(message.to_owned())
         .build()
 }

@@ -8,27 +8,23 @@
 
 use std::{num::NonZeroUsize, sync::Mutex};
 
-use futures::channel::oneshot;
+use time::OffsetDateTime;
 
 use super::{
     invalid, validate_options, workload_identity, BootstrapOptions, Bootstrapper,
-    ChangeFeedLeaseStore, Clock, Duration, Environment, Instant, OffsetDateTime, PartitionKeyRange,
-    Result,
+    ChangeFeedLeaseStore, Clock, Duration, Environment, PartitionKeyRange, Result,
 };
 
 /// Shared manual UTC/monotonic clock and scripted topology discovery.
 pub struct BootstrapTestContext {
     workload_identity: String,
+    clock: Clock,
     state: Mutex<State>,
 }
 
 struct State {
-    utc: OffsetDateTime,
-    instant: Instant,
     ranges: Vec<PartitionKeyRange>,
     discovery_fails: bool,
-    sleepers: Vec<(Instant, oneshot::Sender<()>)>,
-    real_time: bool,
 }
 
 impl BootstrapTestContext {
@@ -43,13 +39,10 @@ impl BootstrapTestContext {
     ) -> Self {
         Self {
             workload_identity: workload_identity(workload, account_id, database, container),
+            clock: Clock::new_test_at(utc),
             state: Mutex::new(State {
-                utc,
-                instant: Instant::now(),
                 ranges,
                 discovery_fails: false,
-                sleepers: Vec::new(),
-                real_time: false,
             }),
         }
     }
@@ -65,16 +58,14 @@ impl BootstrapTestContext {
         container: &str,
         ranges: Vec<PartitionKeyRange>,
     ) -> Self {
-        let context = Self::new(
-            workload,
-            account_id,
-            database,
-            container,
-            ranges,
-            OffsetDateTime::now_utc(),
-        );
-        context.state.lock().unwrap().real_time = true;
-        context
+        Self {
+            workload_identity: workload_identity(workload, account_id, database, container),
+            clock: Clock::default(),
+            state: Mutex::new(State {
+                ranges,
+                discovery_fails: false,
+            }),
+        }
     }
 
     /// Returns the namespace constructed by the production identity encoder.
@@ -84,19 +75,7 @@ impl BootstrapTestContext {
 
     /// Advances time and wakes elapsed timers.
     pub fn advance(&self, duration: Duration) {
-        let mut state = self.state.lock().unwrap();
-        assert!(!state.real_time, "cannot advance real initialization time");
-        state.utc += time::Duration::try_from(duration).unwrap();
-        state.instant += duration;
-        let now = state.instant;
-        let sleepers = std::mem::take(&mut state.sleepers);
-        for (deadline, sender) in sleepers {
-            if deadline <= now {
-                let _ = sender.send(());
-            } else if !sender.is_canceled() {
-                state.sleepers.push((deadline, sender));
-            }
-        }
+        self.clock.advance(duration);
     }
 
     /// Changes only discovery inputs, not initialization logic.
@@ -111,11 +90,7 @@ impl BootstrapTestContext {
 
     /// Returns whether initialization is sleeping before retrying a held claim.
     pub fn is_waiting_for_claim(&self) -> bool {
-        let state = self.state.lock().unwrap();
-        state.sleepers.iter().any(|(deadline, sender)| {
-            !sender.is_canceled()
-                && deadline.saturating_duration_since(state.instant) <= Duration::from_millis(100)
-        })
+        self.clock.has_timer_within(Duration::from_millis(100))
     }
 
     /// Executes the real bootstrapper with a test-only create-concurrency limit.
@@ -143,6 +118,7 @@ impl BootstrapTestContext {
     ) -> Result<()> {
         validate_options(options)?;
         let deadline = self
+            .clock
             .now()
             .checked_add(options.bootstrap_timeout)
             .ok_or_else(|| invalid("bootstrap deadline overflow"))?;
@@ -161,43 +137,11 @@ impl BootstrapTestContext {
 }
 
 #[async_trait::async_trait]
-impl Clock for BootstrapTestContext {
-    fn utc_now(&self) -> OffsetDateTime {
-        let state = self.state.lock().unwrap();
-        if state.real_time {
-            OffsetDateTime::now_utc()
-        } else {
-            state.utc
-        }
-    }
-    fn now(&self) -> Instant {
-        let state = self.state.lock().unwrap();
-        if state.real_time {
-            Instant::now()
-        } else {
-            state.instant
-        }
-    }
-    async fn sleep(&self, duration: Duration) {
-        if self.state.lock().unwrap().real_time {
-            azure_core::sleep(
-                time::Duration::try_from(duration).expect("bounded initialization timer"),
-            )
-            .await;
-            return;
-        }
-        let (sender, receiver) = oneshot::channel();
-        {
-            let mut state = self.state.lock().unwrap();
-            let deadline = state.instant + duration;
-            state.sleepers.push((deadline, sender));
-        }
-        let _ = receiver.await;
-    }
-}
-
-#[async_trait::async_trait]
 impl Environment for BootstrapTestContext {
+    fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
     async fn ranges(&self) -> Result<Vec<PartitionKeyRange>> {
         let state = self.state.lock().unwrap();
         if state.discovery_fails {
