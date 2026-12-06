@@ -240,7 +240,12 @@ pub async fn release_lease(
 /// Waits for currently tracked checkpoints without scheduling or changing progress.
 pub async fn settle_checkpoints(lease_ownership_manager: &LeaseOwnershipManager) -> Result<()> {
     for owned_lease in lease_ownership_manager.owned_leases() {
-        let task = owned_lease.progress.lock().unwrap().in_flight_task.clone();
+        let task = owned_lease
+            .checkpoint_state
+            .lock()
+            .unwrap()
+            .in_flight_task
+            .clone();
         if let Some(task) = task {
             task.await?;
         }

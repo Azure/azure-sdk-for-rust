@@ -18,7 +18,7 @@ use std::{
 };
 
 use super::{
-    checkpoint::Progress,
+    checkpoint::CheckpointState,
     diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase},
 };
 use async_lock::Mutex;
@@ -459,7 +459,7 @@ pub(crate) struct OwnedLease {
     lifecycle: AtomicU8,
     pub(super) cancellation: Arc<RunCancellation>,
     pub(super) termination: std::sync::Mutex<Option<CosmosError>>,
-    pub(super) progress: std::sync::Mutex<Progress>,
+    pub(super) checkpoint_state: std::sync::Mutex<CheckpointState>,
 }
 
 /// Drop guard that ends ownership if an in-flight mutation is not confirmed.
@@ -656,7 +656,7 @@ impl OwnedLease {
         cancellation: Arc<RunCancellation>,
     ) -> Arc<Self> {
         let next_renewal = clock.now() + HEARTBEAT_INTERVAL;
-        let progress = Progress::new(&lease);
+        let checkpoint_state = CheckpointState::new(&lease);
         Arc::new(Self {
             lease_store,
             clock,
@@ -669,7 +669,7 @@ impl OwnedLease {
             lifecycle: AtomicU8::new(LeaseLifecycle::Active as u8),
             cancellation,
             termination: std::sync::Mutex::new(None),
-            progress: std::sync::Mutex::new(progress),
+            checkpoint_state: std::sync::Mutex::new(checkpoint_state),
         })
     }
 
@@ -932,7 +932,13 @@ impl OwnedLease {
         } else {
             self.cancellation.wait(lock).await?
         };
-        if draining && !self.progress.lock().expect("safe progress mutex").draining {
+        if draining
+            && !self
+                .checkpoint_state
+                .lock()
+                .expect("checkpoint_state mutex")
+                .draining
+        {
             return Err(RunCancellation::error());
         }
         if !self.can_mutate() {
@@ -998,8 +1004,10 @@ impl OwnedLease {
         state.lease = lease;
         state.optimistic_concurrency_token = optimistic_concurrency_token;
         state.next_renewal = self.clock.now() + HEARTBEAT_INTERVAL;
-        self.progress.lock().expect("safe progress mutex").expires =
-            state.lease.last_heartbeat_at.expect("confirmed heartbeat") + EXPIRATION;
+        self.checkpoint_state
+            .lock()
+            .expect("checkpoint_state mutex")
+            .expires = state.lease.last_heartbeat_at.expect("confirmed heartbeat") + EXPIRATION;
         guard.confirmed = true;
         Ok(())
     }
@@ -1035,9 +1043,9 @@ impl OwnedLease {
         }
         self.request_release();
         let in_flight_checkpoint = self
-            .progress
+            .checkpoint_state
             .lock()
-            .expect("safe progress mutex")
+            .expect("checkpoint_state mutex")
             .in_flight_task
             .clone();
         let mut checkpoint_error = None;
@@ -1048,9 +1056,9 @@ impl OwnedLease {
                 }
             }
         }
-        self.progress
+        self.checkpoint_state
             .lock()
-            .expect("safe progress mutex")
+            .expect("checkpoint_state mutex")
             .in_flight_task = None;
         if !self.has_authority() {
             return Err(checkpoint_error
@@ -1178,9 +1186,9 @@ impl OwnedLease {
     pub(crate) fn lease_id(&self) -> String {
         lease_id(
             &self
-                .progress
+                .checkpoint_state
                 .lock()
-                .expect("safe progress mutex")
+                .expect("checkpoint_state mutex")
                 .feed_range,
         )
     }

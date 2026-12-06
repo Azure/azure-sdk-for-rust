@@ -43,28 +43,31 @@ enum CheckpointObservation {
     Confirmed,
 }
 
+/// Atomically cloned `(continuation, processed_at, sequence)` tuple representing the latest
+/// acknowledged progress, so Deferred background writes can mark only their cloned sequence
+/// durable even if newer batches advance in-memory progress mid-flight.
 #[derive(Clone)]
-struct Snapshot {
+struct AcknowledgedProgress {
     continuation: Option<String>,
     processed_at: Option<OffsetDateTime>,
     sequence: u64,
 }
 
-/// Per-acquisition progress and Deferred checkpoint state.
-pub(super) struct Progress {
+/// Per-lease synchronous checkpoint bookkeeping and Deferred persistence state.
+pub(super) struct CheckpointState {
     pub(super) interval: Option<Duration>,
     pub(super) expires: OffsetDateTime,
     pub(super) draining: bool,
     pub(super) feed_range: FeedRange,
     pub(super) in_flight_task: Option<Shared<BoxFuture<'static, Result<()>>>>,
-    acknowledged: Snapshot,
+    acknowledged_progress: AcknowledgedProgress,
     durable_sequence: u64,
     running: bool,
     error: Option<CosmosError>,
 }
 
-impl Progress {
-    /// Initializes progress state from a confirmed lease acquisition.
+impl CheckpointState {
+    /// Initializes checkpoint state from a confirmed lease acquisition.
     pub(super) fn new(lease: &LeaseDocument) -> Self {
         Self {
             interval: None,
@@ -72,7 +75,7 @@ impl Progress {
             draining: false,
             feed_range: lease.feed_range.clone(),
             in_flight_task: None,
-            acknowledged: Snapshot {
+            acknowledged_progress: AcknowledgedProgress {
                 continuation: lease.continuation_token.clone(),
                 processed_at: lease.processed_at,
                 sequence: 0,
@@ -85,8 +88,8 @@ impl Progress {
 
     /// Updates in-memory progress after a confirmed Eager checkpoint write.
     fn confirm_eager(&mut self, lease: &LeaseDocument) {
-        self.acknowledged.continuation = lease.continuation_token.clone();
-        self.acknowledged.processed_at = lease.processed_at;
+        self.acknowledged_progress.continuation = lease.continuation_token.clone();
+        self.acknowledged_progress.processed_at = lease.processed_at;
     }
 }
 
@@ -134,16 +137,16 @@ pub(super) async fn checkpoint(
         result
     });
     owned_lease
-        .progress
+        .checkpoint_state
         .lock()
-        .expect("safe progress mutex")
+        .expect("checkpoint_state mutex")
         .in_flight_task = Some(completion.clone());
     let result = completion.await;
     wait.completed = true;
     owned_lease
-        .progress
+        .checkpoint_state
         .lock()
-        .expect("safe progress mutex")
+        .expect("checkpoint_state mutex")
         .in_flight_task = None;
     result
 }
@@ -337,11 +340,14 @@ async fn write_checkpoint(
                 }
                 state.lease = lease;
                 state.optimistic_concurrency_token = optimistic_concurrency_token;
-                let mut progress = owned_lease.progress.lock().expect("safe progress mutex");
-                if progress.interval.is_none() {
-                    progress.confirm_eager(&state.lease);
+                let mut checkpoint_state = owned_lease
+                    .checkpoint_state
+                    .lock()
+                    .expect("checkpoint_state mutex");
+                if checkpoint_state.interval.is_none() {
+                    checkpoint_state.confirm_eager(&state.lease);
                 }
-                drop(progress);
+                drop(checkpoint_state);
                 guard.confirmed = true;
                 owned_lease.diagnostic_event(
                     "cfp.phase_completed",
@@ -440,30 +446,36 @@ impl OwnedLease {
 
     /// Enables Deferred checkpointing with the configured UTC persistence interval.
     pub(crate) fn set_deferred(&self, interval: Duration) {
-        self.progress.lock().expect("safe progress mutex").interval = Some(interval);
+        self.checkpoint_state
+            .lock()
+            .expect("checkpoint_state mutex")
+            .interval = Some(interval);
     }
 
     /// Returns whether this acquisition uses the Deferred checkpoint policy.
     pub(crate) fn is_deferred(&self) -> bool {
-        self.progress
+        self.checkpoint_state
             .lock()
-            .expect("safe progress mutex")
+            .expect("checkpoint_state mutex")
             .interval
             .is_some()
     }
 
     /// Returns the lease's feed range and latest acknowledged continuation if still active.
     pub(crate) fn read_progress(&self) -> Result<(FeedRange, Option<String>)> {
-        let progress = self.progress.lock().expect("safe progress mutex");
-        self.check_progress(&progress)?;
+        let checkpoint_state = self
+            .checkpoint_state
+            .lock()
+            .expect("checkpoint_state mutex");
+        self.check_checkpoint_state(&checkpoint_state)?;
         Ok((
-            progress.feed_range.clone(),
-            progress.acknowledged.continuation.clone(),
+            checkpoint_state.feed_range.clone(),
+            checkpoint_state.acknowledged_progress.continuation.clone(),
         ))
     }
 
-    fn check_progress(&self, progress: &Progress) -> Result<()> {
-        if self.clock.utc_now() > progress.expires {
+    fn check_checkpoint_state(&self, checkpoint_state: &CheckpointState) -> Result<()> {
+        if self.clock.utc_now() > checkpoint_state.expires {
             self.end_ownership();
         }
         if !self.can_poll() {
@@ -472,7 +484,7 @@ impl OwnedLease {
                 "processing acquisition has ended or expired",
             ));
         }
-        if let Some(error) = &progress.error {
+        if let Some(error) = &checkpoint_state.error {
             return Err(error.clone());
         }
         Ok(())
@@ -485,50 +497,66 @@ impl OwnedLease {
         processed_at: Option<OffsetDateTime>,
     ) -> Result<()> {
         self.cancellation.admit(|| {
-            let mut progress = self.progress.lock().expect("safe progress mutex");
-            self.check_progress(&progress)?;
-            let continuation_changed =
-                progress.acknowledged.continuation.as_deref() != Some(continuation);
+            let mut checkpoint_state = self
+                .checkpoint_state
+                .lock()
+                .expect("checkpoint_state mutex");
+            self.check_checkpoint_state(&checkpoint_state)?;
+            let continuation_changed = checkpoint_state
+                .acknowledged_progress
+                .continuation
+                .as_deref()
+                != Some(continuation);
             let processed_at = if let Some(at) = processed_at {
                 Some(at)
             } else if continuation_changed {
                 Some(self.clock.utc_now())
             } else {
-                progress.acknowledged.processed_at
+                checkpoint_state.acknowledged_progress.processed_at
             };
-            if continuation_changed || progress.acknowledged.processed_at != processed_at {
-                progress.acknowledged =
-                    Snapshot {
-                        continuation: Some(continuation.to_owned()),
-                        processed_at,
-                        sequence: progress.acknowledged.sequence.checked_add(1).ok_or_else(
-                            || {
-                                failure(
-                                    StatusCode::InternalServerError,
-                                    "safe progress sequence exhausted",
-                                )
-                            },
-                        )?,
-                    };
+            if continuation_changed
+                || checkpoint_state.acknowledged_progress.processed_at != processed_at
+            {
+                checkpoint_state.acknowledged_progress = AcknowledgedProgress {
+                    continuation: Some(continuation.to_owned()),
+                    processed_at,
+                    sequence: checkpoint_state
+                        .acknowledged_progress
+                        .sequence
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            failure(
+                                StatusCode::InternalServerError,
+                                "safe progress sequence exhausted",
+                            )
+                        })?,
+                };
             }
-            if progress.running || progress.durable_sequence == progress.acknowledged.sequence {
+            if checkpoint_state.running
+                || checkpoint_state.durable_sequence
+                    == checkpoint_state.acknowledged_progress.sequence
+            {
                 return Ok(());
             }
-            progress.running = true;
+            checkpoint_state.running = true;
             let owned = self.clone();
-            progress.in_flight_task = Some(spawn_shared_task("Deferred checkpoint", async move {
-                let result = owned.persist_deferred(false).await;
-                {
-                    let mut progress = owned.progress.lock().expect("safe progress mutex");
-                    if let Err(error) = &result {
-                        if !RunCancellation::is_canceled(error) {
-                            progress.error = Some(error.clone());
+            checkpoint_state.in_flight_task =
+                Some(spawn_shared_task("Deferred checkpoint", async move {
+                    let result = owned.persist_deferred(false).await;
+                    {
+                        let mut checkpoint_state = owned
+                            .checkpoint_state
+                            .lock()
+                            .expect("checkpoint_state mutex");
+                        if let Err(error) = &result {
+                            if !RunCancellation::is_canceled(error) {
+                                checkpoint_state.error = Some(error.clone());
+                            }
                         }
+                        checkpoint_state.running = false;
                     }
-                    progress.running = false;
-                }
-                result
-            }));
+                    result
+                }));
             Ok(())
         })?
     }
@@ -582,13 +610,17 @@ impl OwnedLease {
         if !draining && self.is_suspended() {
             return Ok(());
         }
-        let snapshot = {
-            let progress = self.progress.lock().expect("safe progress mutex");
-            if let Some(error) = &progress.error {
+        let acknowledged_progress = {
+            let checkpoint_state = self
+                .checkpoint_state
+                .lock()
+                .expect("checkpoint_state mutex");
+            if let Some(error) = &checkpoint_state.error {
                 return Err(error.clone());
             }
-            if progress.durable_sequence == progress.acknowledged.sequence {
-                drop(progress);
+            if checkpoint_state.durable_sequence == checkpoint_state.acknowledged_progress.sequence
+            {
+                drop(checkpoint_state);
                 self.diagnostic_event(
                     "cfp.checkpoint_decided",
                     DiagnosticPhase::Checkpoint,
@@ -601,12 +633,14 @@ impl OwnedLease {
                     let elapsed = self.clock.utc_now() - at;
                     elapsed.is_negative()
                         || elapsed
-                            < time::Duration::try_from(progress.interval.expect("Deferred policy"))
-                                .expect("validated interval")
+                            < time::Duration::try_from(
+                                checkpoint_state.interval.expect("Deferred policy"),
+                            )
+                            .expect("validated interval")
                 })
             {
                 // Emit after releasing acknowledgment bookkeeping.
-                drop(progress);
+                drop(checkpoint_state);
                 self.diagnostic_event(
                     "cfp.checkpoint_decided",
                     DiagnosticPhase::Checkpoint,
@@ -614,7 +648,7 @@ impl OwnedLease {
                 );
                 return Ok(());
             }
-            progress.acknowledged.clone()
+            checkpoint_state.acknowledged_progress.clone()
         };
         let deadline = deadline.min(self.deadline(&state, LEASE_OPERATION_TIMEOUT)?);
         self.diagnostic_event(
@@ -629,8 +663,8 @@ impl OwnedLease {
             },
         );
         let mut lease = state.lease.clone();
-        lease.continuation_token = snapshot.continuation;
-        lease.processed_at = snapshot.processed_at;
+        lease.continuation_token = acknowledged_progress.continuation;
+        lease.processed_at = acknowledged_progress.processed_at;
         if lease.continuation_token != state.lease.continuation_token
             || lease.processed_at != state.lease.processed_at
         {
@@ -648,23 +682,26 @@ impl OwnedLease {
             )
             .await?;
         }
-        self.progress
+        self.checkpoint_state
             .lock()
-            .expect("safe progress mutex")
-            .durable_sequence = snapshot.sequence;
+            .expect("checkpoint_state mutex")
+            .durable_sequence = acknowledged_progress.sequence;
         Ok(())
     }
 
     /// Flushes frozen Deferred progress while maintaining renewals, then releases the lease.
     pub(super) async fn finish_deferred(&self) -> Result<()> {
-        self.progress.lock().expect("safe progress mutex").draining = true;
+        self.checkpoint_state
+            .lock()
+            .expect("checkpoint_state mutex")
+            .draining = true;
         let (send, receive) = oneshot::channel();
         let drain = async {
             let result = async {
                 let in_flight_task = self
-                    .progress
+                    .checkpoint_state
                     .lock()
-                    .expect("safe progress mutex")
+                    .expect("checkpoint_state mutex")
                     .in_flight_task
                     .clone();
                 if let Some(task) = in_flight_task {
@@ -677,7 +714,10 @@ impl OwnedLease {
                 self.persist_deferred(true).await
             }
             .await;
-            self.progress.lock().expect("safe progress mutex").draining = false;
+            self.checkpoint_state
+                .lock()
+                .expect("checkpoint_state mutex")
+                .draining = false;
             let _ = send.send(());
             result
         };
@@ -694,9 +734,9 @@ impl OwnedLease {
                 "Deferred drain lost confirmed ownership",
             ))
         };
-        self.progress
+        self.checkpoint_state
             .lock()
-            .expect("safe progress mutex")
+            .expect("checkpoint_state mutex")
             .in_flight_task = None;
         flushed.and(maintained).and(released)
     }

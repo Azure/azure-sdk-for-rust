@@ -48,6 +48,10 @@ use crate::{
 };
 use azure_core::http::StatusCode;
 
+// ============================================================================
+// Public configuration & options
+// ============================================================================
+
 /// Lease storage target used by [`ChangeFeedDriverProcessor::configure`].
 pub enum ChangeFeedLeaseStoreTarget {
     /// Cosmos DB lease container validated within `bootstrap_timeout` before initialization.
@@ -74,187 +78,156 @@ pub struct ChangeFeedProcessingOptions {
     pub idle_delay: Duration,
 }
 
-struct Ready {
+// ============================================================================
+// Poll queue & lease turn scheduling
+// ============================================================================
+
+/// One owned lease waiting in [`PollQueue`] until `poll_at` arrives.
+struct ScheduledLease {
     owned_lease: Arc<OwnedLease>,
-    due: Instant,
+    poll_at: Instant,
 }
-struct SharedState {
-    ready: Mutex<VecDeque<Ready>>,
-    wake: mpsc::UnboundedSender<()>,
+
+/// Result of attempting to pop a ready lease from [`PollQueue`].
+enum NextPollLease {
+    /// A pollable lease is due right now.
+    Ready(Arc<OwnedLease>),
+    /// No lease is due yet; carries the delay until the soonest queued lease (if any).
+    Waiting(Option<Duration>),
+}
+
+/// Round-robin queue of owned leases waiting for their next change feed poll turn.
+struct PollQueue {
+    scheduled_leases: Mutex<VecDeque<ScheduledLease>>,
+    wake_sender: mpsc::UnboundedSender<()>,
     cancellation: Arc<RunCancellation>,
 }
-impl SharedState {
-    fn finish(&self, owned_lease: Arc<OwnedLease>, delay: Duration) {
+
+impl PollQueue {
+    /// Pushes a pollable lease to be polled after `delay` and wakes any waiting consumer.
+    fn push_pollable_lease(&self, owned_lease: Arc<OwnedLease>, delay: Duration) {
         let _ = self.cancellation.admit(|| {
             if owned_lease.can_poll() {
-                let due = owned_lease.clock.now() + delay;
-                self.ready
+                let poll_at = owned_lease.clock.now() + delay;
+                self.scheduled_leases
                     .lock()
-                    .expect("processing ready queue")
-                    .push_back(Ready { owned_lease, due });
+                    .expect("poll_queue scheduled_leases mutex")
+                    .push_back(ScheduledLease {
+                        owned_lease,
+                        poll_at,
+                    });
             }
         });
-        let _ = self.wake.unbounded_send(());
+        let _ = self.wake_sender.unbounded_send(());
+    }
+
+    /// Pops the first pollable lease whose `poll_at` has elapsed, discarding non-pollable entries.
+    ///
+    /// Inspects each currently queued lease at most once in FIFO order:
+    /// 1. Lazily drops leases that can no longer poll (ended, releasing, or suspended).
+    /// 2. Returns `NextPollLease::Ready` immediately for the first lease whose `poll_at <= now`.
+    /// 3. Rotates unready leases to the back so an idle lease never blocks a ready peer behind it,
+    ///    tracking the smallest remaining delay so the caller sleeps until the earliest wakeup.
+    fn pop_pollable_lease(&self) -> Result<NextPollLease> {
+        self.cancellation.admit(|| {
+            let mut scheduled_leases = self
+                .scheduled_leases
+                .lock()
+                .expect("poll_queue scheduled_leases mutex");
+            let mut soonest_delay: Option<Duration> = None;
+
+            for _ in 0..scheduled_leases.len() {
+                let scheduled_lease = scheduled_leases.pop_front().expect("scheduled lease entry");
+                if !scheduled_lease.owned_lease.can_poll() {
+                    // Lazy eviction: do not re-push ended, releasing, or suspended leases.
+                    continue;
+                }
+                let delay_until_due = scheduled_lease
+                    .poll_at
+                    .saturating_duration_since(scheduled_lease.owned_lease.clock.now());
+                if delay_until_due.is_zero() {
+                    return NextPollLease::Ready(scheduled_lease.owned_lease);
+                }
+                // Not due yet: record earliest wakeup and rotate behind peer leases.
+                soonest_delay =
+                    Some(soonest_delay.map_or(delay_until_due, |d| d.min(delay_until_due)));
+                scheduled_leases.push_back(scheduled_lease);
+            }
+
+            NextPollLease::Waiting(soonest_delay)
+        })
     }
 }
 
-struct Turn {
-    owned_lease: Arc<OwnedLease>,
-    shared: Arc<SharedState>,
-    delay: Duration,
-    finished: bool,
-}
-impl Turn {
-    fn suppress_requeue(&mut self) {
-        self.finished = true;
-    }
-    fn finish(&mut self, delay: Duration) {
-        if !self.finished {
-            self.finished = true;
-            self.shared.finish(self.owned_lease.clone(), delay);
-        }
-    }
-}
-impl Drop for Turn {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.owned_lease.diagnostic_event("cfp.phase_completed",DiagnosticPhase::Acknowledgment,
-                "Batch abandoned without accepting new progress; safe saved or acknowledged progress remains available for replay.");
-        }
-        self.finish(self.delay);
-    }
-}
-
-/// One raw `200 OK` page associated with exactly one originating acquisition and turn.
+/// RAII checkout guard for one lease popped from [`PollQueue`].
 ///
-/// Applications receive typed changes, not this receipt. Dropping or abandoning
-/// an unacknowledged batch preserves saved progress and requeues safe ownership.
-pub struct ChangeFeedBatch {
-    response: Option<CosmosResponse>,
-    continuation: String,
-    turn: Turn,
+/// Re-enqueues the lease on [`complete`](Self::complete) or automatically on [`Drop`]
+/// (unless suppressed after topology recovery), ensuring a checked-out lease is never lost.
+struct LeasePollTurn {
+    owned_lease: Arc<OwnedLease>,
+    poll_queue: Arc<PollQueue>,
+    idle_delay: Duration,
+    completed: bool,
 }
-impl ChangeFeedBatch {
-    /// Borrows the raw page and its source diagnostics if not yet taken.
-    pub fn response(&self) -> Option<&CosmosResponse> {
-        self.response.as_ref()
+
+impl LeasePollTurn {
+    /// Marks this turn handled without re-enqueuing (used when topology recovery re-enqueues).
+    fn suppress_requeue(&mut self) {
+        self.completed = true;
     }
-    /// Takes ownership of the raw page without cloning so its payload can be freed before the callback runs.
-    pub fn take_response(&mut self) -> Option<CosmosResponse> {
-        self.response.take()
-    }
-    /// Returns the originating owned lease's ID for diagnostics.
-    pub fn lease_id(&self) -> String {
-        self.turn.owned_lease.lease_id()
-    }
-    /// Accepts safe progress under the configured checkpoint policy.
-    ///
-    /// Pass `Some(processed_at)` after handling a nonempty page, or `None` when
-    /// a `200 OK` page deserializes to zero items so a changed continuation
-    /// advances together with current UTC `processed_at` (leaving both
-    /// unchanged when the continuation did not change). Eager waits for durable
-    /// persistence. Deferred accepts progress in memory and releases this
-    /// payload; persistence failures are reported by processing and shutdown.
-    /// An ordinary successful stop flushes pending Deferred progress.
-    ///
-    /// # Errors
-    ///
-    /// Returns storage, ownership, or uncertain-write errors; only known
-    /// not-applied failures preserve eligibility for later replay.
-    pub async fn acknowledge(mut self, processed_at: Option<OffsetDateTime>) -> Result<()> {
-        acknowledge_turn(&self.turn.owned_lease, &self.continuation, processed_at).await?;
-        let delay = if processed_at.is_none() {
-            self.turn.delay
-        } else {
-            Duration::ZERO
-        };
-        self.turn.finish(delay);
-        Ok(())
-    }
-    /// Discards this unsuccessful page without checkpoint I/O.
-    pub fn abandon(self) {
-        drop(self);
-    }
-    /// Runs adapter deserialization under the run's `Deserialization` diagnostic phase.
-    pub async fn observe_deserialization<T>(
-        &self,
-        lease_id: &str,
-        future: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        match self.turn.owned_lease.cancellation.diagnostics() {
-            Some(reader) => {
-                reader
-                    .observe_adapter(DiagnosticPhase::Deserialization, lease_id, future)
-                    .await
-            }
-            None => future.await,
-        }
-    }
-    /// Runs the application callback under `ApplicationCallback` diagnostics and run cancellation.
-    pub async fn observe_callback<T>(
-        &self,
-        lease_id: &str,
-        future: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        let cancellation = &self.turn.owned_lease.cancellation;
-        let cancellable = cancellation.wait(future);
-        match cancellation.diagnostics() {
-            Some(reader) => {
-                reader
-                    .observe_adapter(DiagnosticPhase::ApplicationCallback, lease_id, cancellable)
-                    .await
-            }
-            None => cancellable.await,
+
+    /// Completes this turn and pushes the lease back onto [`PollQueue`] after `delay`.
+    fn complete(&mut self, delay: Duration) {
+        if !self.completed {
+            self.completed = true;
+            self.poll_queue
+                .push_pollable_lease(self.owned_lease.clone(), delay);
         }
     }
 }
 
-async fn acknowledge_turn(
-    owned_lease: &Arc<OwnedLease>,
-    continuation: &str,
-    processed_at: Option<OffsetDateTime>,
-) -> Result<()> {
-    let mut diagnostic = Phase::new(
-        owned_lease.cancellation.diagnostics(),
-        DiagnosticPhase::Acknowledgment,
-        Some(owned_lease.lease_id()),
-    );
-    let result = checkpoint(owned_lease, continuation, processed_at).await;
-    // Checkpoint failures belong to persistence, not to a second failure slot.
-    if result.is_err() {
-        if owned_lease.is_deferred() {
-            diagnostic.finish(
-                &result,
-                "Deferred acknowledgment was rejected because normal processing authority ended; this batch did not advance accepted progress.",
-                false,
+impl Drop for LeasePollTurn {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.owned_lease.diagnostic_event(
+                "cfp.phase_completed",
+                DiagnosticPhase::Acknowledgment,
+                "Batch abandoned without accepting new progress; safe saved or acknowledged progress remains available for replay.",
             );
-        } else {
-            diagnostic.complete(&result);
         }
-        return result;
+        self.complete(self.idle_delay);
     }
-    diagnostic.finish(
-        &result,
-        "Acknowledgment failed; progress was not accepted.",
-        false,
-    );
-    owned_lease.diagnostic_event(
-        "cfp.progress_acknowledged",
-        DiagnosticPhase::Acknowledgment,
-        if owned_lease.is_deferred() {
-            "Safe progress accepted in memory under Deferred; this is not confirmation of persistence."
-        } else {
-            "Safe progress acknowledged after confirmed Eager persistence."
-        },
-    );
-    Ok(())
 }
+
+/// RAII guard enforcing at most one in-flight [`ChangeFeedDriverProcessor::next_batch`] call.
+struct NextBatchGuard<'a>(&'a AtomicBool);
+
+impl Drop for NextBatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+// ============================================================================
+// Processor lifecycle & queue scheduling
+// ============================================================================
 
 type ReadDiagnosticsObserver = Arc<dyn Fn(&DiagnosticsContext) + Send + Sync>;
 
 struct DriverStartup {
     lease_store: ChangeFeedLeaseStoreTarget,
     bootstrap: BootstrapOptions,
+}
+
+/// Outcome of polling one lease from the source container.
+enum PollOutcome {
+    Batch(Box<ChangeFeedBatch>),
+    NotModified {
+        diagnostics: Arc<DiagnosticsContext>,
+        continuation: String,
+        saved: Option<String>,
+        lease_poll_turn: LeasePollTurn,
+    },
 }
 
 /// Driver-owned round-robin demand and turn tracking over retained owned leases.
@@ -266,9 +239,12 @@ pub struct ChangeFeedDriverProcessor {
     deferred_interval: Option<Duration>,
     startup: Mutex<Option<DriverStartup>>,
     lease_ownership_manager: Mutex<Option<Arc<LeaseOwnershipManager>>>,
-    shared: Arc<SharedState>,
-    wake: futures::lock::Mutex<mpsc::UnboundedReceiver<()>>,
-    demanding: AtomicBool,
+    poll_queue: Arc<PollQueue>,
+    // Wakes `wait_for_next_lease` early when leases are pushed or stop is requested.
+    wake_receiver: futures::lock::Mutex<mpsc::UnboundedReceiver<()>>,
+    // Enforces single-flight `next_batch(&self)` at runtime (guarded by `NextBatchGuard`).
+    next_batch_in_flight: AtomicBool,
+    // One-way latch preventing `with_deferred_persistence` from switching policies mid-run.
     processing_started: AtomicBool,
     recoveries: Mutex<Vec<Shared<BoxFuture<'static, Result<()>>>>>,
     read_diagnostics: Option<ReadDiagnosticsObserver>,
@@ -277,18 +253,10 @@ pub struct ChangeFeedDriverProcessor {
     #[cfg(feature = "__internal_mocking")]
     after_read: Mutex<Option<PageObserver>>,
 }
-#[cfg(feature = "__internal_mocking")]
-type ReadObserver = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
-#[cfg(feature = "__internal_mocking")]
-type PageObserver =
-    Arc<dyn Fn(&str, Option<&str>, &Result<(CosmosResponse, String)>) + Send + Sync>;
-struct Demand<'a>(&'a AtomicBool);
-impl Drop for Demand<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
+
 impl ChangeFeedDriverProcessor {
+    // --- Lifecycle: configure, new, start, stop ---
+
     /// Configures a self-contained driver processor without issuing I/O.
     ///
     /// Call [`start()`](Self::start) to validate lease storage and start lease ownership.
@@ -312,7 +280,7 @@ impl ChangeFeedDriverProcessor {
             &options.bootstrap.workload_name,
             &options.bootstrap.worker_name,
         );
-        let (send, receive) = mpsc::unbounded();
+        let (wake_sender, wake_receiver) = mpsc::unbounded();
         Ok(Self {
             source,
             container,
@@ -324,13 +292,13 @@ impl ChangeFeedDriverProcessor {
                 bootstrap: options.bootstrap,
             })),
             lease_ownership_manager: Mutex::new(None),
-            shared: Arc::new(SharedState {
-                ready: Mutex::new(VecDeque::new()),
-                wake: send,
+            poll_queue: Arc::new(PollQueue {
+                scheduled_leases: Mutex::new(VecDeque::new()),
+                wake_sender,
                 cancellation,
             }),
-            wake: futures::lock::Mutex::new(receive),
-            demanding: AtomicBool::new(false),
+            wake_receiver: futures::lock::Mutex::new(wake_receiver),
+            next_batch_in_flight: AtomicBool::new(false),
             processing_started: AtomicBool::new(false),
             recoveries: Mutex::new(Vec::new()),
             read_diagnostics: None,
@@ -356,16 +324,17 @@ impl ChangeFeedDriverProcessor {
         }
         let change_feed_mode = lease_ownership_manager.change_feed_mode();
         validate_processing_options(change_feed_mode, &options)?;
-        let (send, receive) = mpsc::unbounded();
+        let (wake_sender, wake_receiver) = mpsc::unbounded();
         let cancellation = lease_ownership_manager.cancellation();
-        let ready = lease_ownership_manager
-            .owned_leases()
-            .into_iter()
-            .map(|owned_lease| Ready {
-                due: owned_lease.clock.now(),
-                owned_lease,
-            })
-            .collect();
+        let owned_leases = lease_ownership_manager.owned_leases();
+        let poll_queue = Arc::new(PollQueue {
+            scheduled_leases: Mutex::new(VecDeque::new()),
+            wake_sender,
+            cancellation,
+        });
+        for owned_lease in owned_leases {
+            poll_queue.push_pollable_lease(owned_lease, Duration::ZERO);
+        }
         Ok(Self {
             source,
             container,
@@ -374,13 +343,9 @@ impl ChangeFeedDriverProcessor {
             deferred_interval: None,
             startup: Mutex::new(None),
             lease_ownership_manager: Mutex::new(Some(lease_ownership_manager)),
-            shared: Arc::new(SharedState {
-                ready: Mutex::new(ready),
-                wake: send,
-                cancellation,
-            }),
-            wake: futures::lock::Mutex::new(receive),
-            demanding: AtomicBool::new(false),
+            poll_queue,
+            wake_receiver: futures::lock::Mutex::new(wake_receiver),
+            next_batch_in_flight: AtomicBool::new(false),
             processing_started: AtomicBool::new(false),
             recoveries: Mutex::new(Vec::new()),
             read_diagnostics: None,
@@ -406,7 +371,7 @@ impl ChangeFeedDriverProcessor {
                 "change feed driver processor cannot be started again",
             ));
         };
-        let cancellation = self.shared.cancellation.clone();
+        let cancellation = self.poll_queue.cancellation.clone();
         let options = startup.bootstrap;
         let lease_ownership_manager = Box::pin(cancellation.observe_lifecycle(
             DiagnosticPhase::Initialization,
@@ -440,26 +405,503 @@ impl ChangeFeedDriverProcessor {
         if let Some(max_interval) = self.deferred_interval {
             lease_ownership_manager.set_deferred(max_interval);
         }
-        let ready: Vec<Ready> = lease_ownership_manager
-            .owned_leases()
-            .into_iter()
-            .map(|owned_lease| Ready {
-                due: owned_lease.clock.now(),
-                owned_lease,
-            })
-            .collect();
+        let owned_leases = lease_ownership_manager.owned_leases();
         *self
             .lease_ownership_manager
             .lock()
             .expect("driver ownership mutex") = Some(lease_ownership_manager);
-        self.shared
-            .ready
-            .lock()
-            .expect("processing ready queue")
-            .extend(ready);
-        let _ = self.shared.wake.unbounded_send(());
+        for owned_lease in owned_leases {
+            self.poll_queue
+                .push_pollable_lease(owned_lease, Duration::ZERO);
+        }
         Ok(())
     }
+
+    /// Settles topology recovery and releases retained ownership after stopping processing.
+    ///
+    /// # Errors
+    ///
+    /// Returns ownership cleanup or topology recovery failures.
+    pub async fn stop(&self) -> Result<()> {
+        self.stop_processing();
+        let Some(lease_ownership_manager) = self.lease_ownership_manager() else {
+            return self.settle_recoveries().await;
+        };
+        let (_, recovery) =
+            futures::join!(lease_ownership_manager.stop(), self.settle_recoveries(),);
+        // Re-run stop() to also release any child leases acquired by split recovery during join.
+        // Already-settled leases return their cached Shared completion result immediately.
+        let cleanup = lease_ownership_manager.stop().await;
+        combine_stop_errors(cleanup, recovery, "topology recovery also failed")
+    }
+
+    /// Prevents new turns and wakes pending eligibility waits.
+    pub fn stop_processing(&self) {
+        self.poll_queue.cancellation.request();
+        let _ = self.poll_queue.wake_sender.unbounded_send(());
+    }
+
+    /// Reports processor-wide stop, not a lease-local failure.
+    pub fn is_processing_stopped(&self) -> bool {
+        self.poll_queue.cancellation.is_requested()
+    }
+
+    /// Awaits all spawned topology recovery tasks (including any added while settling).
+    async fn settle_recoveries(&self) -> Result<()> {
+        let mut failure = None;
+        let mut settled_count = 0;
+        loop {
+            let tasks = {
+                let guard = self.recoveries.lock().expect("recovery tasks mutex");
+                if settled_count >= guard.len() {
+                    break;
+                }
+                let slice = guard[settled_count..].to_vec();
+                settled_count = guard.len();
+                slice
+            };
+            for task in tasks {
+                if let Err(error) = task.await {
+                    if !RunCancellation::is_canceled(&error) {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    // --- Queue polling & expired-lease acquisition ---
+
+    /// Waits until a pollable lease is due in [`PollQueue`], periodically scanning for newly
+    /// expired leases while unacquired leases remain.
+    async fn wait_for_next_lease(&self) -> Result<Arc<OwnedLease>> {
+        let mut wake_receiver = self
+            .poll_queue
+            .cancellation
+            .wait(async { Ok(self.wake_receiver.lock().await) })
+            .await?;
+        loop {
+            if self.poll_queue.cancellation.is_requested() {
+                return Err(error(
+                    StatusCode::Conflict,
+                    "change feed processing is stopped",
+                ));
+            }
+            let acquire_wait = self.scan_for_expired_leases().await?;
+            let lease_wait = match self.poll_queue.pop_pollable_lease()? {
+                NextPollLease::Ready(owned_lease) => return Ok(owned_lease),
+                NextPollLease::Waiting(wait) => wait,
+            };
+            let sleep_duration = match (lease_wait, acquire_wait) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(delay), None) | (None, Some(delay)) => delay,
+                (None, None) => Duration::from_secs(1),
+            };
+            // Eligibility wait is outside the source I/O timeout.
+            let timer = azure_core::sleep(
+                time::Duration::try_from(sleep_duration).expect("bounded idle delay"),
+            );
+            self.poll_queue
+                .cancellation
+                .wait(async {
+                    let _ = select(Box::pin(wake_receiver.next()), Box::pin(timer)).await;
+                    Ok(())
+                })
+                .await?;
+        }
+    }
+
+    /// Runs a due expired-lease acquisition scan and returns the remaining wait until the next scan.
+    async fn scan_for_expired_leases(&self) -> Result<Option<Duration>> {
+        let Some(lease_ownership_manager) = self.lease_ownership_manager() else {
+            return Ok(None);
+        };
+        let Some(due) = lease_ownership_manager.next_acquire_check() else {
+            return Ok(None);
+        };
+        let now = lease_ownership_manager.clock().now();
+        if due <= now {
+            match lease_ownership_manager.acquire_available().await {
+                Ok(newly_owned_leases) => {
+                    for owned_lease in newly_owned_leases {
+                        self.poll_queue
+                            .push_pollable_lease(owned_lease, Duration::ZERO);
+                    }
+                }
+                Err(err) if RunCancellation::is_canceled(&err) => return Err(err),
+                Err(_) => lease_ownership_manager.defer_acquire_check(),
+            }
+        }
+        Ok(lease_ownership_manager
+            .next_acquire_check()
+            .map(|next_due| {
+                next_due.saturating_duration_since(lease_ownership_manager.clock().now())
+            }))
+    }
+
+    // --- Change feed calls & topology recovery ---
+
+    /// Requests the next `200 OK` page from an eligible acquisition.
+    ///
+    /// HTTP `304 Not Modified` responses are handled internally: a changed
+    /// continuation updates `processed_at` with UTC time, an unchanged
+    /// continuation leaves both fields unchanged (while still allowing pending
+    /// Deferred progress to flush when due), the lease is requeued after
+    /// `idle_delay`, and polling continues until a `200 OK` page, error, or
+    /// cancellation occurs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the selected lease's source/ownership error without secretly
+    /// reading another lease. A later call selects peers before safe failed turns.
+    /// Cancellation discards its local future and reservation without checkpoint writes.
+    pub async fn next_batch(&self) -> Result<ChangeFeedBatch> {
+        self.poll_queue
+            .cancellation
+            .admit(|| {
+                self.processing_started.store(true, Ordering::SeqCst);
+                self.next_batch_in_flight.compare_exchange(
+                    false,
+                    true,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+            })?
+            .map_err(|_| {
+                error(
+                    StatusCode::Conflict,
+                    "a next_batch call is already in flight",
+                )
+            })?;
+        let _next_batch_guard = NextBatchGuard(&self.next_batch_in_flight);
+        'next_batch: loop {
+            if self.options.idle_delay.is_zero() {
+                azure_core::async_runtime::get_async_runtime()
+                    .yield_now()
+                    .await;
+            }
+            let owned_lease = self.wait_for_next_lease().await?;
+            let lease_poll_turn = LeasePollTurn {
+                owned_lease: owned_lease.clone(),
+                poll_queue: self.poll_queue.clone(),
+                idle_delay: self.options.idle_delay,
+                completed: false,
+            };
+            let mut diagnostic = Phase::new(
+                self.poll_queue.cancellation.diagnostics(),
+                DiagnosticPhase::SourceRead,
+                Some(owned_lease.lease_id()),
+            );
+            let mut topology = false;
+            let mut error_diagnostics: Option<Arc<DiagnosticsContext>> = None;
+            let result = diagnostic
+                .scope(self.poll_lease_with_retries(
+                    &owned_lease,
+                    lease_poll_turn,
+                    &mut topology,
+                    &mut error_diagnostics,
+                ))
+                .await;
+            if topology {
+                diagnostic.complete(&result);
+            } else {
+                diagnostic.finish(
+                    &result,
+                    if owned_lease.has_authority() {
+                        "Source read failed; no callback or progress advancement occurred. Valid ownership retries on a later turn behind ready peers."
+                    } else {
+                        "Source reading stopped because the acquisition ended or expired. No callback or progress advancement occurred; this acquisition cannot resume processing."
+                    },
+                    false,
+                );
+                if result.is_err() && !owned_lease.has_authority() {
+                    owned_lease.diagnostic_event(
+                        "cfp.ownership_changed",
+                        DiagnosticPhase::SourceRead,
+                        "Ownership ended or expired; source processing and stale release are suppressed.",
+                    );
+                }
+            }
+            match result {
+                Ok(PollOutcome::Batch(batch)) => {
+                    if let Some(response) = batch.response() {
+                        self.notify_read_diagnostics(&response.diagnostics());
+                    }
+                    return Ok(*batch);
+                }
+                Ok(PollOutcome::NotModified {
+                    diagnostics,
+                    continuation,
+                    saved,
+                    mut lease_poll_turn,
+                }) => {
+                    self.notify_read_diagnostics(&diagnostics);
+                    if owned_lease.is_deferred() || saved.as_deref() != Some(continuation.as_str())
+                    {
+                        acknowledge_turn(&owned_lease, &continuation, None).await?;
+                    }
+                    lease_poll_turn.complete(self.options.idle_delay);
+                    continue 'next_batch;
+                }
+                Err(error) => {
+                    if let Some(diagnostics) = error_diagnostics.or_else(|| error.diagnostics()) {
+                        self.notify_read_diagnostics(&diagnostics);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Builds a change feed operation for `owned_lease` and executes up to 6 `Retry-After` attempts.
+    async fn poll_lease_with_retries(
+        &self,
+        owned_lease: &Arc<OwnedLease>,
+        mut lease_poll_turn: LeasePollTurn,
+        topology: &mut bool,
+        error_diagnostics: &mut Option<Arc<DiagnosticsContext>>,
+    ) -> Result<PollOutcome> {
+        let (range, saved) = owned_lease.read_progress()?;
+        let start = self.options.start.clone();
+        owned_lease.diagnostic_event(
+            "cfp.start_position_selected",
+            DiagnosticPhase::SourceRead,
+            if saved.is_some() {
+                "Resuming acknowledged progress, initialized from the saved checkpoint for this acquisition."
+            } else {
+                match &start {
+                    ChangeFeedStartFrom::PointInTime(at) => {
+                        // The timestamp is an explicit customer start, not an opaque token.
+                        if let Some(reader) = self.poll_queue.cancellation.diagnostics() {
+                            reader.event(
+                                "cfp.start_position_selected",
+                                Some(DiagnosticPhase::SourceRead),
+                                Some(&owned_lease.lease_id()),
+                                &format!(
+                                    "Starting from configured timestamp {at} because no saved continuation exists."
+                                ),
+                            );
+                        }
+                        "A configured timestamp was selected."
+                    }
+                    _ => "Starting from Now because this lease has no saved continuation; earlier changes may be excluded.",
+                }
+            },
+        );
+        let mut operation = match self.change_feed_mode {
+            ChangeFeedMode::LatestVersion => {
+                CosmosOperation::change_feed(self.container.clone(), Some(range))
+            }
+            ChangeFeedMode::AllVersionsAndDeletes => {
+                CosmosOperation::change_feed_all_versions_and_deletes(
+                    self.container.clone(),
+                    Some(range),
+                )
+            }
+        }
+        .with_change_feed_start(start)
+        .with_max_item_count(self.options.max_item_count);
+        operation.change_feed_processing = true;
+
+        for attempt in 0_u32..6 {
+            if self.poll_queue.cancellation.is_requested() || !owned_lease.can_poll() {
+                return Err(error(
+                    StatusCode::Conflict,
+                    "processing acquisition has ended",
+                ));
+            }
+            #[cfg(feature = "__internal_mocking")]
+            {
+                let observer = self.before_read.lock().expect("read observer").clone();
+                if let Some(observer) = observer {
+                    let id = owned_lease.lease_id();
+                    self.poll_queue
+                        .cancellation
+                        .wait(async {
+                            observer(id).await;
+                            Ok(())
+                        })
+                        .await?;
+                }
+            }
+            owned_lease.read_progress()?;
+            let result = self.read_single_page(&operation, saved.as_deref()).await;
+            #[cfg(feature = "__internal_mocking")]
+            {
+                let observer = self.after_read.lock().expect("page observer").clone();
+                if let Some(observer) = observer {
+                    let id = owned_lease.lease_id();
+                    observer(&id, saved.as_deref(), &result);
+                }
+            }
+            match result {
+                Ok((response, continuation)) => {
+                    owned_lease.read_progress()?;
+                    if !owned_lease.can_poll() || self.poll_queue.cancellation.is_requested() {
+                        return Err(error(
+                            StatusCode::Conflict,
+                            "response belongs to ended acquisition",
+                        ));
+                    }
+                    if response.status().status_code() == StatusCode::NotModified {
+                        return Ok(PollOutcome::NotModified {
+                            diagnostics: response.diagnostics(),
+                            continuation,
+                            saved,
+                            lease_poll_turn,
+                        });
+                    }
+                    return Ok(PollOutcome::Batch(Box::new(ChangeFeedBatch {
+                        response: Some(response),
+                        continuation,
+                        lease_poll_turn,
+                    })));
+                }
+                Err(error) => {
+                    if super::topology::is_partition_split_or_merge(&error) {
+                        *topology = true;
+                        *error_diagnostics = error.diagnostics();
+                        return self
+                            .handle_partition_split_or_merge(
+                                owned_lease,
+                                error,
+                                &mut lease_poll_turn,
+                            )
+                            .await;
+                    }
+                    let status = u16::from(error.status().status_code());
+                    let delay = error
+                        .response()
+                        .and_then(|response| response.headers().retry_after_ms)
+                        .filter(|delay| *delay > 0);
+                    if attempt == 5
+                        || !(status == 429 || (500..600).contains(&status))
+                        || delay.is_none()
+                    {
+                        let id = owned_lease.lease_id();
+                        return Err(crate::CosmosErrorBuilder::from_error(error)
+                            .with_context(format!(
+                                "change feed source poll: lease={id}, workload={}, mode={:?}",
+                                owned_lease.workload_identity, self.change_feed_mode
+                            ))
+                            .build());
+                    }
+                    let delay_ms = delay.expect("positive retry delay");
+                    owned_lease.diagnostic_event(
+                        "cfp.retry_scheduled",
+                        DiagnosticPhase::SourceRead,
+                        &format!("Source read will be retried in {delay_ms} ms."),
+                    );
+                    self.poll_queue
+                        .cancellation
+                        .wait(async {
+                            owned_lease
+                                .clock
+                                .sleep(Duration::from_millis(delay_ms))
+                                .await;
+                            Ok(())
+                        })
+                        .await?;
+                }
+            }
+        }
+        unreachable!("bounded poll attempts")
+    }
+
+    /// Executes one planned source change feed page read under run cancellation.
+    async fn read_single_page(
+        &self,
+        operation: &CosmosOperation,
+        saved_continuation: Option<&str>,
+    ) -> Result<(CosmosResponse, String)> {
+        let token =
+            saved_continuation.map(|value| ContinuationToken::from_string(value.to_owned()));
+        let options = OperationOptions::default();
+        let mut plan = self
+            .poll_queue
+            .cancellation
+            .wait(self.source.plan_operation(
+                operation.clone(),
+                &options,
+                token.as_ref(),
+                &PlanOptions::default(),
+            ))
+            .await?;
+        let response = self
+            .poll_queue
+            .cancellation
+            .wait(
+                self.source
+                    .execute_plan(&mut plan, Some(self.container.clone()), options),
+            )
+            .await?
+            .ok_or_else(|| {
+                error(
+                    StatusCode::InternalServerError,
+                    "change feed pipeline unexpectedly drained",
+                )
+            })?;
+        let continuation = plan.to_continuation_token()?.as_str().to_owned();
+        Ok((response, continuation))
+    }
+
+    /// Suspends `owned_lease`, runs split/merge recovery, and enqueues surviving or child leases.
+    async fn handle_partition_split_or_merge(
+        &self,
+        owned_lease: &Arc<OwnedLease>,
+        topology_error: CosmosError,
+        lease_poll_turn: &mut LeasePollTurn,
+    ) -> Result<PollOutcome> {
+        owned_lease.suspend();
+        let source = self.source.clone();
+        let container = self.container.clone();
+        let recovered_lease = owned_lease.clone();
+        let Some(lease_ownership_manager) = self.lease_ownership_manager() else {
+            return Err(error(
+                StatusCode::InternalServerError,
+                "change feed ownership manager is not active",
+            ));
+        };
+        let poll_queue = self.poll_queue.clone();
+        let completion = spawn_shared_task("topology", async move {
+            recovered_lease.diagnostic_event(
+                "cfp.topology_decision",
+                DiagnosticPhase::TopologyRecovery,
+                "Source topology changed. Parent polling is suspended while resolving replacement ranges.",
+            );
+            super::topology::recover(&source, &container, &recovered_lease).await?;
+            if !recovered_lease.is_retired() {
+                poll_queue.push_pollable_lease(recovered_lease.clone(), Duration::ZERO);
+            } else {
+                let before = lease_ownership_manager.owned_leases();
+                let result = lease_ownership_manager.acquire_available().await;
+                for child in lease_ownership_manager.owned_leases() {
+                    if !before.iter().any(|old| Arc::ptr_eq(old, &child)) {
+                        poll_queue.push_pollable_lease(child, Duration::ZERO);
+                    }
+                }
+                result?;
+            }
+            Ok(())
+        });
+        self.recoveries
+            .lock()
+            .expect("recovery tasks mutex")
+            .push(completion.clone());
+        let result = completion.await;
+        lease_poll_turn.suppress_requeue();
+        if let Err(recovery) = result {
+            return Err(crate::CosmosErrorBuilder::from_error(recovery)
+                .with_context(format!(
+                    "topology recovery failed; original event: {topology_error}"
+                ))
+                .build());
+        }
+        Err(topology_error)
+    }
+
+    // --- Configuration, diagnostics, cancellation & test hooks ---
 
     fn lease_ownership_manager(&self) -> Option<Arc<LeaseOwnershipManager>> {
         self.lease_ownership_manager
@@ -470,22 +912,22 @@ impl ChangeFeedDriverProcessor {
 
     /// Returns the diagnostics reader for this processor run, if initialized.
     pub fn diagnostics(&self) -> Option<ChangeFeedProcessorDiagnostics> {
-        self.shared.cancellation.diagnostics()
+        self.poll_queue.cancellation.diagnostics()
     }
 
     /// Requests cancellation for this processor run (including in-flight startup or callbacks).
     pub fn cancel(&self) {
-        self.shared.cancellation.request();
+        self.poll_queue.cancellation.request();
     }
 
     /// Returns whether cancellation has been requested for this processor run.
     pub fn is_canceled(&self) -> bool {
-        self.shared.cancellation.is_requested()
+        self.poll_queue.cancellation.is_requested()
     }
 
     /// Completes once cancellation is requested for this processor run.
     pub async fn canceled(&self) {
-        self.shared.cancellation.requested().await;
+        self.poll_queue.cancellation.requested().await;
     }
 
     /// Returns whether `error` represents cancellation of a run operation.
@@ -499,12 +941,12 @@ impl ChangeFeedDriverProcessor {
     ///
     /// Returns a cancellation error if the run was canceled before admission.
     pub fn admit_running(&self, on_running: impl FnOnce()) -> Result<()> {
-        self.shared.cancellation.admit(on_running)
+        self.poll_queue.cancellation.admit(on_running)
     }
 
     /// Records the terminal shutdown outcome in this run's diagnostics.
     pub fn report_stopped(&self, result: &Result<()>) {
-        if let Some(reader) = self.shared.cancellation.diagnostics() {
+        if let Some(reader) = self.poll_queue.cancellation.diagnostics() {
             reader.report_stopped(result);
         }
     }
@@ -557,458 +999,161 @@ impl ChangeFeedDriverProcessor {
         }
         Ok(self)
     }
-
-    /// Requests the next `200 OK` page from an eligible acquisition.
-    ///
-    /// HTTP `304 Not Modified` responses are handled internally: a changed
-    /// continuation updates `processed_at` with UTC time, an unchanged
-    /// continuation leaves both fields unchanged (while still allowing pending
-    /// Deferred progress to flush when due), the lease is requeued after
-    /// `idle_delay`, and polling continues until a `200 OK` page, error, or
-    /// cancellation occurs.
-    ///
-    /// # Errors
-    ///
-    /// Returns the selected lease's source/ownership error without secretly
-    /// reading another lease. A later call selects peers before safe failed turns.
-    /// Cancellation discards its local future and reservation without checkpoint writes.
-    pub async fn next_batch(&self) -> Result<ChangeFeedBatch> {
-        enum PollOutcome {
-            Batch(Box<ChangeFeedBatch>),
-            NotModified {
-                diagnostics: Arc<DiagnosticsContext>,
-                continuation: String,
-                saved: Option<String>,
-                turn: Turn,
-            },
-        }
-
-        self.shared
-            .cancellation
-            .admit(|| {
-                self.processing_started.store(true, Ordering::SeqCst);
-                self.demanding
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            })?
-            .map_err(|_| {
-                error(
-                    StatusCode::Conflict,
-                    "a next-batch demand is already outstanding",
-                )
-            })?;
-        let _demand = Demand(&self.demanding);
-        'next_batch: loop {
-            if self.options.idle_delay.is_zero() {
-                azure_core::async_runtime::get_async_runtime()
-                    .yield_now()
-                    .await;
-            }
-            let mut receiver = self
-                .shared
-                .cancellation
-                .wait(async { Ok(self.wake.lock().await) })
-                .await?;
-            let owned_lease = loop {
-                if self.shared.cancellation.is_requested() {
-                    return Err(error(
-                        StatusCode::Conflict,
-                        "change feed processing is stopped",
-                    ));
-                }
-                let mut acquire_wait = None;
-                if let Some(lease_ownership_manager) = self.lease_ownership_manager() {
-                    if let Some(due) = lease_ownership_manager.next_acquire_check() {
-                        let now = lease_ownership_manager.clock().now();
-                        if due <= now {
-                            match lease_ownership_manager.acquire_available().await {
-                                Ok(added) => {
-                                    for child in added {
-                                        self.shared.finish(child, Duration::ZERO);
-                                    }
-                                }
-                                Err(err) if RunCancellation::is_canceled(&err) => return Err(err),
-                                Err(_) => lease_ownership_manager.defer_acquire_check(),
-                            }
-                        }
-                        if let Some(next_due) = lease_ownership_manager.next_acquire_check() {
-                            acquire_wait =
-                                Some(next_due.saturating_duration_since(
-                                    lease_ownership_manager.clock().now(),
-                                ));
-                        }
-                    }
-                }
-                let (selected, wait) = self.shared.cancellation.admit(|| {
-                    let mut ready = self.shared.ready.lock().expect("processing ready queue");
-                    let mut selected = None;
-                    let mut wait = acquire_wait;
-                    for _ in 0..ready.len() {
-                        let item = ready.pop_front().expect("ready entry");
-                        if !item.owned_lease.can_poll() {
-                            continue;
-                        }
-                        let remaining = item
-                            .due
-                            .saturating_duration_since(item.owned_lease.clock.now());
-                        if remaining.is_zero() {
-                            selected = Some(item.owned_lease);
-                            break;
-                        }
-                        wait = Some(wait.map_or(remaining, |prior: Duration| prior.min(remaining)));
-                        ready.push_back(item);
-                    }
-                    (selected, wait)
-                })?;
-                if let Some(owned_lease) = selected {
-                    break owned_lease;
-                }
-                // This is eligibility waiting, outside the source I/O timeout.
-                let timer = azure_core::sleep(
-                    time::Duration::try_from(wait.unwrap_or(Duration::from_secs(1)))
-                        .expect("bounded idle delay"),
-                );
-                self.shared
-                    .cancellation
-                    .wait(async {
-                        let _ = select(Box::pin(receiver.next()), Box::pin(timer)).await;
-                        Ok(())
-                    })
-                    .await?;
-            };
-            drop(receiver);
-            let mut turn = Turn {
-                owned_lease: owned_lease.clone(),
-                shared: self.shared.clone(),
-                delay: self.options.idle_delay,
-                finished: false,
-            };
-            let mut diagnostic = Phase::new(
-                self.shared.cancellation.diagnostics(),
-                DiagnosticPhase::SourceRead,
-                Some(owned_lease.lease_id()),
-            );
-            let mut topology = false;
-            let mut error_diagnostics: Option<Arc<DiagnosticsContext>> = None;
-            let result: Result<PollOutcome> = diagnostic.scope(async {
-            let (range, saved) = owned_lease.read_progress()?;
-            let start = self.options.start.clone();
-            owned_lease.diagnostic_event("cfp.start_position_selected",DiagnosticPhase::SourceRead,
-                if saved.is_some() {
-                    "Resuming acknowledged progress, initialized from the saved checkpoint for this acquisition."
-                } else {
-                    match &start {
-                        ChangeFeedStartFrom::PointInTime(at) => {
-                            // The timestamp is an explicit customer start, not an opaque token.
-                            if let Some(reader)=self.shared.cancellation.diagnostics() {
-                                reader.event("cfp.start_position_selected",Some(DiagnosticPhase::SourceRead),Some(&owned_lease.lease_id()),
-                                    &format!("Starting from configured timestamp {at} because no saved continuation exists."));
-                            }
-                            "A configured timestamp was selected."
-                        }
-                        _ => "Starting from Now because this lease has no saved continuation; earlier changes may be excluded.",
-                    }
-                });
-            let mut operation = match self.change_feed_mode {
-                ChangeFeedMode::LatestVersion => {
-                    CosmosOperation::change_feed(self.container.clone(), Some(range))
-                }
-                ChangeFeedMode::AllVersionsAndDeletes => {
-                    CosmosOperation::change_feed_all_versions_and_deletes(
-                        self.container.clone(),
-                        Some(range),
-                    )
-                }
-            }
-            .with_change_feed_start(start)
-            .with_max_item_count(self.options.max_item_count);
-            operation.change_feed_processing = true;
-            for attempt in 0_u32..6 {
-                if self.shared.cancellation.is_requested() || !owned_lease.can_poll() {
-                    return Err(error(
-                        StatusCode::Conflict,
-                        "processing acquisition has ended",
-                    ));
-                }
-                #[cfg(feature = "__internal_mocking")]
-                {
-                    let observer = self.before_read.lock().expect("read observer").clone();
-                    if let Some(observer) = observer {
-                        let id = owned_lease.lease_id();
-                        self.shared
-                            .cancellation
-                            .wait(async {
-                                observer(id).await;
-                                Ok(())
-                            })
-                            .await?;
-                    }
-                }
-                owned_lease.read_progress()?;
-                let token = saved
-                    .as_ref()
-                    .map(|value| ContinuationToken::from_string(value.clone()));
-                let options = OperationOptions::default();
-                let result: Result<(CosmosResponse, String)> = self
-                    .processing_wait(async {
-                        let mut plan = self
-                            .shared
-                            .cancellation
-                            .wait(self.source.plan_operation(
-                                operation.clone(),
-                                &options,
-                                token.as_ref(),
-                                &PlanOptions::default(),
-                            ))
-                            .await?;
-                        let response = self
-                            .shared
-                            .cancellation
-                            .wait(self.source.execute_plan(
-                                &mut plan,
-                                Some(self.container.clone()),
-                                options,
-                            ))
-                            .await?
-                            .ok_or_else(|| {
-                                error(
-                                    StatusCode::InternalServerError,
-                                    "change feed pipeline unexpectedly drained",
-                                )
-                            })?;
-                        let continuation = plan.to_continuation_token()?.as_str().to_owned();
-                        Ok((response, continuation))
-                    })
-                    .await;
-                #[cfg(feature = "__internal_mocking")]
-                {
-                    let observer = self.after_read.lock().expect("page observer").clone();
-                    if let Some(observer) = observer {
-                        let id = owned_lease.lease_id();
-                        observer(&id, saved.as_deref(), &result);
-                    }
-                }
-                match result {
-                    Ok((response, continuation)) => {
-                        owned_lease.read_progress()?;
-                        if !owned_lease.can_poll() || self.shared.cancellation.is_requested() {
-                            return Err(error(
-                                StatusCode::Conflict,
-                                "response belongs to ended acquisition",
-                            ));
-                        }
-                        if response.status().status_code() == StatusCode::NotModified {
-                            return Ok(PollOutcome::NotModified {
-                                diagnostics: response.diagnostics(),
-                                continuation,
-                                saved,
-                                turn,
-                            });
-                        }
-                        return Ok(PollOutcome::Batch(Box::new(ChangeFeedBatch {
-                            response: Some(response),
-                            continuation,
-                            turn,
-                        })));
-                    }
-                    Err(error) => {
-                        if super::topology::is_topology_event(&error) {
-                            topology = true;
-                            error_diagnostics = error.diagnostics();
-                            owned_lease.suspend();
-                            let source = self.source.clone();
-                            let container = self.container.clone();
-                            let recovered_lease = owned_lease.clone();
-                            let Some(lease_ownership_manager) = self.lease_ownership_manager() else {
-                                return Err(self::error(
-                                    StatusCode::InternalServerError,
-                                    "change feed ownership manager is not active",
-                                ));
-                            };
-                            let shared = self.shared.clone();
-                            let event = error.clone();
-                            let reported = event.clone();
-                            let completion = spawn_shared_task("topology", async move {
-                                recovered_lease.diagnostic_event("cfp.topology_decision",DiagnosticPhase::TopologyRecovery,"Source topology changed. Parent polling is suspended while resolving replacement ranges.");
-                                super::topology::recover(&source, &container, &recovered_lease).await?;
-                                if !recovered_lease.is_retired() {
-                                    shared.finish(recovered_lease.clone(), Duration::ZERO);
-                                } else {
-                                    let before = lease_ownership_manager.owned_leases();
-                                    let result = lease_ownership_manager.acquire_available().await;
-                                    for child in lease_ownership_manager.owned_leases() {
-                                        if !before.iter().any(|old| Arc::ptr_eq(old, &child)) {
-                                            shared.finish(child, Duration::ZERO);
-                                        }
-                                    }
-                                    result?;
-                                }
-                                Ok(())
-                            });
-                            self.recoveries
-                                .lock()
-                                .expect("recovery tasks mutex")
-                                .push(completion.clone());
-                            let result = completion.await;
-                            turn.suppress_requeue();
-                            if let Err(recovery) = result {
-                                return Err(crate::CosmosErrorBuilder::from_error(recovery)
-                                    .with_context(format!(
-                                        "topology recovery failed; original event: {reported}"
-                                    ))
-                                    .build());
-                            }
-                            return Err(reported);
-                        }
-                        let status = u16::from(error.status().status_code());
-                        let delay = error
-                            .response()
-                            .and_then(|response| response.headers().retry_after_ms)
-                            .filter(|delay| *delay > 0);
-                        if attempt == 5
-                            || !(status == 429 || (500..600).contains(&status))
-                            || delay.is_none()
-                        {
-                            let id = owned_lease.lease_id();
-                            return Err(crate::CosmosErrorBuilder::from_error(error)
-                                .with_context(format!(
-                                    "change feed source poll: lease={id}, workload={}, mode={:?}",
-                                    owned_lease.workload_identity, self.change_feed_mode
-                                ))
-                                .build());
-                        }
-                        owned_lease.diagnostic_event("cfp.retry_scheduled",DiagnosticPhase::SourceRead,
-                            &format!("Source read will be retried in {} ms.",delay.expect("positive retry delay")));
-                        self.processing_wait(async {
-                            owned_lease
-                                .clock
-                                .sleep(Duration::from_millis(delay.expect("positive retry delay")))
-                                .await;
-                            Ok(())
-                        })
-                        .await?;
-                    }
-                }
-            }
-            unreachable!("bounded poll attempts")
-            }).await;
-            if topology {
-                diagnostic.complete(&result);
-            } else {
-                diagnostic.finish(&result,if owned_lease.has_authority() {
-                    "Source read failed; no callback or progress advancement occurred. Valid ownership retries on a later turn behind ready peers."
-                } else {
-                    "Source reading stopped because the acquisition ended or expired. No callback or progress advancement occurred; this acquisition cannot resume processing."
-                },false);
-                if result.is_err() && !owned_lease.has_authority() {
-                    owned_lease.diagnostic_event("cfp.ownership_changed",DiagnosticPhase::SourceRead,"Ownership ended or expired; source processing and stale release are suppressed.");
-                }
-            }
-            match result {
-                Ok(PollOutcome::Batch(batch)) => {
-                    if let Some(response) = batch.response() {
-                        self.notify_read_diagnostics(&response.diagnostics());
-                    }
-                    return Ok(*batch);
-                }
-                Ok(PollOutcome::NotModified {
-                    diagnostics,
-                    continuation,
-                    saved,
-                    mut turn,
-                }) => {
-                    self.notify_read_diagnostics(&diagnostics);
-                    if owned_lease.is_deferred() || saved.as_deref() != Some(continuation.as_str())
-                    {
-                        acknowledge_turn(&owned_lease, &continuation, None).await?;
-                    }
-                    turn.finish(self.options.idle_delay);
-                    continue 'next_batch;
-                }
-                Err(error) => {
-                    if let Some(diagnostics) = error_diagnostics.or_else(|| error.diagnostics()) {
-                        self.notify_read_diagnostics(&diagnostics);
-                    }
-                    return Err(error);
-                }
-            }
-        }
-    }
-
-    /// Prevents new turns and wakes pending eligibility waits.
-    pub fn stop_processing(&self) {
-        self.shared.cancellation.request();
-        let _ = self.shared.wake.unbounded_send(());
-    }
-    /// Reports processor-wide stop, not a lease-local failure.
-    pub fn is_processing_stopped(&self) -> bool {
-        self.shared.cancellation.is_requested()
-    }
-
-    async fn processing_wait<T>(
-        &self,
-        future: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        self.shared.cancellation.wait(future).await
-    }
-    /// Installs test instrumentation before each logical page-read invocation.
-    #[cfg(feature = "__internal_mocking")]
-    #[doc(hidden)]
-    pub fn set_before_read_observer(&self, observer: ReadObserver) {
-        *self.before_read.lock().expect("read observer") = Some(observer);
-    }
-    /// Observes test source outcomes and saved/candidate progress without modifying them.
-    #[cfg(feature = "__internal_mocking")]
-    #[doc(hidden)]
-    pub fn set_after_read_observer(&self, observer: PageObserver) {
-        *self.after_read.lock().expect("page observer") = Some(observer);
-    }
-    /// Settles topology recovery and releases retained ownership after stopping processing.
-    ///
-    /// # Errors
-    ///
-    /// Returns ownership cleanup or topology recovery failures.
-    pub async fn stop(&self) -> Result<()> {
-        self.stop_processing();
-        let Some(lease_ownership_manager) = self.lease_ownership_manager() else {
-            return self.settle_recoveries().await;
-        };
-        let (_, recovery) =
-            futures::join!(lease_ownership_manager.stop(), self.settle_recoveries(),);
-        // Re-run stop() to also release any child leases acquired by split recovery during join.
-        // Already-settled leases return their cached Shared completion result immediately.
-        let cleanup = lease_ownership_manager.stop().await;
-        combine_stop_errors(cleanup, recovery, "topology recovery also failed")
-    }
-
-    async fn settle_recoveries(&self) -> Result<()> {
-        let mut failure = None;
-        let mut settled_count = 0;
-        loop {
-            let tasks = {
-                let guard = self.recoveries.lock().expect("recovery tasks mutex");
-                if settled_count >= guard.len() {
-                    break;
-                }
-                let slice = guard[settled_count..].to_vec();
-                settled_count = guard.len();
-                slice
-            };
-            for task in tasks {
-                if let Err(error) = task.await {
-                    if !RunCancellation::is_canceled(&error) {
-                        failure.get_or_insert(error);
-                    }
-                }
-            }
-        }
-        failure.map_or(Ok(()), Err)
-    }
 }
+
 impl Drop for ChangeFeedDriverProcessor {
     fn drop(&mut self) {
         self.stop_processing();
     }
 }
+
+// ============================================================================
+// Returned batch receipt & acknowledgment
+// ============================================================================
+
+/// One raw `200 OK` page associated with exactly one originating acquisition and turn.
+///
+/// Applications receive typed changes, not this receipt. Dropping or abandoning
+/// an unacknowledged batch preserves saved progress and requeues safe ownership.
+pub struct ChangeFeedBatch {
+    response: Option<CosmosResponse>,
+    continuation: String,
+    lease_poll_turn: LeasePollTurn,
+}
+
+impl ChangeFeedBatch {
+    /// Borrows the raw page and its source diagnostics if not yet taken.
+    pub fn response(&self) -> Option<&CosmosResponse> {
+        self.response.as_ref()
+    }
+
+    /// Takes ownership of the raw page without cloning so its payload can be freed before the callback runs.
+    pub fn take_response(&mut self) -> Option<CosmosResponse> {
+        self.response.take()
+    }
+
+    /// Returns the originating owned lease's ID for diagnostics.
+    pub fn lease_id(&self) -> String {
+        self.lease_poll_turn.owned_lease.lease_id()
+    }
+
+    /// Accepts safe progress under the configured checkpoint policy.
+    ///
+    /// Pass `Some(processed_at)` after handling a nonempty page, or `None` when
+    /// a `200 OK` page deserializes to zero items so a changed continuation
+    /// advances together with current UTC `processed_at` (leaving both
+    /// unchanged when the continuation did not change). Eager waits for durable
+    /// persistence. Deferred accepts progress in memory and releases this
+    /// payload; persistence failures are reported by processing and shutdown.
+    /// An ordinary successful stop flushes pending Deferred progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns storage, ownership, or uncertain-write errors; only known
+    /// not-applied failures preserve eligibility for later replay.
+    pub async fn acknowledge(mut self, processed_at: Option<OffsetDateTime>) -> Result<()> {
+        acknowledge_turn(
+            &self.lease_poll_turn.owned_lease,
+            &self.continuation,
+            processed_at,
+        )
+        .await?;
+        let delay = if processed_at.is_none() {
+            self.lease_poll_turn.idle_delay
+        } else {
+            Duration::ZERO
+        };
+        self.lease_poll_turn.complete(delay);
+        Ok(())
+    }
+
+    /// Discards this unsuccessful page without checkpoint I/O.
+    pub fn abandon(self) {
+        drop(self);
+    }
+
+    /// Runs adapter deserialization under the run's `Deserialization` diagnostic phase.
+    pub async fn observe_deserialization<T>(
+        &self,
+        lease_id: &str,
+        future: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        match self.lease_poll_turn.owned_lease.cancellation.diagnostics() {
+            Some(reader) => {
+                reader
+                    .observe_adapter(DiagnosticPhase::Deserialization, lease_id, future)
+                    .await
+            }
+            None => future.await,
+        }
+    }
+
+    /// Runs the application callback under `ApplicationCallback` diagnostics and run cancellation.
+    pub async fn observe_callback<T>(
+        &self,
+        lease_id: &str,
+        future: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let cancellation = &self.lease_poll_turn.owned_lease.cancellation;
+        let cancellable = cancellation.wait(future);
+        match cancellation.diagnostics() {
+            Some(reader) => {
+                reader
+                    .observe_adapter(DiagnosticPhase::ApplicationCallback, lease_id, cancellable)
+                    .await
+            }
+            None => cancellable.await,
+        }
+    }
+}
+
+/// Persists or records acknowledged turn progress with `Acknowledgment` phase diagnostics.
+async fn acknowledge_turn(
+    owned_lease: &Arc<OwnedLease>,
+    continuation: &str,
+    processed_at: Option<OffsetDateTime>,
+) -> Result<()> {
+    let mut diagnostic = Phase::new(
+        owned_lease.cancellation.diagnostics(),
+        DiagnosticPhase::Acknowledgment,
+        Some(owned_lease.lease_id()),
+    );
+    let result = checkpoint(owned_lease, continuation, processed_at).await;
+    // Checkpoint failures belong to persistence, not to a second failure slot.
+    if result.is_err() {
+        if owned_lease.is_deferred() {
+            diagnostic.finish(
+                &result,
+                "Deferred acknowledgment was rejected because normal processing authority ended; this batch did not advance accepted progress.",
+                false,
+            );
+        } else {
+            diagnostic.complete(&result);
+        }
+        return result;
+    }
+    diagnostic.finish(
+        &result,
+        "Acknowledgment failed; progress was not accepted.",
+        false,
+    );
+    owned_lease.diagnostic_event(
+        "cfp.progress_acknowledged",
+        DiagnosticPhase::Acknowledgment,
+        if owned_lease.is_deferred() {
+            "Safe progress accepted in memory under Deferred; this is not confirmation of persistence."
+        } else {
+            "Safe progress acknowledged after confirmed Eager persistence."
+        },
+    );
+    Ok(())
+}
+
+// ============================================================================
+// Validation & error helpers
+// ============================================================================
+
+/// Combines primary and secondary shutdown errors without discarding the primary cause.
 fn combine_stop_errors(primary: Result<()>, secondary: Result<()>, label: &str) -> Result<()> {
     match (primary, secondary) {
         (Ok(()), value) | (value, Ok(())) => value,
@@ -1017,6 +1162,8 @@ fn combine_stop_errors(primary: Result<()>, secondary: Result<()>, label: &str) 
             .build()),
     }
 }
+
+/// Validates idle delay and start-position compatibility with `change_feed_mode`.
 fn validate_processing_options(
     change_feed_mode: ChangeFeedMode,
     options: &ChangeFeedProcessingOptions,
@@ -1035,9 +1182,36 @@ fn validate_processing_options(
     Ok(())
 }
 
+/// Builds a `CosmosError` with the given HTTP status code and message.
 fn error(status: StatusCode, message: &str) -> CosmosError {
     CosmosError::builder()
         .with_status(CosmosStatus::new(status))
         .with_message(message.to_owned())
         .build()
+}
+
+// ============================================================================
+// Test-only instrumentation hooks (`__internal_mocking`)
+// ============================================================================
+
+#[cfg(feature = "__internal_mocking")]
+type ReadObserver = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+#[cfg(feature = "__internal_mocking")]
+type PageObserver =
+    Arc<dyn Fn(&str, Option<&str>, &Result<(CosmosResponse, String)>) + Send + Sync>;
+
+#[cfg(feature = "__internal_mocking")]
+impl ChangeFeedDriverProcessor {
+    /// Installs test instrumentation before each logical page-read invocation.
+    #[doc(hidden)]
+    pub fn set_before_read_observer(&self, observer: ReadObserver) {
+        *self.before_read.lock().expect("read observer") = Some(observer);
+    }
+
+    /// Observes test source outcomes and saved/candidate progress without modifying them.
+    #[doc(hidden)]
+    pub fn set_after_read_observer(&self, observer: PageObserver) {
+        *self.after_read.lock().expect("page observer") = Some(observer);
+    }
 }

@@ -54,7 +54,8 @@ pub(crate) fn failure(message: impl Into<String>) -> CosmosError {
         .build()
 }
 
-pub(crate) fn is_topology_event(error: &CosmosError) -> bool {
+/// Returns whether `error` is a Cosmos DB `410 Gone` partition split/merge sub-status (`1002`/`1007`/`1008`).
+pub(crate) fn is_partition_split_or_merge(error: &CosmosError) -> bool {
     error.status().status_code() == StatusCode::Gone
         && error
             .status()
