@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos_driver` (`change_feed::diagnostics`), `azure_data_cosmos`, `azure_data_cosmos_driver_native`
-> **Updated:** 2026-12-03
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processor::diagnostics`), `azure_data_cosmos`, `azure_data_cosmos_driver_native`
+> **Updated:** 2026-12-06
 
 ## 1. What customers need to explain
 
@@ -56,7 +56,7 @@ An internal driver operation records the latest failure for a phase rather
 than invoking a customer callback. The retention key is the worker run and
 lifecycle phase, not the lease or failure occurrence. A newer failure replaces
 the previous record for that phase, even when it concerns a different lease.
-The proposed phase owners are:
+The phase owners are:
 
 - Driver: initialization, acquisition, renewal, source read, acknowledgment,
   checkpoint, topology recovery, release, shutdown.
@@ -130,9 +130,7 @@ cannot alter the original operation outcome or grant authority to checkpoint.
 
 ### 3.1 Exported snapshot
 
-The driver, SDK, and host bindings expose the same logical facts. The following
-field names describe the proposed export contract, not an existing API or a
-specific C layout.
+The driver, SDK, and host bindings expose the same logical facts:
 
 | Field | Meaning |
 | --- | --- |
@@ -233,15 +231,17 @@ its originating run. A shared client must not select a global or arbitrary
 processor, and restarting must not redirect an older batch's reader to the new
 run. Unrelated requests have no CFP association even when they use the same client.
 
-The proposed accessor spelling is
-`batch_diagnostics.change_feed_processor_diagnostics()`, returning an optional
-reader. The optional shape supports non-CFP diagnostics, but a delivered CFP
-batch must have a reader. Its absence is an integration error, not evidence that
-the processor has no failures.
+The accessor is
+`batch_diagnostics.change_feed_processor_diagnostics()`, returning
+`Option<ChangeFeedProcessorDiagnostics>`. The optional shape supports non-CFP
+diagnostics, while every delivered CFP batch carries a reader. Its absence is an
+integration error, not evidence that the processor has no failures.
 
-The proposed SDK names are `ChangeFeedProcessorDiagnostics` for the reader and
-`ChangeFeedProcessorDiagnosticsSnapshot` for its owned result. The reader's
-`snapshot()` returns the SDK's `Result<ChangeFeedProcessorDiagnosticsSnapshot>`.
+The SDK exposes `ChangeFeedProcessorDiagnostics` for the reader,
+`ChangeFeedProcessorDiagnosticsSnapshot` for its owned result,
+`ChangeFeedProcessorFailure` for each recorded phase failure, and
+`ChangeFeedProcessorPhase` for the lifecycle phase enum. The reader's
+`snapshot()` returns `Result<ChangeFeedProcessorDiagnosticsSnapshot>`.
 It copies the currently retained records, with no network I/O, source reads, lease
 mutation, or wait for processor shutdown. It takes only the diagnostic-store
 locks, never a lease mutation lock. A copy failure is an error, not an empty
@@ -261,12 +261,10 @@ without treating them as failures of application item processing. After this
 helper returns, the application processes its items as usual. The helper does
 not acknowledge the batch or mark the callback complete.
 
-The reader accessor and snapshot methods are proposed API spellings, not existing
-methods. `DiagnosticsContext` is currently re-exported from the driver, so final
-API placement must preserve that boundary without introducing a driver dependency
-on SDK types or replacing the existing diagnostics return type. The current
-batch context is in `azure_data_cosmos/src/feed/change_feed_processor.rs`, and
-the re-export is in `azure_data_cosmos/src/diagnostics/mod.rs`.
+The batch context lives in `azure_data_cosmos/src/change_feed/processor/mod.rs`
+(re-exported under `azure_data_cosmos::feed`), and `DiagnosticsContext` is
+re-exported in `azure_data_cosmos/src/diagnostics/mod.rs` without introducing a
+driver dependency on SDK types.
 
 ```rust
 use azure_data_cosmos::feed::ChangeFeedProcessorContext;
@@ -327,7 +325,7 @@ exporter, unbounded queue, or automatic network destination to the driver.
 
 ### 4.2 Reading when no batch is delivered
 
-The proposed `processor.diagnostics()` accessor returns an optional reader for
+`processor.diagnostics()` returns an optional reader for
 the current run, or the most recent run after it has stopped. It returns None
 before the first run is admitted. A run creates its diagnostic state before
 initialization, so failed startup remains inspectable.
@@ -422,10 +420,10 @@ without ever reaching the application's historical record.
 
 ### 5.1 Event names and contents
 
-The following is the proposed log contract, not existing output. The logger
-supplies the timestamp, severity, and event name. The CFP adds workload name,
-worker name, the affected lease token when applicable, the phase when applicable,
-and one message. Failure logs preserve the failure observation time. If the
+All CFP lifecycle logs are emitted through a typed `DiagnosticEvent` enum with
+consistent structured fields (`workload_name`, `worker_name`, and optional
+`lease_token` and `phase`). The logger supplies the timestamp, severity, and
+event name. Failure logs preserve the failure observation time. If the
 logging sink assigns a different emission timestamp, include `observed_at`
 rather than losing when the failure was observed.
 
@@ -442,7 +440,7 @@ its content. They do not require a separate property for every fact in the text.
 | Event | Message content |
 | --- | --- |
 | `cfp.run_created` | State that a run was created, without claiming initialization succeeded. Configured mode or policy may be named when useful. |
-| `cfp.start_position_selected` | Explain whether the read starts from Now, a configured timestamp, saved progress, or an inherited checkpoint, and why. Include the selected timestamp when relevant, never a raw continuation. |
+| `cfp.start_position_selected` | Explain whether the read starts from Now, Beginning, a configured timestamp, saved progress, or an inherited checkpoint, and why. Include the selected timestamp when relevant, never a raw continuation. |
 | `cfp.phase_started` | Name the phase that started, such as "Application callback started." This does not create an active-request inventory. |
 | `cfp.phase_completed` | State the observed success, failure, or ordinary cancellation. For checkpoint success, say that persistence was confirmed. An empty source result is not a failure. |
 | `cfp.failure` | Log the sanitized message stored in the phase's latest failure record. It explains the error, any uncertainty, and consequential processor response without a second generic message. |
@@ -512,8 +510,7 @@ code from its runtime threads to deliver them.
 The following examples use an illustrative text formatter. The SDK supplies the
 event name, message, severity, and structured fields. The application's logging
 sink chooses timestamp placement, whitespace, and whether to render text or JSON.
-The line wrapping below is for readability. These are proposed examples, not
-logs from an executed test.
+The line wrapping below is for readability.
 
 An application callback begins and then returns an error:
 
@@ -646,9 +643,9 @@ continuations remain excluded from ordinary logs and the exported failure snapsh
 
 ## 6. Verification
 
-Covered by `azure_data_cosmos_driver::change_feed::diagnostics::tests`,
-`feed::change_feed_processor_tests::diagnostics`, and the native C ABI tests in
-`azure_data_cosmos_driver_native`:
+Covered by `azure_data_cosmos_driver::change_feed::processor::tests::diagnostics`,
+`azure_data_cosmos::change_feed::processor::tests::diagnostics`, and the native
+C ABI tests in `azure_data_cosmos_driver_native`:
 
 - Bounded per-phase latest-failure retention under concurrent multi-lease
   failures (no per-lease history, exception-graph retention, or truncation of
@@ -657,15 +654,9 @@ Covered by `azure_data_cosmos_driver::change_feed::diagnostics::tests`,
 - Run-scoped association across `ChangeFeedProcessor::diagnostics()`,
   `ChangeFeedProcessorContext::diagnostics()`, and optional `DiagnosticsHandler`
   observers (non-destructive, independent snapshot copies, safe across restart
-  and observer panics, no synthetic callbacks for empty/failed polls).
-- Structured `cfp.*` tracing events with required fields and severity,
-  confirmed vs. unknown persistence wording, and C ABI snapshot copying,
-  buffer-capacity checks, and lifetime isolation.
-  This is a documentation check, not service-resume evidence. Check that real
-  continuations remain absent from the log and failure-snapshot export paths.
-- Disable logs, stop, and restart. Snapshots must still work, reads must not
-  affect stop, and a new run must have empty slots and a distinct identity.
-  The new worker must not promise access to the old run's history.
-
-Report local, ABI-only, host integration, ignored, and service coverage separately.
-No live resources are needed solely to validate this retention model.
+  and observer panics, no synthetic callbacks for empty/failed polls, snapshots
+  unaffected when logging is disabled, and fresh empty slots on restart).
+- Structured `cfp.*` tracing events emitted via typed `DiagnosticEvent` with
+  standardized structured fields and severity, confirmed vs. unknown
+  persistence wording, and C ABI snapshot copying, buffer-capacity checks, and
+  lifetime isolation.

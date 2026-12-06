@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos_driver` (`change_feed::ownership`), `azure_data_cosmos`
-> **Updated:** 2026-12-05
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processor::ownership`), `azure_data_cosmos`
+> **Updated:** 2026-12-06
 
 ## 1. Lease ownership
 
@@ -141,14 +141,14 @@ I/O is in flight and impossible flag combinations cannot be constructed:
 | --- | --- |
 | `Active` | Confirmed ownership; eligible for polling, heartbeats, and checkpoints. Transitions to `Suspended`, `Releasing`, or `Ended`. |
 | `Suspended` | Polling and non-draining Deferred checkpoints paused while resolving a `410 Gone` topology event. Returns to `Active` on physical merge, or advances to `Splitting`, `Releasing`, or `Ended`. |
-| `Splitting` | Confirmed multi-child split creating children from persisted parent progress; heartbeats continue until parent deletion while polling and Deferred parent checkpoints are frozen. Advances to `Retired`, `Releasing`, or `Ended`. |
+| `Splitting` | Confirmed multi-child split creating children from persisted parent progress; heartbeats continue until parent deletion while polling and Deferred parent checkpoints are frozen. Advances to `Deleted`, `Releasing`, or `Ended`. |
 | `Releasing` | Graceful release requested; no new polls, heartbeats, or Eager checkpoints are admitted, while confirmed authority is retained until conditional release completes (`Ended`). |
-| `Retired` | Terminal state after confirmed split parent deletion; the renewal task exits `Ok(())` without issuing a release, and cannot be overwritten by `Ended`. |
+| `Deleted` | Terminal state after confirmed split parent deletion; the renewal task exits `Ok(())` without issuing a release, and cannot be overwritten by `Ended`. |
 | `Ended` | Terminal state after expiry, ownership loss, unconfirmed failure, abort, or release; cannot be revived. |
 
 ## 4. Verification
 
-Covered by `feed::change_feed_processor_tests::ownership` across both HashMap
+Covered by `azure_data_cosmos::change_feed::processor::tests::ownership` across both HashMap
 and Cosmos providers with controlled clocks and provider barriers:
 
 - Conditional acquisition, 10s monotonic heartbeat scheduling, exact 90s UTC

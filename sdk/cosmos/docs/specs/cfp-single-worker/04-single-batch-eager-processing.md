@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processing`, `change_feed::checkpoint`), `azure_data_cosmos`
-> **Updated:** 2026-12-04
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processor::{processing, checkpoint}`), `azure_data_cosmos`
+> **Updated:** 2026-12-06
 
 ## 1. Processing a batch
 
@@ -64,8 +64,8 @@ removes the pending request without acknowledging it or proving that remote
 I/O stopped. The abandonment rules below govern reservation cleanup.
 
 Reads resume from saved continuation when present, otherwise from the configured
-Now or timestamp start. A failed turn never replaces valid saved progress with
-a fresh Now. Initial-position rules are defined in
+Now, Beginning, or timestamp start. A failed turn never replaces valid saved
+progress with a fresh Now. Initial-position rules are defined in
 `01-public-api-and-configuration.md`.
 
 ### 2.1 Rotation and timing
@@ -216,9 +216,9 @@ service payload:
 
 ## 6. Verification
 
-Covered by `feed::change_feed_processor_tests::processing` across both feed
-modes and both HashMap and Cosmos lease providers (plus `#[ignore]` live AVAD
-and timestamp tests):
+Covered by `azure_data_cosmos::change_feed::processor::tests::processing` and
+`tests/change_feed_processor_e2e.rs` across both feed modes and both HashMap
+and Cosmos lease providers (plus `#[ignore]` live AVAD and timestamp tests):
 
 - End-to-end multi-wave ingestion, capturing-closure handlers, and
   callback-then-checkpoint barriers with independent heartbeats.

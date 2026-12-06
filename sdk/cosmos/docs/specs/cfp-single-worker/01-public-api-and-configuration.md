@@ -3,7 +3,7 @@
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
 > **Target crates:** `azure_data_cosmos`
-> **Updated:** 2026-12-03
+> **Updated:** 2026-12-06
 
 ## 1. Public API
 
@@ -25,6 +25,8 @@ provides design context.
 | `ChangeFeedProcessorContext` | Owned, `Clone` callback context exposing `lease_token(&self) -> &str` and `diagnostics(&self) -> &DiagnosticsContext` (backed by `Arc<DiagnosticsContext>`, so callers may retain diagnostics past callback return by cloning or moving the context). Grants no ownership or checkpoint authority. |
 | `ChangeFeedCheckpointPolicy` | `#[non_exhaustive]` enum: `Eager` or `Deferred { max_interval }`. Defaults to `Deferred` with a five-minute interval (`ChangeFeedCheckpointPolicy::deferred()`). |
 | `LeaseStoreOptions` | `#[non_exhaustive]`, `Clone`, `SafeDebug` enum: `CosmosDb { lease_container }` or `DriverConfigured`. |
+| `ChangeFeedEstimator` | Stateless read-only lag estimator constructed with `new(change_feed_mode, monitored_container, lease_store, workload_name)`. Exposes `current_state().await -> Result<Vec<ChangeFeedProcessorState>>` and `estimated_lag().await -> Result<u64>` without mutating leases or claiming ownership. |
+| `ChangeFeedProcessorState` | Per-lease lag snapshot returned by `ChangeFeedEstimator::current_state()` exposing `lease_token(&self) -> &str`, `owner(&self) -> Option<&str>`, and `estimated_lag(&self) -> u64`. |
 
 ## 2. Configuration
 
@@ -78,9 +80,10 @@ cancellation but cannot promise confirmed asynchronous cleanup.
 
 ## 4. Verification
 
-Covered by `azure_data_cosmos::feed::change_feed_processor::tests`,
-`azure_data_cosmos::feed::change_feed_processor_tests::processing::capturing_closure_handler_receives_typed_batches_without_globals`,
-and `tests/change_feed_lease_store.rs`:
+Covered by `azure_data_cosmos::change_feed::processor::tests::builder`,
+`azure_data_cosmos::change_feed::processor::tests::processing::capturing_closure_handler_receives_typed_batches_without_globals`,
+`azure_data_cosmos_driver::change_feed::processor::tests::estimator`,
+`tests/change_feed_lease_store.rs`, and `tests/change_feed_processor_e2e.rs`:
 
 - Valid construction with either `LeaseStoreOptions` variant performs no I/O,
   launches no tasks, and invokes no handler; both capturing closures and
@@ -90,6 +93,9 @@ and `tests/change_feed_lease_store.rs`:
   delay is valid.
 - Calling `with_start_from_beginning`, `with_start_from_now`, and `with_start_time` in any order follows
   last-call precedence.
+- `ChangeFeedEstimator` reports per-lease `ChangeFeedProcessorState` and aggregate
+  `estimated_lag()` across `LatestVersion` and `AllVersionsAndDeletes` without
+  mutating leases.
 - Public API review (`azure_data_cosmos/api.md`) confirms `Beginning`, `Now`, and
   timestamp starts are exposed (`Beginning` and timestamp for `LatestVersion` only),
   `min_scale_count`/`max_scale_count` are deferred to multi-worker balancing, and

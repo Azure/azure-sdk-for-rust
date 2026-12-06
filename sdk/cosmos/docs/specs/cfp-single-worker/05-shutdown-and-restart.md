@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos_driver` (`change_feed::{cancellation, ownership, processing}`), `azure_data_cosmos`
-> **Updated:** 2026-12-03
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processor::{cancellation, ownership, processing}`), `azure_data_cosmos`
+> **Updated:** 2026-12-06
 
 ## 1. What stopping a worker means
 
@@ -177,9 +177,9 @@ closed channel, or completed wait does not prove remote release.
 
 Stop admits no new child creation, parent deletion, or child acquisition. Issued
 writes settle within the 30-second stage budgets defined in
-`06-topology-changes.md`, and `processing::ChangeFeedProcessor::stop()` sweeps any
+`06-topology-changes.md`, and `processor::ChangeFeedProcessor::stop()` sweeps any
 late child acquisitions confirmed concurrently with shutdown. Retained partial
-children and unretired parents are preserved for restart rather than rolled
+children and undeleted parents are preserved for restart rather than rolled
 back.
 
 For Deferred, once child creation has started, stop does not flush superseded
@@ -217,8 +217,9 @@ The restart position depends on the persisted state:
   setting. This includes a checkpoint that was applied even though its response
   was lost.
 - If a valid lease has no continuation, configured Now establishes a fresh
-  position and does not promise replay of changes between runs. A configured
-  timestamp retains its value and remains supported only for LatestVersion.
+  position and does not promise replay of changes between runs. Configured
+  Beginning and timestamp starts retain their values and remain supported only
+  for LatestVersion.
 - Invalid tokens or missing or damaged required state cause validation or
   recovery errors rather than a fallback to Now.
 
@@ -227,9 +228,9 @@ worker name grants no authority.
 
 ## 10. Verification
 
-Covered by `azure_data_cosmos_driver::change_feed::cancellation::tests` and
-`feed::change_feed_processor_tests::shutdown` across both feed modes and both
-providers:
+Covered by `azure_data_cosmos_driver::change_feed::processor::tests::cancellation`
+and `azure_data_cosmos::change_feed::processor::tests::shutdown` across both
+feed modes and both providers:
 
 - `RunCancellation::wait` checks cancellation before every poll (never
   re-polling a pending callback after stop) and does not hold the admission
@@ -246,5 +247,6 @@ In live multi-write LatestVersion experiments with an explicit `PointInTime`
 start, a fresh reader after elapsed lease activity occasionally returned empty
 pages for an item whose `crts` was 2 seconds after the start timestamp (also
 reproduced with direct pull on the same account). The live comparison test
-(`feed::change_feed_processor_tests::timestamp`, `#[ignore]` by default) remains
-for investigating that service/session-token behavior separately from shutdown.
+(`azure_data_cosmos::change_feed::processor::tests::timestamp`, `#[ignore]` by
+default) remains for investigating that service/session-token behavior
+separately from shutdown.

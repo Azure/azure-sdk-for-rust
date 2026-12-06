@@ -3,7 +3,7 @@
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
 > **Target crates:** `azure_data_cosmos_driver`, `azure_data_cosmos`
-> **Updated:** 2026-12-04
+> **Updated:** 2026-12-06
 
 ## 1. The storage boundary
 
@@ -151,7 +151,8 @@ Deferred specifications define recovery for their respective operations.
 
 ## 4. Built-in Cosmos DB provider (`CosmosLeaseStore`)
 
-`CosmosLeaseStore` (`azure_data_cosmos_driver::change_feed::cosmos_lease_store`)
+`CosmosLeaseStore` (`azure_data_cosmos_driver::change_feed::CosmosLeaseStore`,
+implemented in `change_feed::processor::cosmos_lease_store`)
 implements `ChangeFeedLeaseStore` on top of a Cosmos DB container using single
 driver operations, with no internal CFP retry or ownership logic.
 
@@ -206,9 +207,9 @@ to `CosmosDriver`'s own transport/operation pipeline before surfacing here.
 
 ## 5. Verification
 
-Covered by `azure_data_cosmos_driver::change_feed::tests`,
+Covered by `azure_data_cosmos_driver::change_feed::processor::tests::lease_store`,
 `azure_data_cosmos/tests/change_feed_lease_store.rs`, and
-`feed::change_feed_processor_tests::initialization::provider_and_coverage`:
+`azure_data_cosmos::change_feed::processor::tests::initialization::provider_and_coverage`:
 
 - External custom trait implementation, driver-only composition, SDK backend
   selection, missing-binding `build()` errors, overlapping error classification,

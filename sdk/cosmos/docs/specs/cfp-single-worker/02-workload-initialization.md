@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos_driver` (`change_feed::bootstrap`), `azure_data_cosmos`
-> **Updated:** 2026-12-03
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processor::bootstrap`), `azure_data_cosmos`
+> **Updated:** 2026-12-06
 
 ## 1. Workload identity
 
@@ -153,11 +153,11 @@ Unlike Java's mutation timestamp, `last_heartbeat_at` denotes ownership heartbea
 `processed_at` is successful batch callback-completion UTC, not liveness or proof
 of current durability, because Deferred storage can lag. Reads, empty pages, failed
 callbacks, acquisition, and heartbeat do not advance it. Preserve it on retries.
-The initial position is Now (`If-None-Match: *`) or a LatestVersion timestamp,
-as defined in `01-public-api-and-configuration.md`. AllVersionsAndDeletes starts
-from Now. A saved continuation overrides the initial position. Initialization
-never polls to establish that continuation, and a retained parent keeps its
-bounds after a split.
+The initial position is Now (`If-None-Match: *`), Beginning (LatestVersion only),
+or a LatestVersion timestamp, as defined in `01-public-api-and-configuration.md`.
+AllVersionsAndDeletes starts from Now. A saved continuation overrides the initial
+position. Initialization never polls to establish that continuation, and a
+retained parent keeps its bounds after a split.
 
 Naming precedents:
 [Java EPK serializer](https://github.com/Azure/azure-sdk-for-java/blob/e3d46ee89df351b0f2ff40a1c954262101d5ad3d/sdk/cosmos/azure-cosmos/src/main/java/com/azure/cosmos/implementation/changefeed/epkversion/ServiceItemLeaseV1.java#L336)
@@ -210,8 +210,8 @@ providers, or restart deadlines to recover.
 
 ## 6. Verification
 
-Covered by `azure_data_cosmos_driver::change_feed::bootstrap::tests` and
-`feed::change_feed_processor_tests::initialization` (including
+Covered by `azure_data_cosmos_driver::change_feed::processor::tests::bootstrap` and
+`azure_data_cosmos::change_feed::processor::tests::initialization` (including
 `classified_failures`, `provider_and_coverage`, and `scale_and_faults`):
 
 - Account-ID case-insensitivity, `%`/`_` escaping, recreated RID isolation, and

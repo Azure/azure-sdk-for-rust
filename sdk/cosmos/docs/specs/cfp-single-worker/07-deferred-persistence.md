@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos_driver` (`change_feed::checkpoint`), `azure_data_cosmos`
-> **Updated:** 2026-12-04
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processor::checkpoint`), `azure_data_cosmos`
+> **Updated:** 2026-12-06
 
 ## 1. What Deferred acknowledgment means
 
@@ -173,42 +173,25 @@ acknowledgments retain their own ordinary stop-flush guarantee.
 
 ## 6. Verification
 
-Covered by `feed::change_feed_processor_tests::deferred` (including `faults`)
-and `feed::change_feed_processor_tests::topology::deferred` across both feed
-modes and both providers:
+Covered by `azure_data_cosmos::change_feed::processor::tests::deferred`
+(including `faults`),
+`azure_data_cosmos::change_feed::processor::tests::topology::deferred`, and
+`tests/change_feed_processor_e2e.rs` across both feed modes and both providers:
 
-- Null baseline immediate persistence, elapsed UTC gate based on confirmed
-  persisted `processed_at`, empty-page advancement when continuation changes,
-  and coalescing newer acknowledgments while an older checkpoint is in flight
-  without retaining completed payloads.
+- Controlled-UTC interval decisions: null baseline persists immediately, times
+  just before `max_interval` defer while the exact boundary persists, backward
+  UTC clamps to zero without suppressing shutdown flush, empty pages with
+  changed continuations advance `processed_at`, and unchanged progress skips
+  writes.
+- Coalescing newer acknowledgments while an older checkpoint is in flight
+  without retaining completed payloads, preserving snapshot order and retrying
+  only `NotApplied` writes while invalidating authority on `Unknown` outcomes.
 - Ordinary stop flushing only accepted progress while retaining ownership
-  maintenance during drain, retrying only `NotApplied` writes, and never
-  releasing uncertain authority.
-- Splits settling already-issued checkpoints before child creation and
-  inheriting only persisted progress without flushing newer unsaved parent
-  acknowledgments.
-
-Add known-not-applied failures, retry exhaustion, applied writes with lost
-responses, and ownership loss to the existing fixtures. Attempts must remain
-bounded, stop must not report false success or use a stale release, and other
-leases must still receive safe cleanup.
-
-Combine a held checkpoint write with newer accepted progress during stop and
-require that newer progress to become durable. An acknowledgment racing cancellation is either accepted and covered by the
-flush or rejected. Dropped and concurrent stop waits must not duplicate writes.
-Controlled time must show that the held write retains its deadline, a required
-write for newer progress receives only its own operation budget, and release timing begins after drain and
-maintenance settlement. Failure cannot repeatedly reset a budget.
-
-Cancel before, during, and after parent linking. Require the ordinary flush before
-an unissued link, the persisted-progress rule after a confirmed link, and proper
-fencing or errors for unknown outcomes. An issued parent checkpoint must settle
-before snapshotting. Reuse partial, nested, and progressed-child recovery cases.
-
-Finally, exercise the real interval decision with controlled UTC. A null baseline
-is immediately eligible. A time just before the interval is not eligible, while
-the exact boundary is. Backward UTC must not underflow and cannot suppress a
-required shutdown flush. Empty pages with changed continuations follow the same
-rule without inventing timestamps, and unchanged progress never causes a write.
-Keep Eager regression tests and follow the reporting and resource-authorization
-guidance in `index.md`.
+  maintenance during drain, giving a required newer-progress write its own
+  bounded budget after an in-flight write settles, keeping dropped and
+  concurrent stop waits deduplicated, and preserving safe cleanup on peer
+  leases.
+- Splits settling already-issued parent checkpoints before child creation and
+  inheriting only persisted progress without flushing superseded unsaved parent
+  acknowledgments (ordinary flush still applies if stop wins before child
+  creation begins).

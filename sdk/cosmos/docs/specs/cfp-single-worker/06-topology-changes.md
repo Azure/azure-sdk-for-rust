@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos_driver` (`change_feed::topology`), `azure_data_cosmos`
-> **Updated:** 2026-12-03
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processor::processor_topology`), `azure_data_cosmos`
+> **Updated:** 2026-12-06
 
 ## 1. Logical leases and physical partitions
 
@@ -62,7 +62,10 @@ Cosmos DB SDK model):
 
 1. **Prepare & snapshot:** Suspend normal parent reads when the topology event
    or planning-time fan-out is detected. Refresh and validate online replacement
-   topology, settle any already-issued parent mutations (renewals or checkpoints),
+   ranges scoped to the parent lease's overlapping `FeedRange`
+   (`resolve_overlapping_partition_key_ranges`, without listing leases or letting
+   unrelated splitting partitions elsewhere in the container block recovery),
+   settle any already-issued parent mutations (renewals or checkpoints),
    and capture the parent's latest confirmed persisted continuation token and
    `processed_at`. A failed poll, unsuccessful callback, or unconfirmed candidate
    contributes no progress. If only one intersection covers the parent, clear
@@ -82,8 +85,8 @@ Cosmos DB SDK model):
    is durably confirmed, re-lock the parent's serialized mutation state and
    conditionally delete the parent lease using its latest confirmed version
    (which renewal may have advanced). Confirmed deletion (`Applied` or
-   `NotFound`) retires the parent context so renewal and shutdown release do not
-   touch it.
+   `NotFound`) marks the parent context `Deleted` (`LeaseLifecycle::Deleted`) so
+   renewal and shutdown release do not touch it.
 4. **Acquire new children:** Acquire newly created unowned child leases through
    fresh normal ownership acquisitions (`03-single-lease-ownership.md`) and
    enqueue them for processing.
@@ -171,10 +174,15 @@ and [.NET EPK synchronizer](https://github.com/Azure/azure-cosmos-dotnet-v3/blob
 
 ## 7. Verification
 
-Covered by `feed::change_feed_processor_tests::topology` (local emulator + both
-feed modes and lease providers) and
+Covered by `azure_data_cosmos_driver::change_feed::processor::tests::processor_topology`,
+`azure_data_cosmos::change_feed::processor::tests::topology` (local emulator +
+both feed modes and lease providers), and
 `tests/split_tests/cosmos_change_feed_processor_split.rs` (unit oracle +
 authorized live service splits):
+
+- Scoped overlapping range refresh verifying that an unrelated `Splitting`
+  partition elsewhere in the container does not block an online parent's
+  recovery (`unrelated_splitting_range_does_not_block_online_parent_recovery`).
 
 - Continuous ingestion across live splits and re-splits verifying clipped child
   coverage, inherited progress, child creation before conditional parent
