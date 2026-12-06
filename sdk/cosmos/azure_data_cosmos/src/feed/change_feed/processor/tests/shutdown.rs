@@ -11,9 +11,8 @@ use super::{
     LeaseStoreWriteOutcome, NonZeroU32, Result,
 };
 use async_trait::async_trait;
-use azure_data_cosmos_driver::change_feed::{
-    ownership::test_support::OwnershipTestClock,
-    processing::{ChangeFeedDriverProcessor, ChangeFeedProcessingOptions},
+use azure_data_cosmos_driver::change_feed::processor::{
+    ownership::test_support::OwnershipTestClock, ChangeFeedProcessingOptions, ChangeFeedProcessor,
 };
 use azure_data_cosmos_driver::CosmosStatus;
 use futures::channel::oneshot;
@@ -298,7 +297,7 @@ async fn renewal_cancellation_and_checkpoint_lock_abandonment_preserve_serializa
                         .await?,
                 );
                 let (source, container) = fixture.source.change_feed_source();
-                let driver = ChangeFeedDriverProcessor::new(
+                let driver = ChangeFeedProcessor::new(
                     source,
                     container,
                     runtime.clone(),
@@ -474,7 +473,7 @@ async fn canceled_initializer_cleanup_is_admitted_even_when_its_deadline_equals_
             options.bootstrap_timeout = std::time::Duration::from_secs(30);
             options.feed_mode = mode;
             let cancellation =
-                azure_data_cosmos_driver::change_feed::cancellation::RunCancellation::default();
+                azure_data_cosmos_driver::change_feed::processor::cancellation::RunCancellation::default();
             let release = store.hold(Phase::Claim, true, Outcome::Confirm);
             let mut initialize = Box::pin(context.run_with_cancellation(
                 store.as_ref(),
@@ -682,7 +681,7 @@ impl BarrierStore {
                 );
                 if barrier.canceled_response {
                     let error =
-                        azure_data_cosmos_driver::change_feed::cancellation::RunCancellation::error(
+                        azure_data_cosmos_driver::change_feed::processor::cancellation::RunCancellation::error(
                         );
                     return Err(azure_data_cosmos_driver::CosmosErrorBuilder::from_error(
                         error.clone(),
@@ -1062,7 +1061,7 @@ async fn applied_provider_cancellation_is_unknown_not_successful_startup_or_clea
                     result.is_err(),
                     "an issued unknown cancellation cannot report successful cleanup"
                 );
-                assert!(!azure_data_cosmos_driver::change_feed::cancellation::RunCancellation::is_canceled(&result.unwrap_err()));
+                assert!(!azure_data_cosmos_driver::change_feed::processor::cancellation::RunCancellation::is_canceled(&result.unwrap_err()));
                 assert_eq!(
                     store.inner.read(&fixture.namespace, &id).await?.unwrap(),
                     saved

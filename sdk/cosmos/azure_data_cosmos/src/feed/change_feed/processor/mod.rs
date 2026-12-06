@@ -25,12 +25,11 @@ use azure_core::{
 };
 use azure_data_cosmos_driver::change_feed::{
     bootstrap::BootstrapOptions,
-    diagnostics::ChangeFeedProcessorDiagnostics,
-    processing::{
-        ChangeFeedDriverProcessor, ChangeFeedDriverStartOptions, ChangeFeedLeaseStoreTarget,
-        ChangeFeedProcessingOptions,
+    processor::{
+        diagnostics::ChangeFeedProcessorDiagnostics, ChangeFeedProcessingOptions,
+        ChangeFeedProcessor as DriverChangeFeedProcessor, ChangeFeedStartOptions,
     },
-    ChangeFeedLeaseStore as DriverLeaseStore, CosmosLeaseStore,
+    ChangeFeedLeaseStore as DriverLeaseStore, ChangeFeedLeaseStoreTarget, CosmosLeaseStore,
 };
 use futures::future::{select, Either};
 use futures::{
@@ -398,7 +397,7 @@ pub struct ChangeFeedProcessor<T> {
 
 /// Shared lifecycle state and driver-processor handle for one `start()..stop()` execution.
 struct WorkerControl {
-    driver_processor: Arc<ChangeFeedDriverProcessor>,
+    driver_processor: Arc<DriverChangeFeedProcessor>,
     state: Mutex<WorkerState>,
 }
 impl WorkerControl {
@@ -468,7 +467,7 @@ impl WorkerControl {
 
 fn configure_driver_processor<T>(
     config: &WorkerConfig<T>,
-) -> crate::Result<ChangeFeedDriverProcessor> {
+) -> crate::Result<DriverChangeFeedProcessor> {
     let lease_store = match &config.lease_storage {
         LeaseStorage::Container { store } => ChangeFeedLeaseStoreTarget::Cosmos(store.clone()),
         LeaseStorage::Custom { store } => {
@@ -478,7 +477,7 @@ fn configure_driver_processor<T>(
         }
     };
     let (source, container) = config.monitored_container.change_feed_source();
-    let options = ChangeFeedDriverStartOptions {
+    let options = ChangeFeedStartOptions {
         bootstrap: BootstrapOptions {
             workload_name: config.workload_name.clone(),
             worker_name: config.worker_name.clone(),
@@ -492,7 +491,7 @@ fn configure_driver_processor<T>(
             idle_delay: config.feed_poll_delay,
         },
     };
-    let processor = ChangeFeedDriverProcessor::configure(source, container, lease_store, options)
+    let processor = DriverChangeFeedProcessor::configure(source, container, lease_store, options)
         .and_then(|processor| match config.checkpoint_policy {
             ChangeFeedCheckpointPolicy::Eager => Ok(processor),
             ChangeFeedCheckpointPolicy::Deferred { max_interval } => {
@@ -664,7 +663,7 @@ where
     }
 
     #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
-    pub(crate) fn processing_for_testing(&self) -> Arc<ChangeFeedDriverProcessor> {
+    pub(crate) fn processing_for_testing(&self) -> Arc<DriverChangeFeedProcessor> {
         self.worker
             .lock()
             .expect("processor worker mutex")
@@ -685,7 +684,7 @@ impl<T> Drop for ChangeFeedProcessor<T> {
 }
 
 async fn run_worker<T>(
-    driver_processor: Arc<ChangeFeedDriverProcessor>,
+    driver_processor: Arc<DriverChangeFeedProcessor>,
     handler: BoxedChangeFeedHandler<T>,
     control: Arc<WorkerControl>,
     startup: oneshot::Sender<crate::Result<()>>,
@@ -695,7 +694,7 @@ where
 {
     // 1. Validate lease storage, bootstrap/acquire ownership, and start the driver processor.
     if let Err(error) = driver_processor.start().await {
-        let result = if ChangeFeedDriverProcessor::is_canceled_error(&error) {
+        let result = if DriverChangeFeedProcessor::is_canceled_error(&error) {
             Ok(())
         } else {
             Err(error.clone())
@@ -728,7 +727,7 @@ where
 }
 
 async fn process_batches<T>(
-    driver_processor: Arc<ChangeFeedDriverProcessor>,
+    driver_processor: Arc<DriverChangeFeedProcessor>,
     handler: BoxedChangeFeedHandler<T>,
 ) where
     T: DeserializeOwned + Send + 'static,
@@ -833,5 +832,7 @@ fn internal_error(message: impl Into<String>) -> CosmosError {
         .build()
 }
 
+#[cfg(all(test, feature = "__internal_in_memory_emulator"))]
+mod builder_tests;
 #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
 mod tests;

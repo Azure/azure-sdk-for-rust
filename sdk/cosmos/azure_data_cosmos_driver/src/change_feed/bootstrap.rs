@@ -26,11 +26,13 @@ use time::OffsetDateTime;
 
 use crate::{
     change_feed::{
-        cancellation::RunCancellation,
-        ownership::{bounded, Clock, SystemClock},
-        processing::ChangeFeedLeaseStoreTarget,
-        ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreMutation, LeaseStoreRetryDisposition,
-        LeaseStoreWriteOutcome, LEASE_OPERATION_TIMEOUT,
+        processor::{
+            cancellation::RunCancellation,
+            diagnostics,
+            ownership::{bounded, Clock, SystemClock},
+        },
+        ChangeFeedLeaseStore, ChangeFeedLeaseStoreTarget, LeaseStoreEntry, LeaseStoreMutation,
+        LeaseStoreRetryDisposition, LeaseStoreWriteOutcome, LEASE_OPERATION_TIMEOUT,
     },
     models::{
         effective_partition_key::EffectivePartitionKey, partition_key_range::PartitionKeyRange,
@@ -94,6 +96,37 @@ pub async fn bootstrap_workload(
     .map(|_| ())
 }
 
+/// Resolves the monitored container (refreshing if recreated) and computes the escaped
+/// workload identity string (`workload_account_dbrid_containerrid`).
+pub(super) async fn resolve_workload_identity(
+    driver: &CosmosDriver,
+    container: &ContainerReference,
+    workload_name: &str,
+) -> Result<(String, ContainerReference)> {
+    let container = driver
+        .refresh_container_if_recreated(container, OperationOptions::default())
+        .await?
+        .unwrap_or_else(|| container.clone());
+    let key = crate::models::AccountEndpoint::from(driver.account());
+    let properties = driver
+        .runtime()
+        .account_metadata_cache()
+        .get(&key)
+        .await
+        .ok_or_else(|| invalid("source account metadata is unavailable"))?;
+    let account_id = properties.id.trim();
+    if account_id.is_empty() {
+        return Err(invalid("source account ID is unavailable"));
+    }
+    let workload_identity = workload_identity(
+        workload_name,
+        account_id,
+        container.database_rid(),
+        container.rid(),
+    );
+    Ok((workload_identity, container))
+}
+
 /// Validates lease storage (for Cosmos), resolves source identity, runs bootstrap under `cancellation`,
 /// and returns the validated lease store and workload identity.
 pub(crate) async fn bootstrap_with_identity(
@@ -121,32 +154,12 @@ pub(crate) async fn bootstrap_with_identity(
         }
         ChangeFeedLeaseStoreTarget::Custom(lease_store) => lease_store,
     };
-    let resolve = async {
-        let container = driver
-            .refresh_container_if_recreated(&container, OperationOptions::default())
-            .await?
-            .unwrap_or_else(|| container.clone());
-        let key = crate::models::AccountEndpoint::from(driver.account());
-        let properties = driver
-            .runtime()
-            .account_metadata_cache()
-            .get(&key)
-            .await
-            .ok_or_else(|| invalid("source account metadata is unavailable"))?;
-        let account_id = properties.id.trim();
-        if account_id.is_empty() {
-            return Err(invalid("source account ID is unavailable"));
-        }
-        let workload_identity = workload_identity(
-            &options.workload_name,
-            account_id,
-            container.database_rid(),
-            container.rid(),
-        );
-        Ok((workload_identity, container))
-    };
     let (workload_identity, container) = cancellation
-        .wait(bounded(&SystemClock, deadline, resolve))
+        .wait(bounded(
+            &SystemClock,
+            deadline,
+            resolve_workload_identity(&driver, &container, &options.workload_name),
+        ))
         .await?;
     let environment = SourceEnvironment { driver, container };
     Bootstrapper {
@@ -652,7 +665,7 @@ impl Bootstrapper<'_> {
                     {
                         return Err(error);
                     }
-                    super::diagnostics::retry_scheduled(Duration::from_millis(100 << attempt));
+                    diagnostics::retry_scheduled(Duration::from_millis(100 << attempt));
                     let wait = bounded(self.environment, deadline, async {
                         self.environment
                             .sleep(Duration::from_millis(100 << attempt))

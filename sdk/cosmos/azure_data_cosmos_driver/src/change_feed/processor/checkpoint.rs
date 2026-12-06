@@ -23,11 +23,13 @@ use time::OffsetDateTime;
 use crate::{
     change_feed::{
         bootstrap::LeaseDocument,
-        cancellation::RunCancellation,
-        diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase},
-        ownership::{
-            applied, bounded, failure, spawn_shared_task, MutationGuard, OwnedLease,
-            OwnedLeaseState, EXPIRATION,
+        processor::{
+            cancellation::RunCancellation,
+            diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase},
+            ownership::{
+                applied, bounded, failure, spawn_shared_task, MutationGuard, OwnedLease,
+                OwnedLeaseState, EXPIRATION,
+            },
         },
         LeaseStoreMutation, LeaseStoreRetryDisposition, LeaseStoreWriteOutcome,
         LEASE_OPERATION_TIMEOUT,

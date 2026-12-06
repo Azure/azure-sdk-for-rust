@@ -32,11 +32,13 @@ use crate::{
             bootstrap_with_identity, validate_options as validate_bootstrap_options,
             BootstrapOptions,
         },
-        cancellation::RunCancellation,
-        checkpoint::checkpoint,
-        diagnostics::ChangeFeedProcessorDiagnostics,
-        ownership::{spawn_shared_task, LeaseOwnershipManager, OwnedLease, SystemClock},
-        ChangeFeedLeaseStore, CosmosLeaseStore,
+        processor::{
+            cancellation::RunCancellation,
+            checkpoint::checkpoint,
+            diagnostics::ChangeFeedProcessorDiagnostics,
+            ownership::{spawn_shared_task, LeaseOwnershipManager, OwnedLease, SystemClock},
+        },
+        topology, ChangeFeedLeaseStoreTarget,
     },
     diagnostics::DiagnosticsContext,
     models::{
@@ -52,16 +54,8 @@ use azure_core::http::StatusCode;
 // Public configuration & options
 // ============================================================================
 
-/// Lease storage target used by [`ChangeFeedDriverProcessor::configure`].
-pub enum ChangeFeedLeaseStoreTarget {
-    /// Cosmos DB lease container validated within `bootstrap_timeout` before initialization.
-    Cosmos(Arc<CosmosLeaseStore>),
-    /// Pre-configured custom lease-store implementation.
-    Custom(Arc<dyn ChangeFeedLeaseStore>),
-}
-
-/// Startup and processing configuration for [`ChangeFeedDriverProcessor::configure`].
-pub struct ChangeFeedDriverStartOptions {
+/// Startup and processing configuration for [`ChangeFeedProcessor::configure`].
+pub struct ChangeFeedStartOptions {
     /// Workload identity, feed mode, and bootstrap settings.
     pub bootstrap: BootstrapOptions,
     /// One-page source polling settings.
@@ -199,7 +193,7 @@ impl Drop for LeasePollTurn {
     }
 }
 
-/// RAII guard enforcing at most one in-flight [`ChangeFeedDriverProcessor::next_batch`] call.
+/// RAII guard enforcing at most one in-flight [`ChangeFeedProcessor::next_batch`] call.
 struct NextBatchGuard<'a>(&'a AtomicBool);
 
 impl Drop for NextBatchGuard<'_> {
@@ -231,7 +225,7 @@ enum PollOutcome {
 }
 
 /// Driver-owned round-robin demand and turn tracking over retained owned leases.
-pub struct ChangeFeedDriverProcessor {
+pub struct ChangeFeedProcessor {
     source: Arc<CosmosDriver>,
     container: ContainerReference,
     change_feed_mode: ChangeFeedMode,
@@ -254,7 +248,7 @@ pub struct ChangeFeedDriverProcessor {
     after_read: Mutex<Option<PageObserver>>,
 }
 
-impl ChangeFeedDriverProcessor {
+impl ChangeFeedProcessor {
     // --- Lifecycle: configure, new, start, stop ---
 
     /// Configures a self-contained driver processor without issuing I/O.
@@ -270,7 +264,7 @@ impl ChangeFeedDriverProcessor {
         source: Arc<CosmosDriver>,
         container: ContainerReference,
         lease_store: ChangeFeedLeaseStoreTarget,
-        options: ChangeFeedDriverStartOptions,
+        options: ChangeFeedStartOptions,
     ) -> Result<Self> {
         let change_feed_mode = options.bootstrap.feed_mode;
         validate_bootstrap_options(&options.bootstrap)?;
@@ -759,7 +753,7 @@ impl ChangeFeedDriverProcessor {
                     })));
                 }
                 Err(error) => {
-                    if super::topology::is_partition_split_or_merge(&error) {
+                    if topology::is_partition_split_or_merge(&error) {
                         *topology = true;
                         *error_diagnostics = error.diagnostics();
                         return self
@@ -870,7 +864,7 @@ impl ChangeFeedDriverProcessor {
                 DiagnosticPhase::TopologyRecovery,
                 "Source topology changed. Parent polling is suspended while resolving replacement ranges.",
             );
-            super::topology::recover(&source, &container, &recovered_lease).await?;
+            topology::recover(&source, &container, &recovered_lease).await?;
             if !recovered_lease.is_retired() {
                 poll_queue.push_pollable_lease(recovered_lease.clone(), Duration::ZERO);
             } else {
@@ -1001,7 +995,7 @@ impl ChangeFeedDriverProcessor {
     }
 }
 
-impl Drop for ChangeFeedDriverProcessor {
+impl Drop for ChangeFeedProcessor {
     fn drop(&mut self) {
         self.stop_processing();
     }
@@ -1202,7 +1196,7 @@ type PageObserver =
     Arc<dyn Fn(&str, Option<&str>, &Result<(CosmosResponse, String)>) + Send + Sync>;
 
 #[cfg(feature = "__internal_mocking")]
-impl ChangeFeedDriverProcessor {
+impl ChangeFeedProcessor {
     /// Installs test instrumentation before each logical page-read invocation.
     #[doc(hidden)]
     pub fn set_before_read_observer(&self, observer: ReadObserver) {

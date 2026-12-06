@@ -12,7 +12,7 @@ use super::CosmosDiagnostics;
 #[cfg(test)]
 mod tests;
 use crate::error::{CosmosStatusCode, COSMOS_STATUS_SUCCESS};
-use azure_data_cosmos_driver::change_feed::diagnostics::{
+use azure_data_cosmos_driver::change_feed::processor::diagnostics::{
     ChangeFeedProcessorDiagnostics, ChangeFeedProcessorDiagnosticsSnapshot,
     ChangeFeedProcessorPhase,
 };

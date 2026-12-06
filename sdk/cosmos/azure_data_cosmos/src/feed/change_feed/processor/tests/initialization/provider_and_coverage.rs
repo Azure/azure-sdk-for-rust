@@ -651,11 +651,11 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
             let lease_store = match &setup.backend {
                 super::Backend::Cosmos(leases) => {
                     let (lease_driver, lease_container) = leases.change_feed_source();
-                    driver::processing::ChangeFeedLeaseStoreTarget::Cosmos(Arc::new(
+                    driver::ChangeFeedLeaseStoreTarget::Cosmos(Arc::new(
                         driver::CosmosLeaseStore::new(lease_driver, lease_container),
                     ))
                 }
-                super::Backend::Map(_) => driver::processing::ChangeFeedLeaseStoreTarget::Custom(
+                super::Backend::Map(_) => driver::ChangeFeedLeaseStoreTarget::Custom(
                     source_driver
                         .options()
                         .change_feed_lease_store()
@@ -672,11 +672,11 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
             };
             // Verify initialization + ownership without issuing feed polls so the test
             // deterministically checks initial lease payloads instead of racing `process_batches`.
-            let driver_processor = driver::processing::ChangeFeedDriverProcessor::configure(
+            let driver_processor = driver::processor::ChangeFeedProcessor::configure(
                 source_driver,
                 source_container,
                 lease_store,
-                driver::processing::ChangeFeedDriverStartOptions {
+                driver::processor::ChangeFeedStartOptions {
                     bootstrap: driver::bootstrap::BootstrapOptions {
                         workload_name: workload.clone(),
                         worker_name: "worker".into(),
@@ -684,7 +684,7 @@ async fn now_and_timestamp_start_initialize_identical_empty_progress_fields() ->
                         bootstrap_timeout: std::time::Duration::from_secs(120),
                         verify_lease_coverage: false,
                     },
-                    processing: driver::processing::ChangeFeedProcessingOptions {
+                    processing: driver::processor::ChangeFeedProcessingOptions {
                         start,
                         max_item_count: crate::options::MaxItemCountHint::Limit(
                             std::num::NonZeroU32::new(100).unwrap(),

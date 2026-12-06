@@ -9,7 +9,7 @@ use super::{
     LeaseStoreWriteOutcome, NonZeroU32, NonZeroUsize, PartitionKeyRange, Result, Setup, StatusCode,
 };
 use async_trait::async_trait;
-use azure_data_cosmos_driver::change_feed::ownership::test_support::{
+use azure_data_cosmos_driver::change_feed::processor::ownership::test_support::{
     release_lease, OwnershipTestClock,
 };
 use futures::{channel::oneshot, FutureExt};

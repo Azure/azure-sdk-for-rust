@@ -3893,10 +3893,14 @@ fn change_feed_envelope(doc: DocumentFeedItem, full_fidelity: bool) -> DocumentF
     let metadata = if full_fidelity {
         serde_json::json!({
             "operationType": "create",
+            "lsn": doc.lsn,
             "crts": crts,
         })
     } else {
-        serde_json::json!({ "crts": crts })
+        serde_json::json!({
+            "lsn": doc.lsn,
+            "crts": crts,
+        })
     };
     DocumentFeedItem {
         body: serde_json::json!({

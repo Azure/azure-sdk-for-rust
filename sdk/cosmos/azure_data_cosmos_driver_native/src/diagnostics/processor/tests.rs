@@ -12,7 +12,9 @@ use super::{
 };
 use azure_core::http::StatusCode;
 use azure_data_cosmos_driver::{
-    change_feed::{cancellation::RunCancellation, diagnostics::ChangeFeedProcessorPhase as P},
+    change_feed::processor::{
+        cancellation::RunCancellation, diagnostics::ChangeFeedProcessorPhase as P,
+    },
     diagnostics::DiagnosticsContext,
     models::ActivityId,
     CosmosError, CosmosStatus,

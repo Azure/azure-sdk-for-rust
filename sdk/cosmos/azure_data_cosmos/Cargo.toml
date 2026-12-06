@@ -204,6 +204,11 @@ path = "tests/change_feed_lease_store.rs"
 required-features = ["unstable_change_feed_processor", "__internal_in_memory_emulator"]
 
 [[test]]
+name = "change_feed_processor_e2e"
+path = "tests/change_feed_processor_e2e.rs"
+required-features = ["unstable_change_feed_processor", "__internal_in_memory_emulator"]
+
+[[test]]
 name = "e2e_tests"
 path = "tests/e2e_tests.rs"
 required-features = [

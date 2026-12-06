@@ -177,7 +177,7 @@ closed channel, or completed wait does not prove remote release.
 
 Stop admits no new child creation, parent deletion, or child acquisition. Issued
 writes settle within the 30-second stage budgets defined in
-`06-topology-changes.md`, and `ChangeFeedDriverProcessor::stop()` sweeps any
+`06-topology-changes.md`, and `processing::ChangeFeedProcessor::stop()` sweeps any
 late child acquisitions confirmed concurrently with shutdown. Retained partial
 children and unretired parents are preserved for restart rather than rolled
 back.

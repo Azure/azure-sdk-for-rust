@@ -21,15 +21,17 @@ use std::{
 use azure_core::http::StatusCode;
 use time::OffsetDateTime;
 
-use super::diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase};
 use crate::{
     change_feed::{
         bootstrap::{
             lease_id, validate_lease, validate_lease_range, validate_lock, validate_marker,
             LeaseDocument, LeaseRecordType,
         },
-        cancellation::RunCancellation,
-        ownership::{retry, Clock, MutationGuard, OwnedLease, EXPIRATION},
+        processor::{
+            cancellation::RunCancellation,
+            diagnostics::{ChangeFeedProcessorPhase as DiagnosticPhase, Phase},
+            ownership::{self, retry, Clock, MutationGuard, OwnedLease, EXPIRATION},
+        },
         ChangeFeedLeaseStore, LeaseStoreEntry, LeaseStoreMutation, LeaseStoreRetryDisposition,
         LeaseStoreWriteOutcome, LEASE_OPERATION_TIMEOUT,
     },
@@ -218,7 +220,7 @@ async fn recover_inner(
     //    and snapshot persisted parent progress.
     let (children, change_feed_mode, expires, parent_id) = {
         let state = cancellation
-            .wait(super::ownership::bounded(
+            .wait(ownership::bounded(
                 clock,
                 clock.now() + LEASE_OPERATION_TIMEOUT,
                 async { Ok(owned_lease.state.lock().await) },
@@ -331,7 +333,7 @@ async fn refresh_online_ranges(
     for attempt in 0..6 {
         cancellation.check()?;
         let result = cancellation
-            .wait(super::ownership::bounded(clock, deadline, async {
+            .wait(ownership::bounded(clock, deadline, async {
                 source
                     .resolve_all_partition_key_ranges(container, true)
                     .await?
@@ -354,7 +356,7 @@ async fn refresh_online_ranges(
                     ));
                 }
                 cancellation
-                    .wait(super::ownership::bounded(clock, deadline, async {
+                    .wait(ownership::bounded(clock, deadline, async {
                         clock.sleep(Duration::from_millis(100 << attempt)).await;
                         Ok(())
                     }))
@@ -366,7 +368,7 @@ async fn refresh_online_ranges(
                     return Err(error);
                 }
                 cancellation
-                    .wait(super::ownership::bounded(clock, deadline, async {
+                    .wait(ownership::bounded(clock, deadline, async {
                         clock.sleep(Duration::from_millis(100 << attempt)).await;
                         Ok(())
                     }))
@@ -528,7 +530,7 @@ async fn delete_parent(owned_lease: &Arc<OwnedLease>) -> Result<()> {
     let deadline = clock.now() + LEASE_OPERATION_TIMEOUT;
 
     let state = cancellation
-        .wait(super::ownership::bounded(clock, deadline, async {
+        .wait(ownership::bounded(clock, deadline, async {
             Ok(owned_lease.state.lock().await)
         }))
         .await?;

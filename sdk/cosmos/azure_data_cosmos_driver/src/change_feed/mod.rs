@@ -3,36 +3,42 @@
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
 
-//! Rust lease-storage boundary for change feed processor adapters.
+//! Change feed lease storage, workload bootstrap, processor, and estimator primitives.
 //!
-//! Workload initialization and ownership use this boundary; feed processing is unavailable. Providers can be
-//! supplied by Rust callers independently of any language SDK. Trait objects
-//! must not cross a C ABI.
+//! Providers can be supplied by Rust callers independently of any language SDK.
+//! Trait objects must not cross a C ABI.
 
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 pub mod bootstrap;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/02-workload-initialization.md
 mod cosmos_lease_store;
 pub use cosmos_lease_store::CosmosLeaseStore;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/04-single-batch-eager-processing.md
+pub mod estimator;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/03-single-lease-ownership.md
-pub mod ownership;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/04-single-batch-eager-processing.md
-// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
-pub(crate) mod checkpoint;
-// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/04-single-batch-eager-processing.md
-pub mod processing;
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/05-shutdown-and-restart.md
-pub mod cancellation;
-pub(crate) mod topology;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
 // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
-pub mod diagnostics;
+pub mod processor;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
+pub(crate) mod topology;
 
-use std::{num::NonZeroU32, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use azure_core::fmt::SafeDebug;
 
 use crate::{CosmosError, Result};
+
+/// Lease storage target used by [`processor::ChangeFeedProcessor::configure`] and
+/// [`estimator::ChangeFeedEstimator::new`].
+pub enum ChangeFeedLeaseStoreTarget {
+    /// Cosmos DB lease container validated before use.
+    Cosmos(Arc<CosmosLeaseStore>),
+    /// Pre-configured custom lease-store implementation.
+    Custom(Arc<dyn ChangeFeedLeaseStore>),
+}
 
 /// Unified monotonic timeout budget for internal CFP lease-store operations and cleanup.
 ///

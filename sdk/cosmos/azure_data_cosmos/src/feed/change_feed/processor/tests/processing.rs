@@ -485,7 +485,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
                 std::num::NonZeroUsize::new(2).unwrap(),
             )
             .await?;
-        let clock = super::driver::ownership::test_support::OwnershipTestClock::new(
+        let clock = super::driver::processor::ownership::test_support::OwnershipTestClock::new(
             azure_core::time::OffsetDateTime::UNIX_EPOCH,
         );
         let runtime = Arc::new(
@@ -493,11 +493,11 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
                 .start(fixture.store.clone(), &fixture.namespace, "worker")
                 .await?,
         );
-        let driver = super::driver::processing::ChangeFeedDriverProcessor::new(
+        let driver = super::driver::processor::ChangeFeedProcessor::new(
             source,
             container,
             runtime,
-            super::driver::processing::ChangeFeedProcessingOptions {
+            super::driver::processor::ChangeFeedProcessingOptions {
                 start: crate::options::ChangeFeedStartFrom::Now,
                 idle_delay: Duration::ZERO,
                 max_item_count: crate::options::MaxItemCountHint::Limit(
@@ -668,9 +668,8 @@ pub(super) struct Application {
     pub(super) errors: AtomicU32,
     pub(super) panic_once: AtomicU32,
     pub(super) dropped_payloads: AtomicU32,
-    pub(super) cancel_after_success: Mutex<
-        Option<Arc<azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor>>,
-    >,
+    pub(super) cancel_after_success:
+        Mutex<Option<Arc<azure_data_cosmos_driver::change_feed::processor::ChangeFeedProcessor>>>,
 }
 type Applications = Mutex<HashMap<String, Arc<Application>>>;
 pub(super) static APPLICATIONS: OnceLock<Applications> = OnceLock::new();
@@ -1420,7 +1419,7 @@ async fn exhausted_a_poll_moves_behind_b_and_resumes_saved_progress_without_reac
 }
 impl Fixture {
     pub(super) async fn drive_not_modified_polls(
-        driver: &azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor,
+        driver: &azure_data_cosmos_driver::change_feed::processor::ChangeFeedProcessor,
         polls: u32,
     ) -> Result<()> {
         let seen = Arc::new(AtomicU32::new(0));
@@ -1456,7 +1455,7 @@ impl Fixture {
 
     pub(super) async fn prime_driver(
         &self,
-        driver: &azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor,
+        driver: &azure_data_cosmos_driver::change_feed::processor::ChangeFeedProcessor,
     ) -> Result<()> {
         let (_, source) = self.source.change_feed_source();
         let leases = self
@@ -1553,16 +1552,16 @@ impl Fixture {
         &self,
         mode: ChangeFeedMode,
         idle_delay: Duration,
-    ) -> Result<azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor> {
+    ) -> Result<azure_data_cosmos_driver::change_feed::processor::ChangeFeedProcessor> {
         let (driver, container) = self.source.change_feed_source();
         let processor =
-            azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor::configure(
+            azure_data_cosmos_driver::change_feed::processor::ChangeFeedProcessor::configure(
                 driver,
                 container,
-                azure_data_cosmos_driver::change_feed::processing::ChangeFeedLeaseStoreTarget::Custom(
+                azure_data_cosmos_driver::change_feed::ChangeFeedLeaseStoreTarget::Custom(
                     self.store.clone(),
                 ),
-                azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverStartOptions {
+                azure_data_cosmos_driver::change_feed::processor::ChangeFeedStartOptions {
                     bootstrap: super::driver::bootstrap::BootstrapOptions {
                         workload_name: self.run.clone(),
                         worker_name: "worker".into(),
@@ -1571,7 +1570,7 @@ impl Fixture {
                         verify_lease_coverage: false,
                     },
                     processing:
-                        azure_data_cosmos_driver::change_feed::processing::ChangeFeedProcessingOptions {
+                        azure_data_cosmos_driver::change_feed::processor::ChangeFeedProcessingOptions {
                             start: crate::options::ChangeFeedStartFrom::Now,
                             max_item_count: crate::options::MaxItemCountHint::Limit(
                                 NonZeroU32::new(100).unwrap(),

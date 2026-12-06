@@ -1663,7 +1663,7 @@ pub(crate) struct HedgeFanout {
 #[derive(Debug)]
 pub(crate) struct DiagnosticsContextBuilder {
     #[cfg(feature = "unstable_change_feed_processor")]
-    processor: Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics>,
+    processor: Option<crate::change_feed::processor::diagnostics::ChangeFeedProcessorDiagnostics>,
     /// Operation-level activity ID.
     activity_id: ActivityId,
 
@@ -1736,7 +1736,7 @@ impl DiagnosticsContextBuilder {
         let clock_anchor = ClockAnchor::now();
         Self {
             #[cfg(feature = "unstable_change_feed_processor")]
-            processor: crate::change_feed::diagnostics::current(),
+            processor: crate::change_feed::processor::diagnostics::current(),
             activity_id,
             started_at: clock_anchor.instant,
             clock_anchor,
@@ -2362,7 +2362,7 @@ impl DiagnosticsContextBuilder {
 pub struct DiagnosticsContext {
     // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
     #[cfg(feature = "unstable_change_feed_processor")]
-    processor: Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics>,
+    processor: Option<crate::change_feed::processor::diagnostics::ChangeFeedProcessorDiagnostics>,
     /// Operation-level activity ID.
     activity_id: ActivityId,
 
@@ -2548,7 +2548,7 @@ impl DiagnosticsContext {
     #[cfg(feature = "unstable_change_feed_processor")]
     pub fn change_feed_processor_diagnostics(
         &self,
-    ) -> Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics> {
+    ) -> Option<crate::change_feed::processor::diagnostics::ChangeFeedProcessorDiagnostics> {
         self.processor.clone()
     }
 
@@ -2656,7 +2656,7 @@ impl DiagnosticsContext {
         DiagnosticsContext {
             activity_id,
             #[cfg(feature = "unstable_change_feed_processor")]
-            processor: crate::change_feed::diagnostics::current(),
+            processor: crate::change_feed::processor::diagnostics::current(),
             started_at: start.instant,
             start_time_utc: start.system_time,
             duration,

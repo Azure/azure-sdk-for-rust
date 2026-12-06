@@ -20,7 +20,7 @@ azure_data_cosmos::feed::change_feed_processor
   │  typed Vec<ChangeFeedItem<T>> deserialization, panic-safe callback dispatch,
   │  lifecycle state (Starting / Running / Stopping / Stopped)
   ▼
-azure_data_cosmos_driver::change_feed::processing::ChangeFeedDriverProcessor
+azure_data_cosmos_driver::change_feed::processing::ChangeFeedProcessor
   │  configure() -> start() -> next_batch() / acknowledge() -> stop()
   ├── bootstrap   (workload identity, .lock claim, lease coverage, .info marker)
   ├── ownership   (conditional acquire, expired takeover, 10s heartbeat, 90s expiry, release)

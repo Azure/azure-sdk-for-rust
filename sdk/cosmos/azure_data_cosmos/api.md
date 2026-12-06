@@ -619,7 +619,7 @@ pub mod diagnostics {
     impl DiagnosticsContext {
         pub fn activity_id(&self) -> &ActivityId;
         #[cfg(feature = "unstable_change_feed_processor")]
-        pub fn change_feed_processor_diagnostics(&self) -> Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics>;
+        pub fn change_feed_processor_diagnostics(&self) -> Option<crate::change_feed::processor::diagnostics::ChangeFeedProcessorDiagnostics>;
         pub fn clone_with_status(&self, status: CosmosStatus) -> Self;
         pub fn compaction(&self) -> Option<&CompactionInfo>;
         pub fn duration(&self) -> Duration;
@@ -1204,6 +1204,19 @@ pub mod fault_injection {
     }
 }
 pub mod feed {
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub struct ChangeFeedEstimator {
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl ChangeFeedEstimator {
+        pub async fn current_state(&self) -> crate::Result<Vec<ChangeFeedProcessorState>>;
+        pub async fn estimated_lag(&self) -> crate::Result<u64>;
+        pub fn new<impl Into<String>: Into<String>>(change_feed_mode: ChangeFeedMode, monitored_container: ContainerClient, lease_store: LeaseStoreOptions, workload_name: impl Into<String>) -> crate::Result<Self>;
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    impl Debug for ChangeFeedEstimator {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+    }
     #[pin_project]
     pub struct ChangeFeedPageIterator<T: Send> {
     }
@@ -1251,6 +1264,18 @@ pub mod feed {
     impl ChangeFeedProcessorContext {
         pub fn diagnostics(&self) -> &DiagnosticsContext;
         pub fn lease_token(&self) -> &str;
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[doc(inline)]
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct ChangeFeedProcessorState {
+    }
+    #[cfg(feature = "unstable_change_feed_processor")]
+    #[doc(inline)]
+    impl ChangeFeedProcessorState {
+        pub fn estimated_lag(&self) -> u64;
+        pub fn lease_token(&self) -> &str;
+        pub fn owner(&self) -> Option<&str>;
     }
     #[doc(inline)]
     #[derive(Clone, Debug, Eq, PartialEq)]

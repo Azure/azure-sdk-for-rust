@@ -806,7 +806,7 @@ async fn interrupted_partial_split_recovers_missing_child_without_rewinding_exis
             let child_token = parent_body["continuation_token"]
                 .as_str()
                 .map(|token| {
-                    azure_data_cosmos_driver::change_feed::ownership::test_support::child_continuation(
+                    azure_data_cosmos_driver::change_feed::processor::ownership::test_support::child_continuation(
                         token,
                         source_ref.rid(),
                         mode == ChangeFeedMode::AllVersionsAndDeletes,

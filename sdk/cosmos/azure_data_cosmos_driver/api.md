@@ -206,6 +206,10 @@ pub mod change_feed {
         pub entries: Vec<LeaseStoreEntry>,
         pub continuation: Option<String>,
     }
+    pub enum ChangeFeedLeaseStoreTarget {
+        Cosmos(std::sync::Arc<CosmosLeaseStore>),
+        Custom(std::sync::Arc<dyn ChangeFeedLeaseStore>),
+    }
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub enum LeaseStoreMutation<T> {
         Applied(T),
@@ -242,82 +246,24 @@ pub mod change_feed {
             pub verify_lease_coverage: bool,
         }
     }
-    pub mod cancellation {
-        pub struct RunCancellation {
+    pub mod estimator {
+        pub struct ChangeFeedEstimator {
         }
-        impl RunCancellation {
-            pub fn admit<T, impl FnOnce() -> T: FnOnce() -> T>(&self, action: impl FnOnce() -> T) -> Result<T>;
-            pub fn check(&self) -> Result<()>;
-            pub fn diagnostics(&self) -> Option<super::diagnostics::ChangeFeedProcessorDiagnostics>;
-            pub fn error() -> CosmosError;
-            pub fn is_canceled(error: &CosmosError) -> bool;
-            pub fn is_requested(&self) -> bool;
-            pub async fn issued<T, impl Future<Output = Result<T>>: Future<Output = Result<T>>>(&self, future: impl Future<Output = Result<T>>) -> Result<T>;
-            pub fn request(&self);
-            pub async fn requested(&self);
-            pub async fn wait<T, impl Future<Output = Result<T>>: Future<Output = Result<T>>>(&self, future: impl Future<Output = Result<T>>) -> Result<T>;
-        }
-        impl Default for RunCancellation {
-            fn default() -> Self;
-        }
-    }
-    pub mod diagnostics {
-        #[derive(Clone)]
-        pub struct ChangeFeedProcessorDiagnostics(/* private fields */);
-        impl ChangeFeedProcessorDiagnostics {
-            pub fn snapshot(&self) -> Result<ChangeFeedProcessorDiagnosticsSnapshot>;
-        }
-        impl Debug for ChangeFeedProcessorDiagnostics {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+        impl ChangeFeedEstimator {
+            pub async fn current_state(&self) -> Result<Vec<ChangeFeedProcessorState>>;
+            pub async fn estimated_lag(&self) -> Result<u64>;
+            pub fn new<impl Into<String>: Into<String>>(source: Arc<CosmosDriver>, container: ContainerReference, lease_store_target: ChangeFeedLeaseStoreTarget, workload_name: impl Into<String>, change_feed_mode: ChangeFeedMode) -> Result<Self>;
         }
         #[derive(Clone, Debug, Eq, PartialEq)]
-        pub struct ChangeFeedProcessorDiagnosticsSnapshot {
+        pub struct ChangeFeedProcessorState {
         }
-        impl ChangeFeedProcessorDiagnosticsSnapshot {
-            pub fn failures(&self) -> &[ChangeFeedProcessorFailure];
-            pub fn worker_name(&self) -> &str;
-            pub fn workload_name(&self) -> &str;
-        }
-        #[derive(Clone, Debug, Eq, PartialEq)]
-        pub struct ChangeFeedProcessorFailure {
-        }
-        impl ChangeFeedProcessorFailure {
-            pub fn lease_token(&self) -> Option<&str>;
-            pub fn message(&self) -> &str;
-            pub fn observed_at(&self) -> OffsetDateTime;
-            pub fn phase(&self) -> ChangeFeedProcessorPhase;
-        }
-        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-        #[non_exhaustive]
-        #[repr(u32)]
-        pub enum ChangeFeedProcessorPhase {
-            Initialization = 1,
-            Acquisition = 2,
-            Renewal = 3,
-            SourceRead = 4,
-            Deserialization = 5,
-            ApplicationCallback = 6,
-            Acknowledgment = 7,
-            Checkpoint = 8,
-            TopologyRecovery = 9,
-            Release = 10,
-            Shutdown = 11,
-        }
-        impl TryFrom<u32> for ChangeFeedProcessorPhase {
-            type Error = CosmosError;
-            fn try_from(value: u32) -> Result<Self>;
+        impl ChangeFeedProcessorState {
+            pub fn estimated_lag(&self) -> u64;
+            pub fn lease_token(&self) -> &str;
+            pub fn owner(&self) -> Option<&str>;
         }
     }
-    pub mod ownership {
-        pub struct LeaseOwnershipManager {
-        }
-        impl LeaseOwnershipManager {
-            pub fn cancellation(&self) -> Arc<RunCancellation>;
-            pub fn is_running(&self) -> bool;
-            pub async fn stop(&self) -> Result<()>;
-        }
-    }
-    pub mod processing {
+    pub mod processor {
         pub struct ChangeFeedBatch {
         }
         impl ChangeFeedBatch {
@@ -329,13 +275,18 @@ pub mod change_feed {
             pub fn response(&self) -> Option<&CosmosResponse>;
             pub fn take_response(&mut self) -> Option<CosmosResponse>;
         }
-        pub struct ChangeFeedDriverProcessor {
+        pub struct ChangeFeedProcessingOptions {
+            pub start: crate::models::ChangeFeedStartFrom,
+            pub max_item_count: crate::models::MaxItemCountHint,
+            pub idle_delay: std::time::Duration,
         }
-        impl ChangeFeedDriverProcessor {
+        pub struct ChangeFeedProcessor {
+        }
+        impl ChangeFeedProcessor {
             pub fn admit_running<impl FnOnce(): FnOnce()>(&self, on_running: impl FnOnce()) -> Result<()>;
             pub fn cancel(&self);
             pub async fn canceled(&self);
-            pub fn configure(source: Arc<CosmosDriver>, container: ContainerReference, lease_store: ChangeFeedLeaseStoreTarget, options: ChangeFeedDriverStartOptions) -> Result<Self>;
+            pub fn configure(source: Arc<CosmosDriver>, container: ContainerReference, lease_store: ChangeFeedLeaseStoreTarget, options: ChangeFeedStartOptions) -> Result<Self>;
             pub fn diagnostics(&self) -> Option<ChangeFeedProcessorDiagnostics>;
             pub fn is_canceled(&self) -> bool;
             pub fn is_canceled_error(error: &CosmosError) -> bool;
@@ -348,21 +299,87 @@ pub mod change_feed {
             pub fn stop_processing(&self);
             pub fn with_deferred_persistence(self, max_interval: Duration) -> Result<Self>;
         }
-        impl Drop for ChangeFeedDriverProcessor {
+        impl Drop for ChangeFeedProcessor {
             fn drop(&mut self);
         }
-        pub struct ChangeFeedDriverStartOptions {
+        pub struct ChangeFeedStartOptions {
             pub bootstrap: crate::change_feed::bootstrap::BootstrapOptions,
             pub processing: ChangeFeedProcessingOptions,
         }
-        pub struct ChangeFeedProcessingOptions {
-            pub start: crate::models::ChangeFeedStartFrom,
-            pub max_item_count: crate::models::MaxItemCountHint,
-            pub idle_delay: std::time::Duration,
+        pub mod cancellation {
+            pub struct RunCancellation {
+            }
+            impl RunCancellation {
+                pub fn admit<T, impl FnOnce() -> T: FnOnce() -> T>(&self, action: impl FnOnce() -> T) -> Result<T>;
+                pub fn check(&self) -> Result<()>;
+                pub fn diagnostics(&self) -> Option<super::diagnostics::ChangeFeedProcessorDiagnostics>;
+                pub fn error() -> CosmosError;
+                pub fn is_canceled(error: &CosmosError) -> bool;
+                pub fn is_requested(&self) -> bool;
+                pub async fn issued<T, impl Future<Output = Result<T>>: Future<Output = Result<T>>>(&self, future: impl Future<Output = Result<T>>) -> Result<T>;
+                pub fn request(&self);
+                pub async fn requested(&self);
+                pub async fn wait<T, impl Future<Output = Result<T>>: Future<Output = Result<T>>>(&self, future: impl Future<Output = Result<T>>) -> Result<T>;
+            }
+            impl Default for RunCancellation {
+                fn default() -> Self;
+            }
         }
-        pub enum ChangeFeedLeaseStoreTarget {
-            Cosmos(std::sync::Arc<crate::change_feed::CosmosLeaseStore>),
-            Custom(std::sync::Arc<dyn ChangeFeedLeaseStore>),
+        pub mod diagnostics {
+            #[derive(Clone)]
+            pub struct ChangeFeedProcessorDiagnostics(/* private fields */);
+            impl ChangeFeedProcessorDiagnostics {
+                pub fn snapshot(&self) -> Result<ChangeFeedProcessorDiagnosticsSnapshot>;
+            }
+            impl Debug for ChangeFeedProcessorDiagnostics {
+                fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+            }
+            #[derive(Clone, Debug, Eq, PartialEq)]
+            pub struct ChangeFeedProcessorDiagnosticsSnapshot {
+            }
+            impl ChangeFeedProcessorDiagnosticsSnapshot {
+                pub fn failures(&self) -> &[ChangeFeedProcessorFailure];
+                pub fn worker_name(&self) -> &str;
+                pub fn workload_name(&self) -> &str;
+            }
+            #[derive(Clone, Debug, Eq, PartialEq)]
+            pub struct ChangeFeedProcessorFailure {
+            }
+            impl ChangeFeedProcessorFailure {
+                pub fn lease_token(&self) -> Option<&str>;
+                pub fn message(&self) -> &str;
+                pub fn observed_at(&self) -> OffsetDateTime;
+                pub fn phase(&self) -> ChangeFeedProcessorPhase;
+            }
+            #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+            #[non_exhaustive]
+            #[repr(u32)]
+            pub enum ChangeFeedProcessorPhase {
+                Initialization = 1,
+                Acquisition = 2,
+                Renewal = 3,
+                SourceRead = 4,
+                Deserialization = 5,
+                ApplicationCallback = 6,
+                Acknowledgment = 7,
+                Checkpoint = 8,
+                TopologyRecovery = 9,
+                Release = 10,
+                Shutdown = 11,
+            }
+            impl TryFrom<u32> for ChangeFeedProcessorPhase {
+                type Error = CosmosError;
+                fn try_from(value: u32) -> Result<Self>;
+            }
+        }
+        pub mod ownership {
+            pub struct LeaseOwnershipManager {
+            }
+            impl LeaseOwnershipManager {
+                pub fn cancellation(&self) -> Arc<RunCancellation>;
+                pub fn is_running(&self) -> bool;
+                pub async fn stop(&self) -> Result<()>;
+            }
         }
     }
 }
@@ -407,7 +424,7 @@ pub mod diagnostics {
     impl DiagnosticsContext {
         pub fn activity_id(&self) -> &ActivityId;
         #[cfg(feature = "unstable_change_feed_processor")]
-        pub fn change_feed_processor_diagnostics(&self) -> Option<crate::change_feed::diagnostics::ChangeFeedProcessorDiagnostics>;
+        pub fn change_feed_processor_diagnostics(&self) -> Option<crate::change_feed::processor::diagnostics::ChangeFeedProcessorDiagnostics>;
         pub fn clone_with_status(&self, status: CosmosStatus) -> Self;
         pub fn compaction(&self) -> Option<&CompactionInfo>;
         pub fn duration(&self) -> Duration;

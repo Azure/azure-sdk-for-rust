@@ -178,7 +178,7 @@ fn plain_cancellation_and_pending_phases_do_not_invent_failures() {
 fn documented_synthetic_continuation_matches_its_decoded_json_without_using_real_tokens() {
     use base64::Engine;
     let spec = include_str!(
-        "../../../../docs/specs/cfp-single-worker/08-health-and-persistent-failures.md"
+        "../../../../../docs/specs/cfp-single-worker/08-health-and-persistent-failures.md"
     );
     let encoded = spec.lines().find(|line| line.starts_with("c2.")).unwrap();
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -204,7 +204,7 @@ fn occurrence_logs_have_named_events_severity_identity_and_no_read_side_effects(
     // Other diagnostics tests install process-wide filters; isolate callsite caches.
     if std::env::var_os("COSMOS_CFP_LOG_TEST_CHILD").is_none() {
         let output=std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["change_feed::diagnostics::tests::occurrence_logs_have_named_events_severity_identity_and_no_read_side_effects","--exact","--nocapture"])
+            .args(["change_feed::processor::diagnostics::tests::occurrence_logs_have_named_events_severity_identity_and_no_read_side_effects","--exact","--nocapture"])
             .env("COSMOS_CFP_LOG_TEST_CHILD","1").output().unwrap();
         assert!(
             output.status.success(),

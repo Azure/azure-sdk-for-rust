@@ -16,12 +16,12 @@ use crate::{
 };
 use azure_core::time::OffsetDateTime;
 use azure_data_cosmos_driver::{
-    change_feed::{
+    change_feed::processor::{
         ownership::{
             test_support::{settle_checkpoints, OwnershipTestClock},
             LeaseOwnershipManager,
         },
-        processing::{ChangeFeedBatch, ChangeFeedDriverProcessor, ChangeFeedProcessingOptions},
+        ChangeFeedBatch, ChangeFeedProcessingOptions, ChangeFeedProcessor,
     },
     models::{FeedRange, PartitionKey},
 };
@@ -46,7 +46,7 @@ pub(super) async fn controlled(
     mode: ChangeFeedMode,
     at: OffsetDateTime,
 ) -> Result<(
-    ChangeFeedDriverProcessor,
+    ChangeFeedProcessor,
     Arc<OwnershipTestClock>,
     Arc<LeaseOwnershipManager>,
 )> {
@@ -59,7 +59,7 @@ pub(super) async fn controlled(
             .start_with_mode(fixture.store.clone(), &fixture.namespace, "worker", mode)
             .await?,
     );
-    let primer = ChangeFeedDriverProcessor::new(
+    let primer = ChangeFeedProcessor::new(
         source.clone(),
         container.clone(),
         prime_ownership,
@@ -77,7 +77,7 @@ pub(super) async fn controlled(
             .start_with_mode(fixture.store.clone(), &fixture.namespace, "worker", mode)
             .await?,
     );
-    let processor = ChangeFeedDriverProcessor::new(
+    let processor = ChangeFeedProcessor::new(
         source,
         container,
         ownership.clone(),
@@ -111,7 +111,7 @@ pub(super) fn in_lease(fixture: &Fixture, lease: &Value, suffix: &str) -> Order 
 
 pub(super) async fn write_and_read(
     fixture: &Fixture,
-    driver: &ChangeFeedDriverProcessor,
+    driver: &ChangeFeedProcessor,
     expected: &Order,
 ) -> Result<ChangeFeedBatch> {
     fixture
@@ -144,9 +144,7 @@ pub(super) async fn process(
             metadata.operation_type(),
             Some(ChangeFeedOperationType::Create)
         );
-        // The local create-only backend supplies _ts-derived crts, but no LSN.
-        let live = std::env::var("AZURE_COSMOS_CFP_LIVE").as_deref() == Ok("1");
-        assert_eq!(metadata.lsn().is_some(), live);
+        assert!(metadata.lsn().is_some());
         let timestamp = metadata
             .conflict_resolution_timestamp()
             .expect("create timestamp");
