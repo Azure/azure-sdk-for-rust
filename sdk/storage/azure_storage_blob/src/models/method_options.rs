@@ -6,8 +6,8 @@ use std::{collections::HashMap, num::NonZero};
 use azure_core::{
     fmt::SafeDebug,
     http::{ClientMethodOptions, Etag},
+    time::OffsetDateTime,
 };
-use time::OffsetDateTime;
 
 use crate::models::{
     AccessTier, BlobClientDownloadInternalOptions, EncryptionAlgorithmType, HttpRange,

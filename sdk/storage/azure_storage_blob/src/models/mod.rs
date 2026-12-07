@@ -22,7 +22,7 @@ pub use download_result::{
 };
 pub use header_traits::AppendBlobClientAppendBlockResultHeaders;
 pub use header_traits::BlockBlobClientStageBlockResultHeaders;
-pub use header_traits::PageBlobClientUploadPagesInternalResultHeaders;
+pub use header_traits::PageBlobClientUploadPagesResultHeaders;
 pub use method_options::AppendBlobClientAppendBlockOptions;
 pub use method_options::BlobClientDownloadOptions;
 pub use method_options::BlockBlobClientStageBlockOptions;

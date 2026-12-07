@@ -263,10 +263,10 @@ pub mod models {
         pub encryption_key_sha256: Option<String>,
         pub encryption_scope: Option<String>,
         pub if_match: Option<azure_core::http::Etag>,
-        pub if_modified_since: Option<time::OffsetDateTime>,
+        pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_tags: Option<String>,
-        pub if_unmodified_since: Option<time::OffsetDateTime>,
+        pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub max_size: Option<i64>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
@@ -421,10 +421,10 @@ pub mod models {
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
         pub if_match: Option<azure_core::http::Etag>,
-        pub if_modified_since: Option<time::OffsetDateTime>,
+        pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_tags: Option<String>,
-        pub if_unmodified_since: Option<time::OffsetDateTime>,
+        pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub parallel: Option<std::num::NonZero<usize>>,
@@ -1145,13 +1145,13 @@ pub mod models {
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
         pub encryption_scope: Option<String>,
-        pub immutability_policy_expiry: Option<time::OffsetDateTime>,
+        pub immutability_policy_expiry: Option<azure_core::time::OffsetDateTime>,
         pub immutability_policy_mode: Option<crate::models::ImmutabilityPolicyMode>,
         pub if_match: Option<azure_core::http::Etag>,
-        pub if_modified_since: Option<time::OffsetDateTime>,
+        pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_tags: Option<String>,
-        pub if_unmodified_since: Option<time::OffsetDateTime>,
+        pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub legal_hold: Option<bool>,
         pub metadata: Option<std::collections::HashMap<String, String>>,
@@ -1612,13 +1612,13 @@ pub mod models {
         pub encryption_key_sha256: Option<String>,
         pub encryption_scope: Option<String>,
         pub if_match: Option<azure_core::http::Etag>,
-        pub if_modified_since: Option<time::OffsetDateTime>,
+        pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_sequence_number_equal_to: Option<i64>,
         pub if_sequence_number_less_than: Option<i64>,
         pub if_sequence_number_less_than_or_equal_to: Option<i64>,
         pub if_tags: Option<String>,
-        pub if_unmodified_since: Option<time::OffsetDateTime>,
+        pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub timeout: Option<i32>,
@@ -2672,7 +2672,7 @@ pub mod models {
         fn is_server_encrypted(&self) -> Result<Option<bool>>;
         fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
     }
-    pub trait PageBlobClientUploadPagesInternalResultHeaders: private::Sealed {
+    pub trait PageBlobClientUploadPagesResultHeaders: private::Sealed {
         fn blob_sequence_number(&self) -> Result<Option<i64>>;
         fn content_crc64(&self) -> Result<Option<Vec<u8>>>;
         fn content_md5(&self) -> Result<Option<Vec<u8>>>;

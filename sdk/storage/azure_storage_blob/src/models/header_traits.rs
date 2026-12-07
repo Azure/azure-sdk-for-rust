@@ -185,9 +185,9 @@ impl BlockBlobClientStageBlockResultHeaders
 ///
 /// ```ignore
 /// use azure_core::{Result, http::{Response, NoFormat}};
-/// use azure_storage_blob::models::{PageBlobClientUploadPagesInternalResult, PageBlobClientUploadPagesInternalResultHeaders};
+/// use azure_storage_blob::models::{PageBlobClientUploadPagesResult, PageBlobClientUploadPagesResultHeaders};
 /// async fn example() -> Result<()> {
-///     let response: Response<PageBlobClientUploadPagesInternalResult, NoFormat> = unimplemented!();
+///     let response: Response<PageBlobClientUploadPagesResult, NoFormat> = unimplemented!();
 ///     // Access response headers
 ///     if let Some(content_md5) = response.content_md5()? {
 ///         println!("content-md5: {:?}", content_md5);
@@ -201,7 +201,7 @@ impl BlockBlobClientStageBlockResultHeaders
 ///     Ok(())
 /// }
 /// ```
-pub trait PageBlobClientUploadPagesInternalResultHeaders: private::Sealed {
+pub trait PageBlobClientUploadPagesResultHeaders: private::Sealed {
     fn content_md5(&self) -> Result<Option<Vec<u8>>>;
     fn etag(&self) -> Result<Option<Etag>>;
     fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
@@ -212,7 +212,7 @@ pub trait PageBlobClientUploadPagesInternalResultHeaders: private::Sealed {
     fn is_server_encrypted(&self) -> Result<Option<bool>>;
 }
 
-impl PageBlobClientUploadPagesInternalResultHeaders
+impl PageBlobClientUploadPagesResultHeaders
     for Response<PageBlobClientUploadPagesResult, NoFormat>
 {
     /// The blob content MD5 hash. Only returned if the full blob is read.
