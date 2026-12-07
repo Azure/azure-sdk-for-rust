@@ -2426,6 +2426,7 @@ pub mod options {
     }
     impl ChangeFeedOptions {
         pub fn with_continuation_token(self, token: ContinuationToken) -> Self;
+        pub fn with_continuation_token_version(self, version: ContinuationTokenVersion) -> Self;
         pub fn with_feed_options(self, feed: FeedOptions) -> Self;
         pub fn with_max_item_count(self, max_item_count: MaxItemCountHint) -> Self;
         pub fn with_mode(self, mode: ChangeFeedMode) -> Self;
@@ -2639,12 +2640,14 @@ pub mod options {
     #[derive(Clone, Default)]
     #[non_exhaustive]
     pub struct FeedOptions {
+        pub continuation_token_version: ContinuationTokenVersion,
         pub max_item_count: Option<azure_data_cosmos_driver::models::MaxItemCountHint>,
         pub continuation_token: Option<crate::feed::ContinuationToken>,
         pub max_fan_out: Option<u32>,
     }
     impl FeedOptions {
         pub fn with_continuation_token(self, continuation_token: ContinuationToken) -> Self;
+        pub fn with_continuation_token_version(self, version: ContinuationTokenVersion) -> Self;
         pub fn with_max_fan_out(self, max_fan_out: u32) -> Self;
         pub fn with_max_item_count(self, max_item_count: MaxItemCountHint) -> Self;
     }
@@ -2843,6 +2846,7 @@ pub mod options {
     }
     impl QueryOptions {
         pub fn with_continuation_token(self, continuation_token: ContinuationToken) -> Self;
+        pub fn with_continuation_token_version(self, version: ContinuationTokenVersion) -> Self;
         pub fn with_feed_options(self, feed: FeedOptions) -> Self;
         pub fn with_full_text_score_scope(self, scope: FullTextScoreScope) -> Self;
         pub fn with_max_buffered_query_window(self, max_buffered_query_window: u64) -> Self;
@@ -3199,6 +3203,13 @@ pub mod options {
     impl FromStr for ContentResponseOnWrite {
         type Err = CosmosError;
         fn from_str(s: &str) -> Result<Self, <Self as >::Err>;
+    }
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum ContinuationTokenVersion {
+        #[default]
+        V1,
+        V2,
     }
     #[doc(inline)]
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

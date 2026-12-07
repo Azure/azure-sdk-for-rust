@@ -313,8 +313,10 @@ impl<T: Send + DeserializeOwned + 'static> QueryPageIterator<T> {
     /// call (via [`QueryOptions::with_continuation_token`](crate::options::QueryOptions::with_continuation_token))
     /// to resume the query at the same position.
     ///
-    /// New checkpoints use `c2.` and require an SDK that supports that version.
-    /// Legacy `c1.` query checkpoints remain readable.
+    /// New checkpoints use the original format by default. Select a newer format
+    /// with [`QueryOptions::with_continuation_token_version()`](crate::options::QueryOptions::with_continuation_token_version)
+    /// only after all token readers support it. Both supported formats remain
+    /// readable regardless of the selected emission format.
     ///
     /// Snapshotting is non-mutating; the iterator may continue to be used
     /// afterwards. However, the captured token will resume from the position of the iterator at the time of capture,

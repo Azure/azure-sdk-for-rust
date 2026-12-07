@@ -34,13 +34,17 @@
 
 use std::error::Error;
 
-use azure_data_cosmos::options::{ChangeFeedMode, ChangeFeedOptions, ChangeFeedStartFrom, Region};
+use azure_data_cosmos::options::{
+    ChangeFeedMode, ChangeFeedOptions, ChangeFeedStartFrom, ContinuationTokenVersion, QueryOptions,
+    Region,
+};
 use azure_data_cosmos::{
     AccountEndpoint, AccountReference, ContainerClient, CosmosClient, CosmosClientBuilder,
     CosmosRuntimeBuilder, FeedScope, RoutingStrategy,
 };
 use azure_data_cosmos_driver::in_memory_emulator::{
-    ConsistencyLevel, InMemoryEmulatorHttpClient, VirtualAccountConfig, VirtualRegion,
+    ConsistencyLevel, ContainerConfig, InMemoryEmulatorHttpClient, VirtualAccountConfig,
+    VirtualRegion,
 };
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -120,6 +124,180 @@ async fn insert_items(container: &ContainerClient, items: &[TestItem]) {
             .create_item(PARTITION_KEY, &item.id, item, None)
             .await
             .expect("create_item should succeed against the in-memory emulator");
+    }
+}
+
+#[tokio::test]
+async fn query_checkpoint_emission_is_legacy_unless_explicitly_selected() {
+    let container = setup().await.unwrap();
+    insert_items(
+        &container,
+        &[TestItem::new("one", 1), TestItem::new("two", 2)],
+    )
+    .await;
+
+    for scope in [
+        FeedScope::partition(PARTITION_KEY),
+        FeedScope::full_container(),
+    ] {
+        for (version, prefix) in [
+            (None, "c1."),
+            (Some(ContinuationTokenVersion::V1), "c1."),
+            (Some(ContinuationTokenVersion::V2), "c2."),
+        ] {
+            let options = version
+                .map(|version| QueryOptions::default().with_continuation_token_version(version));
+            let mut pages = container
+                .query_items::<TestItem>("SELECT * FROM c", scope.clone(), options)
+                .await
+                .unwrap()
+                .into_pages();
+            assert!(pages
+                .to_continuation_token()
+                .unwrap()
+                .as_str()
+                .starts_with(prefix));
+            let page = pages.next().await.unwrap().unwrap();
+            let first_items = page.into_items();
+            let token = pages.to_continuation_token().unwrap();
+            assert!(token.as_str().starts_with(prefix));
+
+            for (output_version, output_prefix) in [
+                (ContinuationTokenVersion::V1, "c1."),
+                (ContinuationTokenVersion::V2, "c2."),
+            ] {
+                let mut resumed = container
+                    .query_items::<TestItem>(
+                        "SELECT * FROM c",
+                        scope.clone(),
+                        Some(
+                            QueryOptions::default()
+                                .with_continuation_token(token.clone())
+                                .with_continuation_token_version(output_version),
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                    .into_pages();
+                assert!(resumed
+                    .to_continuation_token()
+                    .unwrap()
+                    .as_str()
+                    .starts_with(output_prefix));
+                let mut actual = first_items.clone();
+                while let Some(page) = resumed.next().await {
+                    actual.extend(page.unwrap().into_items());
+                }
+                actual.sort_by(|a, b| a.id.cmp(&b.id));
+                assert_eq!(actual, [TestItem::new("one", 1), TestItem::new("two", 2)]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn change_feed_checkpoint_emission_is_legacy_unless_explicitly_selected() {
+    let container = setup().await.unwrap();
+    insert_items(&container, &[TestItem::new("one", 1)]).await;
+
+    for scope in [
+        FeedScope::partition(PARTITION_KEY),
+        FeedScope::full_container(),
+    ] {
+        for (version, prefix) in [
+            (None, "c1."),
+            (Some(ContinuationTokenVersion::V1), "c1."),
+            (Some(ContinuationTokenVersion::V2), "c2."),
+        ] {
+            let options = version.map(|version| {
+                ChangeFeedOptions::default().with_continuation_token_version(version)
+            });
+            let mut pages = container
+                .query_change_feed::<TestItem>(
+                    scope.clone(),
+                    ChangeFeedStartFrom::Beginning,
+                    options,
+                )
+                .await
+                .unwrap();
+            assert!(pages
+                .to_continuation_token()
+                .unwrap()
+                .as_str()
+                .starts_with(prefix));
+            let page = pages.next().await.unwrap().unwrap();
+            let first_items: Vec<_> = page
+                .items()
+                .iter()
+                .map(|envelope| envelope.current().unwrap().clone())
+                .collect();
+            let token = pages.to_continuation_token().unwrap();
+            assert!(token.as_str().starts_with(prefix));
+
+            for (output_version, output_prefix) in [
+                (ContinuationTokenVersion::V1, "c1."),
+                (ContinuationTokenVersion::V2, "c2."),
+            ] {
+                let mut resumed = container
+                    .query_change_feed::<TestItem>(
+                        scope.clone(),
+                        ChangeFeedStartFrom::Beginning,
+                        Some(
+                            ChangeFeedOptions::default()
+                                .with_continuation_token(token.clone())
+                                .with_continuation_token_version(output_version),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                assert!(resumed
+                    .to_continuation_token()
+                    .unwrap()
+                    .as_str()
+                    .starts_with(output_prefix));
+                let mut actual = first_items.clone();
+                for _ in 0..ContainerConfig::default().partition_count() {
+                    let page = resumed.next().await.unwrap().unwrap();
+                    actual.extend(
+                        page.items()
+                            .iter()
+                            .map(|envelope| envelope.current().unwrap().clone()),
+                    );
+                }
+                assert_eq!(actual, [TestItem::new("one", 1)]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unpolled_single_partition_checkpoint_saves_start_only_with_new_format() {
+    let container = setup().await.unwrap();
+    insert_items(&container, &[TestItem::new("existing", 1)]).await;
+
+    for (version, preserves_start) in [
+        (ContinuationTokenVersion::V1, false),
+        (ContinuationTokenVersion::V2, true),
+    ] {
+        let pages = container
+            .query_change_feed::<TestItem>(
+                FeedScope::partition(PARTITION_KEY),
+                ChangeFeedStartFrom::Now,
+                Some(ChangeFeedOptions::default().with_continuation_token_version(version)),
+            )
+            .await
+            .unwrap();
+        let token = pages.to_continuation_token().unwrap();
+        let mut resumed = container
+            .query_change_feed::<TestItem>(
+                FeedScope::partition(PARTITION_KEY),
+                ChangeFeedStartFrom::Beginning,
+                Some(ChangeFeedOptions::default().with_continuation_token(token)),
+            )
+            .await
+            .unwrap();
+        let page = resumed.next().await.unwrap().unwrap();
+        assert_eq!(page.items().len(), if preserves_start { 0 } else { 1 });
     }
 }
 
