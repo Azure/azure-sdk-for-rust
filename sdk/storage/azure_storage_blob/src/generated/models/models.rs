@@ -48,9 +48,9 @@ pub struct AccessPolicy {
 #[derive(SafeDebug)]
 pub struct AppendBlobClientAppendBlockFromUrlResult;
 
-/// Contains results for `AppendBlobClient::append_block()`
+/// Contains results for `AppendBlobClient::append_block_internal()`
 #[derive(SafeDebug)]
-pub struct AppendBlobClientAppendBlockResult;
+pub(crate) struct AppendBlobClientAppendBlockInternalResult;
 
 /// Contains results for `AppendBlobClient::create()`
 #[derive(SafeDebug)]
@@ -1045,9 +1045,9 @@ pub struct PageBlobClientSetSequenceNumberResult;
 #[derive(SafeDebug)]
 pub struct PageBlobClientUploadPagesFromUrlResult;
 
-/// Contains results for `PageBlobClient::upload_pages()`
+/// Contains results for `PageBlobClient::upload_pages_internal()`
 #[derive(SafeDebug)]
-pub struct PageBlobClientUploadPagesResult;
+pub(crate) struct PageBlobClientUploadPagesInternalResult;
 
 /// The result of the Get Pages API.
 #[derive(Clone, Default, Deserialize, SafeDebug, Serialize)]

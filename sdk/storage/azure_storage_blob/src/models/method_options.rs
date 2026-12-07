@@ -6,8 +6,8 @@ use std::{collections::HashMap, num::NonZero};
 use azure_core::{
     fmt::SafeDebug,
     http::{ClientMethodOptions, Etag},
+    time::OffsetDateTime,
 };
-use time::OffsetDateTime;
 
 use crate::models::{
     AccessTier, BlobClientDownloadInternalOptions, EncryptionAlgorithmType, HttpRange,
@@ -34,6 +34,73 @@ pub enum DownloadContentValidation {
     Auto,
     Disabled,
     Crc64Nvme,
+}
+
+/// Options to be passed to `AppendBlobClient::append_block()`
+#[derive(Clone, Default, SafeDebug)]
+pub struct AppendBlobClientAppendBlockOptions<'a> {
+    /// A byte offset where the operation will only succeed if the append position is equal. If not, the request will fail with
+    /// AppendPositionConditionNotMet.
+    pub append_position: Option<i64>,
+
+    /// Content validation options. Specifies how block content is validated during the transfer.
+    /// None is equivalent to Some([UploadContentValidation::Auto]). Set value to
+    /// Some([UploadContentValidation::Disabled]) to disable validation.
+    pub content_validation: Option<UploadContentValidation>,
+
+    /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
+    pub encryption_algorithm: Option<EncryptionAlgorithmType>,
+
+    /// Specifies the encryption key to use to encrypt the data provided in the request.
+    pub encryption_key: Option<String>,
+
+    /// The SHA-256 hash of the provided encryption key. Must be provided if the encryption key is provided.
+    pub encryption_key_sha256: Option<String>,
+
+    /// Specifies the encryption scope used to encrypt the data.
+    pub encryption_scope: Option<String>,
+
+    /// Specify this value to operate only on a blob with a matching Etag value.
+    pub if_match: Option<Etag>,
+
+    /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
+    pub if_modified_since: Option<OffsetDateTime>,
+
+    /// Specify this value to operate only on a blob with a non-matching Etag value.
+    pub if_none_match: Option<Etag>,
+
+    /// Specifies a SQL-like where clause on blob tags to operate only on a blob with matching tags.
+    pub if_tags: Option<String>,
+
+    /// Specify this value to operate only on a blob if it has not been modified since the specified date-time.
+    pub if_unmodified_since: Option<OffsetDateTime>,
+
+    /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
+    pub lease_id: Option<String>,
+
+    /// The max length of the blob. If the operation would cause the blob to exceed that limit or if the blob size is already
+    /// greater than the value specified, the request will fail with MaxBlobSizeConditionNotMet.
+    pub max_size: Option<i64>,
+
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
+    pub timeout: Option<i32>,
+
+    /// Specifies the transactional CRC64 hash for the body.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use `content_validation` field instead. Operation will fail if both `transactional_content_crc64` and `content_validation` are `Some`."
+    )]
+    pub transactional_content_crc64: Option<Vec<u8>>,
+
+    /// Specifies the transactional MD5 hash for the body.
+    #[deprecated(
+        since = "1.2.0",
+        note = "MD5 checksums are no longer recommended. Instead, use other checksums via `content_validation` field instead. Operation will fail if both `transactional_content_md5` and `content_validation` are `Some`."
+    )]
+    pub transactional_content_md5: Option<Vec<u8>>,
 }
 
 /// Options to be passed to `BlobClient::download()`
@@ -262,4 +329,72 @@ pub struct BlockBlobClientUploadOptions<'a> {
 
     /// The tier to be set on the blob.
     pub tier: Option<AccessTier>,
+}
+
+/// Options to be passed to `PageBlobClient::upload_pages()`
+#[derive(Clone, Default, SafeDebug)]
+pub struct PageBlobClientUploadPagesOptions<'a> {
+    /// Content validation options. Specifies how block content is validated during the transfer.
+    /// None is equivalent to Some([UploadContentValidation::Auto]). Set value to
+    /// Some([UploadContentValidation::Disabled]) to disable validation.
+    pub content_validation: Option<UploadContentValidation>,
+
+    /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
+    pub encryption_algorithm: Option<EncryptionAlgorithmType>,
+
+    /// Specifies the encryption key to use to encrypt the data provided in the request.
+    pub encryption_key: Option<String>,
+
+    /// The SHA-256 hash of the provided encryption key. Must be provided if the encryption key is provided.
+    pub encryption_key_sha256: Option<String>,
+
+    /// Specifies the encryption scope used to encrypt the data.
+    pub encryption_scope: Option<String>,
+
+    /// Specify this value to operate only on a blob with a matching Etag value.
+    pub if_match: Option<Etag>,
+
+    /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
+    pub if_modified_since: Option<OffsetDateTime>,
+
+    /// Specify this value to operate only on a blob with a non-matching Etag value.
+    pub if_none_match: Option<Etag>,
+
+    /// Specify this value to operate only on a blob if it has the specified sequence number.
+    pub if_sequence_number_equal_to: Option<i64>,
+
+    /// Specify this value to operate only on a blob if it has a sequence number less than the specified.
+    pub if_sequence_number_less_than: Option<i64>,
+
+    /// Specify this value to operate only on a blob if it has a sequence number less than or equal to the specified.
+    pub if_sequence_number_less_than_or_equal_to: Option<i64>,
+
+    /// Specifies a SQL-like where clause on blob tags to operate only on a blob with matching tags.
+    pub if_tags: Option<String>,
+
+    /// Specify this value to operate only on a blob if it has not been modified since the specified date-time.
+    pub if_unmodified_since: Option<OffsetDateTime>,
+
+    /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
+    pub lease_id: Option<String>,
+
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
+    pub timeout: Option<i32>,
+
+    /// Specifies the transactional CRC64 hash for the body.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use `content_validation` field instead. Operation will fail if both `transactional_content_crc64` and `content_validation` are `Some`."
+    )]
+    pub transactional_content_crc64: Option<Vec<u8>>,
+
+    /// Specifies the transactional MD5 hash for the body.
+    #[deprecated(
+        since = "1.2.0",
+        note = "MD5 checksums are no longer recommended. Instead, use other checksums via `content_validation` field instead. Operation will fail if both `transactional_content_md5` and `content_validation` are `Some`."
+    )]
+    pub transactional_content_md5: Option<Vec<u8>>,
 }
