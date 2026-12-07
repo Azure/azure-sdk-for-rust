@@ -14,7 +14,7 @@
 
 ### Bugs Fixed
 
-- Restore `c1.` query cursor checkpoints for compatibility with older readers, including after resuming `c2.` query checkpoints; change-feed checkpoints remain `c2.`. ([#5715](https://github.com/Azure/azure-sdk-for-rust/pull/5715))
+- Restore `c1.` query cursor checkpoints for compatibility with older readers, including after resuming `c2.` query checkpoints; change-feed checkpoints remain `c2.`. ([#5716](https://github.com/Azure/azure-sdk-for-rust/pull/5716))
 
 ### Other Changes
 
