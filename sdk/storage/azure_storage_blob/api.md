@@ -2436,6 +2436,17 @@ pub mod models {
         fn is_server_encrypted(&self) -> Result<Option<bool>>;
         fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
     }
+    pub trait AppendBlobClientAppendBlockResultHeaders: private::Sealed {
+        fn blob_append_offset(&self) -> Result<Option<String>>;
+        fn blob_committed_block_count(&self) -> Result<Option<i32>>;
+        fn content_crc64(&self) -> Result<Option<Vec<u8>>>;
+        fn content_md5(&self) -> Result<Option<Vec<u8>>>;
+        fn encryption_key_sha256(&self) -> Result<Option<String>>;
+        fn encryption_scope(&self) -> Result<Option<String>>;
+        fn etag(&self) -> Result<Option<Etag>>;
+        fn is_server_encrypted(&self) -> Result<Option<bool>>;
+        fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
+    }
     pub trait AppendBlobClientCreateResultHeaders: private::Sealed {
         fn content_md5(&self) -> Result<Option<Vec<u8>>>;
         fn encryption_key_sha256(&self) -> Result<Option<String>>;
@@ -2652,6 +2663,16 @@ pub mod models {
         fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
     }
     pub trait PageBlobClientUploadPagesFromUrlResultHeaders: private::Sealed {
+        fn blob_sequence_number(&self) -> Result<Option<i64>>;
+        fn content_crc64(&self) -> Result<Option<Vec<u8>>>;
+        fn content_md5(&self) -> Result<Option<Vec<u8>>>;
+        fn encryption_key_sha256(&self) -> Result<Option<String>>;
+        fn encryption_scope(&self) -> Result<Option<String>>;
+        fn etag(&self) -> Result<Option<Etag>>;
+        fn is_server_encrypted(&self) -> Result<Option<bool>>;
+        fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
+    }
+    pub trait PageBlobClientUploadPagesInternalResultHeaders: private::Sealed {
         fn blob_sequence_number(&self) -> Result<Option<i64>>;
         fn content_crc64(&self) -> Result<Option<Vec<u8>>>;
         fn content_md5(&self) -> Result<Option<Vec<u8>>>;
