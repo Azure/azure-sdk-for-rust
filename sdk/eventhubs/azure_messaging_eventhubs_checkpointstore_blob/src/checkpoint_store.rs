@@ -4,12 +4,13 @@
 //! Azure Blob Storage implementation of the Event Hubs checkpoint store.
 // cspell: ignore rfind sequencenumber ownerid
 use azure_core::{
+    error::ErrorKind,
     http::{
-        headers::{ETAG, LAST_MODIFIED},
+        headers::{ERROR_CODE, ETAG, LAST_MODIFIED},
         Etag, NoFormat, RequestContent, StatusCode,
     },
     time::parse_rfc7231,
-    Bytes, Result,
+    Bytes, Error, Result,
 };
 use azure_messaging_eventhubs::{
     models::{Checkpoint, Ownership},
@@ -18,7 +19,7 @@ use azure_messaging_eventhubs::{
 use azure_storage_blob::{
     models::{
         BlobClientSetMetadataOptions, BlobContainerClientListBlobsOptions,
-        BlockBlobClientUploadOptions, ListBlobsIncludeItem,
+        BlockBlobClientUploadOptions, Error as BlobError, ListBlobsIncludeItem, StorageErrorCode,
     },
     BlobContainerClient,
 };
@@ -139,6 +140,29 @@ impl BlobCheckpointStore {
     }
 }
 
+fn is_storage_error(error: &Error, status: StatusCode, code: StorageErrorCode) -> bool {
+    let ErrorKind::HttpResponse {
+        status: actual_status,
+        error_code,
+        raw_response,
+    } = error.kind()
+    else {
+        return false;
+    };
+    if *actual_status != status {
+        return false;
+    }
+    if error_code.as_deref() == Some(code.as_ref()) {
+        return true;
+    }
+    // Blob service versions before 2017-07-29 return the code only in the XML body.
+    raw_response.as_ref().is_some_and(|response| {
+        response.headers().get_optional_str(&ERROR_CODE).is_none()
+            && azure_core::xml::from_xml::<_, BlobError>(response.body())
+                .is_ok_and(|error| error.code == Some(code))
+    })
+}
+
 #[async_trait::async_trait]
 impl CheckpointStore for BlobCheckpointStore {
     /// Claims, renews, or releases ownership of the specified partitions.
@@ -169,7 +193,13 @@ impl CheckpointStore for BlobCheckpointStore {
                 .await;
             let (last_modified_time, etag) = match set_metadata_result {
                 Ok((last_modified_time, etag)) => (last_modified_time, etag),
-                Err(e) if e.http_status() == Some(StatusCode::PreconditionFailed) => {
+                Err(e)
+                    if is_storage_error(
+                        &e,
+                        StatusCode::PreconditionFailed,
+                        StorageErrorCode::ConditionNotMet,
+                    ) =>
+                {
                     info!(
                         event = "claim-conflict",
                         partition_id = %ownership.partition_id,
@@ -180,7 +210,13 @@ impl CheckpointStore for BlobCheckpointStore {
                     );
                     (None, None)
                 }
-                Err(e) if e.http_status() == Some(StatusCode::Conflict) => {
+                Err(e)
+                    if is_storage_error(
+                        &e,
+                        StatusCode::Conflict,
+                        StorageErrorCode::BlobAlreadyExists,
+                    ) =>
+                {
                     info!(
                         event = "claim-conflict",
                         partition_id = %ownership.partition_id,
@@ -419,11 +455,11 @@ impl CheckpointStore for BlobCheckpointStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlobCheckpointStore, CheckpointStore, Ownership};
+    use super::{BlobCheckpointStore, CheckpointStore, ErrorKind, Ownership};
     use azure_core::{
         http::{
             headers::{HeaderName, Headers, IF_MATCH},
-            AsyncRawResponse, ClientOptions, Method, StatusCode, Transport, Url,
+            AsyncRawResponse, ClientOptions, Etag, HttpClient, Method, StatusCode, Transport, Url,
         },
         Bytes, Result,
     };
@@ -431,6 +467,133 @@ mod tests {
     use azure_storage_blob::{BlobContainerClient, BlobContainerClientOptions};
     use futures::FutureExt;
     use std::sync::Arc;
+
+    fn mock_store(mock_client: Arc<dyn HttpClient>) -> Result<Arc<BlobCheckpointStore>> {
+        let container_client = BlobContainerClient::new(
+            Url::parse("https://example.blob.core.windows.net/container")?,
+            None,
+            Some(BlobContainerClientOptions {
+                client_options: ClientOptions {
+                    transport: Some(Transport::new(mock_client)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        )?;
+        Ok(BlobCheckpointStore::new(container_client))
+    }
+
+    #[tokio::test]
+    async fn claim_ownership_distinguishes_storage_errors_from_contention() -> Result<()> {
+        let ownership = Ownership {
+            fully_qualified_namespace: "example.servicebus.windows.net".to_string(),
+            event_hub_name: "eventhub".to_string(),
+            consumer_group: "consumer-group".to_string(),
+            partition_id: "0".to_string(),
+            owner_id: Some("owner".to_string()),
+            ..Default::default()
+        };
+        for (status, error_code, is_contention) in [
+            (StatusCode::Conflict, "BlobAlreadyExists", true),
+            (StatusCode::Conflict, "InvalidBlobType", false),
+            (StatusCode::PreconditionFailed, "ConditionNotMet", true),
+            (StatusCode::PreconditionFailed, "LeaseIdMissing", false),
+        ] {
+            let store = mock_store(Arc::new(MockHttpClient::new(move |_| {
+                let mut headers = Headers::new();
+                headers.insert("x-ms-error-code", error_code);
+                async move { Ok(AsyncRawResponse::from_bytes(status, headers, Bytes::new())) }
+                    .boxed()
+            })))?;
+            let result = store
+                .claim_ownership(std::slice::from_ref(&ownership))
+                .await;
+            if is_contention {
+                assert!(result?.is_empty());
+            } else {
+                let error = result.expect_err(error_code);
+                assert!(matches!(
+                    error.kind(),
+                    ErrorKind::HttpResponse { status: actual_status, error_code: Some(actual_code), .. }
+                        if *actual_status == status && actual_code == error_code
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claim_ownership_propagates_xml_errors_without_error_code_header() -> Result<()> {
+        let ownership = Ownership {
+            fully_qualified_namespace: "example.servicebus.windows.net".to_string(),
+            event_hub_name: "eventhub".to_string(),
+            consumer_group: "consumer-group".to_string(),
+            partition_id: "0".to_string(),
+            owner_id: Some("owner".to_string()),
+            ..Default::default()
+        };
+        // Older Blob service versions return the error code only in the XML body.
+        // A non-contention code must propagate instead of being treated as a lost claim.
+        let store = mock_store(Arc::new(MockHttpClient::new(|_| {
+            async {
+                Ok(AsyncRawResponse::from_bytes(
+                    StatusCode::Conflict,
+                    Headers::new(),
+                    Bytes::from_static(b"<Error><Code>InvalidBlobType</Code></Error>"),
+                ))
+            }
+            .boxed()
+        })))?;
+        let error = store
+            .claim_ownership(std::slice::from_ref(&ownership))
+            .await
+            .expect_err("XML-only errors must propagate");
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::HttpResponse { status: actual_status, .. }
+                if *actual_status == StatusCode::Conflict
+        ));
+        Ok(())
+    }
+
+    // An ownership that carries an etag takes the metadata update path, not blob
+    // creation, so an unexpected error there must propagate the same way.
+    #[tokio::test]
+    async fn claim_ownership_propagates_errors_from_metadata_updates() -> Result<()> {
+        let ownership = Ownership {
+            fully_qualified_namespace: "example.servicebus.windows.net".to_string(),
+            event_hub_name: "eventhub".to_string(),
+            consumer_group: "consumer-group".to_string(),
+            partition_id: "0".to_string(),
+            owner_id: Some("owner".to_string()),
+            etag: Some(Etag::from("stored-etag")),
+            ..Default::default()
+        };
+        for (status, error_code) in [
+            (StatusCode::PreconditionFailed, "LeaseIdMissing"),
+            (StatusCode::Conflict, "InvalidBlobType"),
+        ] {
+            let store = mock_store(Arc::new(MockHttpClient::new(move |request| {
+                assert_eq!(request.method(), Method::Put);
+                assert_eq!(request.url().query(), Some("comp=metadata"));
+                assert!(request.headers().get_optional_str(&IF_MATCH).is_some());
+                let mut headers = Headers::new();
+                headers.insert("x-ms-error-code", error_code);
+                async move { Ok(AsyncRawResponse::from_bytes(status, headers, Bytes::new())) }
+                    .boxed()
+            })))?;
+            let error = store
+                .claim_ownership(std::slice::from_ref(&ownership))
+                .await
+                .expect_err(error_code);
+            assert!(matches!(
+                error.kind(),
+                ErrorKind::HttpResponse { status: actual_status, error_code: Some(actual_code), .. }
+                    if *actual_status == status && actual_code == error_code
+            ));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn claim_ownership_releases_and_reclaims_without_expiration() -> Result<()> {
@@ -479,11 +642,11 @@ mod tests {
                     assert_eq!(request.headers().get_optional_str(&owner_header), owner);
                     if request_count == 5 {
                         // The service rejects a release carrying the previous owner's ETag.
-                        headers.insert("x-ms-error-code", "ConditionNotMet");
+                        // Older service versions return the error code only in the XML body.
                         AsyncRawResponse::from_bytes(
                             StatusCode::PreconditionFailed,
                             headers,
-                            Bytes::new(),
+                            Bytes::from_static(b"<Error><Code>ConditionNotMet</Code></Error>"),
                         )
                     } else {
                         headers.insert(
@@ -528,18 +691,7 @@ mod tests {
             };
             async move { Ok(response) }.boxed()
         }));
-        let container_client = BlobContainerClient::new(
-            Url::parse("https://example.blob.core.windows.net/container")?,
-            None,
-            Some(BlobContainerClientOptions {
-                client_options: ClientOptions {
-                    transport: Some(Transport::new(mock_client)),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        )?;
-        let store = BlobCheckpointStore::new(container_client);
+        let store = mock_store(mock_client)?;
         let ownership = Ownership {
             fully_qualified_namespace: "example.servicebus.windows.net".to_string(),
             event_hub_name: "eventhub".to_string(),

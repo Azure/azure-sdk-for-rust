@@ -9,6 +9,7 @@
 ### Bugs Fixed
 
 - Restore `c1.` query checkpoints for compatibility with 1.0 readers, including when resuming a `c2.` query checkpoint. Change-feed checkpoints retain `c2.` and both supported formats remain readable. ([#5716](https://github.com/Azure/azure-sdk-for-rust/pull/5716))
+- The in-memory emulator now negotiates binary responses when the `CosmosBinary` format token carries `+feature` suffixes, such as `CosmosBinary+Base64Strings+NumberArrays+UInt64`. ([#5717](https://github.com/Azure/azure-sdk-for-rust/pull/5717))
 
 ### Other Changes
 
