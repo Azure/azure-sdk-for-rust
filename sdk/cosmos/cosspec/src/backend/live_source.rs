@@ -259,7 +259,7 @@ impl AccountSource {
                 endpoint,
                 credential: auth,
                 regions: if source == "deployment" {
-                    required_env("AZURE_COSMOS_ACCOUNT_REGIONS")?
+                    required_env("COSSPEC_DEPLOYED_ACCOUNT_REGIONS")?
                         .split(';')
                         .map(|region| Region::from(region.to_owned()))
                         .collect()

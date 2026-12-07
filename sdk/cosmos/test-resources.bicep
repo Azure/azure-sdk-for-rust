@@ -157,5 +157,5 @@ output COSMOS_ACCOUNT_NAME string = cosmosAccount.name
 output COSMOS_SUBSCRIPTION_ID string = subscription().subscriptionId
 output COSMOS_RESOURCE_GROUP string = resourceGroup().name
 output COSMOS_LOCATION string = location
-output AZURE_COSMOS_ACCOUNT_REGIONS string = join(map(locationsConfiguration, region => region.locationName), ';')
+output COSSPEC_DEPLOYED_ACCOUNT_REGIONS string = join(map(locationsConfiguration, region => region.locationName), ';')
 output AZURE_COSMOS_DEFAULT_CONSISTENCY string = defaultConsistencyLevel
