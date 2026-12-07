@@ -355,7 +355,7 @@ impl ConsumerClient {
             consumer_group = %self.consumer_group,
             eventhub = %self.eventhub,
             source_url = %source_url,
-            "Created receiver on partition. Polling stream_events() starts the attach."
+            "Created receiver on partition. Polling stream_events() starts the attach when needed."
         );
         Ok(EventReceiver::new(
             self.recoverable_connection.clone(),
@@ -1493,9 +1493,9 @@ pub(crate) mod tests {
 
         assert!(
             logs.contains(
-                "Created receiver on partition. Polling stream_events() starts the attach."
+                "Created receiver on partition. Polling stream_events() starts the attach when needed."
             ),
-            "the log must say polling starts the attach, got: {logs}"
+            "the log must say polling starts the attach when needed, got: {logs}"
         );
         assert!(
             !logs.contains("Receiver attached on partition."),

@@ -295,7 +295,8 @@ impl EventProcessor {
     ///
     /// Each partition receiver starts its attach when
     /// [`PartitionClient::stream_events`](crate::processor::PartitionClient::stream_events)
-    /// is polled, and that polling can return `Pending` while the work runs. This
+    /// is polled and the partition needs one, and that polling can return `Pending`
+    /// while the work runs. This
     /// method does not report an invalid consumer group. The partition stream
     /// reports it as a stream error.
     ///
