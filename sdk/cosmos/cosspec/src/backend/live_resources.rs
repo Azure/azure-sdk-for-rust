@@ -100,9 +100,14 @@ impl Provisioner for LiveProvisioner {
                     .await?
             }
         }
-        propagation("container visibility", || async {
-            pool::container_client(client, database, container).await?;
-            Ok(())
+        let probe_id = pool::resource_name();
+        propagation("container write-path readiness", || async {
+            let container = pool::container_client(client, database, container).await?;
+            write_probe_result(
+                Box::pin(container.delete_item(probe_id.clone(), &probe_id, None))
+                    .await
+                    .map(drop),
+            )
         })
         .await
     }
@@ -244,6 +249,23 @@ impl BackendAccount for LiveAccount {
     }
 }
 
+fn write_probe_result(result: azure_data_cosmos::Result<()>) -> SpecResult {
+    // A bare item-not-found confirms the write path can address the new container.
+    match result {
+        Err(error)
+            if u16::from(error.status().status_code()) == 404
+                && error
+                    .status()
+                    .sub_status()
+                    .is_none_or(|status| status.value() == 0) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+        Ok(()) => Err("live write-path probe deleted its nonexistent item".into()),
+    }
+}
+
 fn propagation_error(error: &crate::SpecError) -> bool {
     let Some(error) = error.downcast_ref::<azure_data_cosmos::CosmosError>() else {
         return false;
@@ -252,7 +274,7 @@ fn propagation_error(error: &crate::SpecError) -> bool {
     match u16::from(status.status_code()) {
         404 => matches!(
             status.sub_status().map(|status| status.value()),
-            None | Some(0 | 1002 | 1013)
+            None | Some(0 | 1002 | 1003 | 1013)
         ),
         403 => status.sub_status().map(|status| status.value()) == Some(5302),
         401 => error.to_string().contains(
@@ -371,5 +393,149 @@ impl SimpleSplitMerge for LiveTopology<'_> {
         manager.merge_partitions(database, container).await?;
         self.wait(database, container, 1, Duration::from_secs(60 * 60))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{propagation, write_probe_result, LiveProvisioner};
+    use crate::{
+        backend::{Backend, ClientOptions, InMemoryBackend},
+        context::HARNESS_LABEL,
+        pool, profiles,
+        provision::Provisioner,
+        HttpTap, ServiceProfile,
+    };
+    use azure_core::http::StatusCode;
+    use azure_data_cosmos::{CosmosError, CosmosStatus};
+
+    fn error(status: CosmosStatus) -> CosmosError {
+        CosmosError::builder()
+            .with_status(status)
+            .with_message("synthetic readiness error")
+            .build()
+    }
+
+    #[tokio::test]
+    async fn container_creation_probes_write_path() {
+        let account = InMemoryBackend::default()
+            .open_account(ServiceProfile::SingleRegion)
+            .await
+            .unwrap();
+        let tap = HttpTap::default();
+        let client = account
+            .client(ClientOptions {
+                observer: Some(tap.labeled_observer(HARNESS_LABEL)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let database = pool::resource_name();
+        let container = pool::resource_name();
+        account
+            .provisioner()
+            .create_database(&client, &database)
+            .await
+            .unwrap();
+        LiveProvisioner {
+            manager: None,
+            dedicated: false,
+        }
+        .create_container(&client, &database, &container, &profiles::empty())
+        .await
+        .unwrap();
+        let deletes: Vec<_> = tap
+            .records()
+            .into_iter()
+            .filter(|record| record.is("DeleteItem"))
+            .map(|record| record.status())
+            .collect();
+        account
+            .provisioner()
+            .delete_database(&client, &database)
+            .await
+            .unwrap();
+        assert_eq!(deletes, vec![Some(404)]);
+    }
+
+    #[test]
+    fn write_probe_accepts_only_item_not_found() {
+        for status in [
+            CosmosStatus::new(StatusCode::NotFound),
+            CosmosStatus::new(StatusCode::NotFound).with_sub_status(0),
+        ] {
+            assert!(write_probe_result(Err(error(status))).is_ok());
+        }
+        for sub_status in [1002, 1003, 1013] {
+            let status = CosmosStatus::new(StatusCode::NotFound).with_sub_status(sub_status);
+            let result = write_probe_result(Err(error(status))).unwrap_err();
+            assert_eq!(
+                result.downcast_ref::<CosmosError>().unwrap().status(),
+                status
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_probe_waits_for_data_plane() {
+        let mut statuses = [
+            CosmosStatus::new(StatusCode::NotFound).with_sub_status(1003),
+            CosmosStatus::new(StatusCode::NotFound).with_sub_status(1013),
+            CosmosStatus::new(StatusCode::Forbidden).with_sub_status(5302),
+            CosmosStatus::new(StatusCode::NotFound),
+        ]
+        .into_iter();
+        let mut attempts = 0;
+        propagation("write readiness", || {
+            attempts += 1;
+            let status = statuses.next().expect("probe continued after readiness");
+            async move { write_probe_result(Err(error(status))) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 4);
+        assert!(statuses.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn write_probe_fails_on_terminal_errors() {
+        for status in [
+            CosmosStatus::new(StatusCode::BadRequest),
+            CosmosStatus::new(StatusCode::Unauthorized),
+            CosmosStatus::new(StatusCode::Forbidden),
+            CosmosStatus::new(StatusCode::Forbidden).with_sub_status(5301),
+            CosmosStatus::new(StatusCode::NotFound).with_sub_status(9999),
+        ] {
+            let mut attempts = 0;
+            let result = propagation("write readiness", || {
+                attempts += 1;
+                assert_eq!(attempts, 1, "terminal error was retried");
+                async move { write_probe_result(Err(error(status))) }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                result.downcast_ref::<CosmosError>().unwrap().status(),
+                status
+            );
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn write_probe_rejects_successful_delete() {
+        let mut attempts = 0;
+        let result = propagation("write readiness", || {
+            attempts += 1;
+            assert_eq!(attempts, 1, "unexpected deletion was retried");
+            async { write_probe_result(Ok(())) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            result.to_string(),
+            "live write-path probe deleted its nonexistent item"
+        );
+        assert_eq!(attempts, 1);
     }
 }
