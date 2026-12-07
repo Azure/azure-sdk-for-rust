@@ -1,6 +1,6 @@
 # Release History
 
-## 0.4.0 (Unreleased)
+## 0.4.0 (2026-12-07)
 
 ### Features Added
 
@@ -17,6 +17,8 @@
 - Restore `c1.` query cursor checkpoints for compatibility with older readers, including after resuming `c2.` query checkpoints; change-feed checkpoints remain `c2.`. ([#5715](https://github.com/Azure/azure-sdk-for-rust/pull/5715))
 
 ### Other Changes
+
+- Updated the bundled `azure_data_cosmos_driver` from 1.1.0-beta.3 to 1.1.1, which includes its query aggregate and `GROUP BY`, session-token scoping, `Prefer: return=minimal`, throttling retry, and diagnostics timestamp fixes and features.
 
 ## 0.3.0 (2026-11-11)
 
