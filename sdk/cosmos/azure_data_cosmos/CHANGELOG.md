@@ -8,7 +8,17 @@
 
 ### Bugs Fixed
 
-- Restore `c1.` query checkpoints for compatibility with 1.0 readers, including when resuming a `c2.` query checkpoint. Change-feed checkpoints retain `c2.` and both supported formats remain readable. ([#5716](https://github.com/Azure/azure-sdk-for-rust/pull/5716))
+### Other Changes
+
+## 1.1.1 (Unreleased)
+
+### Features Added
+
+### Breaking Changes
+
+### Bugs Fixed
+
+- Restore `c1.` query checkpoints so queries can resume across SDK 1.0 and 1.1.1, including after resuming a `c2.` query checkpoint from 1.1.0. Change-feed checkpoints remain `c2.`. ([#5715](https://github.com/Azure/azure-sdk-for-rust/pull/5715))
 
 ### Other Changes
 
