@@ -8,6 +8,80 @@
 
 - (Recommended) If you use [Visual Studio Code], install recommended extensions to improve your development experience.
 
+### Microsoft developers
+
+<!-- cspell:ignore libsecret USERPROFILE wincred -->
+
+Microsoft developers should resolve crates through our Azure Artifacts feed, which mirrors crates.io, instead of from crates.io directly.
+Other contributors don't need to do anything and can keep using crates.io; our pipelines always use the feed.
+
+The repository's [`.cargo/config.toml`](https://github.com/Azure/azure-sdk-for-rust/blob/main/.cargo/config.toml) defines the `azure-sdk-for-rust-public` registry but doesn't redirect crates.io to it, so you need to opt in from your user configuration.
+Copy [`.cargo/config.template.toml`](https://github.com/Azure/azure-sdk-for-rust/blob/main/.cargo/config.template.toml) to `$CARGO_HOME/config.toml`, which defaults to `~/.cargo/config.toml` on Linux and macOS, or `%USERPROFILE%\.cargo\config.toml` on Windows:
+
+```bash
+cp .cargo/config.template.toml ~/.cargo/config.toml
+```
+
+If you already have a `config.toml`, merge its tables instead of overwriting it. Its tables:
+
+- `[registries]` also defines the feed so cargo keeps working outside this repository.
+- `[source.crates-io]` replaces crates.io with the feed.
+- `[registry]` makes the feed the default for `cargo package` and `cargo publish`, which otherwise fail while crates.io is replaced. Pass `--registry crates-io` to target crates.io instead.
+
+To stop using the feed, remove those tables.
+
+The feed is publicly readable, so you don't need to authenticate to use crates and versions it has already saved from crates.io.
+If you add or update a dependency to a crate or version the feed hasn't saved yet, cargo fails with HTTP 401 (Unauthorized).
+In most cases, just open a pull request: our pipelines authenticate to the feed and save new crates and versions as they build.
+
+#### Authenticating to the feed
+
+You only need to authenticate if you need to save new crates or versions to the feed yourself and have permission to do so, i.e., you're at least a Feed and Upstream Reader.
+See [Connect your Cargo project to an Azure Artifacts feed](https://learn.microsoft.com/azure/devops/artifacts/cargo/project-setup-cargo) and
+[Consume Cargo packages from Crates.io](https://learn.microsoft.com/azure/devops/artifacts/cargo/cargo-upstream-source) for more information.
+
+1. Configure credential providers in `$CARGO_HOME/config.toml` by merging the following into the `[registry]` table for your platform:
+
+   - Linux:
+
+     ```toml
+     [registry]
+     global-credential-providers = ["cargo:token", "cargo:libsecret"]
+     ```
+
+   - macOS:
+
+     ```toml
+     [registry]
+     global-credential-providers = ["cargo:token", "cargo:macos-keychain"]
+     ```
+
+   - Windows:
+
+     ```toml
+     [registry]
+     global-credential-providers = ["cargo:token", "cargo:wincred"]
+     ```
+
+2. Log in to the feed using the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli):
+
+   ```bash
+   az login
+   az account get-access-token --query "join(' ', ['Bearer', accessToken])" --output tsv | cargo login --registry azure-sdk-for-rust-public
+   ```
+
+3. Cargo only sends credentials if the feed requires them. Set the following environment variable, which takes precedence over `.cargo/config.toml`, so the feed requires authentication and saves new crates and versions from crates.io:
+
+   ```bash
+   export CARGO_REGISTRIES_AZURE_SDK_FOR_RUST_PUBLIC_INDEX="sparse+https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-rust-public~force-auth/Cargo/index/"
+   ```
+
+   ```powershell
+   $env:CARGO_REGISTRIES_AZURE_SDK_FOR_RUST_PUBLIC_INDEX = "sparse+https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-rust-public~force-auth/Cargo/index/"
+   ```
+
+   Unset it when you're done. Access tokens from the Azure CLI expire after about an hour, so you may need to log in again.
+
 ## Finding Issues to Work On
 
 If you'd like to contribute to the Azure SDK for Rust, we recommend looking for issues with the following labels:
