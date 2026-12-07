@@ -99,11 +99,11 @@ function Test-CargoPackageTestOnly(
 }
 
 function Get-CargoPackageValidationGraph(
-  $WorkspacePackages
+  $Packages
 ) {
   $graph = @{}
   $nodesByName = @{}
-  foreach ($package in $WorkspacePackages) {
+  foreach ($package in $Packages) {
     $node = @{
       Package = $package
       Publishable = Test-CargoPackagePublishable $package

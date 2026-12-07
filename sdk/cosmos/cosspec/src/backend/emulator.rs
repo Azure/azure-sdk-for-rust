@@ -4,7 +4,7 @@
 //! A running Azure Cosmos DB Emulator.
 
 use super::{
-    remote::{Credential, EndpointAccount},
+    remote::{Credential, EndpointAccount, VNextOptions},
     Backend, BackendAccount,
 };
 use crate::{config::EmulatorConfig, Capability, RegionMap, ServiceProfile, SpecResult};
@@ -30,6 +30,7 @@ pub struct EmulatorBackend {
     kind: &'static str,
     endpoint: String,
     profiles: Vec<ServiceProfile>,
+    vnext_options: Option<VNextOptions>,
 }
 
 impl EmulatorBackend {
@@ -39,13 +40,22 @@ impl EmulatorBackend {
             kind: "emulator",
             endpoint: config.endpoint().to_owned(),
             profiles: config.profiles(),
+            vnext_options: None,
         }
     }
 
     /// Creates a vNext emulator backend from its configuration.
+    ///
+    /// Uses the gateway and encoding selected by the vNext `test_category`
+    /// build flags. Without a vNext test category, retains the SDK defaults.
     pub fn new_vnext(config: &EmulatorConfig) -> Self {
         Self {
             kind: "emulator-vnext",
+            vnext_options: VNextOptions::from_test_categories(
+                cfg!(test_category = "emulator_vnext"),
+                cfg!(test_category = "emulator_vnext_gateway_v2"),
+                cfg!(test_category = "emulator_vnext_binary"),
+            ),
             ..Self::new(config)
         }
     }
@@ -77,6 +87,7 @@ impl Backend for EmulatorBackend {
             credential: Credential::Key(Secret::new(EMULATOR_KEY)),
             routing: RoutingStrategy::ProximityTo(EMULATOR_REGION),
             emulator_certificates: true,
+            vnext_options: self.vnext_options,
         }))
     }
 }

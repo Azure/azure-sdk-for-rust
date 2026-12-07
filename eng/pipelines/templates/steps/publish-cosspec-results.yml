@@ -1,0 +1,18 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+steps:
+- task: PowerShell@2
+  displayName: Stage cosspec diagnostic results
+  condition: succeededOrFailed()
+  inputs:
+    pwsh: true
+    filePath: $(Build.SourcesDirectory)/eng/scripts/Stage-CosspecResults.ps1
+    arguments: -OutputDirectory '$(Build.ArtifactStagingDirectory)/cosspec-results-$(System.JobAttempt)'
+
+- template: /eng/common/pipelines/templates/steps/publish-1es-artifact.yml
+  parameters:
+    ArtifactName: cosspec-results-$(System.JobId)-$(System.JobAttempt)
+    ArtifactPath: $(Build.ArtifactStagingDirectory)/cosspec-results-$(System.JobAttempt)
+    CustomCondition: eq(variables['HasCosspecResults'], 'true')
+    SbomEnabled: false

@@ -122,10 +122,10 @@ function Get-AllPackageInfoFromRepo ([string] $ServiceDirectory) {
       $searchPath = Join-Path $searchPath $ServiceDirectory -Resolve
     }
 
-    $workspacePackages = @(Get-CargoPackages)
-    $validationGraph = Get-CargoPackageValidationGraph -WorkspacePackages $workspacePackages
+    $allPackages = @(Get-CargoPackages)
+    $validationGraph = Get-CargoPackageValidationGraph -Packages $allPackages
     $packages = @(
-      foreach ($package in $workspacePackages) {
+      foreach ($package in $allPackages) {
         $testOnly = Test-CargoPackageTestOnly $package
         if ($package.manifest_path.StartsWith("$searchPath$([System.IO.Path]::DirectorySeparatorChar)") -and
           ((Test-CargoPackagePublishable $package) -or $testOnly)) {
@@ -195,7 +195,7 @@ function Get-rust-AdditionalValidationPackagesFromPackageSet ($packagesWithChang
   $changedPaths = @($allChangedFiles | ForEach-Object {
       [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($RepoRoot, $_)).Replace('\', '/')
     })
-  $workspacePackages = @(Get-CargoPackages)
+  $allPackages = @(Get-CargoPackages)
   $propertiesByName = @{}
   foreach ($package in $allPackageProperties) {
     $propertiesByName[$package.Name] = $package
@@ -203,7 +203,7 @@ function Get-rust-AdditionalValidationPackagesFromPackageSet ($packagesWithChang
 
   # Unpublished helpers aren't directly selectable, but their dependents still need validation.
   $validationGraph = $null
-  foreach ($package in $workspacePackages) {
+  foreach ($package in $allPackages) {
     if ($propertiesByName.ContainsKey($package.name)) {
       continue
     }
@@ -213,7 +213,7 @@ function Get-rust-AdditionalValidationPackagesFromPackageSet ($packagesWithChang
       continue
     }
     if (!$validationGraph) {
-      $validationGraph = Get-CargoPackageValidationGraph -WorkspacePackages $workspacePackages
+      $validationGraph = Get-CargoPackageValidationGraph -Packages $allPackages
     }
     foreach ($dependent in (Get-CargoPackageDependents -ManifestPath $package.manifest_path -Graph $validationGraph -TestOnly)) {
       $property = $propertiesByName[$dependent.name]
@@ -240,7 +240,7 @@ function Get-rust-AdditionalValidationPackagesFromPackageSet ($packagesWithChang
   [array]$serviceFiles = $allChangedFiles | Where-Object { $_ -match "^sdk/.+/" }
 
   # remove files that target any specific package
-  foreach ($package in $workspacePackages) {
+  foreach ($package in $allPackages) {
     $directory = (Split-Path $package.manifest_path -Parent).Replace('\', '/')
     $packagePathPattern = "^$( [Regex]::Escape($directory) )/"
     $serviceFiles = $serviceFiles | Where-Object { "$RepoRoot/$_".Replace('\', '/') -notmatch $packagePathPattern }

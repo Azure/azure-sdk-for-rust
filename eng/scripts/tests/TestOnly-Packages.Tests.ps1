@@ -98,6 +98,41 @@ Describe 'Test-only package discovery and PR selection' {
     @((Get-AllPackageInfoFromRepo).Name) | Should -Not -Contain 'helper'
   }
 
+  It 'selects Cosmos consumers for <Change> runtime-host files' -ForEach @(
+    @{ Change = 'changed'; Deleted = $false; Excluded = $false }
+    @{ Change = 'deleted'; Deleted = $true; Excluded = $false }
+    @{ Change = 'excluded'; Deleted = $false; Excluded = $true }
+  ) {
+    $env:SYSTEM_TEAMPROJECTID = 'test-only-validation'
+    $RepoRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($PSScriptRoot, '..', '..', '..'))
+    $fixtures = @(
+      foreach ($name in @('azure_data_cosmos', 'azure_data_cosmos_driver', 'cosspec', 'azure_data_cosmos_emulator')) {
+        @{
+          name = $name; version = '0.0.0'
+          manifest_path = [System.IO.Path]::Combine($RepoRoot, 'sdk', 'cosmos', $name, 'Cargo.toml')
+          publish = if ($name -in @('cosspec', 'azure_data_cosmos_emulator')) { ,@() } else { $null }
+          metadata = if ($name -eq 'cosspec') { @{ azsdk = @{ 'test-only' = $true } } } else { @{} }
+          dependencies = @()
+        }
+      }
+    )
+    $path = 'sdk/cosmos/azure_data_cosmos_emulator/src/main.rs'
+    $selected = Get-SelectedFixturePackages `
+      -ChangedFiles $(if ($Deleted) { @() } else { @($path) }) `
+      -DeletedFiles $(if ($Deleted) { @($path) } else { @() }) `
+      -ExcludePaths $(if ($Excluded) { @('sdk/cosmos/azure_data_cosmos_emulator/') } else { @() })
+    if ($Excluded) {
+      @($selected).Count | Should -Be 0
+    }
+    else {
+      @($selected.Name | Sort-Object) | Should -Be @('azure_data_cosmos', 'azure_data_cosmos_driver', 'cosspec')
+      foreach ($package in $selected) {
+        @($package.CIParameters.CIMatrixConfigs.Name) | Should -Contain 'Cosmos_inmemory_emulator'
+        @($package.CIParameters.CIMatrixConfigs.Name) | Should -Contain 'Cosmos_e2e_core_operations'
+      }
+    }
+  }
+
   It 'rejects malformed or contradictory metadata' {
     $helper.metadata = @{ azsdk = @{ 'test-only' = 'true' } }
     { Test-CargoPackageTestOnly $helper } | Should -Throw '*must be a boolean*'
