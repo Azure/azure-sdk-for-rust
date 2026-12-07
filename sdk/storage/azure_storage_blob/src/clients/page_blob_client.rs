@@ -94,14 +94,14 @@ impl PageBlobClient {
     ///
     /// ## Response Headers
     ///
-    /// The returned [`Response`](azure_core::http::Response) implements the [`PageBlobClientUploadPagesInternalResultHeaders`] trait, which provides
+    /// The returned [`Response`](azure_core::http::Response) implements the [`PageBlobClientUploadPagesResultHeaders`] trait, which provides
     /// access to response headers. For example:
     ///
     /// ```ignore
     /// use azure_core::{Result, http::{Response, NoFormat}};
-    /// use azure_storage_blob::models::{PageBlobClientUploadPagesInternalResult, PageBlobClientUploadPagesInternalResultHeaders};
+    /// use azure_storage_blob::models::{PageBlobClientUploadPagesResult, PageBlobClientUploadPagesResultHeaders};
     /// async fn example() -> Result<()> {
-    ///     let response: Response<PageBlobClientUploadPagesInternalResult, NoFormat> = unimplemented!();
+    ///     let response: Response<PageBlobClientUploadPagesResult, NoFormat> = unimplemented!();
     ///     // Access response headers
     ///     if let Some(content_md5) = response.content_md5()? {
     ///         println!("content-md5: {:?}", content_md5);
@@ -117,16 +117,16 @@ impl PageBlobClient {
     /// ```
     ///
     /// ### Available headers
-    /// * [`content_md5`()](crate::models::PageBlobClientUploadPagesInternalResultHeaders::content_md5) - content-md5
-    /// * [`etag`()](crate::models::PageBlobClientUploadPagesInternalResultHeaders::etag) - etag
-    /// * [`last_modified`()](crate::models::PageBlobClientUploadPagesInternalResultHeaders::last_modified) - last-modified
-    /// * [`blob_sequence_number`()](crate::models::PageBlobClientUploadPagesInternalResultHeaders::blob_sequence_number) - x-ms-blob-sequence-number
-    /// * [`content_crc64`()](crate::models::PageBlobClientUploadPagesInternalResultHeaders::content_crc64) - x-ms-content-crc64
-    /// * [`encryption_key_sha256`()](crate::models::PageBlobClientUploadPagesInternalResultHeaders::encryption_key_sha256) - x-ms-encryption-key-sha256
-    /// * [`encryption_scope`()](crate::models::PageBlobClientUploadPagesInternalResultHeaders::encryption_scope) - x-ms-encryption-scope
-    /// * [`is_server_encrypted`()](crate::models::PageBlobClientUploadPagesInternalResultHeaders::is_server_encrypted) - x-ms-request-server-encrypted
+    /// * [`content_md5`()](crate::models::PageBlobClientUploadPagesResultHeaders::content_md5) - content-md5
+    /// * [`etag`()](crate::models::PageBlobClientUploadPagesResultHeaders::etag) - etag
+    /// * [`last_modified`()](crate::models::PageBlobClientUploadPagesResultHeaders::last_modified) - last-modified
+    /// * [`blob_sequence_number`()](crate::models::PageBlobClientUploadPagesResultHeaders::blob_sequence_number) - x-ms-blob-sequence-number
+    /// * [`content_crc64`()](crate::models::PageBlobClientUploadPagesResultHeaders::content_crc64) - x-ms-content-crc64
+    /// * [`encryption_key_sha256`()](crate::models::PageBlobClientUploadPagesResultHeaders::encryption_key_sha256) - x-ms-encryption-key-sha256
+    /// * [`encryption_scope`()](crate::models::PageBlobClientUploadPagesResultHeaders::encryption_scope) - x-ms-encryption-scope
+    /// * [`is_server_encrypted`()](crate::models::PageBlobClientUploadPagesResultHeaders::is_server_encrypted) - x-ms-request-server-encrypted
     ///
-    /// [`PageBlobClientUploadPagesInternalResultHeaders`]: crate::models::PageBlobClientUploadPagesInternalResultHeaders
+    /// [`PageBlobClientUploadPagesResultHeaders`]: crate::models::PageBlobClientUploadPagesResultHeaders
     #[tracing::function("Storage.Blob.PageBlobClient.uploadPages")]
     pub async fn upload_pages(
         &self,
