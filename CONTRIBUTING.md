@@ -63,14 +63,7 @@ See [Connect your Cargo project to an Azure Artifacts feed](https://learn.micros
      global-credential-providers = ["cargo:token", "cargo:wincred"]
      ```
 
-2. Log in to the feed using the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli):
-
-   ```bash
-   az login
-   az account get-access-token --query "join(' ', ['Bearer', accessToken])" --output tsv | cargo login --registry azure-sdk-for-rust-public
-   ```
-
-3. Cargo only sends credentials if the feed requires them. Set the following environment variable, which takes precedence over `.cargo/config.toml`, so the feed requires authentication and saves new crates and versions from crates.io:
+2. Cargo only sends credentials if the feed requires them. Before logging in, set the following environment variable, which takes precedence over `.cargo/config.toml`, so the feed requires authentication and saves new crates and versions from crates.io:
 
    ```bash
    export CARGO_REGISTRIES_AZURE_SDK_FOR_RUST_PUBLIC_INDEX="sparse+https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-rust-public~force-auth/Cargo/index/"
@@ -80,7 +73,14 @@ See [Connect your Cargo project to an Azure Artifacts feed](https://learn.micros
    $env:CARGO_REGISTRIES_AZURE_SDK_FOR_RUST_PUBLIC_INDEX = "sparse+https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-rust-public~force-auth/Cargo/index/"
    ```
 
-   Unset it when you're done. Access tokens from the Azure CLI expire after about an hour, so you may need to log in again.
+3. Log in to the feed using the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli):
+
+   ```bash
+   az login
+   az account get-access-token --query "join(' ', ['Bearer', accessToken])" --output tsv | cargo login --registry azure-sdk-for-rust-public
+   ```
+
+   Unset the index environment variable when you're done. Access tokens from the Azure CLI expire after about an hour, so you may need to log in again.
 
 ## Finding Issues to Work On
 
