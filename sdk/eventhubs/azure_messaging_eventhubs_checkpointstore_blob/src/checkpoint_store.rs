@@ -523,6 +523,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claim_ownership_propagates_xml_errors_without_error_code_header() -> Result<()> {
+        let ownership = Ownership {
+            fully_qualified_namespace: "example.servicebus.windows.net".to_string(),
+            event_hub_name: "eventhub".to_string(),
+            consumer_group: "consumer-group".to_string(),
+            partition_id: "0".to_string(),
+            owner_id: Some("owner".to_string()),
+            ..Default::default()
+        };
+        // Older Blob service versions return the error code only in the XML body.
+        // A non-contention code must propagate instead of being treated as a lost claim.
+        let store = mock_store(Arc::new(MockHttpClient::new(|_| {
+            async {
+                Ok(AsyncRawResponse::from_bytes(
+                    StatusCode::Conflict,
+                    Headers::new(),
+                    Bytes::from_static(b"<Error><Code>InvalidBlobType</Code></Error>"),
+                ))
+            }
+            .boxed()
+        })))?;
+        let error = store
+            .claim_ownership(std::slice::from_ref(&ownership))
+            .await
+            .expect_err("XML-only errors must propagate");
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::HttpResponse { status: actual_status, .. }
+                if *actual_status == StatusCode::Conflict
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn claim_ownership_releases_and_reclaims_without_expiration() -> Result<()> {
         const MODIFIED: &str = "Wed, 01 Apr 2026 00:00:00 GMT";
         const BLOB_NAME: &str =
