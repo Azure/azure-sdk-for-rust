@@ -234,12 +234,14 @@ impl ConsumerClient {
     /// Creates a message receiver for a specific partition of the Event Hub.
     ///
     /// This function opens no AMQP link and does no network I/O. It builds an
-    /// [`EventReceiver`] from `options` and returns it. The AMQP link attaches on
-    /// the first poll of [`EventReceiver::stream_events`].
+    /// [`EventReceiver`] from `options` and returns it. Polling
+    /// [`EventReceiver::stream_events`] starts the attach when the receiver needs
+    /// one.
     ///
-    /// An unknown consumer group and an unknown partition id are reported from that
-    /// first poll, not from this call. A caller must poll the stream before it can
-    /// trust the receiver.
+    /// An unknown consumer group and an unknown partition id arrive as stream
+    /// errors, not from this call. The first poll can return `Pending` while the
+    /// connection, the authorization, and the attach are still running, so keep
+    /// polling until the stream yields a value or an error.
     ///
     /// # Arguments
     ///
@@ -353,7 +355,7 @@ impl ConsumerClient {
             consumer_group = %self.consumer_group,
             eventhub = %self.eventhub,
             source_url = %source_url,
-            "Created receiver on partition. The AMQP link attaches on the first stream_events() poll."
+            "Created receiver on partition. Polling stream_events() starts the attach."
         );
         Ok(EventReceiver::new(
             self.recoverable_connection.clone(),
@@ -1491,9 +1493,9 @@ pub(crate) mod tests {
 
         assert!(
             logs.contains(
-                "Created receiver on partition. The AMQP link attaches on the first stream_events() poll."
+                "Created receiver on partition. Polling stream_events() starts the attach."
             ),
-            "the log must say the link attaches on the first poll, got: {logs}"
+            "the log must say polling starts the attach, got: {logs}"
         );
         assert!(
             !logs.contains("Receiver attached on partition."),

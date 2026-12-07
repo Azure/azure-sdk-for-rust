@@ -293,10 +293,11 @@ impl EventProcessor {
     /// among consumers.
     /// The event processor will run until it is stopped or interrupted.
     ///
-    /// Each partition receiver attaches its AMQP link on the first poll of
-    /// [`PartitionClient::stream_events`](crate::processor::PartitionClient::stream_events).
-    /// This method does not report an invalid consumer group. The first poll of the
-    /// partition stream reports it.
+    /// Each partition receiver starts its attach when
+    /// [`PartitionClient::stream_events`](crate::processor::PartitionClient::stream_events)
+    /// is polled, and that polling can return `Pending` while the work runs. This
+    /// method does not report an invalid consumer group. The partition stream
+    /// reports it as a stream error.
     ///
     /// After [`shutdown()`](Self::shutdown), this loop completes its current
     /// dispatch and sleeps for the configured update interval before returning.
@@ -644,8 +645,8 @@ impl EventProcessor {
             start_position = ?start_position,
             "Start position for partition."
         );
-        // The AMQP link for this partition attaches on the first poll of
-        // `stream_events()`, so this call only builds the receiver.
+        // The attach for this partition starts when `stream_events()` is polled,
+        // so this call only builds the receiver.
         let receiver = self
             .consumer_client
             .open_receiver_on_partition(
