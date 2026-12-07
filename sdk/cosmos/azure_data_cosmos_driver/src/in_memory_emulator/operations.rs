@@ -47,7 +47,8 @@ use crate::models::{
 };
 use crate::options::ReadConsistencyStrategy;
 use crate::query::ast::{
-    SqlCollection, SqlCollectionExpression, SqlQuery, SqlScalarExpression, SqlSelectSpec,
+    SqlCollection, SqlCollectionExpression, SqlOrderByClause, SqlQuery, SqlScalarExpression,
+    SqlSelectSpec, SqlSortOrder,
 };
 
 static OFFER_REPLACE_PENDING: HeaderName = HeaderName::from_static("x-ms-offer-replace-pending");
@@ -123,8 +124,11 @@ fn replication_back_pressure_response(
     start: Instant,
 ) -> Option<AsyncRawResponse> {
     let (target, retry_ms) = store.find_overflowed_replication_target(region_name)?;
-    Some(
-        error_response(
+    Some(replication_capacity_response(&target, retry_ms, start))
+}
+
+fn replication_capacity_response(target: &str, retry_ms: u64, start: Instant) -> AsyncRawResponse {
+    error_response(
             StatusCode::TooManyRequests,
             Some(3075),
             "TooManyRequests",
@@ -137,8 +141,7 @@ fn replication_back_pressure_response(
             start,
         )
         .with_retry_after_ms(retry_ms)
-        .build(),
-    )
+        .build()
 }
 
 /// Post-processes a dispatched response to stamp the per-request `x-ms-activity-id`
@@ -310,6 +313,12 @@ pub(crate) async fn handle_operation(
                 return write_forbidden_response(start);
             }
             handle_delete(store, region_name, parsed, start).await
+        }
+        OperationType::DeleteByPartitionKey => {
+            if !store.config().is_write_region(region_name) {
+                return write_forbidden_response(start);
+            }
+            handle_delete_by_partition_key(store, region_name, parsed, start).await
         }
         OperationType::QueryDatabases => {
             handle_query_databases(store, region_name, parsed, request_body, start)
@@ -1765,6 +1774,7 @@ fn intended_collection_rid_mismatch(
         | OperationType::Replace
         | OperationType::Upsert
         | OperationType::Delete
+        | OperationType::DeleteByPartitionKey
         | OperationType::QueryItems
         | OperationType::QueryPlan
         | OperationType::Batch
@@ -2117,7 +2127,7 @@ async fn handle_create_container(
         container_config,
         properties,
     );
-    let response_body = container_to_json(&meta);
+    let response_body = container_to_json(&meta, store.config());
     let token = store.advance_master_partition_lsn(region_name);
     if parsed.content_response_on_write {
         success_response(StatusCode::Created, &response_body, 1.0, &token, start)
@@ -2159,7 +2169,7 @@ fn handle_read_container(
 
     match region_ref.get_container(db_id, coll_id) {
         Some(snapshot) => {
-            let body = container_to_json(&snapshot.metadata);
+            let body = container_to_json(&snapshot.metadata, store.config());
             success_response(StatusCode::Ok, &body, 1.0, "", start)
                 .with_etag(&snapshot.metadata.etag)
                 .build()
@@ -2255,7 +2265,7 @@ async fn handle_replace_container(
     let token = store.advance_master_partition_lsn(region_name);
     success_response(
         StatusCode::Ok,
-        &container_to_json(&updated),
+        &container_to_json(&updated, store.config()),
         1.0,
         &token,
         start,
@@ -2529,6 +2539,190 @@ fn paginate_document_feed_items(
     Ok((page_items.into_iter().map(|item| item.body).collect(), next))
 }
 
+/// The position of one ORDER BY row in the backend's total order:
+/// ORDER BY keys, then the source document's `_rid` (in the first sort
+/// column's direction), then the document cursor, then the JOIN expansion
+/// index.
+///
+/// Unlike an offset, this position is meaningful on any subset of the rows, so
+/// a parent partition's continuation stays valid on each post-split child
+/// (the Cosmos contract the driver relies on when forwarding continuations).
+#[derive(Clone, Debug)]
+struct OrderByCursor {
+    keys: Vec<Option<serde_json::Value>>,
+    rid: Option<String>,
+    document: DocumentFeedCursor,
+    ordinal: usize,
+}
+
+struct OrderByFeedItem {
+    body: serde_json::Value,
+    cursor: OrderByCursor,
+}
+
+/// Serialized [`OrderByCursor`]. Each key is `[]` for `undefined` or
+/// `[value]` otherwise, so `undefined` and `null` stay distinct.
+#[derive(Deserialize, Serialize)]
+struct OrderByCursorToken {
+    kind: String,
+    keys: Vec<Vec<serde_json::Value>>,
+    rid: Option<String>,
+    epk: String,
+    id: String,
+    ordinal: usize,
+}
+
+const ORDER_BY_CURSOR_TOKEN_KIND: &str = "order_by_cursor_v1";
+
+impl OrderByCursor {
+    fn to_token(&self) -> String {
+        serde_json::to_string(&OrderByCursorToken {
+            kind: ORDER_BY_CURSOR_TOKEN_KIND.to_owned(),
+            keys: self
+                .keys
+                .iter()
+                .map(|key| key.iter().cloned().collect())
+                .collect(),
+            rid: self.rid.clone(),
+            epk: self.document.epk.to_hex(),
+            id: self.document.id.clone(),
+            ordinal: self.ordinal,
+        })
+        .expect("ORDER BY cursor token serialization cannot fail")
+    }
+
+    fn parse(token: &str, start: Instant) -> Result<Self, AsyncRawResponse> {
+        let token: OrderByCursorToken = serde_json::from_str(token)
+            .map_err(|_| invalid_continuation_response("Invalid continuation token", start))?;
+        if token.kind != ORDER_BY_CURSOR_TOKEN_KIND {
+            return Err(invalid_continuation_response(
+                "Invalid continuation token kind",
+                start,
+            ));
+        }
+        let mut keys = Vec::with_capacity(token.keys.len());
+        for key in token.keys {
+            if key.len() > 1 {
+                return Err(invalid_continuation_response(
+                    "Invalid continuation token ORDER BY key",
+                    start,
+                ));
+            }
+            keys.push(key.into_iter().next());
+        }
+        Ok(Self {
+            keys,
+            rid: token.rid,
+            document: DocumentFeedCursor {
+                epk: Epk::try_from(token.epk).map_err(|_| {
+                    invalid_continuation_response("Invalid continuation token EPK", start)
+                })?,
+                id: token.id,
+            },
+            ordinal: token.ordinal,
+        })
+    }
+
+    fn compare(&self, other: &Self, order_by: &SqlOrderByClause) -> std::cmp::Ordering {
+        crate::query::eval::compare_order_by_keys(&self.keys, &other.keys, order_by)
+            .then_with(|| match (&self.rid, &other.rid) {
+                (Some(a), Some(b)) => {
+                    let ascending = crate::models::resource_id::compare_document_rids(a, b);
+                    match order_by.items.first().map(|item| item.order) {
+                        Some(SqlSortOrder::Descending) => ascending.reverse(),
+                        _ => ascending,
+                    }
+                }
+                _ => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| self.document.cmp(&other.document))
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+    }
+}
+
+/// Paginates sorted ORDER BY rows by position: a continuation resumes at the
+/// first row strictly after the cursor, so it skips exactly the rows already
+/// returned regardless of which partition (parent or post-split child) serves
+/// the resumed request.
+fn paginate_order_by_items(
+    items: Vec<OrderByFeedItem>,
+    order_by: &SqlOrderByClause,
+    max_item_count: Option<i32>,
+    continuation: Option<&str>,
+    start: Instant,
+) -> Result<(Vec<serde_json::Value>, Option<String>), AsyncRawResponse> {
+    let offset = match continuation {
+        Some(token) => {
+            let cursor = OrderByCursor::parse(token, start)?;
+            items.partition_point(|item| {
+                item.cursor.compare(&cursor, order_by) != std::cmp::Ordering::Greater
+            })
+        }
+        None => 0,
+    };
+
+    let total = items.len();
+    let limit = match max_item_count {
+        Some(n) if n > 0 => n as usize,
+        _ => total.saturating_sub(offset),
+    };
+    let end = offset.saturating_add(limit).min(total);
+    let mut items = items;
+    let page_items: Vec<_> = if offset >= total {
+        Vec::new()
+    } else {
+        items.drain(offset..end).collect()
+    };
+    let next = (end < total)
+        .then(|| page_items.last().map(|item| item.cursor.to_token()))
+        .flatten();
+    Ok((page_items.into_iter().map(|item| item.body).collect(), next))
+}
+
+/// Evaluates a plain ORDER BY query into position-carrying rows sorted in the
+/// backend's total order. Returns `Ok(None)` for any other query shape.
+fn query_order_by_feed_items(
+    query: &SqlQuery,
+    parameters: &[(String, serde_json::Value)],
+    documents: &[DocumentFeedItem],
+) -> crate::error::Result<Option<Vec<OrderByFeedItem>>> {
+    let Some(order_by) = &query.order_by else {
+        return Ok(None);
+    };
+    let bodies: Vec<&serde_json::Value> = documents.iter().map(|doc| &doc.body).collect();
+    let Some(rows) =
+        crate::query::eval::order_by_rows(query, parameters, &bodies).map_err(|e| {
+            crate::error::CosmosError::builder()
+                .with_status(crate::error::CosmosStatus::new(StatusCode::BadRequest))
+                .with_message(e.to_string())
+                .build()
+        })?
+    else {
+        return Ok(None);
+    };
+    let mut items: Vec<OrderByFeedItem> = rows
+        .into_iter()
+        .map(|row| {
+            let document = &documents[row.source];
+            OrderByFeedItem {
+                body: row.value,
+                cursor: OrderByCursor {
+                    keys: row.keys,
+                    rid: document
+                        .body
+                        .get("_rid")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    document: document.cursor.clone(),
+                    ordinal: row.ordinal,
+                },
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| a.cursor.compare(&b.cursor, order_by));
+    Ok(Some(items))
+}
+
 #[derive(Clone, Copy)]
 struct FeedPageOptions<'a> {
     max_item_count: Option<i32>,
@@ -2581,30 +2775,7 @@ fn success_feed_response(
         Ok(v) => v,
         Err(response) => return response,
     };
-    let item_count = page.len() as u32;
-    let body = feed_to_json(envelope_name, page, rid);
-    let mut builder = success_response_with_format(
-        StatusCode::Ok,
-        &body,
-        format.is_binary(),
-        1.0,
-        &feed_headers.session_token,
-        start,
-    )
-    .with_item_count(item_count);
-    if let Some(lsn) = feed_headers.lsn {
-        builder = builder.with_lsn(lsn);
-    }
-    if let Some(id) = feed_headers.partition_key_range_id {
-        builder = builder.with_header_value(PARTITION_KEY_RANGE_ID.clone(), id);
-    }
-    if let Some(id) = feed_headers.internal_partition_id {
-        builder = builder.with_header_value(INTERNAL_PARTITION_ID.clone(), id);
-    }
-    if let Some(next) = next {
-        builder = builder.with_header_value(CONTINUATION.clone(), next);
-    }
-    builder.build()
+    feed_page_response(envelope_name, rid, page, next, feed_headers, format, start)
 }
 
 fn success_document_feed_response(
@@ -2625,6 +2796,18 @@ fn success_document_feed_response(
         Ok(v) => v,
         Err(response) => return response,
     };
+    feed_page_response(envelope_name, rid, page, next, feed_headers, format, start)
+}
+
+fn feed_page_response(
+    envelope_name: &str,
+    rid: impl Into<String>,
+    page: Vec<serde_json::Value>,
+    next: Option<String>,
+    feed_headers: FeedResponseHeaders,
+    format: ResponseFormat,
+    start: Instant,
+) -> AsyncRawResponse {
     let item_count = page.len() as u32;
     let body = feed_to_json(envelope_name, page, rid);
     let mut builder = success_response_with_format(
@@ -2907,6 +3090,62 @@ fn execute_document_query_feed(
             start,
         ),
         Ok(None) => {
+            let program = match crate::query::parse(&query) {
+                Ok(program) => program,
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BadRequest,
+                        None,
+                        "BadRequest",
+                        &e.to_string(),
+                        0.0,
+                        "",
+                        start,
+                    )
+                    .build();
+                }
+            };
+            match query_order_by_feed_items(&program.query, &parameters, &documents) {
+                Ok(Some(items)) => {
+                    let order_by = program
+                        .query
+                        .order_by
+                        .as_ref()
+                        .expect("ORDER BY feed items imply an ORDER BY clause");
+                    let page_options = FeedPageOptions::from_request(parsed);
+                    return match paginate_order_by_items(
+                        items,
+                        order_by,
+                        page_options.max_item_count,
+                        page_options.continuation,
+                        start,
+                    ) {
+                        Ok((page, next)) => feed_page_response(
+                            envelope_name,
+                            rid,
+                            page,
+                            next,
+                            feed_headers,
+                            ResponseFormat::from(parsed.binary_response),
+                            start,
+                        ),
+                        Err(response) => response,
+                    };
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BadRequest,
+                        None,
+                        "BadRequest",
+                        &e.to_string(),
+                        0.0,
+                        "",
+                        start,
+                    )
+                    .build();
+                }
+            }
             let values: Vec<_> = documents.into_iter().map(|doc| doc.body).collect();
             let results = match crate::query::eval::query_documents(&query, &parameters, &values) {
                 Ok(results) => results,
@@ -2971,13 +3210,14 @@ fn query_document_feed_items(
                 .with_message(e.to_string())
                 .build()
         })? {
-            let body =
-                crate::query::eval::project(&document.body, query, parameters).map_err(|e| {
+            let body = crate::query::eval::project_defined(&document.body, query, parameters)
+                .map_err(|e| {
                     crate::error::CosmosError::builder()
                         .with_status(crate::error::CosmosStatus::new(StatusCode::BadRequest))
                         .with_message(e.to_string())
                         .build()
                 })?;
+            let Some(body) = body else { continue };
             results.push(DocumentFeedItem {
                 body,
                 cursor: document.cursor.clone(),
@@ -2986,6 +3226,124 @@ fn query_document_feed_items(
         }
     }
     Ok(Some(results))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PartialQueryCursor {
+    kind: String,
+    rid: String,
+    query_hash: crate::driver::dataflow::distinct_hash::Hash128,
+    epk: String,
+    id: String,
+}
+
+const PARTIAL_QUERY_CURSOR_KIND: &str = "partial_query_cursor_v1";
+
+fn supports_partial_cursor(
+    query: &SqlQuery,
+    parsed: &ParsedRequest,
+    logical_partition: bool,
+) -> bool {
+    let range_scoped = parsed.partition_key_range_id.is_some()
+        || parsed.start_epk.is_some()
+        || parsed.routing_start_epk.is_some();
+    let partial_projection = match &query.select.spec {
+        SqlSelectSpec::Value(value) => {
+            matches!(value.as_ref(), SqlScalarExpression::ArrayCreate(_))
+                && contains_aggregate_expression(value)
+        }
+        SqlSelectSpec::List(items) => items.iter().any(|item| {
+            item.alias.as_deref() == Some("payload")
+                && (query.group_by.is_some() || contains_aggregate_expression(&item.expression))
+        }),
+        SqlSelectSpec::Star => false,
+    };
+    !logical_partition
+        && range_scoped
+        && is_plain_root_from(query)
+        && query.order_by.is_none()
+        && query.select.top.is_none()
+        && query.offset_limit.is_none()
+        && (partial_projection || (query.select.distinct && query.group_by.is_none()))
+}
+
+fn query_partial_page(
+    query: &str,
+    parameters: &[(String, serde_json::Value)],
+    documents: &[DocumentFeedItem],
+    rid: &str,
+    parsed: &ParsedRequest,
+    start: Instant,
+) -> Result<(Vec<serde_json::Value>, Option<String>), AsyncRawResponse> {
+    let query_hash = crate::driver::dataflow::distinct_hash::hash_value(
+        &serde_json::json!({"query": query, "parameters": parameters}),
+    )
+    .map_err(|error| invalid_continuation_response(&error.to_string(), start))?;
+    let offset = match &parsed.continuation {
+        Some(token) => {
+            let cursor: PartialQueryCursor = serde_json::from_str(token).map_err(|_| {
+                invalid_continuation_response("Invalid partial-query continuation", start)
+            })?;
+            if cursor.kind != PARTIAL_QUERY_CURSOR_KIND
+                || cursor.rid != rid
+                || cursor.query_hash != query_hash
+            {
+                return Err(invalid_continuation_response(
+                    "Partial-query continuation does not match this query or container",
+                    start,
+                ));
+            }
+            let cursor = DocumentFeedCursor {
+                epk: Epk::try_from(cursor.epk).map_err(|_| {
+                    invalid_continuation_response("Invalid partial-query continuation EPK", start)
+                })?,
+                id: cursor.id,
+            };
+            documents.partition_point(|document| document.cursor <= cursor)
+        }
+        None => 0,
+    };
+    // A source slice is completely consumed before advancing its cursor.
+    // Grouped/root DISTINCT rows cannot outnumber the documents in the slice.
+    let limit = parsed
+        .max_item_count
+        .filter(|limit| *limit > 0)
+        .map_or(100, |limit| limit as usize);
+    let end = offset.saturating_add(limit).min(documents.len());
+    let values: Vec<_> = documents[offset..end]
+        .iter()
+        .map(|document| document.body.clone())
+        .collect();
+    let page = crate::query::eval::query_documents(query, parameters, &values)
+        .map_err(|error| invalid_continuation_response(&error.to_string(), start))?;
+    let next = if end < documents.len() {
+        let cursor = &documents[end - 1].cursor;
+        Some(
+            serde_json::to_string(&PartialQueryCursor {
+                kind: PARTIAL_QUERY_CURSOR_KIND.into(),
+                rid: rid.into(),
+                query_hash,
+                epk: cursor.epk.to_hex(),
+                id: cursor.id.clone(),
+            })
+            .map_err(|error| {
+                error_response(
+                    StatusCode::InternalServerError,
+                    None,
+                    "InternalError",
+                    &format!("failed to serialize partial-query cursor: {error}"),
+                    0.0,
+                    "",
+                    start,
+                )
+                .build()
+            })?,
+        )
+    } else {
+        None
+    };
+    Ok((page, next))
 }
 
 fn supports_document_cursor_continuation(query: &SqlQuery) -> bool {
@@ -3167,7 +3525,7 @@ fn handle_read_feed_containers(
     let containers: Vec<_> = region_ref
         .list_containers(db_id)
         .iter()
-        .map(container_to_json)
+        .map(|meta| container_to_json(meta, store.config()))
         .collect();
     success_feed_response(
         "DocumentCollections",
@@ -3207,7 +3565,7 @@ fn handle_query_containers(
     let containers: Vec<_> = region_ref
         .list_containers(db_id)
         .iter()
-        .map(container_to_json)
+        .map(|meta| container_to_json(meta, store.config()))
         .collect();
     execute_query_feed(
         "DocumentCollections",
@@ -3377,7 +3735,16 @@ fn collect_item_documents(
     region_name: &str,
     parsed: &ParsedRequest,
     start: Instant,
-) -> Result<(String, Vec<DocumentFeedItem>, String, FeedResponseHeaders), AsyncRawResponse> {
+) -> Result<
+    (
+        String,
+        Vec<DocumentFeedItem>,
+        String,
+        FeedResponseHeaders,
+        bool,
+    ),
+    AsyncRawResponse,
+> {
     let db_id = parsed.db_id.as_deref().unwrap_or("");
     let coll_id = parsed.coll_id.as_deref().unwrap_or("");
     let region_ref = match store.region(region_name) {
@@ -3612,6 +3979,7 @@ fn collect_item_documents(
                 partition_key_range_id,
                 internal_partition_id,
             },
+            requested_epk.is_some(),
         ))
     });
 
@@ -3639,7 +4007,7 @@ fn handle_read_feed_items(
         }
     }
     match collect_item_documents(store, region_name, parsed, start) {
-        Ok((rid, docs, token, mut headers)) => {
+        Ok((rid, docs, token, mut headers, _)) => {
             // Both public change-feed modes deserialize `ChangeFeedItem<T>`
             // envelopes. The in-memory store currently retains only the latest
             // document state, so it synthesizes one minimal `create` envelope
@@ -3766,8 +4134,37 @@ fn handle_query_items(
     start: Instant,
 ) -> AsyncRawResponse {
     match collect_item_documents(store, region_name, parsed, start) {
-        Ok((rid, docs, token, mut headers)) => {
+        Ok((rid, docs, token, mut headers, logical_partition)) => {
             headers.session_token = token;
+            let (query, parameters) = match parse_query_spec(request_body, start) {
+                Ok(query) => query,
+                Err(response) => return response,
+            };
+            let program = match crate::query::parse(&query) {
+                Ok(program) => program,
+                Err(error) => {
+                    return invalid_continuation_response(
+                        &format!("failed to parse query: {error}"),
+                        start,
+                    )
+                }
+            };
+            // Logical-partition queries bypass client reduction. Only scoped
+            // backend projections may be divided into mergeable source slices.
+            if supports_partial_cursor(&program.query, parsed, logical_partition) {
+                return match query_partial_page(&query, &parameters, &docs, &rid, parsed, start) {
+                    Ok((page, next)) => feed_page_response(
+                        "Documents",
+                        rid,
+                        page,
+                        next,
+                        headers,
+                        ResponseFormat::from(parsed.binary_response),
+                        start,
+                    ),
+                    Err(response) => response,
+                };
+            }
             execute_document_query_feed(
                 "Documents",
                 rid,
@@ -3780,13 +4177,6 @@ fn handle_query_items(
         }
         Err(response) => response,
     }
-}
-
-fn local_query_info_to_dataflow(
-    info: crate::query::plan::LocalQueryInfo,
-    original_query: &str,
-) -> crate::driver::dataflow::query_plan::QueryInfo {
-    crate::query::local_plan_adapter::emulator_query_info_to_dataflow(info, original_query)
 }
 
 #[cfg(test)]
@@ -3860,17 +4250,11 @@ fn handle_query_plan(
             .build();
         }
     };
-    let pk_paths: Vec<&str> = container
-        .metadata
-        .partition_key
-        .paths()
-        .iter()
-        .map(|p| p.as_ref())
-        .collect();
-    let local_plan = match crate::query::plan::generate_query_plan_with_parameters(
+    let plan = match crate::query::emulator_plan::generate(
         &program.query,
-        &pk_paths,
+        &query,
         &parameters,
+        &container.metadata.partition_key,
     ) {
         Ok(plan) => plan,
         Err(e) => {
@@ -3887,32 +4271,7 @@ fn handle_query_plan(
         }
     };
 
-    let query_ranges = match crate::query::local_plan_adapter::query_ranges_from_pk_filter(
-        &local_plan.pk_filters,
-        &container.metadata.partition_key,
-    ) {
-        Ok(ranges) => ranges,
-        Err(e) => {
-            return error_response(
-                e.status().status_code(),
-                e.status().sub_status().map(|s| u32::from(s.value())),
-                "BadRequest",
-                &e.to_string(),
-                0.0,
-                "",
-                start,
-            )
-            .build();
-        }
-    };
-
-    let plan = crate::driver::dataflow::query_plan::QueryPlan {
-        partitioned_query_execution_info_version: 2,
-        query_info: Some(local_query_info_to_dataflow(local_plan.query_info, &query)),
-        query_ranges,
-        hybrid_search_query_info: None,
-    };
-    let mut body = match serde_json::to_value(plan) {
+    let body = match serde_json::to_value(plan) {
         Ok(body) => body,
         Err(e) => {
             return error_response(
@@ -3927,9 +4286,6 @@ fn handle_query_plan(
             .build();
         }
     };
-    if let Some(query_info) = body.get_mut("queryInfo").and_then(|v| v.as_object_mut()) {
-        query_info.insert("dCountInfo".to_owned(), serde_json::Value::Null);
-    }
     success_response(StatusCode::Ok, &body, 1.0, "", start)
         .with_item_count(1)
         .build()
@@ -6244,6 +6600,129 @@ async fn handle_upsert_locked(
     }
 }
 
+async fn handle_delete_by_partition_key(
+    store: &Arc<EmulatorStore>,
+    region_name: &str,
+    parsed: &ParsedRequest,
+    start: Instant,
+) -> AsyncRawResponse {
+    #[cfg(feature = "unstable_dtx")]
+    let write_lock = store.document_write_lock();
+    #[cfg(feature = "unstable_dtx")]
+    let _write_guard = write_lock.lock().await;
+    let replication_barrier = store.replication_barrier();
+    let _replication_guard = replication_barrier.write().await;
+    let mut reservation = store.replication_batch_reservation(region_name);
+
+    if let Some(response) = replication_back_pressure_response(store, region_name, start) {
+        return response;
+    }
+    let Some(region) = store.region(region_name) else {
+        return not_found_region(start);
+    };
+    let db_id = parsed.db_id.as_deref().unwrap_or("");
+    let coll_id = parsed.coll_id.as_deref().unwrap_or("");
+    let result = region.with_container(db_id, coll_id, |state| {
+        let (components, epk) =
+            resolve_partition_key(parsed, &serde_json::Value::Null, &state.metadata)
+                .map_err(|error| bad_partition_key_response(error, start))?;
+        if components.len() != state.metadata.partition_key.paths().len() {
+            return Err(invalid_input_response(
+                "deleting by partition key requires a complete logical partition key",
+                start,
+            ));
+        }
+        let Some(partition) = state.find_partition(&epk) else {
+            return Err(invalid_input_response(
+                "no partition found for partition key",
+                start,
+            ));
+        };
+        if let Some(response) = check_partition_lock(partition, start) {
+            return Err(response);
+        }
+        let tombstones;
+        let charge;
+        {
+            let mut documents = partition.documents.write().unwrap();
+            let deletion_charge = documents.get(&epk).map_or(0.0, |logical| {
+                logical
+                    .values()
+                    .map(|document| {
+                        store.config().ru_model().compute_replace_or_delete_ru(
+                            document.body_size_bytes,
+                            RequestUnitChargingModel::count_properties(&document.body),
+                        )
+                    })
+                    .sum()
+            });
+            reservation
+                .try_reserve(documents.get(&epk).map_or(0, |logical| logical.len()))
+                .map_err(|target| replication_capacity_response(&target, 100, start))?;
+            charge = 1.0;
+            if let Some(response) = check_throttle(
+                partition,
+                charge,
+                store.config().throttling_enabled(),
+                start,
+            ) {
+                return Err(response);
+            }
+            // Remove one logical partition atomically; later writes aren't in scope.
+            tombstones = documents
+                .remove(&epk)
+                .unwrap_or_default()
+                .into_values()
+                .map(|mut document| {
+                    document.body = serde_json::Value::Null;
+                    document.body_size_bytes = 0;
+                    document.lsn = partition.advance_lsn();
+                    partition.advance_local_lsn();
+                    document.ts = current_timestamp();
+                    document.source_region = region_name.to_owned();
+                    document
+                })
+                .collect::<Vec<_>>();
+            if store.config().throttling_enabled() {
+                if let Some(tracker) = &partition.throughput_tracker {
+                    tracker.queue_background_charge(deletion_charge);
+                }
+            }
+        }
+        let token = session_token_for(
+            partition,
+            store.config().region_id_for(region_name),
+            incoming_session_for(parsed, partition.id).as_ref(),
+        );
+        let headers =
+            PointResponseHeaders::from_partition(partition, store.next_transport_request_id());
+        Ok((tombstones, token, charge, headers))
+    });
+    match result {
+        Some(Ok((tombstones, token, charge, headers))) => {
+            for tombstone in tombstones {
+                store.replicate_reserved_delete(
+                    region_name,
+                    db_id,
+                    coll_id,
+                    &tombstone,
+                    &mut reservation,
+                );
+            }
+            decorate_point_response(
+                ResponseBuilder::new(StatusCode::Ok, start)
+                    .with_request_charge(charge)
+                    .with_session_token(&token),
+                Some(headers),
+                None,
+            )
+            .build()
+        }
+        Some(Err(response)) => response,
+        None => container_not_found(db_id, coll_id, start),
+    }
+}
+
 async fn handle_delete(
     store: &Arc<EmulatorStore>,
     region_name: &str,
@@ -6597,6 +7076,73 @@ mod tests {
     use azure_core::http::{Method, Request};
     use url::Url;
 
+    #[tokio::test]
+    async fn delete_by_partition_key_validates_request_and_accepts_empty_partition(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let endpoint = Url::parse("https://east.local")?;
+        let store = Arc::new(EmulatorStore::new(VirtualAccountConfig::new(vec![
+            VirtualRegion::new("East", endpoint.clone()),
+            VirtualRegion::new("West", Url::parse("https://west.local")?),
+        ])?));
+        store.create_database("db");
+        store.create_container("db", "coll", ("/tenant", "/user").into());
+        for (region, container, key, status) in [
+            ("East", "coll", None, StatusCode::BadRequest),
+            ("East", "coll", Some("not-json"), StatusCode::BadRequest),
+            ("East", "coll", Some("[\"tenant\"]"), StatusCode::BadRequest),
+            (
+                "East",
+                "coll",
+                Some("[\"tenant\",\"user\",\"extra\"]"),
+                StatusCode::BadRequest,
+            ),
+            (
+                "East",
+                "missing",
+                Some("[\"tenant\",\"user\"]"),
+                StatusCode::NotFound,
+            ),
+            (
+                "West",
+                "coll",
+                Some("[\"tenant\",\"user\"]"),
+                StatusCode::Forbidden,
+            ),
+            (
+                "East",
+                "coll",
+                Some("[\"tenant\",\"user\"]"),
+                StatusCode::Ok,
+            ),
+        ] {
+            let mut request = Request::new(
+                endpoint.join(&format!(
+                    "/dbs/db/colls/{container}/operations/partitionkeydelete"
+                ))?,
+                Method::Post,
+            );
+            if let Some(key) = key {
+                request.insert_header("x-ms-documentdb-partitionkey", key);
+            }
+            let response = handle_operation(
+                &store,
+                region,
+                &parse_request(&request),
+                request.headers(),
+                &[],
+            )
+            .await
+            .try_into_raw_response()
+            .await?;
+            assert_eq!(
+                response.status(),
+                status,
+                "region={region}, container={container}, key={key:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn document_feed_rejects_malformed_epk_headers() -> Result<(), Box<dyn std::error::Error>> {
         let endpoint = Url::parse("https://east.local")?;
@@ -6666,11 +7212,16 @@ mod tests {
 
     #[test]
     fn synthesize_rewrite_ignores_property_named_offset() {
-        // `c.offset` is a property path, not the OFFSET keyword; without a
-        // trailing OFFSET clause the query is returned untouched (empty rewrite).
-        let rewritten =
-            synthesize_offset_limit_rewritten_query("SELECT c.offset FROM c", 0, 3).unwrap();
-        assert_eq!(rewritten, "");
+        assert!(synthesize_offset_limit_rewritten_query("SELECT c.offset FROM c", 0, 3).is_none());
+        assert_eq!(
+            synthesize_offset_limit_rewritten_query(
+                "SELECT c.offset FROM c OFFSET 1 LIMIT 2",
+                1,
+                2
+            )
+            .as_deref(),
+            Some("SELECT c.offset FROM c OFFSET 0 LIMIT 3")
+        );
     }
 
     #[test]
@@ -7058,6 +7609,82 @@ mod tests {
 
         assert_eq!(ids(&page), vec!["hash-e-0"]);
         assert!(next.is_none());
+        Ok(())
+    }
+
+    fn ranked_item(epk: &str, id: &str, rank: i64) -> crate::error::Result<DocumentFeedItem> {
+        let mut item = document_item(epk, id)?;
+        item.body = serde_json::json!({ "id": id, "rank": rank });
+        Ok(item)
+    }
+
+    fn order_by_page(
+        sql: &str,
+        documents: &[DocumentFeedItem],
+        max_item_count: i32,
+        continuation: Option<&str>,
+    ) -> (Vec<serde_json::Value>, Option<String>) {
+        let program = crate::query::parse(sql).unwrap();
+        let items = query_order_by_feed_items(&program.query, &[], documents)
+            .unwrap()
+            .expect("plain ORDER BY uses cursor continuations");
+        paginate_order_by_items(
+            items,
+            program.query.order_by.as_ref().unwrap(),
+            Some(max_item_count),
+            continuation,
+            Instant::now(),
+        )
+        .unwrap()
+    }
+
+    /// A parent partition's ORDER BY continuation, forwarded to every
+    /// post-split child, must resume each child after exactly the rows the
+    /// parent already returned. An offset continuation would instead skip the
+    /// first N rows of *each* child.
+    #[test]
+    fn order_by_cursor_survives_split_without_loss_or_duplicates() -> crate::error::Result<()> {
+        for sql in [
+            "SELECT * FROM c ORDER BY c.rank",
+            "SELECT * FROM c ORDER BY c.rank DESC",
+        ] {
+            let low = vec![
+                ranked_item("01", "a", 1)?,
+                ranked_item("02", "b", 2)?,
+                ranked_item("03", "c", 2)?,
+                ranked_item("04", "d", 5)?,
+            ];
+            let high = vec![
+                ranked_item("81", "e", 1)?,
+                ranked_item("82", "f", 2)?,
+                ranked_item("83", "g", 3)?,
+                ranked_item("84", "h", 4)?,
+            ];
+            let parent: Vec<_> = low.iter().chain(&high).cloned().collect();
+
+            let (all, _) = order_by_page(sql, &parent, 100, None);
+            let (first, continuation) = order_by_page(sql, &parent, 3, None);
+            let continuation = continuation.expect("more rows remain");
+
+            let (low_rest, low_next) = order_by_page(sql, &low, 100, Some(&continuation));
+            let (high_rest, high_next) = order_by_page(sql, &high, 100, Some(&continuation));
+            assert!(low_next.is_none() && high_next.is_none());
+
+            let mut resumed: Vec<_> = ids(&first);
+            resumed.extend(ids(&low_rest));
+            resumed.extend(ids(&high_rest));
+            resumed.sort_unstable();
+            let mut expected = ids(&all);
+            expected.sort_unstable();
+            assert_eq!(resumed, expected, "{sql}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn order_by_cursor_rejects_document_feed_token() -> crate::error::Result<()> {
+        let token = document_item("01", "a")?.cursor.to_token();
+        assert!(OrderByCursor::parse(&token, Instant::now()).is_err());
         Ok(())
     }
 

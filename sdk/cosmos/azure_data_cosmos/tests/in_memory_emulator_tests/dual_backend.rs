@@ -25,8 +25,7 @@ use azure_data_cosmos_driver::{
         DatabaseReference, ItemReference, PartitionKey,
     },
     options::{
-        AvailabilityStrategy, ConnectionPoolOptions, DriverOptions, OperationOptions,
-        OperationOptionsBuilder, Region, ServerCertificateValidation,
+        AvailabilityStrategy, DriverOptions, OperationOptions, OperationOptionsBuilder, Region,
     },
     CosmosDriver,
 };
@@ -101,13 +100,31 @@ impl DualBackend {
 
         let run_id = Uuid::new_v4().to_string()[..8].to_string();
 
+        let (real_driver, real_account, continuous_backup) = match resolve_real_account()
+            .await
+            .map_err(|e| format!("Failed to set up real account: {e}"))?
+        {
+            Some((driver, account)) => {
+                let continuous = driver
+                    .cached_continuous_backup_enabled_for_testing()
+                    .await
+                    .ok_or("Missing account discovery metadata for backup-mode parity")?;
+                (Some(driver), Some(account), continuous)
+            }
+            None => {
+                println!("  [dual-backend] Real account not configured — emulator-only mode");
+                (None, None, false)
+            }
+        };
+
         // ── Emulator ─────────────────────────────────────────────
         let config = VirtualAccountConfig::new(vec![VirtualRegion::new(
             "East US",
             Url::parse(EMULATOR_GATEWAY_URL).unwrap(),
         )])
         .unwrap()
-        .with_consistency(ConsistencyLevel::Session);
+        .with_consistency(ConsistencyLevel::Session)
+        .with_continuous_backup(continuous_backup);
 
         let emulator = Arc::new(InMemoryEmulatorHttpClient::new(config));
         let emulator_store = emulator.store();
@@ -120,18 +137,6 @@ impl DualBackend {
         let emulator_driver = emulator_runtime
             .create_driver(DriverOptions::builder(emulator_account.clone()).build())
             .await?;
-
-        // ── Real account (optional) ─────────────────────────────
-        let (real_driver, real_account) = match resolve_real_account().await {
-            Ok(Some((driver, account))) => (Some(driver), Some(account)),
-            Ok(None) => {
-                println!("  [dual-backend] Real account not configured — emulator-only mode");
-                (None, None)
-            }
-            Err(e) => {
-                return Err(format!("Failed to set up real account: {}", e).into());
-            }
-        };
 
         Ok(Self {
             emulator_driver,
@@ -537,14 +542,7 @@ async fn resolve_real_account(
     let key = conn_str.account_key().secret().to_string();
     let account = AccountReference::with_account_key(endpoint, key);
 
-    let mut pool_builder = ConnectionPoolOptions::builder();
-    // If connecting to the local emulator, disable cert validation
-    if conn_str.account_endpoint().contains("localhost") {
-        pool_builder = pool_builder.with_server_certificate_validation(
-            ServerCertificateValidation::RequiredUnlessEmulator,
-        );
-    }
-    let pool = pool_builder.build()?;
+    let pool = super::external_connection_pool(conn_str.account_endpoint())?;
 
     let runtime = CosmosDriverRuntime::builder()
         .with_connection_pool(pool)

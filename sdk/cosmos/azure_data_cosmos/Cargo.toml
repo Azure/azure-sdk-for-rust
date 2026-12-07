@@ -1,6 +1,6 @@
 [package]
 name = "azure_data_cosmos"
-version = "1.1.0-beta.3"
+version = "1.1.1"
 description = "Rust wrappers around Microsoft Azure REST APIs - Azure Cosmos DB"
 readme = "README.md"
 authors.workspace = true
@@ -18,7 +18,7 @@ exclude.workspace = true
 async-lock.workspace = true
 async-trait.workspace = true
 azure_core = { workspace = true, default-features = false }
-azure_data_cosmos_driver = { version = "1.1.0-beta.3", path = "../azure_data_cosmos_driver", default-features = false }
+azure_data_cosmos_driver = { version = "1.1.1", path = "../azure_data_cosmos_driver", default-features = false }
 base64.workspace = true
 futures.workspace = true
 opentelemetry = { workspace = true, optional = true, features = ["metrics"] }
@@ -121,10 +121,17 @@ unstable_patch = [
   "dep:uuid",
   "azure_data_cosmos_driver/unstable_patch",
 ] # Enables the unstable PATCH API with bounded duplicate suppression. Disabled by default.
+unstable_delete_by_partition_key = [
+] # Enables the unstable API for background deletion of a logical partition. Disabled by default.
 __internal_in_memory_emulator = [
   "azure_data_cosmos_driver/__internal_in_memory_emulator",
   "key_auth",
   "control_plane",
+]
+# Exposes an unsupported transport observer hook for spec-test harnesses. NOT a stable API.
+__internal_transport_observer = [
+  "fault_injection",
+  "azure_data_cosmos_driver/__internal_transport_observer",
 ]
 __tls = []
 
@@ -139,6 +146,7 @@ features = [
   "native_tls",
   "unstable_dtx",
   "unstable_patch",
+  "unstable_delete_by_partition_key",
   "rustls",
 ]
 
@@ -175,6 +183,11 @@ required-features = ["key_auth", "control_plane", "fault_injection"]
 name = "binary_roundtrip_fuzzer"
 path = "tests/binary_roundtrip_fuzzer.rs"
 required-features = ["key_auth", "control_plane", "fault_injection"]
+
+[[test]]
+name = "vnext"
+path = "tests/vnext.rs"
+required-features = ["key_auth", "control_plane", "unstable_patch"]
 
 [[test]]
 name = "gateway_v2"

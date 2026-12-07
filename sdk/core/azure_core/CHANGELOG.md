@@ -1,5 +1,17 @@
 # Release History
 
+## 1.2.0-beta.3 (Unreleased)
+
+### Features Added
+
+### Breaking Changes
+
+### Bugs Fixed
+
+- Aligned Resource Manager polling and final-result selection with Azure Core's method, header, and response-status rules, while retaining monitoring of asynchronous POST actions regardless of the initial resource provisioning state.
+
+### Other Changes
+
 ## 1.2.0-beta.2 (2026-11-05)
 
 ### Features Added
