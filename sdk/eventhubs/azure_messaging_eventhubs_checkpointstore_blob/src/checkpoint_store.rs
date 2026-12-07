@@ -459,7 +459,7 @@ mod tests {
     use azure_core::{
         http::{
             headers::{HeaderName, Headers, IF_MATCH},
-            AsyncRawResponse, ClientOptions, HttpClient, Method, StatusCode, Transport, Url,
+            AsyncRawResponse, ClientOptions, Etag, HttpClient, Method, StatusCode, Transport, Url,
         },
         Bytes, Result,
     };
@@ -553,6 +553,45 @@ mod tests {
             ErrorKind::HttpResponse { status: actual_status, .. }
                 if *actual_status == StatusCode::Conflict
         ));
+        Ok(())
+    }
+
+    // An ownership that carries an etag takes the metadata update path, not blob
+    // creation, so an unexpected error there must propagate the same way.
+    #[tokio::test]
+    async fn claim_ownership_propagates_errors_from_metadata_updates() -> Result<()> {
+        let ownership = Ownership {
+            fully_qualified_namespace: "example.servicebus.windows.net".to_string(),
+            event_hub_name: "eventhub".to_string(),
+            consumer_group: "consumer-group".to_string(),
+            partition_id: "0".to_string(),
+            owner_id: Some("owner".to_string()),
+            etag: Some(Etag::from("stored-etag")),
+            ..Default::default()
+        };
+        for (status, error_code) in [
+            (StatusCode::PreconditionFailed, "LeaseIdMissing"),
+            (StatusCode::Conflict, "InvalidBlobType"),
+        ] {
+            let store = mock_store(Arc::new(MockHttpClient::new(move |request| {
+                assert_eq!(request.method(), Method::Put);
+                assert_eq!(request.url().query(), Some("comp=metadata"));
+                assert!(request.headers().get_optional_str(&IF_MATCH).is_some());
+                let mut headers = Headers::new();
+                headers.insert("x-ms-error-code", error_code);
+                async move { Ok(AsyncRawResponse::from_bytes(status, headers, Bytes::new())) }
+                    .boxed()
+            })))?;
+            let error = store
+                .claim_ownership(std::slice::from_ref(&ownership))
+                .await
+                .expect_err(error_code);
+            assert!(matches!(
+                error.kind(),
+                ErrorKind::HttpResponse { status: actual_status, error_code: Some(actual_code), .. }
+                    if *actual_status == status && actual_code == error_code
+            ));
+        }
         Ok(())
     }
 
