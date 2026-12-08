@@ -1022,6 +1022,7 @@ async fn shared_eager_fill_survives_its_first_waiter_and_keeps_each_throttled_pa
             &container,
             options(0, Duration::ZERO, false),
             Some(Instant::now() + Duration::from_secs(2)),
+            false,
         ));
         assert!(futures::poll!(&mut second).is_pending());
         *client
@@ -1087,6 +1088,7 @@ async fn unobserved_completed_fill_does_not_swallow_a_later_forced_refresh() {
         &container,
         options(0, Duration::ZERO, false),
         None,
+        false,
     ));
     tokio::select! {
         result = &mut waiter => panic!("fill unexpectedly completed: {result:?}"),
@@ -1125,7 +1127,7 @@ async fn unobserved_completed_fill_does_not_swallow_a_later_forced_refresh() {
 async fn shared_refresh_outlives_deadline_without_replacing_the_previous_map_early() {
     let (driver, client, container) = setup(false, false).await;
     let previous = driver
-        .load_session_token_routing_map(&container, OperationOptions::default(), None)
+        .load_session_token_routing_map(&container, OperationOptions::default(), None, false)
         .await
         .unwrap()
         .unwrap();
@@ -1153,6 +1155,7 @@ async fn shared_refresh_outlives_deadline_without_replacing_the_previous_map_ear
         &container,
         OperationOptions::default(),
         None,
+        false,
     ));
     assert!(futures::poll!(&mut second).is_pending());
     *client.remaining_throttles.lock().unwrap() = 0;
@@ -1189,8 +1192,12 @@ async fn dropping_the_driver_reclaims_shared_fills_even_during_a_transport_attem
         *client.remaining_throttles.lock().unwrap() = u32::MAX;
         let mut operation_options = options(0, Duration::ZERO, false);
         operation_options.max_failover_retry_count = Some(0);
-        let mut waiter =
-            Box::pin(driver.load_session_token_routing_map(&container, operation_options, None));
+        let mut waiter = Box::pin(driver.load_session_token_routing_map(
+            &container,
+            operation_options,
+            None,
+            false,
+        ));
         tokio::select! {
             result = &mut waiter => panic!("fill unexpectedly completed: {result:?}"),
             () = wait_for_page_attempts(
@@ -1244,13 +1251,17 @@ async fn dropping_last_driver_stops_staggered_container_fills() {
     client.retry_after_ms.store(20, Ordering::SeqCst);
     let mut operation_options = options(0, Duration::ZERO, false);
     operation_options.max_failover_retry_count = Some(0);
-    let mut first_waiter =
-        Box::pin(driver.load_session_token_routing_map(&first, operation_options.clone(), None));
+    let mut first_waiter = Box::pin(driver.load_session_token_routing_map(
+        &first,
+        operation_options.clone(),
+        None,
+        false,
+    ));
     assert!(futures::poll!(&mut first_waiter).is_pending());
     wait_for_page_attempts(&client, None, 1).await;
     tokio::time::advance(Duration::from_millis(60)).await;
     let mut second_waiter =
-        Box::pin(driver.load_session_token_routing_map(&second, operation_options, None));
+        Box::pin(driver.load_session_token_routing_map(&second, operation_options, None, false));
     assert!(futures::poll!(&mut second_waiter).is_pending());
     wait_for_page_attempts(&client, None, 2).await;
     drop(first_waiter);
@@ -1309,7 +1320,7 @@ async fn shared_fill_non_throttle_failures_terminate_and_allow_a_later_retry() {
         operation_options.max_failover_retry_count = Some(1);
         let error = tokio::time::timeout(
             Duration::from_secs(2),
-            driver.load_session_token_routing_map(&container, operation_options, None),
+            driver.load_session_token_routing_map(&container, operation_options, None, false),
         )
         .await
         .expect("non-throttle retries must remain bounded")
@@ -1325,7 +1336,12 @@ async fn shared_fill_non_throttle_failures_terminate_and_allow_a_later_retry() {
         *client.cold_replies.lock().unwrap() = None;
         assert_eq!(
             driver
-                .load_session_token_routing_map(&container, OperationOptions::default(), None)
+                .load_session_token_routing_map(
+                    &container,
+                    OperationOptions::default(),
+                    None,
+                    false
+                )
                 .await
                 .unwrap()
                 .unwrap()

@@ -852,6 +852,21 @@ impl AsRef<str> for OperationType {
 ///
 /// A token supplied by the caller takes precedence over cached progress. If a
 /// request omits the token, it cannot guarantee read-your-writes for that request.
+///
+/// Tokens require effective Session consistency and a read, batch, or multi-write request.
+/// Otherwise, they are stripped without session-related metadata loading.
+/// Both gateways scope range-prefixed tokens, whether single or compound, to the target
+/// partition and its known parents. Invalid unrelated segments do not suppress valid target progress.
+/// Whitespace around range IDs and values is ignored.
+/// The target lineage is selected before its values are validated. Topology is loaded
+/// or refreshed only when the target is unresolved or its lineage has no progress.
+/// Unrelated or unknown range IDs do not block usable progress. One lookup or refresh is allowed per page and
+/// fan-out partition request, shared by retries and hedges.
+/// Unresolved or ambiguous progress, including after a topology-loading failure,
+/// is omitted with a structured fallback diagnostic. Session reads then use Eventual.
+/// Transport retries preserve that attempt's token and consistency decision.
+/// Cancellation and exhausted end-to-end deadlines still fail the operation.
+/// Single range-local values without a range ID are passed through without loading topology.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);
 
