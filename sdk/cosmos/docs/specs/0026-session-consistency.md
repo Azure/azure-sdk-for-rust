@@ -269,13 +269,26 @@ hedged requests:
    vectors come from that snapshot. Gateway V2 uses parent hints only when
    they belong to the attempt's resolved identity.
 
-If cached metadata cannot resolve caller progress for the target, both gateways
-try one topology lookup or refresh before dispatch. A cold lookup consumes that
-budget; an initialized snapshot is force-refreshed. The budget is shared across
-operation retries and hedge legs, and metadata I/O uses the existing operation
-options and deadline. Required loading errors propagate without silently
-switching transports. A successful empty or unchanged lookup does not trigger
-another refresh.
+Classic Gateway's automatic and explicit paths intentionally differ. Automatic
+resolution can retain a cached compound token when the routing snapshot cannot
+safely scope all cached progress. Explicit compound tokens are never passed
+through: they require target-lineage selection and load metadata when needed.
+
+If cached metadata cannot resolve an online target, both gateways try one topology
+lookup or refresh before dispatch. When the target is known and online but the
+token has no target or known-parent progress, refresh only if a segment names a
+range ID the snapshot does not know. A known retired parent counts as known even
+when it is absent from the active range index. Segments without `:` do not trigger
+a refresh. If every named ID is known, omit the token without metadata I/O.
+
+A cold lookup consumes the budget; an initialized snapshot is force-refreshed.
+The budget is per operation-pipeline call: each page and fan-out partition request
+gets its own budget, shared by that call's retries and hedge legs. It is not a
+single budget for a user query. Metadata I/O uses the existing operation options
+and deadline. Required loading errors propagate without silently switching
+transports, so Classic Gateway reads that previously passed tokens through can
+now fail if required metadata cannot be loaded. A successful empty or unchanged
+lookup does not trigger another refresh.
 
 Malformed target or known-parent values, duplicate relevant IDs or region fields,
 and incompatible relevant token kinds remain unsafe. They cannot be repaired
@@ -296,8 +309,9 @@ Event details report `session_downgraded_to_eventual` or `consistency_unchanged`
 never token contents. This fallback is attempt-local: later operation attempts
 re-evaluate the original token and configured consistency. Single-range tokens
 remain passthrough, and query-plan requests never carry a session token.
-Explicit-token processing is independent of `session_capturing_disabled` and
-does not read or update automatic session state.
+Explicit-token scoping is independent of `session_capturing_disabled` and does
+not read or update automatic session state. Response-token capture remains
+controlled by that option and can advance cached progress.
 
 Only the target and its known parents are sent. If a stale map still has valid
 target progress but an unknown ID is actually a newer descendant of that target,

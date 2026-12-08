@@ -81,9 +81,14 @@ Gateway so it can send the composite token. This also applies to retry and
 hedge routing; subsequent pages can resolve identity for Gateway 2.0 normally.
 An explicit compound token is different: both gateways scope it to the target
 and known parents. Usable cached caller progress is sent without refreshing
-because unrelated token IDs are unknown or malformed. If metadata cannot resolve
-usable progress, one lookup or refresh is attempted before data dispatch,
-bounded by the operation deadline and shared across its retries and hedge legs.
+because unrelated token IDs are unknown or malformed. Otherwise, one lookup or
+refresh is attempted only when the target is unresolved or missing caller
+progress names a range ID unknown to the snapshot. Known retired IDs count as
+known, and segments without `:` do not trigger refreshes. A known online target
+with no caller progress and only known IDs falls back without metadata I/O.
+The budget is per pipeline call (each page and fan-out partition request), bounded
+by the operation deadline and shared across that call's retries and hedge legs;
+it is not per user query.
 Required load failures propagate. If safe progress remains unavailable, the
 token is omitted and Session reads explicitly use Eventual on both transports.
 Classic Session reads without a token were already effectively Eventual; this aligns

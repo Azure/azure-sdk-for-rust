@@ -64,6 +64,7 @@ enum Scenario {
     TargetRangeSplit,
     NoTargetProgress,
     ExplicitSessionRetry,
+    ExplicitSessionMissingProgressRetry,
     GatewaySessionThrottle { range_on_response: Option<usize> },
     GatewaySessionEarlyHedge,
     MixedSessionEarlyHedge,
@@ -214,7 +215,11 @@ impl TransportClient for ScenarioClient {
                             Scenario::EmptyTopology | Scenario::MixedSessionEarlyHedge
                         ) {
                             br#"{"PartitionKeyRanges":[],"_count":0}"#.to_vec()
-                        } else if self.scenario == Scenario::NoTargetProgress {
+                        } else if matches!(
+                            self.scenario,
+                            Scenario::NoTargetProgress
+                                | Scenario::ExplicitSessionMissingProgressRetry
+                        ) {
                             br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"80"},{"id":"1","minInclusive":"80","maxExclusive":"C0"},{"id":"2","minInclusive":"C0","maxExclusive":"FF"}],"_count":3}"#.to_vec()
                         } else if matches!(
                             self.scenario,
@@ -340,7 +345,8 @@ impl TransportClient for ScenarioClient {
             } else {
                 200
             }
-        } else if (attempt == 0 && activates)
+        } else if (attempt == 0
+            && (activates || self.scenario == Scenario::ExplicitSessionMissingProgressRetry))
             || (attempt == 1 && self.scenario == Scenario::ActivateBeforeHedge)
         {
             503
@@ -360,6 +366,8 @@ impl TransportClient for ScenarioClient {
             self.scenario,
             Scenario::ExplicitSession
                 | Scenario::ExplicitSessionRetry
+                | Scenario::UnrelatedRangeSplit
+                | Scenario::TargetRangeSplit
                 | Scenario::GatewaySessionThrottle { .. }
                 | Scenario::GatewaySessionEarlyHedge
                 | Scenario::MixedSessionEarlyHedge
@@ -593,6 +601,14 @@ async fn stale_topology_gateway_first_send_preserves_target_progress() {
         .execute_singleton_operation(read.clone(), request_options)
         .await
         .unwrap();
+    assert_eq!(
+        response
+            .headers()
+            .session_token
+            .as_ref()
+            .map(SessionToken::as_str),
+        Some("0:1#900#1=90")
+    );
 
     assert_eq!(response.status(), StatusCode::Ok);
     assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
@@ -662,6 +678,14 @@ async fn both_gateways_send_valid_target_progress_without_refreshing_unrelated_s
                         .execute_singleton_operation(read.clone(), request_options)
                         .await
                         .unwrap();
+                    assert_eq!(
+                        response
+                            .headers()
+                            .session_token
+                            .as_ref()
+                            .map(SessionToken::as_str),
+                        Some("0:1#900#1=90")
+                    );
                     assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
                     assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
                     let requests = client.requests.lock().unwrap();
@@ -682,10 +706,53 @@ async fn both_gateways_send_valid_target_progress_without_refreshing_unrelated_s
                             .resolve_session_token(&read, None, None)
                             .unwrap()
                             .as_str(),
-                        COMPOSITE_TOKEN
+                        if capturing_disabled {
+                            COMPOSITE_TOKEN
+                        } else {
+                            "0:1#900#1=90,1:1#200#1=20"
+                        }
                     );
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn both_gateways_preserve_stale_target_progress_without_refreshing_split_descendants() {
+    for v2 in [false, true] {
+        let (driver, client, read) =
+            setup(account_properties(1, v2, false), Scenario::TargetRangeSplit).await;
+        driver
+            .resolve_all_partition_key_ranges(read.container().unwrap(), false)
+            .await
+            .unwrap();
+        let fetches = client.range_requests.load(Ordering::SeqCst);
+        client.unrelated_range_split.store(true, Ordering::SeqCst);
+        let mut request_options = options(false);
+        request_options.session_capturing_disabled = Some(true);
+        request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+        let response = driver
+            .execute_singleton_operation(read.with_session_token("0:1#30,2:1#120"), request_options)
+            .await
+            .unwrap();
+
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
+        let attempts = response.diagnostics_ref().requests();
+        assert_eq!(attempts.len(), 1);
+        assert_session_token_fallback(&attempts[0], None);
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].thin, v2);
+        assert_eq!(requests[0].session.as_deref(), Some("0:1#30"));
+        assert_eq!(requests[0].range_requests_at_send, fetches);
+        if v2 {
+            assert_ne!(requests[0].read_consistency_strategy, Some(0x01));
+        } else {
+            assert_eq!(
+                requests[0].gateway_read_consistency_strategy.as_deref(),
+                Some("Session")
+            );
         }
     }
 }
@@ -921,37 +988,29 @@ async fn custom_explicit_compound_token_is_scoped_on_gateway_v2() {
 
 #[tokio::test]
 async fn classic_compound_loads_topology_but_single_tokens_do_not() {
-    let (driver, client, read) = setup(
-        account_properties(1, false, false),
-        Scenario::ExplicitSession,
-    )
-    .await;
-    let compound = read.clone().with_session_token("0:1#10#1=9,1:1#20#1=19");
-    let mut request_options = options(false);
-    request_options.session_capturing_disabled = Some(true);
-    driver
-        .execute_singleton_operation(compound, request_options.clone())
-        .await
-        .unwrap();
-    let fetches = client.range_requests.load(Ordering::SeqCst);
-    assert!(fetches > 0);
-    let request = client.requests.lock().unwrap().pop().unwrap();
-    assert!(!request.thin);
-    assert_eq!(request.session.as_deref(), Some("0:1#10#1=9"));
-
-    client.requests.lock().unwrap().clear();
-    *client.properties.lock().unwrap() = account_properties(2, true, true);
-    client.publish(account_properties(2, true, true)).await;
-    let single = read.with_session_token("0:1#10#1=9");
-    driver
-        .execute_singleton_operation(single, request_options)
-        .await
-        .unwrap();
-    assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
-    let requests = client.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0].thin);
-    assert_eq!(requests[0].session.as_deref(), Some("0:1#10#1=9"));
+    for v2 in [false, true] {
+        for compound in [false, true] {
+            let (driver, client, read) =
+                setup(account_properties(1, v2, false), Scenario::ExplicitSession).await;
+            assert_eq!(client.range_requests.load(Ordering::SeqCst), 0);
+            let read = read.with_session_token(if compound {
+                "0:1#10#1=9,1:1#20#1=19"
+            } else {
+                "0:1#10#1=9"
+            });
+            let mut request_options = options(false);
+            request_options.session_capturing_disabled = Some(true);
+            driver
+                .execute_singleton_operation(read, request_options)
+                .await
+                .unwrap();
+            assert_eq!(client.range_requests.load(Ordering::SeqCst) > 0, compound);
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].thin, v2);
+            assert_eq!(requests[0].session.as_deref(), Some("0:1#10#1=9"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1221,19 +1280,73 @@ async fn explicit_compound_token_that_cannot_be_scoped_uses_eventual_without_a_t
 #[tokio::test]
 async fn no_caller_progress_for_target_uses_the_same_fallback_on_both_gateways() {
     for v2 in [false, true] {
+        for retired_parent in [false, true] {
+            for token in ["1:1#20,2:1#30", "garbage,1:1#20,2:1#30"] {
+                let scenario = if retired_parent {
+                    Scenario::UnrelatedRangeSplit
+                } else {
+                    Scenario::NoTargetProgress
+                };
+                let (driver, client, read) =
+                    setup(account_properties(1, v2, false), scenario).await;
+                client
+                    .unrelated_range_split
+                    .store(retired_parent, Ordering::SeqCst);
+                driver
+                    .resolve_all_partition_key_ranges(read.container().unwrap(), true)
+                    .await
+                    .unwrap();
+                let fetches = client.range_requests.load(Ordering::SeqCst);
+                let mut request_options = options(false);
+                request_options.session_capturing_disabled = Some(true);
+                request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+                let response = driver
+                    .execute_singleton_operation(read.with_session_token(token), request_options)
+                    .await
+                    .unwrap();
+                assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
+                let attempts = response.diagnostics_ref().requests();
+                assert_eq!(attempts.len(), 1);
+                assert_session_token_fallback(&attempts[0], Some("session_downgraded_to_eventual"));
+                let requests = client.requests.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].thin, v2);
+                assert_eq!(requests[0].session, None);
+                assert_eq!(requests[0].range_requests_at_send, fetches);
+                if v2 {
+                    assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
+                } else {
+                    assert_eq!(
+                        requests[0].gateway_read_consistency_strategy.as_deref(),
+                        Some("Eventual")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_caller_range_without_target_progress_refreshes_once_on_both_gateways() {
+    for v2 in [false, true] {
         let (driver, client, read) =
             setup(account_properties(1, v2, false), Scenario::NoTargetProgress).await;
         driver
             .resolve_all_partition_key_ranges(read.container().unwrap(), true)
             .await
             .unwrap();
+        let fetches = client.range_requests.load(Ordering::SeqCst);
         let mut request_options = options(false);
         request_options.session_capturing_disabled = Some(true);
         request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
         let response = driver
-            .execute_singleton_operation(read.with_session_token("1:1#20,2:1#30"), request_options)
+            .execute_singleton_operation(
+                read.with_session_token("unknown:1#20,2:1#30"),
+                request_options,
+            )
             .await
             .unwrap();
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
         let attempts = response.diagnostics_ref().requests();
         assert_eq!(attempts.len(), 1);
         assert_session_token_fallback(&attempts[0], Some("session_downgraded_to_eventual"));
@@ -1241,6 +1354,7 @@ async fn no_caller_progress_for_target_uses_the_same_fallback_on_both_gateways()
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].thin, v2);
         assert_eq!(requests[0].session, None);
+        assert_eq!(requests[0].range_requests_at_send, fetches + 1);
         if v2 {
             assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
         } else {
@@ -1248,6 +1362,46 @@ async fn no_caller_progress_for_target_uses_the_same_fallback_on_both_gateways()
                 requests[0].gateway_read_consistency_strategy.as_deref(),
                 Some("Eventual")
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_topology_refresh_budget_is_shared_across_service_unavailable_retries() {
+    for v2 in [false, true] {
+        let (driver, client, read) = setup(
+            account_properties(2, v2, v2),
+            Scenario::ExplicitSessionMissingProgressRetry,
+        )
+        .await;
+        driver
+            .resolve_all_partition_key_ranges(read.container().unwrap(), false)
+            .await
+            .unwrap();
+        let fetches = client.range_requests.load(Ordering::SeqCst);
+        let mut request_options = options(false);
+        request_options.session_capturing_disabled = Some(true);
+        request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+        let response = driver
+            .execute_singleton_operation(
+                read.with_session_token("unknown:1#20,2:1#30"),
+                request_options,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
+        let attempts = response.diagnostics_ref().requests();
+        assert_eq!(attempts.len(), 2);
+        for attempt in attempts.iter() {
+            assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
+        }
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert_eq!(request.thin, v2);
+            assert_eq!(request.session, None);
+            assert_eq!(request.range_requests_at_send, fetches + 1);
         }
     }
 }

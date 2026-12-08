@@ -101,10 +101,14 @@ pub struct OperationOptions {
     ///
     /// Explicit tokens still apply. Both gateways send valid target-partition
     /// progress from compound tokens, ignoring invalid unrelated segments. When
-    /// metadata is insufficient, one topology lookup or refresh is attempted.
+    /// the target is unresolved or caller progress is missing and a token range
+    /// ID is unknown, one topology lookup or refresh is attempted. Known retired
+    /// IDs do not trigger refreshes. The budget applies separately to each page
+    /// and fan-out partition request, shared by retries and hedges.
     /// Unresolved or ambiguous progress is omitted and Session reads use Eventual,
     /// without a read-your-writes guarantee. Topology-loading failures return errors.
-    /// Explicit-token scoping does not read or update the session cache.
+    /// Explicit-token scoping does not read or update the session cache; response
+    /// tokens are still captured unless automatic capture is disabled.
     pub session_capturing_disabled: Option<bool>,
 
     /// Maximum number of session-consistency retries on 404/1002 errors.

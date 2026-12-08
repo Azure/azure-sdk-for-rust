@@ -271,6 +271,20 @@ async fn load_explicit_session_topology(
         overrides.session_token_routing_map.as_deref(),
     ) {
         Ok(Some(_)) => return Ok(()),
+        Ok(None)
+            if overrides
+                .session_token_routing_map
+                .as_ref()
+                .is_some_and(|map| {
+                    token
+                        .as_str()
+                        .split(',')
+                        .filter_map(|segment| segment.trim().split_once(':'))
+                        .all(|(id, _)| map.range(id).is_some() || map.is_gone(id))
+                }) =>
+        {
+            return Ok(())
+        }
         // A known online target leaves only malformed or ambiguous caller progress to fix.
         Err(_)
             if target.as_deref().is_some_and(|id| {
@@ -5587,7 +5601,7 @@ mod tests {
             DefaultConsistencyLevel, EffectivePartitionKey, FeedRange, ItemReference, PartitionKey,
             PartitionKeyDefinition, PartitionKeyValue, SessionToken, SystemProperties,
         },
-        options::{PriorityLevel, ResolvedThroughputControl},
+        options::{PriorityLevel, ReadConsistencyStrategy, ResolvedThroughputControl},
         pipeline::transport::{
             cosmos_transport_client::HttpRequest, types::TransportMode,
             wrap_request_for_gateway_v2, EndpointKey, GatewayV2Headers,
@@ -6092,6 +6106,8 @@ mod tests {
         operation: &CosmosOperation,
         overrides: &OperationOverrides,
         automatic: bool,
+        expected_consistency: DefaultConsistencyLevel,
+        expected_strategy: ReadConsistencyStrategy,
     ) -> Option<String> {
         let range = partition_key_range_id_from_overrides(overrides);
         let routing = test_routing();
@@ -6115,23 +6131,8 @@ mod tests {
             automatic,
         )
         .apply(&mut ctx, operation.is_read_only());
-        let scoped = ctx.resolved_session_token.is_some();
-        assert_eq!(
-            ctx.effective_consistency,
-            if scoped {
-                DefaultConsistencyLevel::Session
-            } else {
-                DefaultConsistencyLevel::Eventual
-            }
-        );
-        assert_eq!(
-            ctx.read_consistency_strategy,
-            if scoped {
-                crate::options::ReadConsistencyStrategy::Default
-            } else {
-                crate::options::ReadConsistencyStrategy::Eventual
-            }
-        );
+        assert_eq!(ctx.effective_consistency, expected_consistency);
+        assert_eq!(ctx.read_consistency_strategy, expected_strategy);
         build_transport_request(operation, overrides, None, &ctx)
             .unwrap()
             .headers
@@ -6168,8 +6169,15 @@ mod tests {
             for (id, expected) in [("0", "0:1#10#1=9"), ("1", "1:1#20#2=19")] {
                 let overrides = gateway_range_overrides(id, Some(Arc::clone(&map)));
                 assert_eq!(
-                    gateway_attempt_session_header(&manager, &operation, &overrides, automatic)
-                        .as_deref(),
+                    gateway_attempt_session_header(
+                        &manager,
+                        &operation,
+                        &overrides,
+                        automatic,
+                        DefaultConsistencyLevel::Session,
+                        ReadConsistencyStrategy::Default,
+                    )
+                    .as_deref(),
                     Some(expected),
                     "range {id}, automatic={automatic}"
                 );
@@ -6199,7 +6207,15 @@ mod tests {
         for (id, expected) in [("2", "2:1#10#1=9"), ("3", "3:1#15#1=9#2=12")] {
             let overrides = gateway_range_overrides(id, Some(Arc::clone(&map)));
             assert_eq!(
-                gateway_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
+                gateway_attempt_session_header(
+                    &manager,
+                    &operation,
+                    &overrides,
+                    false,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
                 Some(expected),
                 "range {id}"
             );
@@ -6213,7 +6229,23 @@ mod tests {
         ] {
             let operation = operation.clone().with_session_token(token);
             assert_eq!(
-                gateway_attempt_session_header(&manager, &operation, &sibling, false).as_deref(),
+                gateway_attempt_session_header(
+                    &manager,
+                    &operation,
+                    &sibling,
+                    false,
+                    if expected.is_some() {
+                        DefaultConsistencyLevel::Session
+                    } else {
+                        DefaultConsistencyLevel::Eventual
+                    },
+                    if expected.is_some() {
+                        ReadConsistencyStrategy::Default
+                    } else {
+                        ReadConsistencyStrategy::Eventual
+                    },
+                )
+                .as_deref(),
                 expected,
                 "{token}"
             );
@@ -6241,7 +6273,15 @@ mod tests {
         ] {
             let malformed = operation.clone().with_session_token(token);
             assert_eq!(
-                gateway_attempt_session_header(&manager, &malformed, &sibling, false).as_deref(),
+                gateway_attempt_session_header(
+                    &manager,
+                    &malformed,
+                    &sibling,
+                    false,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
                 Some(expected),
                 "{token}",
             );
@@ -6296,7 +6336,14 @@ mod tests {
                     AttemptSessionToken::CannotScope
                 ));
                 assert_eq!(
-                    gateway_attempt_session_header(&manager, operation, overrides, automatic),
+                    gateway_attempt_session_header(
+                        &manager,
+                        operation,
+                        overrides,
+                        automatic,
+                        DefaultConsistencyLevel::Eventual,
+                        ReadConsistencyStrategy::Eventual,
+                    ),
                     None
                 );
             }
@@ -6324,8 +6371,15 @@ mod tests {
             capture_session_token(&manager, &operation, "0:1#900");
             for automatic in [false, true] {
                 assert_eq!(
-                    gateway_attempt_session_header(&manager, &operation, &overrides, automatic)
-                        .as_deref(),
+                    gateway_attempt_session_header(
+                        &manager,
+                        &operation,
+                        &overrides,
+                        automatic,
+                        DefaultConsistencyLevel::Session,
+                        ReadConsistencyStrategy::Default,
+                    )
+                    .as_deref(),
                     Some("0:1#99"),
                     "{token}, automatic={automatic}"
                 );
@@ -6359,7 +6413,14 @@ mod tests {
             AttemptSessionToken::CannotScope
         ));
         assert_eq!(
-            gateway_attempt_session_header(&manager, &operation, &overrides, false),
+            gateway_attempt_session_header(
+                &manager,
+                &operation,
+                &overrides,
+                false,
+                DefaultConsistencyLevel::Eventual,
+                ReadConsistencyStrategy::Eventual,
+            ),
             None
         );
         // An unresolved physical range cannot select arbitrary caller progress.
@@ -6371,7 +6432,15 @@ mod tests {
             },
         ] {
             assert_eq!(
-                gateway_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
+                gateway_attempt_session_header(
+                    &manager,
+                    &operation,
+                    &overrides,
+                    false,
+                    DefaultConsistencyLevel::Eventual,
+                    ReadConsistencyStrategy::Eventual,
+                )
+                .as_deref(),
                 None
             );
         }
