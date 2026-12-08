@@ -571,7 +571,7 @@ fn options(hedging: bool) -> OperationOptions {
 }
 
 #[tokio::test]
-async fn sebastian_stale_topology_gateway_first_send_preserves_target_progress() {
+async fn stale_topology_gateway_first_send_preserves_target_progress() {
     let (driver, client, read) = setup(
         account_properties(1, false, false),
         Scenario::UnrelatedRangeSplit,

@@ -8,8 +8,6 @@
 
 ### Bugs Fixed
 
-- Preserve valid explicit target-partition session progress despite unrelated unknown or malformed compound-token segments on both gateways, with one topology refresh when needed and consistent fallback when progress cannot be sent. ([#5742](https://github.com/Azure/azure-sdk-for-rust/pull/5742))
-
 ### Other Changes
 
 ## 1.1.1 (Unreleased)
@@ -20,6 +18,7 @@
 
 ### Bugs Fixed
 
+- Preserve valid explicit target-partition session progress despite unrelated unknown or malformed compound-token segments on both gateways, with one topology refresh when needed and consistent fallback when progress cannot be sent. ([#5742](https://github.com/Azure/azure-sdk-for-rust/pull/5742))
 - Restore `c1.` query checkpoints so queries can resume across SDK 1.0 and 1.1.1, including after resuming a `c2.` query checkpoint from 1.1.0. Change-feed checkpoints remain `c2.`. ([#5715](https://github.com/Azure/azure-sdk-for-rust/pull/5715))
 
 ### Other Changes
