@@ -97,3 +97,57 @@ Describe 'Test-only package validation commands' {
     Should -Invoke Invoke-LoggedCommand -Times 0 -Exactly
   }
 }
+
+Describe 'Package cleanup after test execution' {
+  It 'runs cleanup and preserves the exit code after <Stage>' -ForEach @(
+    @{ Stage = 'success'; Pattern = 'no-command-matches'; ExitCode = 0 }
+    @{ Stage = 'build failure'; Pattern = 'cargo build *'; ExitCode = 23 }
+    @{ Stage = 'doc test failure'; Pattern = 'cargo test --doc *'; ExitCode = 23 }
+    @{ Stage = 'integration test failure'; Pattern = 'cargo test --lib *'; ExitCode = 23 }
+    @{ Stage = 'benchmark failure'; Pattern = 'cargo test --benches *'; ExitCode = 23 }
+  ) {
+    $root = [System.IO.Path]::Combine($TestDrive, [guid]::NewGuid().ToString())
+    $scripts = [System.IO.Path]::Combine($root, 'eng', 'scripts')
+    $common = [System.IO.Path]::Combine($root, 'eng', 'common', 'scripts')
+    $shared = [System.IO.Path]::Combine($scripts, 'shared')
+    $package = [System.IO.Path]::Combine($root, 'sdk', 'example', 'spec')
+    $info = [System.IO.Path]::Combine($root, 'info')
+    New-Item -ItemType Directory -Force $scripts, $common, $shared, $package, $info | Out-Null
+    Copy-Item ([System.IO.Path]::Combine($sourceScripts, 'Test-Packages.ps1')) $scripts
+    Set-Content ([System.IO.Path]::Combine($shared, 'Cargo.ps1')) ''
+    Set-Content ([System.IO.Path]::Combine($package, 'Test-Cleanup.ps1')) @'
+Set-Content ([System.IO.Path]::Combine($PSScriptRoot, 'cleanup-ran')) 'yes'
+Write-Host 'cleanup-output'
+$global:LASTEXITCODE = 0
+'@
+    @{
+      Name = 'spec'; DirectoryPath = 'sdk/example/spec'
+    } | ConvertTo-Json | Set-Content ([System.IO.Path]::Combine($info, 'spec.json'))
+    $commonScript = @'
+$RepoRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($PSScriptRoot, '..', '..', '..'))
+$global:LASTEXITCODE = 0
+function Get-ResolvedRustToolchain { 'stable' }
+function Test-IsNightlyRustToolchain { $false }
+function Get-PackagesFromPackageInfo($directory) {
+  Get-Content ([System.IO.Path]::Combine($directory, 'spec.json')) -Raw | ConvertFrom-Json
+}
+function LogError($message) { Write-Host $message }
+function Invoke-LoggedCommand {
+  param([string]$Command, [switch]$GroupOutput, [switch]$DoNotExitOnFailedExitCode)
+  if ($Command -like '*Test-Cleanup.ps1') {
+    & $Command
+    return
+  }
+  $global:LASTEXITCODE = if ($Command -like '__FAILURE_PATTERN__') { 23 } else { 0 }
+  if ($LASTEXITCODE -and !$DoNotExitOnFailedExitCode) { exit $LASTEXITCODE }
+}
+'@
+    Set-Content ([System.IO.Path]::Combine($common, 'common.ps1')) $commonScript.Replace('__FAILURE_PATTERN__', $Pattern)
+    $shell = (Get-Process -Id $PID).Path
+    $result = & $shell -NoLogo -NoProfile -File ([System.IO.Path]::Combine($scripts, 'Test-Packages.ps1')) `
+      -PackageInfoDirectory $info 2>&1
+    $LASTEXITCODE | Should -Be $ExitCode -Because ($result -join "`n")
+    ($result -join "`n") | Should -Match 'cleanup-output'
+    Get-Content ([System.IO.Path]::Combine($package, 'cleanup-ran')) | Should -Be 'yes'
+  }
+}

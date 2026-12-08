@@ -167,8 +167,6 @@ jobs:
         arguments: >
           -PackageInfoDirectory '$(Build.ArtifactStagingDirectory)/PackageInfo'
 
-  - template: /eng/pipelines/templates/steps/publish-cosspec-results.yml
-
   - task: Powershell@2
     displayName: Convert Test Results to JUnit XML
     condition: and(succeededOrFailed(), or(eq(variables['CI_HAS_DEPLOYED_RESOURCES'], 'true'), eq(${{ parameters.DisableAzureResourceCreation }}, true)))

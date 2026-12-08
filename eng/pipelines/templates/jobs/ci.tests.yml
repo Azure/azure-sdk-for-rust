@@ -95,8 +95,6 @@ jobs:
         -PackageInfoDirectory '$(Build.ArtifactStagingDirectory)/PackageInfo'
         -FeatureSet '$(EffectiveTestFeatureSet)'
 
-  - template: /eng/pipelines/templates/steps/publish-cosspec-results.yml
-
   - task: Powershell@2
     displayName: Convert Test Results to JUnit XML
     condition: and(succeededOrFailed(), ne(variables['NoPackagesChanged'],'true'))

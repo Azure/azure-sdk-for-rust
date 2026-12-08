@@ -8,9 +8,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
-. ([System.IO.Path]::Combine($PSScriptRoot, '..', 'common', 'scripts', 'common.ps1'))
+. ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', '..', '..', 'eng', 'common', 'scripts', 'common.ps1'))
 
-Write-Host '##vso[task.setvariable variable=HasCosspecResults]false'
 $metadata = Invoke-LoggedCommand 'cargo metadata --no-deps --format-version 1' -ExecutePath $RepoRoot |
   ConvertFrom-Json -AsHashtable
 if (!$metadata.ContainsKey('target_directory') -or !$metadata.target_directory) {
@@ -40,7 +39,10 @@ foreach ($root in $roots) {
 }
 
 if ($found) {
-  Write-Host '##vso[task.setvariable variable=HasCosspecResults]true'
+  $archive = "$OutputDirectory.zip"
+  Compress-Archive -LiteralPath $OutputDirectory -DestinationPath $archive -Force
+  $artifactName = "cosspec-results-$($env:SYSTEM_JOBID)-$($env:SYSTEM_JOBATTEMPT)"
+  Write-Host "##vso[artifact.upload containerfolder=$artifactName;artifactname=$artifactName;]$archive"
 }
 else {
   Write-Host 'Skipping cosspec artifact publication because no results were produced.'
