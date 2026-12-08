@@ -8,6 +8,7 @@
 
 ### Bugs Fixed
 
+- Preserve valid explicit target-partition session progress despite unrelated unknown or malformed compound-token segments on both gateways, with one topology refresh when needed and consistent fallback when progress cannot be sent.
 - The in-memory emulator now negotiates binary responses when the `CosmosBinary` format token carries `+feature` suffixes, such as `CosmosBinary+Base64Strings+NumberArrays+UInt64`. ([#5717](https://github.com/Azure/azure-sdk-for-rust/pull/5717))
 
 ### Other Changes

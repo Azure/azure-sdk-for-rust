@@ -99,12 +99,12 @@ pub struct OperationOptions {
     /// and sent on subsequent requests for session consistency. Set to `Some(true)`
     /// to disable both automatic capture and automatic resolution.
     ///
-    /// Explicit tokens still apply. Gateway V2 loads topology on demand to scope
-    /// compound tokens. If topology loads but safe scoping is unavailable, the
-    /// attempt omits the token and downgrades Session consistency to Eventual,
-    /// without a read-your-writes guarantee. Topology-loading failures still return
-    /// errors. Classic Gateway retains token passthrough. Scoping an explicit
-    /// token does not read or update the session cache.
+    /// Explicit tokens still apply. Both gateways send valid target-partition
+    /// progress from compound tokens, ignoring invalid unrelated segments. When
+    /// metadata is insufficient, one topology lookup or refresh is attempted.
+    /// Unresolved or ambiguous progress is omitted and Session reads use Eventual,
+    /// without a read-your-writes guarantee. Topology-loading failures return errors.
+    /// Explicit-token scoping does not read or update the session cache.
     pub session_capturing_disabled: Option<bool>,
 
     /// Maximum number of session-consistency retries on 404/1002 errors.

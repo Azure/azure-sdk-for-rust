@@ -848,6 +848,12 @@ impl AsRef<str> for OperationType {
 ///
 /// A token supplied by the caller takes precedence over cached progress. If a
 /// request omits the token, it cannot guarantee read-your-writes for that request.
+///
+/// Both gateways scope compound tokens to the target partition and its known
+/// parents. Invalid unrelated segments do not suppress valid target progress.
+/// If cached topology cannot resolve progress, one lookup or refresh is attempted;
+/// unresolved or ambiguous progress is omitted and Session reads use Eventual.
+/// Unknown descendants are not forwarded, even if they contain newer progress.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);
 

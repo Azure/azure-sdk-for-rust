@@ -2666,10 +2666,11 @@ impl CosmosDriver {
         container: &ContainerReference,
         operation_options: OperationOptions,
         absolute_deadline: Option<Instant>,
+        force_refresh: bool,
     ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
         let lookup = self.pk_range_cache.try_lookup_shared(
             container,
-            false,
+            force_refresh,
             self.pk_range_page_fetcher(operation_options, absolute_deadline),
             absolute_deadline,
         );

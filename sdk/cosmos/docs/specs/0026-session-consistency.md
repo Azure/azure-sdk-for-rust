@@ -254,14 +254,13 @@ hedged requests:
 
 1. **Caller-supplied progress wins.** No cached session state is merged into an
    explicit token. Non-compound tokens retain their existing passthrough
-   behavior. Gateway V2 scopes compound tokens using the attempt's
-   physical range and a routing snapshot, merging required parent and target
-   vectors with the shared version-aware rules. If lazy topology is not
-   initialized, the attempt loads it on demand using the operation's options and
-   deadline. Gateway applies the same rules when the attempt has a physical
-   range, using only the cached routing snapshot and ignoring progress for split
-   ranges outside the target lineage (see below). The original token is retained
-   for subsequent retries, hedge legs, and pages.
+   behavior. Both gateways scope compound tokens using the attempt's physical
+   range and a routing snapshot, merging known-parent and target vectors with
+   the shared version-aware rules. Unknown, malformed, or duplicate segments
+   outside that lineage do not prevent sending valid target progress.
+   Usable cached progress is sent immediately; unrelated unknown IDs do not
+   trigger a refresh. The original token is retained for retries, hedge legs,
+   and pages.
 2. **Partition-scoped token**, when the attempt has a resolved partition key
    range ID: use that range's cached token, or merge its known parent vectors
    and re-key them to the target range. Gateway additionally requires
@@ -270,36 +269,41 @@ hedged requests:
    vectors come from that snapshot. Gateway V2 uses parent hints only when
    they belong to the attempt's resolved identity.
 
-When an explicit compound token is routed through Gateway V2, required topology
-loading errors are returned without retrying the data operation through
-Gateway. If topology loads successfully but the target, lineage, or token
-progress cannot be safely scoped, the attempt omits the token and downgrades
-Session consistency to Eventual. An empty successful lookup takes the same path.
-This intentionally gives up the caller's read-your-writes guarantee for that
-attempt. Non-session consistency
-settings are preserved. Malformed tokens fail before topology is loaded.
-Single-range tokens and attempts already
-routed through Gateway do not trigger this lookup. The lookup is
-independent of `session_capturing_disabled`, does not
-read or update the session cache, and uses the operation's existing deadline.
-Each V2 retry or hedge uses a topology snapshot for its attempt and the original
-caller token. The consistency downgrade is local to an attempt whose token
-cannot be safely scoped;
-subsequent attempts re-evaluate the original token and consistency settings.
-Automatic capture gates remain unchanged.
+If cached metadata cannot resolve caller progress for the target, both gateways
+try one topology lookup or refresh before dispatch. A cold lookup consumes that
+budget; an initialized snapshot is force-refreshed. The budget is shared across
+operation retries and hedge legs, and metadata I/O uses the existing operation
+options and deadline. Required loading errors propagate without silently
+switching transports. A successful empty or unchanged lookup does not trigger
+another refresh.
 
-Gateway sends only the caller progress for an attempt's physical partition key
-range, using cached topology only. A range learned from a response also applies
-to later retries and hedge legs. Without a resolved physical range, the token is
-sent unchanged. When the range is known but the token cannot be scoped safely,
-the attempt omits the token and keeps its consistency. Both gateways record
-`compound_session_token_fallback` in request diagnostics when they take the
-fallback. Gateway V2 also takes it when the token is valid but has no progress
-for the target; Gateway omits the token quietly in that case. Event details report `consistency_unchanged` or
-`session_downgraded_to_eventual`, never the token. Omitting the token loses
-read-your-writes for that attempt, including when a stale
-snapshot does not know a newer range. Query-plan requests never carry a session
-token.
+Malformed target or known-parent values, duplicate relevant IDs or region fields,
+and incompatible relevant token kinds remain unsafe. They cannot be repaired
+by topology and do not trigger a warm-cache refresh. Neither gateway validates
+unrelated values as a prerequisite to sending valid target-lineage progress.
+Automatic session-cache progress is never substituted for explicit progress.
+
+If progress still cannot be safely scoped, including when the target has no
+caller progress, both gateways omit the token and explicitly use Eventual for
+reads otherwise configured as Session. Non-session consistency settings are
+preserved. Classic Gateway Session reads without a token were already effectively
+Eventual; normalizing their client settings does not further weaken their
+server-side guarantees. Neither transport provides read-your-writes without
+the required token.
+
+Both gateways record `compound_session_token_fallback` for these omissions.
+Event details report `session_downgraded_to_eventual` or `consistency_unchanged`,
+never token contents. This fallback is attempt-local: later operation attempts
+re-evaluate the original token and configured consistency. Single-range tokens
+remain passthrough, and query-plan requests never carry a session token.
+Explicit-token processing is independent of `session_capturing_disabled` and
+does not read or update automatic session state.
+
+Only the target and its known parents are sent. If a stale map still has valid
+target progress but an unknown ID is actually a newer descendant of that target,
+the descendant is not forwarded or used to trigger a refresh. This policy
+preserves known target progress but cannot promise beta.2's full-compound
+behavior for unknown descendants.
 
 Gateway V2 retains its existing automatic-token behavior for logical-partition
 requests: without a resolved range or an available range/parent token, no

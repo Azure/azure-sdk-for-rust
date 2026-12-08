@@ -8,6 +8,8 @@
 
 ### Bugs Fixed
 
+- Preserve valid explicit target-partition session progress despite unrelated unknown or malformed compound-token segments on both gateways, with one topology refresh when needed and consistent fallback when progress cannot be sent.
+
 ### Other Changes
 
 ## 1.1.1 (Unreleased)

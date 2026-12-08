@@ -68,18 +68,8 @@ impl SessionManager {
         token: &SessionToken,
         pk_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
-        ignore_retired_ranges: bool,
     ) -> Result<Option<SessionToken>, ScopingError> {
-        SessionContainer::try_scope_explicit_token(
-            token,
-            pk_range_id,
-            topology,
-            ignore_retired_ranges,
-        )
-    }
-
-    pub(crate) fn is_valid_explicit_token(token: &SessionToken) -> bool {
-        SessionContainer::is_valid_explicit_token(token)
+        SessionContainer::try_scope_explicit_token(token, pk_range_id, topology)
     }
 
     /// Resolves the session token that should be sent on the next request.
