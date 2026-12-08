@@ -66,31 +66,24 @@ physical partition identity. Cache-only lookup does not wait for an in-progress
 metadata fetch. Missing optional topology leaves gateway routing by logical key
 unchanged.
 
-Network-backed resolution remains necessary for eligible per-partition circuit
-breaking or automatic failover, and for Gateway 2.0 automatic session-token
-scoping when a cached token must be sent. The decision uses effective routing
-flags, read/write eligibility, region count, transport availability, and session
-options. Explicit session tokens retain their existing precedence. PPCB is
+Network-backed planning remains necessary for eligible per-partition circuit
+breaking or automatic failover. The decision uses effective routing flags,
+read/write eligibility, and region count. PPCB is
 enabled by default, so lazy mode can still load topology for a multi-region
 point read.
 
-Session-scoping demand considers eligible read/write destinations and effective
-region exclusions. If routing adopts Gateway 2.0 after cache-only resolution,
-an unresolved logical request with an automatic session token stays on classic
-Gateway so it can send the composite token. This also applies to retry and
-hedge routing; subsequent pages can resolve identity for Gateway 2.0 normally.
-Explicit compound tokens use target-lineage scoping on both gateways; see
+Automatic tokens and explicit compound tokens use the same target-lineage scoping on both gateways; see
 [session consistency](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0026-session-consistency.md#4-request-path--token-resolution)
 for the selection and refresh rules.
 Inapplicable tokens are stripped without session-related metadata I/O.
 Applicable tokens use cached progress when possible, with at most one lookup
 or refresh per pipeline call, shared by retries and hedges and bounded by its deadline.
-Required load errors propagate; if safe progress remains unavailable, Session reads
-omit the token and use Eventual.
+Automatic load errors omit the token without changing consistency; explicit load
+errors propagate, and explicit Session reads without safe progress use Eventual.
 Single-range explicit tokens do not cause this lookup.
 
-The same decision applies during planning and before each page, using current
-feature and session state. Optional logical-identity recovery invalidates stale
+Session-only loading happens in the operation pipeline, not during planning.
+Optional logical-identity recovery invalidates stale
 topology without fetching it; required topology recovery retains its refresh
 behavior. Cross-partition and prefix queries, fan-out change feed, explicit
 range resolution, and eager container construction continue to load topology.

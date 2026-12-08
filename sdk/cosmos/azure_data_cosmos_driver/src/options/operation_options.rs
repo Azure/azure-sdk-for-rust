@@ -101,16 +101,11 @@ pub struct OperationOptions {
     ///
     /// Explicit tokens are independent of this option but require effective Session
     /// consistency and a read, batch, or multi-write request. Otherwise, they are
-    /// stripped without session-related metadata loading. Both gateways send valid
-    /// target-partition progress from compound tokens, ignoring invalid unrelated segments. When
-    /// the target is unresolved or caller progress is missing and a token range
-    /// ID is unknown, one topology lookup or refresh is attempted. Known retired
-    /// IDs do not trigger refreshes. The budget applies separately to each page
-    /// and fan-out partition request, shared by retries and hedges.
-    /// Unresolved or ambiguous progress is omitted and Session reads use Eventual,
-    /// without a read-your-writes guarantee. Topology-loading failures return errors.
-    /// Explicit-token scoping does not read or update the session cache; response
-    /// tokens are still captured unless automatic capture is disabled.
+    /// stripped without session-related metadata loading. Both gateways use the
+    /// same target-partition scoping rules for automatic and explicit
+    /// [`SessionToken`](crate::models::SessionToken) values.
+    /// Explicit scoping never reads or updates the automatic cache; this option
+    /// still controls response-token capture.
     pub session_capturing_disabled: Option<bool>,
 
     /// Maximum number of session-consistency retries on 404/1002 errors.

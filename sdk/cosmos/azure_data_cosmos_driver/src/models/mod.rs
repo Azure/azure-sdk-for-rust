@@ -854,13 +854,14 @@ impl AsRef<str> for OperationType {
 /// Both gateways scope compound tokens to the target partition and its known
 /// parents. Invalid unrelated segments do not suppress valid target progress.
 /// Whitespace around range IDs and values is ignored.
-/// When no usable progress is available, topology is loaded or refreshed only if
-/// the target is unresolved or the token names an unknown range ID. Known retired
+/// Topology is loaded or refreshed when the target is unresolved or a token names
+/// an unknown range ID, even when target progress exists. Known retired
 /// IDs do not trigger a refresh. One lookup or refresh is allowed per page and
 /// fan-out partition request, shared by retries and hedges.
-/// Unresolved or ambiguous progress is omitted and Session reads use Eventual.
+/// Unresolved or ambiguous progress is omitted. Explicit Session reads use Eventual;
+/// automatic omission leaves consistency unchanged.
 /// Transport retries preserve that attempt's token and consistency decision.
-/// Unknown descendants are not forwarded, even if they contain newer progress.
+/// Automatic topology-loading errors omit the token; explicit loading errors propagate.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);
 

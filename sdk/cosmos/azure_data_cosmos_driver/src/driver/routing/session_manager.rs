@@ -96,7 +96,7 @@ impl SessionManager {
         self.resolve_session_token_with_parents(operation, user_token, pk_range_id, &[])
     }
 
-    /// Scopes classic Gateway tokens only when topology accounts for all cached progress.
+    /// Scopes cached progress to the target and known parents on either gateway.
     pub(crate) fn resolve_gateway_session_token(
         &self,
         operation: &CosmosOperation,

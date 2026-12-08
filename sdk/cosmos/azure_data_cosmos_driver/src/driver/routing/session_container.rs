@@ -110,6 +110,14 @@ impl SessionContainer {
             }
         }
 
+        Self::build_scoped_token(&tokens, &range.id, &sources)
+    }
+
+    fn build_scoped_token(
+        tokens: &HashMap<String, SessionTokenValue>,
+        target: &str,
+        sources: &[String],
+    ) -> Result<Option<SessionToken>, ScopingError> {
         let mut kind = None;
         for value in sources.iter().filter_map(|id| tokens.get(id)) {
             let current = std::mem::discriminant(value);
@@ -118,7 +126,7 @@ impl SessionContainer {
             }
             kind = Some(current);
         }
-        Ok(Self::build_parent_token(&tokens, &range.id, &sources))
+        Ok(Self::build_parent_token(tokens, target, sources))
     }
 
     /// Builds a composite session token string from the cached inner state.
@@ -259,13 +267,17 @@ impl SessionContainer {
         merged.map(|token| SessionToken::new(format!("{partition_key_range_id}:{token}")))
     }
 
-    /// Validates topology and selects the classic Gateway token under the same session-cache lock.
+    /// Scopes cached progress to the target lineage using the shared merge rules.
     pub(crate) fn resolve_session_token_for_gateway(
         &self,
         container: &ContainerReference,
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
     ) -> Option<SessionToken> {
+        let range = topology?.range(partition_key_range_id?)?;
+        if range.status != PartitionKeyRangeStatus::Online {
+            return None;
+        }
         let guard = self.inner.read().unwrap_or_else(|error| error.into_inner());
         let rid = if guard
             .tokens
@@ -277,28 +289,11 @@ impl SessionContainer {
             guard.name_to_rid.get(index_path(container))?.as_str()
         };
         let tokens = guard.tokens.get(rid)?;
-        let composite = || Self::build_composite_token(&guard, rid);
-        let Some((map, range)) = topology.and_then(|map| {
-            partition_key_range_id
-                .and_then(|id| map.range(id))
-                .map(|range| (map, range))
-        }) else {
-            return composite();
-        };
-        // A newly observed child can contradict a cached parent even when refresh falls back to an old map.
-        if tokens
-            .keys()
-            .any(|id| map.range(id).is_none() && !map.is_gone(id))
-        {
-            return composite();
-        }
-        tokens
-            .get(&range.id)
-            .map(|token| SessionToken::new(format!("{}:{token}", range.id)))
-            .or_else(|| {
-                Self::build_parent_token(tokens, &range.id, range.parents.as_deref().unwrap_or(&[]))
-            })
-            .or_else(composite)
+        let mut sources = range.parents.clone().unwrap_or_default();
+        sources.push(range.id.clone());
+        Self::build_scoped_token(tokens, &range.id, &sources)
+            .ok()
+            .flatten()
     }
 
     /// Stores (or merges) a session token for a given container.
@@ -515,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_compound_scoping_merges_all_required_parent_and_child_progress() {
+    fn automatic_and_explicit_scoping_merge_all_parent_and_child_progress() {
         let map = topology(serde_json::json!([
             {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0","1"]}
         ]));
@@ -533,11 +528,25 @@ mod tests {
                 Ok(Some(SessionToken::new(expected)))
             );
             assert_eq!(token.as_str(), original);
+            let cache = SessionContainer::new();
+            let container = test_container("db", "coll", "rid");
+            cache.set_session_token(&container, original);
+            assert_eq!(
+                cache.resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
+                Some(SessionToken::new(expected)),
+            );
         }
         let mixed = SessionToken::new("0:100,1:1#10#2=9");
         assert_eq!(
             SessionContainer::try_scope_explicit_token(&mixed, Some("2"), Some(&map)),
             Err(ScopingError::UnsafeScoping)
+        );
+        let cache = SessionContainer::new();
+        let container = test_container("db", "coll", "rid");
+        cache.set_session_token(&container, mixed.as_str());
+        assert_eq!(
+            cache.resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
+            None,
         );
     }
 
