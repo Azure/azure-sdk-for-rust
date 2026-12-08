@@ -851,17 +851,18 @@ impl AsRef<str> for OperationType {
 ///
 /// Tokens require effective Session consistency and a read, batch, or multi-write request.
 /// Otherwise, they are stripped without session-related metadata loading.
-/// Both gateways scope compound tokens to the target partition and its known
-/// parents. Invalid unrelated segments do not suppress valid target progress.
+/// Both gateways scope range-prefixed tokens, whether single or compound, to the target
+/// partition and its known parents. Invalid unrelated segments do not suppress valid target progress.
 /// Whitespace around range IDs and values is ignored.
-/// Topology is loaded or refreshed when the target is unresolved or a token names
-/// an unknown range ID, even when target progress exists. Known retired
-/// IDs do not trigger a refresh. One lookup or refresh is allowed per page and
+/// The target lineage is selected before its values are validated. Topology is loaded
+/// or refreshed only when the target is unresolved or its lineage has no progress.
+/// Unrelated or unknown range IDs do not block usable progress. One lookup or refresh is allowed per page and
 /// fan-out partition request, shared by retries and hedges.
-/// Unresolved or ambiguous progress is omitted. Explicit Session reads use Eventual;
-/// automatic omission leaves consistency unchanged.
+/// Unresolved or ambiguous progress, including after a topology-loading failure,
+/// is omitted with a structured fallback diagnostic. Session reads then use Eventual.
 /// Transport retries preserve that attempt's token and consistency decision.
-/// Automatic topology-loading errors omit the token; explicit loading errors propagate.
+/// Cancellation and exhausted end-to-end deadlines still fail the operation.
+/// Single range-local values without a range ID are passed through without loading topology.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);
 

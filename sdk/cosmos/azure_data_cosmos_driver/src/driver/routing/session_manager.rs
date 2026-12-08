@@ -87,6 +87,7 @@ impl SessionManager {
     ///    request), fall back to the full composite cached by container.
     ///
     /// Returns `None` if no token is available or the operation has no container.
+    #[cfg(test)]
     pub(crate) fn resolve_session_token(
         &self,
         operation: &CosmosOperation,
@@ -97,21 +98,26 @@ impl SessionManager {
     }
 
     /// Scopes cached progress to the target and known parents on either gateway.
-    pub(crate) fn resolve_gateway_session_token(
+    pub(crate) fn try_resolve_gateway_session_token(
         &self,
         operation: &CosmosOperation,
         user_token: Option<&SessionToken>,
         pk_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
-    ) -> Option<SessionToken> {
+    ) -> Result<Option<SessionToken>, ScopingError> {
         if let Some(token) = user_token {
-            return Some(token.clone());
+            return Ok(Some(token.clone()));
         }
-        self.container.resolve_session_token_for_gateway(
-            operation.container()?,
-            pk_range_id,
-            topology,
-        )
+        let Some(container) = operation.container() else {
+            return Ok(None);
+        };
+        self.container
+            .try_resolve_session_token_for_gateway(container, pk_range_id, topology)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composite_token_build_count(&self) -> u64 {
+        self.container.composite_token_build_count()
     }
 
     /// Checks whether automatic session resolution has any cached token to scope.
@@ -122,6 +128,7 @@ impl SessionManager {
     }
 
     /// Resolves a scoped token, falling back to parent vectors after a split.
+    #[cfg(test)]
     pub(crate) fn resolve_session_token_with_parents(
         &self,
         operation: &CosmosOperation,

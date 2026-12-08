@@ -72,16 +72,15 @@ read/write eligibility, and region count. PPCB is
 enabled by default, so lazy mode can still load topology for a multi-region
 point read.
 
-Automatic tokens and explicit compound tokens use the same target-lineage scoping on both gateways; see
+Both gateways scope automatic and range-prefixed explicit tokens to target-lineage progress; see
 [session consistency](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0026-session-consistency.md#4-request-path--token-resolution)
-for the selection and refresh rules.
-Inapplicable tokens are stripped without session-related metadata I/O.
-Applicable tokens use cached progress when possible, with at most one lookup
-or refresh per pipeline call, shared by retries and hedges and bounded by its deadline.
-Automatic load errors omit the token without changing consistency; explicit load
-and refresh errors propagate without evicting usable cached topology.
-Explicit Session reads without safe progress use Eventual.
-Single-range explicit tokens do not cause this lookup.
+for details.
+Missing target-lineage progress allows one deadline-bound lookup or refresh per pipeline call,
+shared by retries and hedges; usable progress avoids refresh despite unrelated IDs.
+Unsafe or unavailable progress, including topology-loading failures, uses structured fallback:
+omit the token and use Eventual for Session reads without discarding usable cached topology.
+Cancellation and exhausted end-to-end deadlines still fail.
+Inapplicable tokens and single range-local values without a range ID cause no session-only lookup.
 
 Session-only loading happens in the operation pipeline, not during planning.
 Optional logical-identity recovery invalidates stale

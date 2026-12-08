@@ -35,6 +35,8 @@ pub(crate) struct SessionContainer {
 
 #[derive(Debug, Default)]
 struct SessionContainerInner {
+    #[cfg(test)]
+    composite_token_builds: std::sync::atomic::AtomicU64,
     /// `collection_rid → (pk_range_id → SessionTokenValue)`
     tokens: HashMap<ResourceId, HashMap<String, SessionTokenValue>>,
     /// `collection_name_path → collection_rid` (name path = `dbs/{db}/colls/{coll}`)
@@ -132,10 +134,15 @@ impl SessionContainer {
     /// Builds a composite session token string from the cached inner state.
     ///
     /// Segments are sorted by partition-key-range ID for deterministic output.
+    #[cfg(any(test, feature = "unstable_dtx"))]
     fn build_composite_token(
         inner: &SessionContainerInner,
         collection_rid: &str,
     ) -> Option<SessionToken> {
+        #[cfg(test)]
+        inner
+            .composite_token_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pk_map = inner.tokens.get(collection_rid)?;
         if pk_map.is_empty() {
             return None;
@@ -152,6 +159,7 @@ impl SessionContainer {
 
     /// Resolves a session token for the given container, trying first by RID
     /// then falling back to name-based resolution.
+    #[cfg(any(test, feature = "unstable_dtx"))]
     pub(crate) fn resolve_session_token(
         &self,
         container: &ContainerReference,
@@ -197,6 +205,7 @@ impl SessionContainer {
     /// (`"Session token specified is invalid."`), so a partition-scoped request
     /// must carry only its own range's token. Returns `None` when no token has
     /// been cached for that range yet (the request is then sent without one).
+    #[cfg(any(test, feature = "unstable_dtx"))]
     pub(crate) fn resolve_session_token_for_range(
         &self,
         container: &ContainerReference,
@@ -223,6 +232,7 @@ impl SessionContainer {
     /// If the target range has no token, parent ranges are merged and emitted
     /// using the target range ID. This mirrors the gateway's parent walk for
     /// freshly split children.
+    #[cfg(any(test, feature = "unstable_dtx"))]
     pub(crate) fn resolve_session_token_for_partition_key_range(
         &self,
         container: &ContainerReference,
@@ -268,15 +278,17 @@ impl SessionContainer {
     }
 
     /// Scopes cached progress to the target lineage using the shared merge rules.
-    pub(crate) fn resolve_session_token_for_gateway(
+    pub(crate) fn try_resolve_session_token_for_gateway(
         &self,
         container: &ContainerReference,
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
-    ) -> Option<SessionToken> {
-        let range = topology?.range(partition_key_range_id?)?;
+    ) -> Result<Option<SessionToken>, ScopingError> {
+        let range = topology
+            .and_then(|map| partition_key_range_id.and_then(|id| map.range(id)))
+            .ok_or(ScopingError::UnsafeScoping)?;
         if range.status != PartitionKeyRangeStatus::Online {
-            return None;
+            return Err(ScopingError::UnsafeScoping);
         }
         let guard = self.inner.read().unwrap_or_else(|error| error.into_inner());
         let rid = if guard
@@ -286,14 +298,26 @@ impl SessionContainer {
         {
             container.rid()
         } else {
-            guard.name_to_rid.get(index_path(container))?.as_str()
+            let Some(rid) = guard.name_to_rid.get(index_path(container)) else {
+                return Ok(None);
+            };
+            rid.as_str()
         };
-        let tokens = guard.tokens.get(rid)?;
+        let Some(tokens) = guard.tokens.get(rid) else {
+            return Ok(None);
+        };
         let mut sources = range.parents.clone().unwrap_or_default();
         sources.push(range.id.clone());
         Self::build_scoped_token(tokens, &range.id, &sources)
-            .ok()
-            .flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composite_token_build_count(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap()
+            .composite_token_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Stores (or merges) a session token for a given container.
@@ -532,7 +556,9 @@ mod tests {
             let container = test_container("db", "coll", "rid");
             cache.set_session_token(&container, original);
             assert_eq!(
-                cache.resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
+                cache
+                    .try_resolve_session_token_for_gateway(&container, Some("2"), Some(&map))
+                    .unwrap(),
                 Some(SessionToken::new(expected)),
             );
         }
@@ -545,8 +571,8 @@ mod tests {
         let container = test_container("db", "coll", "rid");
         cache.set_session_token(&container, mixed.as_str());
         assert_eq!(
-            cache.resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
-            None,
+            cache.try_resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
+            Err(ScopingError::UnsafeScoping),
         );
     }
 

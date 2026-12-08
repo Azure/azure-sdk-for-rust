@@ -165,12 +165,15 @@ fn resolve_session_token_for_attempt(
 ) -> Option<SessionToken> {
     let user_token = operation.request_headers().session_token.as_ref();
     let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    session_manager.resolve_gateway_session_token(
-        operation,
-        user_token,
-        target.as_deref(),
-        overrides.session_token_routing_map.as_deref(),
-    )
+    session_manager
+        .try_resolve_gateway_session_token(
+            operation,
+            user_token,
+            target.as_deref(),
+            overrides.session_token_routing_map.as_deref(),
+        )
+        .ok()
+        .flatten()
 }
 
 enum AttemptSessionToken {
@@ -232,6 +235,10 @@ struct SessionTopologyRefresh {
     deadline: Option<Instant>,
 }
 
+fn explicit_session_token_needs_scoping(token: &SessionToken) -> bool {
+    token.as_str().contains([':', ','])
+}
+
 async fn load_session_topology(
     driver: &CosmosDriver,
     operation: &CosmosOperation,
@@ -250,22 +257,17 @@ async fn load_session_topology(
         return Ok(());
     }
     let explicit = operation.request_headers().session_token.as_ref();
-    let automatic = explicit
-        .is_none()
-        .then(|| {
-            automatic
-                .filter(|manager| manager.has_session_token(operation))
-                .and_then(|manager| manager.resolve_session_token(operation, None, None))
-        })
-        .flatten();
-    let Some(token) = explicit.or(automatic.as_ref()) else {
+    let automatic = automatic
+        .filter(|_| explicit.is_none())
+        .filter(|manager| manager.has_session_token(operation));
+    if explicit.is_none() && automatic.is_none() {
         return Ok(());
-    };
-    if explicit.is_some() && !token.as_str().contains(',') {
+    }
+    if explicit.is_some_and(|token| !explicit_session_token_needs_scoping(token)) {
         return Ok(());
     }
     let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    if overrides
+    let target_resolved = overrides
         .session_token_routing_map
         .as_ref()
         .is_some_and(|map| {
@@ -273,14 +275,27 @@ async fn load_session_topology(
                 .as_deref()
                 .and_then(|id| map.range(id))
                 .is_some_and(|range| range.status == PartitionKeyRangeStatus::Online)
-                && token
-                    .as_str()
-                    .split(',')
-                    .filter_map(|segment| segment.trim().split_once(':'))
-                    .all(|(id, _)| map.range(id.trim()).is_some() || map.is_gone(id.trim()))
-        })
-    {
-        return Ok(());
+        });
+    if target_resolved {
+        let scoped = if let Some(token) = explicit {
+            SessionManager::try_scope_explicit_token(
+                token,
+                target.as_deref(),
+                overrides.session_token_routing_map.as_deref(),
+            )
+        } else if let Some(manager) = automatic {
+            manager.try_resolve_gateway_session_token(
+                operation,
+                None,
+                target.as_deref(),
+                overrides.session_token_routing_map.as_deref(),
+            )
+        } else {
+            return Ok(());
+        };
+        if !matches!(scoped, Ok(None)) {
+            return Ok(());
+        }
     }
     let Some(container) = operation.container() else {
         return Ok(());
@@ -297,11 +312,21 @@ async fn load_session_topology(
         .await
     {
         Ok(map) => overrides.session_token_routing_map = map,
-        Err(error) if explicit.is_none() => {
-            tracing::warn!(%error, "automatic session topology unavailable; omitting session token");
+        Err(error)
+            if matches!(
+                error.status().sub_status(),
+                Some(
+                    crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT
+                        | crate::error::status_codes::substatus::CLIENT_FFI_OPERATION_CANCELLED
+                )
+            ) =>
+        {
+            return Err(error)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "session topology unavailable; using structured fallback");
             overrides.session_token_routing_map = None;
         }
-        Err(error) => return Err(error),
     }
     Ok(())
 }
@@ -343,8 +368,8 @@ fn explicit_session_target_id(
     routing_map.range(id).map(|range| range.id.clone())
 }
 
-/// Scopes caller compound progress to an attempt's physical range for either gateway.
-fn scope_explicit_compound_token(
+/// Scopes caller range-prefixed progress to an attempt's physical range for either gateway.
+fn scope_explicit_session_token(
     operation: &CosmosOperation,
     token: &SessionToken,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
@@ -375,8 +400,8 @@ fn prepare_session_token_for_attempt(
         if !session_applicable {
             return AttemptSessionToken::Resolved(None);
         }
-        if token.as_str().contains(',') {
-            return scope_explicit_compound_token(
+        if explicit_session_token_needs_scoping(token) {
+            return scope_explicit_session_token(
                 operation,
                 token,
                 partition_key_range_id,
@@ -385,19 +410,24 @@ fn prepare_session_token_for_attempt(
         }
         return AttemptSessionToken::Resolved(Some(token.clone()));
     }
-    AttemptSessionToken::Resolved(
-        automatic_resolution_active
-            .then(|| {
-                resolve_session_token_for_attempt(
-                    session_manager,
-                    operation,
-                    transport_mode,
-                    partition_key_range_id,
-                    overrides,
-                )
-            })
-            .flatten(),
-    )
+    let resolved = automatic_resolution_active
+        .then(|| {
+            resolve_session_token_for_attempt(
+                session_manager,
+                operation,
+                transport_mode,
+                partition_key_range_id,
+                overrides,
+            )
+        })
+        .flatten();
+    match resolved {
+        Some(token) => AttemptSessionToken::Resolved(Some(token)),
+        None if automatic_resolution_active && session_manager.has_session_token(operation) => {
+            AttemptSessionToken::CannotScope
+        }
+        None => AttemptSessionToken::Resolved(None),
+    }
 }
 
 fn unresolved_session_response_range<'a>(
@@ -410,7 +440,7 @@ fn unresolved_session_response_range<'a>(
             .request_headers()
             .session_token
             .as_ref()
-            .is_some_and(|token| token.as_str().contains(',')))
+            .is_some_and(explicit_session_token_needs_scoping))
     .then_some(response_range)
 }
 
@@ -5960,7 +5990,7 @@ mod tests {
     }
 
     #[test]
-    fn non_compound_tokens_and_disabled_automatic_resolution_keep_existing_behavior() {
+    fn range_local_tokens_and_disabled_automatic_resolution_keep_existing_behavior() {
         let manager = SessionManager::new();
         let operation = CosmosOperation::read_item(ItemReference::from_name(
             &test_container(),
@@ -5988,7 +6018,7 @@ mod tests {
             ]))),
             ..Default::default()
         };
-        for original in ["0:1#10", "opaque", ""] {
+        for original in ["1#120", "opaque", ""] {
             let operation = operation.clone().with_session_token(original);
             for (mode, range, overrides) in [
                 (
@@ -6001,7 +6031,7 @@ mod tests {
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
                     &manager, &operation, mode, range, overrides, false, true,
                 ) else {
-                    panic!("single explicit tokens must keep existing passthrough behavior");
+                    panic!("range-local explicit tokens must keep existing passthrough behavior");
                 };
                 assert_eq!(token.as_str(), original);
             }

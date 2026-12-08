@@ -234,8 +234,7 @@ per-operation tokens remain authoritative on every topology.
 
 `session_capturing_disabled` is a single switch that turns off *both* automatic
 halves — no cache-based attach and no capture. Explicit per-operation tokens
-remain operation headers and are written directly to the transport request;
-they do not depend on the guarded automatic resolver (see §4).
+do not depend on automatic resolution (see §4).
 
 The partition topology cache is always present. Its configured load mode changes
 whether topology is primed during container resolution or fetched when first
@@ -253,37 +252,39 @@ Inapplicable explicit tokens are stripped without session-related metadata I/O.
 The shared attempt resolver applies this precedence for both sequential and
 hedged requests:
 
-1. **Caller-supplied progress wins.** Both gateways merge compound-token progress
+1. **Caller-supplied progress wins.** Both gateways merge range-prefixed progress
    for the target and its known parents, ignoring unrelated segments.
    The original token is retained for
    retries, hedges, and pages; cached progress is never substituted.
 2. **Automatic progress** uses the same target and known-parent merge rules on
    both gateways. Never send the full cached composite as a fallback.
 
-These rules cover automatic cached progress and explicit compound tokens;
-explicit single tokens, including range-prefixed values, remain passthrough.
+These rules cover automatic cached progress and range-prefixed explicit tokens,
+whether single or compound. Single range-local values without a range ID remain
+passthrough and do not load topology.
 
-- **Refresh:** load or refresh when the target is unresolved or any token range
-  ID is unknown, even when target progress exists. Retired IDs count as known;
-  segments without `:` are ignored.
+- **Scope first:** select the target and known-parent progress, then validate
+  only those values. Unrelated or unknown IDs cannot block usable progress.
+- **Refresh:** load or refresh only when the target cannot be resolved or its
+  lineage has no progress.
   One cold lookup or warm forced refresh is allowed per pipeline call (each page
   and fan-out partition request), shared by retries and hedges and deadline-bound.
-  A persistent unknown ID costs one cheap refresh per call; concurrent callers share the refresh.
-- **Errors:** automatic load errors omit the token without changing consistency
-  or recording a fallback event. Explicit load errors propagate, including failed
-  warm refreshes; the previous routing map stays cached for other callers.
+  Later calls may try again; concurrent callers share the refresh.
+- **Errors:** topology-loading failures use the fallback below, retaining usable
+  cached topology. Cancellation and exhausted end-to-end deadlines still fail.
 - **Unsafe values:** malformed target-lineage values, duplicate relevant IDs or
   region fields, and mixed token kinds cannot be scoped and do not themselves
   trigger a refresh. Whitespace around IDs and values is ignored.
-- **Fallback:** omit unsafe or missing progress. Automatic omission leaves
-  consistency unchanged and records no fallback event. Explicit Session reads
-  use Eventual and record `compound_session_token_fallback` with
+- **Fallback:** both paths omit unsafe or missing progress and record
+  `compound_session_token_fallback`; Session reads use Eventual. The diagnostic records
   `session_downgraded_to_eventual` or `consistency_unchanged`, never token contents.
   Pipeline attempts re-evaluate the original token; transport retries within an
   attempt keep the same token, consistency, and fallback decision.
   Classic Session reads without a token were already effectively Eventual.
 - **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
   or updates the automatic session cache. That option still controls response capture.
+- **Stale parents:** usable old-parent progress avoids refresh even when the token
+  also names a newer child unknown to the snapshot.
 
 After refreshing, send any safe target-lineage progress available; unrelated
 or still-unknown IDs are never forwarded. No session-only metadata I/O occurs
@@ -346,7 +347,7 @@ and requests are *per region*. Three interactions follow:
   can be resolved.
 
 Cached session tokens are **never cleared** by routing decisions. Failover,
-hedging, and session retries all preserve the cache. The explicit compound-token
+hedging, and session retries all preserve the cache. The explicit-token
 fallback in §4 omits only the affected attempt's token and records
 `compound_session_token_fallback` in request diagnostics; it does not discard
 cached or caller-owned progress.
