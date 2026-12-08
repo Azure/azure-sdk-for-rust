@@ -4,13 +4,14 @@
 pub use crate::generated::clients::{BlobClient, BlobClientOptions};
 
 use crate::{
+    content_validation,
     generated::{
         clients::BlobClient as GeneratedBlobClient, models::BlobClientDownloadInternalOptions,
     },
     models::{
         BlobClientDownloadIntoResult, BlobClientDownloadOptions, BlobClientDownloadResult,
-        BlobClientUploadOptions, BlobClientUploadResult, BlobDownloadProperties, HttpRange,
-        StorageErrorCode,
+        BlobClientUploadOptions, BlobClientUploadResult, BlobDownloadProperties,
+        DownloadContentValidation, HttpRange, StorageErrorCode,
     },
     partitioned_transfer::{self, PartitionedDownloadBehavior},
     AppendBlobClient, BlockBlobClient, PageBlobClient,
@@ -21,11 +22,16 @@ use azure_core::{
     error::ErrorKind,
     http::{
         policies::{auth::BearerTokenAuthorizationPolicy, Policy},
-        AsyncRawResponse, Etag, NoFormat, Pipeline, RequestContent, StatusCode, Url, UrlExt,
+        AsyncRawResponse, ClientMethodOptions, Etag, NoFormat, Pipeline, RequestContent,
+        StatusCode, Url, UrlExt,
     },
-    tracing, Bytes, Result,
+    tracing, Bytes, Error, Result,
 };
-use std::{ops::Range, sync::Arc};
+use futures::TryStreamExt;
+use std::{num::NonZero, ops::Range, sync::Arc};
+
+const KB: u64 = 1024;
+const MB: u64 = 1024 * KB;
 
 impl BlobClient {
     /// Creates a new BlobClient from a blob URL.
@@ -187,21 +193,20 @@ impl BlobClient {
         &self,
         options: Option<BlobClientDownloadOptions<'_>>,
     ) -> Result<BlobClientDownloadResult> {
-        let options = options.unwrap_or_default();
-        let parallel = options
-            .parallel
-            .unwrap_or_else(crate::partitioned_transfer::defaults::default_concurrency);
-        let partition_size = options
-            .partition_size
-            .unwrap_or(crate::partitioned_transfer::defaults::DEFAULT_DOWNLOAD_PARTITION_SIZE);
-        let range = options.range.clone();
+        let OrganizedDownloadOptions {
+            options,
+            parallel,
+            partition_size,
+            range,
+            content_validation,
+        } = organize_download_options(options.unwrap_or_default())?;
         let inner_client = GeneratedBlobClient {
             endpoint: self.endpoint.clone(),
             pipeline: self.pipeline.clone(),
             version: self.version.clone(),
             tracer: self.tracer.clone(),
         };
-        let behavior = BlobClientDownloadBehavior::new(inner_client, options.into());
+        let behavior = BlobClientDownloadBehavior::new(inner_client, options, content_validation);
         let response =
             partitioned_transfer::download(range, parallel, partition_size, Arc::new(behavior))
                 .await?;
@@ -231,21 +236,20 @@ impl BlobClient {
         buffer: &mut [u8],
         options: Option<BlobClientDownloadOptions<'_>>,
     ) -> Result<BlobClientDownloadIntoResult> {
-        let options = options.unwrap_or_default();
-        let parallel = options
-            .parallel
-            .unwrap_or_else(crate::partitioned_transfer::defaults::default_concurrency);
-        let partition_size = options
-            .partition_size
-            .unwrap_or(crate::partitioned_transfer::defaults::DEFAULT_DOWNLOAD_PARTITION_SIZE);
-        let range = options.range.clone();
+        let OrganizedDownloadOptions {
+            options,
+            parallel,
+            partition_size,
+            range,
+            content_validation,
+        } = organize_download_options(options.unwrap_or_default())?;
         let inner_client = GeneratedBlobClient {
             endpoint: self.endpoint.clone(),
             pipeline: self.pipeline.clone(),
             version: self.version.clone(),
             tracer: self.tracer.clone(),
         };
-        let behavior = BlobClientDownloadBehavior::new(inner_client, options.into());
+        let behavior = BlobClientDownloadBehavior::new(inner_client, options, content_validation);
         let (_, headers, len) = partitioned_transfer::download_into(
             buffer,
             range,
@@ -304,11 +308,20 @@ impl BlobClient {
 struct BlobClientDownloadBehavior<'a> {
     client: GeneratedBlobClient,
     options: BlobClientDownloadInternalOptions<'a>,
+    content_validation: DownloadContentValidation,
 }
 
 impl<'a> BlobClientDownloadBehavior<'a> {
-    fn new(client: GeneratedBlobClient, options: BlobClientDownloadInternalOptions<'a>) -> Self {
-        Self { client, options }
+    fn new(
+        client: GeneratedBlobClient,
+        options: BlobClientDownloadInternalOptions<'a>,
+        content_validation: DownloadContentValidation,
+    ) -> Self {
+        Self {
+            client,
+            options,
+            content_validation,
+        }
     }
 }
 
@@ -319,6 +332,7 @@ impl PartitionedDownloadBehavior for BlobClientDownloadBehavior<'_> {
         range: Option<Range<usize>>,
         etag_lock: Option<Etag>,
     ) -> Result<AsyncRawResponse> {
+        const SM_TYPE: &str = "XSM/1.0; properties=crc64";
         let mut opt = self.options.clone();
         opt.range = range.map(HttpRange::from);
         if let Some(etag) = etag_lock {
@@ -328,9 +342,113 @@ impl PartitionedDownloadBehavior for BlobClientDownloadBehavior<'_> {
             opt.if_unmodified_since = None;
             opt.if_tags = None;
         }
-        self.client
-            .download_internal(Some(opt))
-            .await
-            .map(AsyncRawResponse::from)
+        if let DownloadContentValidation::Crc64Nvme | DownloadContentValidation::Auto =
+            self.content_validation
+        {
+            match &opt.range {
+                Some(range) if range.length().map(|len| len <= 4 * MB).unwrap_or(false) => {
+                    opt.range_get_content_crc64 = Some(true)
+                }
+                _ => opt.structured_body_type = Some(SM_TYPE.into()),
+            }
+        }
+        let response = self.client.download_internal(Some(opt)).await?;
+        if let Some(structured_body_type) = response
+            .headers()
+            .get_optional_str(&"x-ms-structured-body".into())
+        {
+            if structured_body_type != SM_TYPE {
+                return Err(Error::with_message(
+                    ErrorKind::Other,
+                    format!(
+                        "Unexpected structured body type: {structured_body_type}. Expected: {SM_TYPE}"
+                    ),
+                ));
+            }
+            let (status, headers, body) = response.deconstruct();
+            let decode_body = content_validation::structured_message::decode::decode(
+                body.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+                    .into_async_read(),
+            );
+            Ok(AsyncRawResponse::new(
+                status,
+                headers,
+                Box::pin(decode_body),
+            ))
+        } else {
+            Ok(response.into())
+        }
     }
+}
+
+struct OrganizedDownloadOptions<'a> {
+    options: BlobClientDownloadInternalOptions<'a>,
+    parallel: NonZero<usize>,
+    partition_size: NonZero<usize>,
+    range: Option<HttpRange>,
+    content_validation: DownloadContentValidation,
+}
+fn organize_download_options(
+    options: BlobClientDownloadOptions<'_>,
+) -> Result<OrganizedDownloadOptions<'static>> {
+    #[allow(deprecated, reason = "Accepting possible deprecated user input.")]
+    let content_validation = match (
+        options.content_validation,
+        &options.range_get_content_crc64,
+        &options.range_get_content_md5,
+    ) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            return Err(Error::with_message(
+                    ErrorKind::Other,
+                    "Cannot specify both content validation and a deprecated transactional CRC/MD5 header.",
+                ));
+        }
+        (Some(validation), None, None) => validation,
+        // if old options were provided, disable modern content validation.
+        // no headers will be altered and the old options will remain honored
+        (None, Some(_), _) | (None, _, Some(_)) => DownloadContentValidation::Disabled,
+        (None, None, None) => Default::default(),
+    };
+    let parallel = options
+        .parallel
+        .unwrap_or_else(crate::partitioned_transfer::defaults::default_concurrency);
+    let partition_size = options
+        .partition_size
+        .unwrap_or(crate::partitioned_transfer::defaults::DEFAULT_DOWNLOAD_PARTITION_SIZE);
+    let range = options.range;
+    #[allow(deprecated, reason = "Accepting possible deprecated user input.")]
+    let options = BlobClientDownloadInternalOptions {
+        encryption_algorithm: options.encryption_algorithm,
+        encryption_key: options.encryption_key,
+        encryption_key_sha256: options.encryption_key_sha256,
+        if_match: options.if_match,
+        if_modified_since: options.if_modified_since,
+        if_none_match: options.if_none_match,
+        if_tags: options.if_tags,
+        if_unmodified_since: options.if_unmodified_since,
+        lease_id: options.lease_id,
+        // requires into_owned due to BlobClientDownloadBehavior w/ 'static Behavior
+        method_options: ClientMethodOptions {
+            context: options.method_options.context.into_owned(),
+        },
+        // handled dynamically per-request in BlobClientDownloadBehavior
+        range: None,
+        // already checked these are statically good to go if Some
+        range_get_content_crc64: options.range_get_content_crc64,
+        range_get_content_md5: options.range_get_content_md5,
+        snapshot: options.snapshot,
+        // handled dynamically per-request in BlobClientDownloadBehavior
+        structured_body_type: None,
+        timeout: options.timeout,
+        version_id: options.version_id,
+        // avoid `..Default::default()` to ensure new generated options are caught in future
+    };
+
+    Ok(OrganizedDownloadOptions {
+        options,
+        parallel,
+        partition_size,
+        range,
+        content_validation,
+    })
 }

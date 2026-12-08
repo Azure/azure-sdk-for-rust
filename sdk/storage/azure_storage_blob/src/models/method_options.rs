@@ -9,10 +9,7 @@ use azure_core::{
     time::OffsetDateTime,
 };
 
-use crate::models::{
-    AccessTier, BlobClientDownloadInternalOptions, EncryptionAlgorithmType, HttpRange,
-    ImmutabilityPolicyMode,
-};
+use crate::models::{AccessTier, EncryptionAlgorithmType, HttpRange, ImmutabilityPolicyMode};
 
 /// Options for managed content validation on uploads.
 #[derive(Clone, Default, SafeDebug)]
@@ -108,6 +105,11 @@ pub struct AppendBlobClientAppendBlockOptions<'a> {
 /// Options to be passed to `BlobClient::download()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientDownloadOptions<'a> {
+    /// Content validation options. Specifies how block content is validated during the transfer.
+    /// None is equivalent to Some([UploadContentValidation::Auto]). Set value to
+    /// Some([UploadContentValidation::Disabled]) to disable validation.
+    pub content_validation: Option<DownloadContentValidation>,
+
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -156,10 +158,18 @@ pub struct BlobClientDownloadOptions<'a> {
 
     /// When set to true and the request includes a Range header, the service returns the CRC64 hash for the range, as long as
     /// the range is less than or equal to 4 MiB in size.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use `content_validation` field instead. Operation will fail if both `range_get_content_crc64` and `content_validation` are `Some`."
+    )]
     pub range_get_content_crc64: Option<bool>,
 
     /// When set to true and specified together with the `Range` header, the service returns the MD5 hash for the range, as long
     /// as the range is less than or equal to 4 MiB in size.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use `content_validation` field instead. Operation will fail if both `range_get_content_md5` and `content_validation` are `Some`."
+    )]
     pub range_get_content_md5: Option<bool>,
 
     /// Specifies the snapshot of the blob.
@@ -170,34 +180,6 @@ pub struct BlobClientDownloadOptions<'a> {
 
     /// Specifies the version ID of the blob.
     pub version_id: Option<String>,
-}
-
-impl<'a> From<BlobClientDownloadOptions<'a>> for BlobClientDownloadInternalOptions<'_> {
-    fn from(value: BlobClientDownloadOptions) -> Self {
-        // Construct exhaustively to catch new options.
-        Self {
-            encryption_algorithm: value.encryption_algorithm,
-            encryption_key: value.encryption_key,
-            encryption_key_sha256: value.encryption_key_sha256,
-            if_match: value.if_match,
-            if_modified_since: value.if_modified_since,
-            if_none_match: value.if_none_match,
-            if_tags: value.if_tags,
-            if_unmodified_since: value.if_unmodified_since,
-            lease_id: value.lease_id,
-            // requires into_owned due to BlobClientDownloadBehavior w/ 'static Behavior
-            method_options: ClientMethodOptions {
-                context: value.method_options.context.into_owned(),
-            },
-            range: None,
-            range_get_content_crc64: value.range_get_content_crc64,
-            range_get_content_md5: value.range_get_content_md5,
-            snapshot: value.snapshot,
-            structured_body_type: None,
-            timeout: value.timeout,
-            version_id: value.version_id,
-        }
-    }
 }
 
 #[derive(Clone, Default, SafeDebug)]
