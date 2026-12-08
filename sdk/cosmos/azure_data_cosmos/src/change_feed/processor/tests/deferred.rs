@@ -56,7 +56,12 @@ pub(super) async fn controlled(
     let prime_clock = OwnershipTestClock::new(at - time::Duration::try_from(INTERVAL).unwrap());
     let prime_ownership = Arc::new(
         prime_clock
-            .start_with_mode(fixture.store.clone(), &fixture.namespace, "worker", mode)
+            .start_with_mode(
+                fixture.store.clone(),
+                &fixture.namespace,
+                "worker",
+                mode.to_driver(),
+            )
             .await?,
     );
     let primer = ChangeFeedProcessor::new(
@@ -74,7 +79,12 @@ pub(super) async fn controlled(
     let clock = OwnershipTestClock::new(at);
     let ownership = Arc::new(
         clock
-            .start_with_mode(fixture.store.clone(), &fixture.namespace, "worker", mode)
+            .start_with_mode(
+                fixture.store.clone(),
+                &fixture.namespace,
+                "worker",
+                mode.to_driver(),
+            )
             .await?,
     );
     let processor = ChangeFeedProcessor::new(
@@ -129,10 +139,12 @@ pub(super) async fn process(
     expected: &Order,
     at: OffsetDateTime,
 ) -> Result<()> {
+    let feed_range = batch.feed_range();
     let response = crate::driver_bridge::driver_response_to_cosmos_response(
         batch.take_response().expect("batch response"),
     );
     let diagnostics = response.diagnostics();
+    let headers = response.cosmos_headers().clone();
     let changes = crate::feed::change_feed_iterator::deserialize_change_feed_items::<
         ChangeFeedItem<Order>,
     >(response)?;
@@ -157,7 +169,8 @@ pub(super) async fn process(
         assert_ne!(metadata.time_to_live_expired(), Some(true));
         assert!(changes[0].previous().is_none());
     }
-    let context = ChangeFeedProcessorContext::for_testing(batch.lease_id(), diagnostics);
+    let context =
+        ChangeFeedProcessorContext::for_testing(batch.lease_id(), diagnostics, headers, feed_range);
     handle(context, changes).await?;
     batch.acknowledge(Some(at)).await
 }

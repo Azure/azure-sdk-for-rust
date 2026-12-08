@@ -125,13 +125,16 @@ Applications never manage receipts or supply continuation tokens.
 Ownership and completion semantics are required.
 
 The SDK takes ownership of the raw response through `take_response()` (avoiding
-header cloning and freeing the raw JSON buffer before the callback runs) and
-deserializes `Vec<ChangeFeedItem<T>>` once without losing `current()`,
-`previous()`, or `metadata()`. `lease_id()` is synchronous. If a `200 OK` page
-deserializes to zero items, the SDK skips invoking the application handler and
-acknowledges the batch with `processed_at = None`. For a nonempty page, it
-invokes and awaits the handler. Neither decoding nor the callback holds a lease
-mutation lock.
+header cloning and freeing the raw JSON buffer before the callback runs), captures
+its diagnostics and `ResponseHeaders`, reads the lease's `FeedRange` via
+`batch.feed_range()`, and deserializes `Vec<ChangeFeedItem<T>>` once without
+losing `current()`, `previous()`, or `metadata()`. `lease_id()` and
+`feed_range()` are synchronous. If a `200 OK` page deserializes to zero items,
+the SDK skips invoking the application handler and acknowledges the batch with
+`processed_at = None`. For a nonempty page, it invokes and awaits the handler
+with `ChangeFeedProcessorContext` (`lease_token()`, `diagnostics()`, `headers()`,
+and `feed_range()`). Neither decoding nor the callback holds a lease mutation
+lock.
 
 After the entire callback succeeds, the SDK acknowledges the batch with its
 UTC completion time. The illustrative operation

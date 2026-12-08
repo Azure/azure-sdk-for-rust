@@ -1266,6 +1266,8 @@ pub mod feed {
     #[cfg(feature = "unstable_change_feed_processor")]
     impl ChangeFeedProcessorContext {
         pub fn diagnostics(&self) -> &DiagnosticsContext;
+        pub fn feed_range(&self) -> &FeedRange;
+        pub fn headers(&self) -> &ResponseHeaders;
         pub fn lease_token(&self) -> &str;
     }
     #[cfg(feature = "unstable_change_feed_processor")]

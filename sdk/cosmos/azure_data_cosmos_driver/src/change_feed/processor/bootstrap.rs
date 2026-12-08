@@ -99,7 +99,7 @@ pub async fn bootstrap_workload(
 }
 
 /// Resolves the monitored container (refreshing if recreated) and computes the escaped
-/// workload identity string (`workload_account_dbrid_containerrid`).
+/// workload identity string (`workload_account_db_rid_container_rid`).
 pub(super) async fn resolve_workload_identity(
     driver: &CosmosDriver,
     container: &ContainerReference,
@@ -180,7 +180,7 @@ pub(crate) async fn bootstrap_with_identity(
     Ok((lease_store, workload_identity))
 }
 
-/// Encodes the escaped `_`-joined workload namespace (`workload_account_dbrid_containerrid`).
+/// Encodes the escaped `_`-joined workload namespace (`workload_account_db_rid_container_rid`).
 pub(super) fn workload_identity(
     workload: &str,
     account_id: &str,

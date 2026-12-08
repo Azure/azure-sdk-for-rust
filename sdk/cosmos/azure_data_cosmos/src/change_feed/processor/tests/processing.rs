@@ -440,7 +440,7 @@ async fn checkpoint_retry_wait_deadline_preserves_known_safe_ownership() -> Resu
         let options = super::driver::processor::bootstrap::BootstrapOptions {
             workload_name: fixture.run.clone(),
             worker_name: "worker".into(),
-            feed_mode: ChangeFeedMode::LatestVersion,
+            feed_mode: ChangeFeedMode::LatestVersion.to_driver(),
             bootstrap_timeout: Duration::from_secs(120),
             verify_lease_coverage: false,
         };
@@ -1487,7 +1487,7 @@ impl Fixture {
                     bootstrap: super::driver::processor::bootstrap::BootstrapOptions {
                         workload_name: self.run.clone(),
                         worker_name: "worker".into(),
-                        feed_mode: mode,
+                        feed_mode: mode.to_driver(),
                         bootstrap_timeout: Duration::from_secs(120),
                         verify_lease_coverage: false,
                     },

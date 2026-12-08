@@ -63,15 +63,15 @@ tagged JSON schema with `record_type`:
 
 ## Specification index
 
-1. [`01-public-api-and-configuration.md`](./01-public-api-and-configuration.md) — SDK builder, processor lifecycle, estimator, context, and local validation.
-2. [`01a-lease-store-abstraction.md`](./01a-lease-store-abstraction.md) — Driver-owned `ChangeFeedLeaseStore` trait and error classification.
-3. [`02-workload-initialization.md`](./02-workload-initialization.md) — Workload identity, bootstrap locking, coverage matching, and coordination schema.
-4. [`03-single-lease-ownership.md`](./03-single-lease-ownership.md) — Acquisition, heartbeats, release, unified 30s operation bounds, and retries.
-5. [`04-single-batch-eager-processing.md`](./04-single-batch-eager-processing.md) — Round-robin polling, `304`/`200` handling, typed callbacks, and Eager checkpoints.
-6. [`05-shutdown-and-restart.md`](./05-shutdown-and-restart.md) — Cancellation admission, cleanup ordering, lifecycle transitions, and restart.
-7. [`06-topology-changes.md`](./06-topology-changes.md) — Partition splits (create children then delete parent) and physical merges.
-8. [`07-deferred-persistence.md`](./07-deferred-persistence.md) — Persisted-`processed_at` checkpoint gate, coalesced progress, and shutdown flush.
-9. [`08-health-and-persistent-failures.md`](./08-health-and-persistent-failures.md) — Per-phase latest failure snapshots (SDK + C ABI) and structured logs.
+1. `01-public-api-and-configuration.md` — SDK builder, processor lifecycle, estimator, context, and local validation.
+2. `01a-lease-store-abstraction.md` — Driver-owned `ChangeFeedLeaseStore` trait and error classification.
+3. `02-workload-initialization.md` — Workload identity, bootstrap locking, coverage matching, and coordination schema.
+4. `03-single-lease-ownership.md` — Acquisition, heartbeats, release, unified 30s operation bounds, and retries.
+5. `04-single-batch-eager-processing.md` — Round-robin polling, `304`/`200` handling, typed callbacks, and Eager checkpoints.
+6. `05-shutdown-and-restart.md` — Cancellation admission, cleanup ordering, lifecycle transitions, and restart.
+7. `06-topology-changes.md` — Partition splits (create children then delete parent) and physical merges.
+8. `07-deferred-persistence.md` — Persisted-`processed_at` checkpoint gate, coalesced progress, and shutdown flush.
+9. `08-health-and-persistent-failures.md` — Per-phase latest failure snapshots (SDK + C ABI) and structured logs.
 
 ## Contract authority
 

@@ -42,7 +42,8 @@ use std::panic::AssertUnwindSafe;
 
 use crate::{
     diagnostics::DiagnosticsContext,
-    models::ChangeFeedItem,
+    feed::FeedRange,
+    models::{ChangeFeedItem, ResponseHeaders},
     options::{
         ChangeFeedCheckpointPolicy, ChangeFeedMode, ChangeFeedStartFrom, LeaseStoreOptions,
         MaxItemCountHint,
@@ -63,23 +64,33 @@ type BoxedChangeFeedHandler<T> = Arc<
         + 'static,
 >;
 
-/// Identifies a delivered batch and its source-read diagnostics.
+/// Identifies a delivered batch and its source-read metadata and diagnostics.
 ///
 /// Contexts are supplied to the processor's change handler, not constructed by applications.
-/// Clone or retain the context to keep its diagnostics alive after the handler
-/// returns. [`diagnostics()`](Self::diagnostics) borrows from that owned context.
+/// Clone or retain the context to keep its metadata and diagnostics alive after the handler
+/// returns. [`diagnostics()`](Self::diagnostics), [`headers()`](Self::headers), and
+/// [`feed_range()`](Self::feed_range) borrow from that owned context.
 #[derive(Clone, SafeDebug)]
 pub struct ChangeFeedProcessorContext {
     lease_token: String,
     diagnostics: Arc<DiagnosticsContext>,
+    headers: ResponseHeaders,
+    feed_range: FeedRange,
 }
 
 impl ChangeFeedProcessorContext {
     #[cfg(all(test, feature = "__internal_in_memory_emulator"))]
-    pub(crate) fn for_testing(lease_token: String, diagnostics: Arc<DiagnosticsContext>) -> Self {
+    pub(crate) fn for_testing(
+        lease_token: String,
+        diagnostics: Arc<DiagnosticsContext>,
+        headers: ResponseHeaders,
+        feed_range: FeedRange,
+    ) -> Self {
         Self {
             lease_token,
             diagnostics,
+            headers,
+            feed_range,
         }
     }
 
@@ -95,6 +106,16 @@ impl ChangeFeedProcessorContext {
     /// request's timeline or predict this callback's outcome.
     pub fn diagnostics(&self) -> &DiagnosticsContext {
         &self.diagnostics
+    }
+
+    /// Returns the service response headers for the source change feed read.
+    pub fn headers(&self) -> &ResponseHeaders {
+        &self.headers
+    }
+
+    /// Returns the logical [`FeedRange`] of the lease from which the batch originated.
+    pub fn feed_range(&self) -> &FeedRange {
+        &self.feed_range
     }
 }
 
@@ -487,7 +508,7 @@ fn configure_driver_processor<T>(
         bootstrap: BootstrapOptions {
             workload_name: config.workload_name.clone(),
             worker_name: config.worker_name.clone(),
-            feed_mode: config.change_feed_mode,
+            feed_mode: config.change_feed_mode.to_driver(),
             bootstrap_timeout: config.bootstrap_timeout,
             verify_lease_coverage: config.lease_verification_enabled_on_restart,
         },
@@ -748,11 +769,13 @@ async fn process_batches<T>(
             break;
         }
         let lease = batch.lease_id();
+        let feed_range = batch.feed_range();
         let Some(driver_response) = batch.take_response() else {
             continue;
         };
         let response = crate::driver_bridge::driver_response_to_cosmos_response(driver_response);
         let diagnostics = response.diagnostics();
+        let headers = response.cosmos_headers().clone();
         let Ok(items) =
             batch
                 .observe_deserialization(&lease, async {
@@ -771,6 +794,8 @@ async fn process_batches<T>(
         let context = ChangeFeedProcessorContext {
             lease_token: lease.clone(),
             diagnostics,
+            headers,
+            feed_range,
         };
         if batch
             .observe_callback(&lease, invoke_handler(&handler, context, items))

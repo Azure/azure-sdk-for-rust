@@ -555,6 +555,23 @@ async fn writes_trigger_handler_in_order() -> Result<()> {
                         !context.diagnostics().to_string().is_empty(),
                         "diagnostics must be populated ({backend:?})"
                     );
+                    assert!(
+                        context
+                            .headers()
+                            .request_charge()
+                            .is_some_and(|ru| ru.value() > 0.0),
+                        "response headers must include positive request_charge ({backend:?})"
+                    );
+                    assert!(
+                        context.headers().etag().is_some(),
+                        "response headers must include etag ({backend:?})"
+                    );
+                    let range = context.feed_range();
+                    assert_eq!(
+                        format!("{}-{}", range.min_inclusive(), range.max_exclusive()),
+                        context.lease_token(),
+                        "feed_range bounds must match lease_token ({backend:?})"
+                    );
                     let mut guard = received_cb.lock().expect("received mutex");
                     for item in items {
                         let doc = item.current().expect("LatestVersion item has current doc");
@@ -1271,7 +1288,7 @@ async fn estimator_uncheckpointed_leases_return_sentinel_lag_of_one() -> Result<
                 bootstrap: BootstrapOptions {
                     workload_name: workload.clone(),
                     worker_name: "bootstrapper".into(),
-                    feed_mode: ChangeFeedMode::LatestVersion,
+                    feed_mode: azure_data_cosmos_driver::models::ChangeFeedMode::LatestVersion,
                     bootstrap_timeout: Duration::from_secs(30),
                     verify_lease_coverage: false,
                 },

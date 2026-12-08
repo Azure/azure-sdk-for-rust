@@ -192,6 +192,7 @@ pub mod change_feed {
         impl ChangeFeedBatch {
             pub fn abandon(self);
             pub async fn acknowledge(self, processed_at: Option<OffsetDateTime>) -> Result<()>;
+            pub fn feed_range(&self) -> FeedRange;
             pub fn lease_id(&self) -> String;
             pub async fn observe_callback<T, impl std::future::Future<Output = Result<T>>: std::future::Future<Output = Result<T>>>(&self, lease_id: &str, future: impl std::future::Future<Output = Result<T>>) -> Result<T>;
             pub async fn observe_deserialization<T, impl std::future::Future<Output = Result<T>>: std::future::Future<Output = Result<T>>>(&self, lease_id: &str, future: impl std::future::Future<Output = Result<T>>) -> Result<T>;

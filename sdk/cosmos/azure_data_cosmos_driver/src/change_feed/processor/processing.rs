@@ -46,7 +46,7 @@ use crate::{
     diagnostics::DiagnosticsContext,
     models::{
         ChangeFeedMode, ChangeFeedStartFrom, ContainerReference, ContinuationToken,
-        CosmosOperation, CosmosResponse, MaxItemCountHint,
+        CosmosOperation, CosmosResponse, FeedRange, MaxItemCountHint,
     },
     options::{OperationOptions, PlanOptions},
     CosmosDriver, CosmosError, Result,
@@ -124,7 +124,7 @@ impl PollQueue {
     /// 1. Lazily drops leases that can no longer poll (ended, releasing, or suspended).
     /// 2. Returns `NextPollLease::Ready` immediately for the first lease whose `poll_at <= now`.
     /// 3. Rotates unready leases to the back so an idle lease never blocks a ready peer behind it,
-    ///    tracking the smallest remaining delay so the caller sleeps until the earliest wakeup.
+    ///    tracking the smallest remaining delay so the caller sleeps until the earliest wake-up.
     fn pop_pollable_lease(&self) -> Result<NextPollLease> {
         self.cancellation.admit(|| {
             let mut scheduled_leases = self
@@ -145,7 +145,7 @@ impl PollQueue {
                 if delay_until_due.is_zero() {
                     return NextPollLease::Ready(scheduled_lease.owned_lease);
                 }
-                // Not due yet: record earliest wakeup and rotate behind peer leases.
+                // Not due yet: record earliest wake-up and rotate behind peer leases.
                 soonest_delay =
                     Some(soonest_delay.map_or(delay_until_due, |d| d.min(delay_until_due)));
                 scheduled_leases.push_back(scheduled_lease);
@@ -1036,6 +1036,11 @@ impl ChangeFeedBatch {
     /// Returns the originating owned lease's ID for diagnostics.
     pub fn lease_id(&self) -> String {
         self.lease_poll_turn.owned_lease.lease_id()
+    }
+
+    /// Returns the logical [`FeedRange`] of the lease associated with this batch.
+    pub fn feed_range(&self) -> FeedRange {
+        self.lease_poll_turn.owned_lease.feed_range()
     }
 
     /// Accepts safe progress under the configured checkpoint policy.

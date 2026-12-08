@@ -534,7 +534,7 @@ fn options(worker: &str) -> BootstrapOptions {
     BootstrapOptions {
         workload_name: "orders".into(),
         worker_name: worker.into(),
-        feed_mode: ChangeFeedMode::LatestVersion,
+        feed_mode: ChangeFeedMode::LatestVersion.to_driver(),
         bootstrap_timeout: Duration::from_secs(120),
         verify_lease_coverage: false,
     }

@@ -100,7 +100,7 @@ impl ChangeFeedEstimator {
             source_container,
             lease_store_target,
             workload_name,
-            change_feed_mode,
+            change_feed_mode.to_driver(),
         )?;
         Ok(Self { driver_estimator })
     }

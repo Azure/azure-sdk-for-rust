@@ -84,7 +84,7 @@ async fn shared_providers_fail_closed_for_incompatible_records_and_missing_compl
             .await?;
         let before = entries(store.as_ref(), ns).await?;
         let mut mismatch = options("B");
-        mismatch.feed_mode = ChangeFeedMode::AllVersionsAndDeletes;
+        mismatch.feed_mode = ChangeFeedMode::AllVersionsAndDeletes.to_driver();
         assert!(ctx
             .run(store.as_ref(), &mismatch, NonZeroUsize::new(1).unwrap())
             .await
