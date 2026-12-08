@@ -234,8 +234,7 @@ per-operation tokens remain authoritative on every topology.
 
 `session_capturing_disabled` is a single switch that turns off *both* automatic
 halves — no cache-based attach and no capture. Explicit per-operation tokens
-remain operation headers and are written directly to the transport request;
-they do not depend on the guarded automatic resolver (see §4).
+do not depend on automatic resolution (see §4).
 
 The partition topology cache is always present. Its configured load mode changes
 whether topology is primed during container resolution or fetched when first
@@ -245,73 +244,52 @@ needed; it does not disable automatic session management.
 
 ## 4. Request path — token resolution
 
-Token preparation happens before each transport attempt. Automatic resolution
-requires effective session consistency and automatic session management enabled.
-Explicit tokens are prepared independently of those gates.
+Token preparation happens before each operation-pipeline attempt. Both paths
+require effective Session consistency and a read, Batch, or multi-write request.
+Automatic resolution also requires automatic session management enabled.
+Inapplicable explicit tokens are stripped without session-related metadata I/O.
 
 The shared attempt resolver applies this precedence for both sequential and
 hedged requests:
 
-1. **Caller-supplied progress wins.** No cached session state is merged into an
-   explicit token. Non-compound tokens retain their existing passthrough
-   behavior. Gateway V2 scopes compound tokens using the attempt's
-   physical range and a routing snapshot, merging required parent and target
-   vectors with the shared version-aware rules. If lazy topology is not
-   initialized, the attempt loads it on demand using the operation's options and
-   deadline. Gateway applies the same rules when the attempt has a physical
-   range, using only the cached routing snapshot and ignoring progress for split
-   ranges outside the target lineage (see below). The original token is retained
-   for subsequent retries, hedge legs, and pages.
-2. **Partition-scoped token**, when the attempt has a resolved partition key
-   range ID: use that range's cached token, or merge its known parent vectors
-   and re-key them to the target range. Gateway additionally requires
-   an initialized topology snapshot in which the target is active and every
-   cached session range is either active or a known ancestor. Its parent
-   vectors come from that snapshot. Gateway V2 uses parent hints only when
-   they belong to the attempt's resolved identity.
+1. **Caller-supplied progress wins.** Both gateways merge range-prefixed progress
+   for the target and its known parents, ignoring unrelated segments.
+   The original token is retained for
+   retries, hedges, and pages; cached progress is never substituted.
+2. **Automatic progress** uses the same target and known-parent merge rules on
+   both gateways. Never send the full cached composite as a fallback.
 
-When an explicit compound token is routed through Gateway V2, required topology
-loading errors are returned without retrying the data operation through
-Gateway. If topology loads successfully but the target, lineage, or token
-progress cannot be safely scoped, the attempt omits the token and downgrades
-Session consistency to Eventual. An empty successful lookup takes the same path.
-This intentionally gives up the caller's read-your-writes guarantee for that
-attempt. Non-session consistency
-settings are preserved. Malformed tokens fail before topology is loaded.
-Single-range tokens and attempts already
-routed through Gateway do not trigger this lookup. The lookup is
-independent of `session_capturing_disabled`, does not
-read or update the session cache, and uses the operation's existing deadline.
-Each V2 retry or hedge uses a topology snapshot for its attempt and the original
-caller token. The consistency downgrade is local to an attempt whose token
-cannot be safely scoped;
-subsequent attempts re-evaluate the original token and consistency settings.
-Automatic capture gates remain unchanged.
+These rules cover automatic cached progress and range-prefixed explicit tokens,
+whether single or compound. Single range-local values without a range ID remain
+passthrough and do not load topology.
 
-Gateway sends only the caller progress for an attempt's physical partition key
-range, using cached topology only. A range learned from a response also applies
-to later retries and hedge legs. Without a resolved physical range, the token is
-sent unchanged. When the range is known but the token cannot be scoped safely,
-the attempt omits the token and keeps its consistency. Both gateways record
-`compound_session_token_fallback` in request diagnostics when they take the
-fallback. Gateway V2 also takes it when the token is valid but has no progress
-for the target; Gateway omits the token quietly in that case. Event details report `consistency_unchanged` or
-`session_downgraded_to_eventual`, never the token. Omitting the token loses
-read-your-writes for that attempt, including when a stale
-snapshot does not know a newer range. Query-plan requests never carry a session
-token.
+- **Scope first:** select the target and known-parent progress, then validate
+  only those values. Unrelated or unknown IDs cannot block usable progress.
+- **Refresh:** load or refresh only when the target cannot be resolved or its
+  lineage has no progress.
+  One cold lookup or warm forced refresh is allowed per pipeline call (each page
+  and fan-out partition request), shared by retries and hedges and deadline-bound.
+  Later calls may try again; concurrent callers share the refresh.
+- **Errors:** topology-loading failures use the fallback below, retaining usable
+  cached topology. Cancellation and exhausted end-to-end deadlines still fail.
+- **Unsafe values:** malformed target-lineage values, duplicate relevant IDs or
+  region fields, and mixed token kinds cannot be scoped and do not themselves
+  trigger a refresh. Whitespace around IDs and values is ignored.
+- **Fallback:** both paths omit unsafe or missing progress and record
+  `compound_session_token_fallback`; Session reads use Eventual. The diagnostic records
+  `session_downgraded_to_eventual` or `consistency_unchanged`, never token contents.
+  Pipeline attempts re-evaluate the original token; transport retries within an
+  attempt keep the same token, consistency, and fallback decision.
+  Classic Session reads without a token were already effectively Eventual.
+- **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
+  or updates the automatic session cache. That option still controls response capture.
+- **Stale parents:** usable old-parent progress avoids refresh even when the token
+  also names a newer child unknown to the snapshot.
 
-Gateway V2 retains its existing automatic-token behavior for logical-partition
-requests: without a resolved range or an available range/parent token, no
-automatic token is emitted. The automatic lazy-topology session guard is unchanged.
-
-Classic topology validation and token selection share one session-cache read
-lock. A new child token therefore prevents scoping to an old parent snapshot,
-even if a concurrent failed topology refresh restores that snapshot.
-Once normal topology refresh supplies a
-usable map, range-local resolution resumes. This check does not fetch topology,
-wait for an in-flight refresh, invalidate routing maps, or clear session tokens.
-
+After refreshing, send any safe target-lineage progress available; unrelated
+or still-unknown IDs are never forwarded. No session-only metadata I/O occurs
+when tokens are inapplicable or the automatic cache has no progress.
+Query-plan requests never carry a session token.
 Operations with no container reference never resolve an automatic token.
 
 The resolved value is stamped as `x-ms-session-token` on HTTP requests and as
@@ -359,11 +337,9 @@ old RID's tokens are dropped, because a recreated container's LSNs are unrelated
 Session state is *global to the client* but tokens are *per partition key range*,
 and requests are *per region*. Three interactions follow:
 
-- **Partition scoping.** The attempt's partition key range ID comes first from
-  PK-range pre-resolution (see 0007 (`0007-partition-key-range-cache.md`)) and
-  otherwise from the first response's `x-ms-documentdb-partitionkeyrangeid`
-  header. It drives both transports' token scoping (§4) and partition-level
-  routing overrides.
+- **Partition scoping.** Both gateways resolve the target from its logical key
+  or physical range and the routing map (§4). Response range IDs can inform
+  later pipeline attempts; transport retries preserve their prepared token.
 - **Region progress inside the token.** V2 tokens carry per-region LSNs, so a
   token gathered in one region is meaningful in another. Failing over to a
   region that has not yet replicated those LSNs is exactly the `1002` case in §7.
@@ -371,7 +347,7 @@ and requests are *per region*. Three interactions follow:
   can be resolved.
 
 Cached session tokens are **never cleared** by routing decisions. Failover,
-hedging, and session retries all preserve the cache. The explicit compound-token
+hedging, and session retries all preserve the cache. The explicit-token
 fallback in §4 omits only the affected attempt's token and records
 `compound_session_token_fallback` in request diagnostics; it does not discard
 cached or caller-owned progress.
