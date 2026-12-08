@@ -10,7 +10,7 @@
 use crate::{
     clock::Clock,
     diagnostics::{DiagnosticsContextBuilder, PipelineKind, RequestSentStatus, TransportSecurity},
-    driver::pipeline::operation_pipeline::SessionTokenRetryState,
+    driver::routing::partition_key_range_id::PartitionKeyRangeId,
     models::Credential,
     pipeline::{
         transport::{
@@ -22,6 +22,7 @@ use crate::{
     },
 };
 use azure_core::http::headers::HeaderValue;
+use std::sync::OnceLock;
 
 pub(crate) mod adaptive_transport;
 mod authorization;
@@ -78,11 +79,11 @@ pub(crate) struct TransportPipelineServices<'a> {
 
 /// Prepares and dispatches a request, recovering failures only against the same target.
 pub(crate) async fn execute(
-    mut request: TransportRequest,
+    request: TransportRequest,
     config: &TransportPipelineConfig<'_>,
     services: &TransportPipelineServices<'_>,
     diagnostics: &mut DiagnosticsContextBuilder,
-    mut session: Option<SessionTokenRetryState<'_>>,
+    response_range: Option<&OnceLock<PartitionKeyRangeId>>,
 ) -> TransportResult {
     let mut progress = TransportRetryProgress::default();
     loop {
@@ -91,9 +92,6 @@ pub(crate) async fn execute(
             return TransportResult::deadline_exceeded(RequestSentStatus::NotSent);
         }
 
-        if let Some(state) = &mut session {
-            state.scope_gateway_request(&mut request);
-        }
         let mut request_diagnostics =
             diagnostics::start_attempt(&request, config, services, &progress, diagnostics);
         let prepared = match request::prepare(
@@ -143,13 +141,13 @@ pub(crate) async fn execute(
             Err(error) => error.result(),
         };
         tracing::debug!(outcome = ?result.outcome, "transport request complete");
-        if let (Some(state), Some(id)) = (
-            &session,
+        if let (Some(response_range), Some(id)) = (
+            response_range,
             result
                 .cosmos_headers()
                 .and_then(|headers| headers.partition_key_range_id.as_ref()),
         ) {
-            state.response_range.get_or_init(|| id.clone().into());
+            response_range.get_or_init(|| id.clone().into());
         }
 
         match outcome {

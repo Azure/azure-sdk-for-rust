@@ -4,6 +4,7 @@
 
 ### Bugs Fixed
 
+- Fixed automatic and explicit session-token scoping with stale partition topology on both gateways. ([#5742](https://github.com/Azure/azure-sdk-for-rust/pull/5742))
 - Restore `c1.` query checkpoints so queries can resume across driver 1.0 and 1.1.1, including after resuming a `c2.` query checkpoint from 1.1.0. Change-feed checkpoints remain `c2.`. ([#5715](https://github.com/Azure/azure-sdk-for-rust/pull/5715))
 - The in-memory emulator now negotiates binary responses when the `CosmosBinary` format token carries `+feature` suffixes, such as `CosmosBinary+Base64Strings+NumberArrays+UInt64`. ([#5717](https://github.com/Azure/azure-sdk-for-rust/pull/5717))
 
