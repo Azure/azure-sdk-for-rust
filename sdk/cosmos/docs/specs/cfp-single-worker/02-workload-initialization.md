@@ -150,8 +150,9 @@ provider metadata. No field is added merely to match Java serialization.
 Similar names do not permit workload state to be shared between Java and Rust.
 Unlike Java's mutation timestamp, `last_heartbeat_at` denotes ownership heartbeat.
 
-`processed_at` is successful batch callback-completion UTC, not liveness or proof
-of current durability, because Deferred storage can lag. Reads, empty pages, failed
+`processed_at` is successful batch callback-completion UTC (or UTC time when an
+empty page advances `continuation_token`), not liveness or proof of current
+durability, because Deferred storage can lag. Unchanged empty pages, failed
 callbacks, acquisition, and heartbeat do not advance it. Preserve it on retries.
 The initial position is Now (`If-None-Match: *`), Beginning (LatestVersion only),
 or a LatestVersion timestamp, as defined in `01-public-api-and-configuration.md`.

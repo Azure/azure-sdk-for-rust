@@ -1812,3 +1812,123 @@ async fn crashed_worker_lease_is_taken_over_by_replacement_processor_after_expir
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn ended_lease_is_reacquired_after_expiry_and_resumes_processing() -> Result<()> {
+    let wrapper = Arc::new(Mutex::new(None));
+    let capture = wrapper.clone();
+    let fixture = Fixture::with_store(false, Vec::new(), move |inner| {
+        let store = CheckpointStore::new(inner, true);
+        *capture.lock().unwrap() = Some(store.clone());
+        store
+    })
+    .await?;
+    let store = wrapper.lock().unwrap().clone().unwrap();
+    let (source, container) = fixture.source.change_feed_source();
+    let ranges = source
+        .resolve_all_partition_key_ranges(&container, true)
+        .await?
+        .unwrap();
+    let account_id = container
+        .account()
+        .endpoint()
+        .host_str()
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap();
+    let bootstrap_ctx = super::BootstrapTestContext::new(
+        &fixture.run,
+        account_id,
+        container.database_rid(),
+        container.rid(),
+        ranges,
+        azure_core::time::OffsetDateTime::UNIX_EPOCH,
+    );
+    let bootstrap_options = super::driver::processor::bootstrap::BootstrapOptions {
+        workload_name: fixture.run.clone(),
+        worker_name: "worker".into(),
+        feed_mode: ChangeFeedMode::LatestVersion.to_driver(),
+        bootstrap_timeout: Duration::from_secs(120),
+        verify_lease_coverage: false,
+    };
+    bootstrap_ctx
+        .run(
+            fixture.store.as_ref(),
+            &bootstrap_options,
+            std::num::NonZeroUsize::new(2).unwrap(),
+        )
+        .await?;
+
+    let clock = super::driver::processor::ownership::test_support::OwnershipTestClock::new(
+        azure_core::time::OffsetDateTime::UNIX_EPOCH,
+    );
+    let runtime = Arc::new(
+        clock
+            .start(fixture.store.clone(), &fixture.namespace, "worker")
+            .await?,
+    );
+    let driver = super::driver::processor::ChangeFeedProcessor::new(
+        source,
+        container,
+        runtime,
+        super::driver::processor::ChangeFeedProcessingOptions {
+            start: crate::options::ChangeFeedStartFrom::Now,
+            idle_delay: Duration::ZERO,
+            max_item_count: crate::options::MaxItemCountHint::Limit(NonZeroU32::new(100).unwrap()),
+        },
+    )?;
+    fixture.prime_driver(&driver).await?;
+
+    // Write items so both leases have changes; trigger an Unknown checkpoint error on the first
+    // lease to end its ownership mid-run.
+    for index in 0..20 {
+        let order = fixture.order(&format!("wave1-{index}"), 1);
+        fixture
+            .source
+            .create_item(&order.id, &order.id, &order, None)
+            .await?;
+    }
+    let first = driver.next_batch().await?;
+    let ended_id = first.lease_id();
+    store.fault_count.store(1, Ordering::SeqCst);
+    assert!(first
+        .acknowledge(Some(
+            azure_core::time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+        ))
+        .await
+        .is_err());
+
+    // Advance the clock past the 90s expiration window so the ended lease becomes eligible
+    // for expired takeover and must be re-acquired automatically by the same processor.
+    clock.advance(Duration::from_secs(91));
+    let mut saw_reacquired = false;
+    for index in 0..20 {
+        let order = fixture.order(&format!("wave2-{index}"), 2);
+        fixture
+            .source
+            .create_item(&order.id, &order.id, &order, None)
+            .await?;
+    }
+    for step in 0..10 {
+        let batch = driver.next_batch().await?;
+        let id = batch.lease_id();
+        batch
+            .acknowledge(Some(
+                azure_core::time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(95 + step),
+            ))
+            .await?;
+        if id == ended_id {
+            saw_reacquired = true;
+            break;
+        }
+    }
+    assert!(
+        saw_reacquired,
+        "ended lease {ended_id} must be automatically re-acquired after expiry and resume polling"
+    );
+
+    driver.stop().await?;
+    fixture.cleanup().await?;
+    Ok(())
+}

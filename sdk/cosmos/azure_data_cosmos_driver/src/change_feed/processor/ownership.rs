@@ -55,6 +55,48 @@ pub(super) const EXPIRATION: time::Duration = time::Duration::seconds(90);
 // Ownership manager & per-lease background task
 // ============================================================================
 
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+type SharedWakeCallback = Arc<std::sync::Mutex<Option<WakeCallback>>>;
+
+/// Shared trigger allowing an ended `OwnedLease` to re-arm periodic lease scanning.
+struct AcquireScanTrigger {
+    next_acquire_check: Arc<std::sync::Mutex<Option<Instant>>>,
+    wake_callback: SharedWakeCallback,
+    clock: Clock,
+    cancellation: Arc<RunCancellation>,
+}
+
+impl AcquireScanTrigger {
+    fn arm(&self) {
+        if self.cancellation.is_requested() {
+            return;
+        }
+        let target = self.clock.now() + ACQUIRE_INTERVAL;
+        {
+            let mut next = self
+                .next_acquire_check
+                .lock()
+                .expect("next acquire check mutex");
+            *next = Some(next.map_or(target, |existing| existing.min(target)));
+        }
+        if let Some(wake) = self
+            .wake_callback
+            .lock()
+            .expect("ownership wake callback mutex")
+            .as_ref()
+            .cloned()
+        {
+            wake();
+        }
+    }
+}
+
+/// Outcome of one acquisition scan, preserving any leases acquired before an error.
+pub(super) struct AcquireScanOutcome {
+    pub(super) acquired: Vec<Arc<OwnedLease>>,
+    pub(super) error: Option<CosmosError>,
+}
+
 /// Retains ownership tasks for one initialized workload, without feed processing.
 ///
 /// Renewals run independently per lease and serialize with release. Call
@@ -70,7 +112,9 @@ pub struct LeaseOwnershipManager {
     worker: String,
     change_feed_mode: ChangeFeedMode,
     deferred_interval: std::sync::Mutex<Option<Duration>>,
-    next_acquire_check: std::sync::Mutex<Option<Instant>>,
+    next_acquire_check: Arc<std::sync::Mutex<Option<Instant>>>,
+    wake_callback: SharedWakeCallback,
+    acquire_scan_trigger: Arc<AcquireScanTrigger>,
 }
 
 impl LeaseOwnershipManager {
@@ -91,6 +135,14 @@ impl LeaseOwnershipManager {
                 .unwrap_or(&workload_identity);
             cancellation.initialize_diagnostics(workload, &worker);
         }
+        let next_acquire_check = Arc::new(std::sync::Mutex::new(None));
+        let wake_callback = Arc::new(std::sync::Mutex::new(None));
+        let acquire_scan_trigger = Arc::new(AcquireScanTrigger {
+            next_acquire_check: next_acquire_check.clone(),
+            wake_callback: wake_callback.clone(),
+            clock: clock.clone(),
+            cancellation: cancellation.clone(),
+        });
         let lease_ownership_manager = Self {
             lease_renewal_tasks: std::sync::Mutex::new(Vec::new()),
             stopped: AtomicBool::new(false),
@@ -101,9 +153,11 @@ impl LeaseOwnershipManager {
             worker: worker.clone(),
             change_feed_mode,
             deferred_interval: std::sync::Mutex::new(None),
-            next_acquire_check: std::sync::Mutex::new(None),
+            next_acquire_check,
+            wake_callback,
+            acquire_scan_trigger,
         };
-        if let Err(error) = lease_ownership_manager.acquire_available().await {
+        if let Some(error) = lease_ownership_manager.acquire_available().await.error {
             return match lease_ownership_manager.stop().await {
                 Ok(()) => Err(error),
                 Err(cleanup) => {
@@ -129,8 +183,11 @@ impl LeaseOwnershipManager {
     }
 
     /// Acquires all unowned or expired leases not already actively held by this manager.
-    pub(super) async fn acquire_available(&self) -> Result<Vec<Arc<OwnedLease>>> {
-        let all_lease_documents = list_leases(
+    ///
+    /// Always returns any leases confirmed before an error so callers can enqueue them
+    /// for polling without stranding active heartbeats.
+    pub(super) async fn acquire_available(&self) -> AcquireScanOutcome {
+        let all_lease_documents = match list_leases(
             self.lease_store.as_ref(),
             &self.clock,
             &self.workload_identity,
@@ -138,13 +195,29 @@ impl LeaseOwnershipManager {
             &self.cancellation,
             self.clock.now() + LEASE_OPERATION_TIMEOUT,
         )
-        .await?;
+        .await
+        {
+            Ok(documents) => documents,
+            Err(error) => {
+                if !RunCancellation::is_canceled(&error) {
+                    self.defer_acquire_check();
+                }
+                return AcquireScanOutcome {
+                    acquired: Vec::new(),
+                    error: Some(error),
+                };
+            }
+        };
 
         let mut newly_owned_leases = Vec::new();
         let mut next_scan_delay: Option<Duration> = None;
+        let mut scan_error: Option<CosmosError> = None;
 
         for lease_document in &all_lease_documents {
-            self.cancellation.check()?;
+            if let Err(error) = self.cancellation.check() {
+                scan_error = Some(error);
+                break;
+            }
             if self.is_actively_owned(&lease_document.id) {
                 continue;
             }
@@ -157,7 +230,6 @@ impl LeaseOwnershipManager {
                 continue;
             }
 
-            let is_expired_takeover = lease_document.owner.is_some();
             match OwnedLease::acquire_with_cancellation(
                 self.lease_store.clone(),
                 self.clock.clone(),
@@ -173,24 +245,43 @@ impl LeaseOwnershipManager {
                     self.spawn_lease_renewal(owned_lease.clone(), lease_document.id.clone());
                     newly_owned_leases.push(owned_lease);
                 }
-                Err(error) if is_expired_takeover && is_takeover_contention(&error) => {
-                    // Another worker renewed or won the takeover race; re-scan later.
+                Err(error)
+                    if self.cancellation.check().is_ok() && is_takeover_contention(&error) =>
+                {
+                    // Another worker claimed or renewed this lease concurrently; re-scan later.
                     next_scan_delay =
                         Some(next_scan_delay.map_or(ACQUIRE_INTERVAL, |d| d.min(ACQUIRE_INTERVAL)));
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    scan_error = Some(error);
+                    break;
+                }
             }
-            self.cancellation.check()?;
+            if let Err(error) = self.cancellation.check() {
+                scan_error = Some(error);
+                break;
+            }
         }
 
-        // Stop periodic re-scanning once this worker holds every lease.
+        // Schedule the next scan if unacquired leases remain or a non-cancel error interrupted the scan.
+        let effective_delay = if scan_error
+            .as_ref()
+            .is_some_and(|err| !RunCancellation::is_canceled(err))
+        {
+            Some(ACQUIRE_INTERVAL)
+        } else {
+            next_scan_delay.map(|delay| delay.min(ACQUIRE_INTERVAL))
+        };
         *self
             .next_acquire_check
             .lock()
             .expect("next acquire check mutex") =
-            next_scan_delay.map(|delay| self.clock.now() + delay.min(ACQUIRE_INTERVAL));
+            effective_delay.map(|delay| self.clock.now() + delay);
 
-        Ok(newly_owned_leases)
+        AcquireScanOutcome {
+            acquired: newly_owned_leases,
+            error: scan_error,
+        }
     }
 
     /// Flushes required Deferred progress, then stops renewal and releases leases.
@@ -307,6 +398,14 @@ impl LeaseOwnershipManager {
             .expect("next acquire check mutex") = Some(self.clock.now() + ACQUIRE_INTERVAL);
     }
 
+    /// Registers a wake callback invoked when an ended lease re-arms periodic acquisition.
+    pub(super) fn set_wake_callback(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .wake_callback
+            .lock()
+            .expect("ownership wake callback mutex") = Some(wake);
+    }
+
     /// Returns whether this manager currently holds an active ownership task for `lease_id`.
     fn is_actively_owned(&self, lease_id: &str) -> bool {
         self.lease_renewal_tasks
@@ -318,6 +417,7 @@ impl LeaseOwnershipManager {
 
     /// Registers an owned lease and spawns its independent renewal task.
     fn spawn_lease_renewal(&self, owned_lease: Arc<OwnedLease>, id: String) {
+        owned_lease.set_acquire_scan_trigger(self.acquire_scan_trigger.clone());
         owned_lease.diagnostic_event(
             DiagnosticEvent::OwnershipChanged,
             DiagnosticPhase::Acquisition,
@@ -330,10 +430,13 @@ impl LeaseOwnershipManager {
         {
             owned_lease.set_deferred(interval);
         }
-        self.lease_renewal_tasks
+        let mut tasks = self
+            .lease_renewal_tasks
             .lock()
-            .expect("ownership lease_renewal_tasks mutex")
-            .push(Arc::new(LeaseRenewalTask::spawn(owned_lease, id)));
+            .expect("ownership lease_renewal_tasks mutex");
+        // Replace any previously ended renewal task for this lease ID once re-acquired.
+        tasks.retain(|task| task.id != id || task.owned_lease.has_authority());
+        tasks.push(Arc::new(LeaseRenewalTask::spawn(owned_lease, id)));
     }
 }
 
@@ -461,9 +564,11 @@ pub(crate) struct OwnedLease {
     pub(super) workload_identity: String,
     pub(super) state: Mutex<OwnedLeaseState>,
     lifecycle: AtomicU8,
+    split_started: AtomicBool,
     pub(super) cancellation: Arc<RunCancellation>,
     pub(super) termination: std::sync::Mutex<Option<CosmosError>>,
     pub(super) checkpoint_state: std::sync::Mutex<CheckpointState>,
+    acquire_scan_trigger: std::sync::Mutex<Option<Arc<AcquireScanTrigger>>>,
 }
 
 /// Drop guard that ends ownership if an in-flight mutation is not confirmed.
@@ -502,9 +607,11 @@ impl Drop for MutationGuard<'_> {
 fn is_acquirable(lease_document: &LeaseDocument, utc_now: OffsetDateTime) -> bool {
     match lease_document.owner {
         None => true,
-        Some(_) => lease_document
-            .last_heartbeat_at
-            .is_some_and(|heartbeat| utc_now > heartbeat + EXPIRATION),
+        Some(_) => lease_document.last_heartbeat_at.is_some_and(|heartbeat| {
+            heartbeat
+                .checked_add(EXPIRATION)
+                .is_some_and(|expires| utc_now > expires)
+        }),
     }
 }
 
@@ -513,8 +620,9 @@ fn is_acquirable(lease_document: &LeaseDocument, utc_now: OffsetDateTime) -> boo
 fn time_until_lease_expires(lease_document: &LeaseDocument, utc_now: OffsetDateTime) -> Duration {
     lease_document
         .last_heartbeat_at
-        .map(|last_heartbeat_at| {
-            let until_expiry = last_heartbeat_at + EXPIRATION - utc_now;
+        .and_then(|last_heartbeat_at| last_heartbeat_at.checked_add(EXPIRATION))
+        .map(|expires| {
+            let until_expiry = expires - utc_now;
             Duration::try_from(until_expiry)
                 .unwrap_or(Duration::ZERO)
                 .saturating_add(Duration::from_nanos(1))
@@ -522,12 +630,33 @@ fn time_until_lease_expires(lease_document: &LeaseDocument, utc_now: OffsetDateT
         .unwrap_or(ACQUIRE_INTERVAL)
 }
 
+#[derive(Debug)]
+struct AcquisitionContention;
+
+impl std::fmt::Display for AcquisitionContention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lease is currently owned and not expired; active takeover is unavailable")
+    }
+}
+
+impl std::error::Error for AcquisitionContention {}
+
 /// Returns whether an error indicates another worker renewed or claimed the lease concurrently.
 fn is_takeover_contention(error: &CosmosError) -> bool {
-    matches!(
-        error.status().status_code(),
-        StatusCode::Conflict | StatusCode::PreconditionFailed
-    )
+    if RunCancellation::is_canceled(error) {
+        return false;
+    }
+    if error.status().status_code() == StatusCode::PreconditionFailed {
+        return true;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = source {
+        if cause.is::<AcquisitionContention>() {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 impl OwnedLease {
@@ -597,10 +726,13 @@ impl OwnedLease {
                 })?;
                 let mut lease = validate_lease(&entry, workload_identity, change_feed_mode)?;
                 if !is_acquirable(&lease, clock.utc_now()) {
-                    return Err(failure(
-                        StatusCode::Conflict,
-                        "lease is currently owned and not expired; active takeover is unavailable",
-                    ));
+                    return Err(CosmosError::builder()
+                        .with_status(crate::CosmosStatus::new(StatusCode::Conflict))
+                        .with_source(AcquisitionContention)
+                        .with_message(
+                            "lease is currently owned and not expired; active takeover is unavailable",
+                        )
+                        .build());
                 }
                 lease.owner = Some(worker.to_owned());
                 lease.last_heartbeat_at = Some(clock.utc_now());
@@ -671,10 +803,19 @@ impl OwnedLease {
                 next_renewal,
             }),
             lifecycle: AtomicU8::new(LeaseLifecycle::Active as u8),
+            split_started: AtomicBool::new(false),
             cancellation,
             termination: std::sync::Mutex::new(None),
             checkpoint_state: std::sync::Mutex::new(checkpoint_state),
+            acquire_scan_trigger: std::sync::Mutex::new(None),
         })
+    }
+
+    fn set_acquire_scan_trigger(&self, trigger: Arc<AcquireScanTrigger>) {
+        *self
+            .acquire_scan_trigger
+            .lock()
+            .expect("owned lease acquire_scan_trigger mutex") = Some(trigger);
     }
 
     // --- Lifecycle state transitions ---
@@ -718,9 +859,9 @@ impl OwnedLease {
         self.lifecycle() == LeaseLifecycle::Suspended
     }
 
-    /// Returns whether a confirmed split is creating child leases from persisted parent progress.
+    /// Returns whether a confirmed split has started creating child leases from persisted parent progress.
     pub(super) fn is_splitting(&self) -> bool {
-        self.lifecycle() == LeaseLifecycle::Splitting
+        self.lifecycle() == LeaseLifecycle::Splitting || self.split_started.load(Ordering::SeqCst)
     }
 
     /// Returns whether this parent lease was deleted after a split.
@@ -748,8 +889,30 @@ impl OwnedLease {
         );
     }
 
+    /// Resumes polling (`Suspended | Splitting` -> `Active`) after a failed topology recovery
+    /// so a later poll can retry recovery without stranding this lease. Preserves `split_started`
+    /// so Deferred shutdown will not flush superseded parent progress if child creation began.
+    pub(super) fn resume_after_recovery_failure(&self) {
+        let mut current = self.lifecycle.load(Ordering::SeqCst);
+        while matches!(
+            LeaseLifecycle::from_u8(current),
+            LeaseLifecycle::Suspended | LeaseLifecycle::Splitting
+        ) {
+            match self.lifecycle.compare_exchange(
+                current,
+                LeaseLifecycle::Active as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Freezes parent checkpoints (`Active | Suspended` -> `Splitting`) once child creation begins.
     pub(super) fn begin_split(&self) {
+        self.split_started.store(true, Ordering::SeqCst);
         let mut current = self.lifecycle.load(Ordering::SeqCst);
         while matches!(
             LeaseLifecycle::from_u8(current),
@@ -794,8 +957,12 @@ impl OwnedLease {
 
     /// Ends confirmed ownership (`Active | Suspended | Splitting | Releasing` -> `Ended`),
     /// preserving `Deleted` once a split parent has been deleted.
+    ///
+    /// When ownership ends unexpectedly mid-run (not during graceful release or shutdown),
+    /// re-arms periodic lease scanning so the worker can re-acquire the lease once eligible.
     pub(super) fn end_ownership(&self) {
         let mut current = self.lifecycle.load(Ordering::SeqCst);
+        let mut ended_unexpectedly = false;
         while matches!(
             LeaseLifecycle::from_u8(current),
             LeaseLifecycle::Active
@@ -809,8 +976,23 @@ impl OwnedLease {
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             ) {
-                Ok(_) => break,
+                Ok(previous) => {
+                    ended_unexpectedly =
+                        LeaseLifecycle::from_u8(previous) != LeaseLifecycle::Releasing;
+                    break;
+                }
                 Err(actual) => current = actual,
+            }
+        }
+        if ended_unexpectedly && !self.cancellation.is_requested() {
+            if let Some(trigger) = self
+                .acquire_scan_trigger
+                .lock()
+                .expect("owned lease acquire_scan_trigger mutex")
+                .as_ref()
+                .cloned()
+            {
+                trigger.arm();
             }
         }
     }
@@ -1349,9 +1531,17 @@ where
                     clock.sleep(Duration::from_millis(100 << attempt)).await;
                     Ok(())
                 });
-                match cancellation {
-                    Some(cancellation) => cancellation.wait(wait).await?,
-                    None => wait.await?,
+                let wait_result = match cancellation {
+                    Some(cancellation) => cancellation.wait(wait).await,
+                    None => wait.await,
+                };
+                if let Err(wait_error) = wait_result {
+                    if RunCancellation::is_canceled(&wait_error) {
+                        return Err(wait_error);
+                    }
+                    // Deadline elapsed during backoff sleep (no retry was issued): return the
+                    // last confirmed provider error rather than an uncertain-write timeout.
+                    return Err(error);
                 }
             }
         }

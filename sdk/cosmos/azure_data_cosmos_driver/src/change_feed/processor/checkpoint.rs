@@ -298,13 +298,15 @@ async fn write_checkpoint(
                 if invoked {
                     return operation.as_mut().poll(context);
                 }
-                let mut admission =
-                    control.map(|control| control.lock().expect("acknowledgment admission mutex"));
-                if let Some(admission) = admission.as_mut() {
-                    if admission.abandoned {
-                        return std::task::Poll::Ready(Err(RunCancellation::error()));
+                {
+                    let mut admission = control
+                        .map(|control| control.lock().expect("acknowledgment admission mutex"));
+                    if let Some(admission) = admission.as_mut() {
+                        if admission.abandoned {
+                            return std::task::Poll::Ready(Err(RunCancellation::error()));
+                        }
+                        admission.issued = true;
                     }
-                    admission.issued = true;
                 }
                 invoked = true;
                 issued = true;
@@ -410,7 +412,14 @@ async fn write_checkpoint(
                 if owned_lease.clock.utc_now() > expires {
                     guard.confirmed = false;
                 }
-                wait?;
+                if let Err(wait_error) = wait {
+                    if RunCancellation::is_canceled(&wait_error) {
+                        return Err(wait_error);
+                    }
+                    // Deadline elapsed during backoff sleep (no retry was issued): return the
+                    // last confirmed NotApplied error rather than an uncertain-write timeout.
+                    return Err(error);
+                }
             }
         }
     }
@@ -552,7 +561,10 @@ impl OwnedLease {
                             .lock()
                             .expect("checkpoint_state mutex");
                         if let Err(error) = &result {
-                            if !RunCancellation::is_canceled(error) {
+                            // Only latch terminal authority-ending errors; transient `NotApplied`
+                            // failures with valid authority leave pending progress dirty so the
+                            // next poll or shutdown flush retries persistence.
+                            if !RunCancellation::is_canceled(error) && !owned.has_authority() {
                                 checkpoint_state.error = Some(error.clone());
                             }
                         }
@@ -707,7 +719,7 @@ impl OwnedLease {
                     .clone();
                 if let Some(task) = in_flight_task {
                     if let Err(error) = task.await {
-                        if !RunCancellation::is_canceled(&error) {
+                        if !RunCancellation::is_canceled(&error) && !self.has_authority() {
                             return Err(error);
                         }
                     }

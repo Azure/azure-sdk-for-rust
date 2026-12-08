@@ -53,6 +53,7 @@ struct Observed {
     gate: Mutex<Option<Gate>>,
     held: AtomicU32,
     lost: AtomicU32,
+    fail_child_creates: AtomicU32,
     info_created: AtomicBool,
     child_ids: Mutex<BTreeSet<String>>,
 }
@@ -66,6 +67,7 @@ impl Observed {
             gate: Mutex::new(None),
             held: AtomicU32::new(0),
             lost: AtomicU32::new(0),
+            fail_child_creates: AtomicU32::new(0),
             info_created: AtomicBool::new(false),
             child_ids: Mutex::new(BTreeSet::new()),
         })
@@ -175,6 +177,19 @@ impl ChangeFeedLeaseStore for Observed {
         let value: Value = serde_json::from_slice(&payload)?;
         let is_child = self.info_created.load(Ordering::SeqCst)
             && value["record_type"].as_str() == Some("lease");
+        if is_child
+            && self
+                .fail_child_creates
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(CosmosError::builder()
+                .with_status(azure_data_cosmos_driver::CosmosStatus::new(
+                    azure_core::http::StatusCode::BadRequest,
+                ))
+                .with_message("injected non-retriable child create failure")
+                .build());
+        }
         let result = self.inner.create(ns, id, payload).await?;
         if id == ".info" && matches!(result, LeaseStoreMutation::Applied(_)) {
             self.info_created.store(true, Ordering::SeqCst);
@@ -854,9 +869,18 @@ async fn interrupted_partial_split_recovers_missing_child_without_rewinding_exis
                 .read(&fixture.namespace, &child_id)
                 .await?
                 .unwrap();
+            let preserved_body = body(&preserved);
+            let preserved_at = preserved_body["processed_at"]
+                .as_str()
+                .expect("existing child lease must retain processed_at");
             assert!(
-                body(&preserved)["processed_at"].is_string(),
-                "existing child lease must not be overwritten during partial split recovery"
+                preserved_at >= progressed_at,
+                "existing child lease must not be rewound during partial split recovery: preserved={preserved_at}, expected>={progressed_at}"
+            );
+            assert_ne!(
+                body(&preserved)["processed_at"],
+                parent_body["processed_at"],
+                "existing child lease must not be overwritten with parent's processed_at"
             );
             let orders: Vec<_> = (0..10)
                 .map(|i| fixture.order(&format!("partial-recovery-{i}"), 100 + i))
@@ -981,5 +1005,49 @@ async fn physical_merge_retains_independent_logical_leases_and_continuations() -
             fixture.cleanup().await?;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_split_recovery_resumes_parent_and_completes_on_retry() -> Result<()> {
+    let (fixture, store) = fixture(false).await?;
+    let processor = fixture.processor(ChangeFeedMode::LatestVersion)?;
+    processor.start().await?;
+    fixture.ready().await?;
+
+    // Fail the first child-lease create with a non-retriable error so the initial recovery
+    // attempt fails; the parent lease must resume after retry backoff and finish the split.
+    store.fail_child_creates.store(1, Ordering::SeqCst);
+    split(&fixture).await?;
+
+    until(|| async {
+        let records = entries(store.inner.as_ref(), &fixture.namespace).await?;
+        Ok(records
+            .iter()
+            .filter(|e| body(e)["record_type"] == "lease")
+            .count()
+            == 3
+            && store
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.stage == Stage::Delete))
+    })
+    .await?;
+    assert_eq!(store.fail_child_creates.load(Ordering::SeqCst), 0);
+
+    let orders: Vec<_> = (0..10)
+        .map(|i| fixture.order(&format!("post-retry-split-{i}"), i))
+        .collect();
+    for order in &orders {
+        fixture
+            .source
+            .create_item(&order.id, &order.id, order, None)
+            .await?;
+    }
+    fixture.written_and_persisted(&orders).await?;
+    processor.stop().await?;
+    fixture.cleanup().await?;
     Ok(())
 }

@@ -190,7 +190,11 @@ impl ChangeFeedLeaseStore for CosmosLeaseStore {
                     continuation: None,
                 });
             };
-            let continuation = Some(plan.to_continuation_token()?.as_str().to_owned());
+            let continuation = if plan.is_drained() {
+                None
+            } else {
+                Some(plan.to_continuation_token()?.as_str().to_owned())
+            };
             let diagnostics = response.diagnostics();
             let decorate = |error| {
                 CosmosErrorBuilder::from_error(error)

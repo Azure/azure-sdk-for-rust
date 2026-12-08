@@ -130,14 +130,14 @@ pub(super) async fn resolve_workload_identity(
 }
 
 /// Validates lease storage (for Cosmos), resolves source identity, runs bootstrap under `cancellation`,
-/// and returns the validated lease store and workload identity.
+/// and returns the validated lease store, workload identity, and refreshed container reference.
 pub(crate) async fn bootstrap_with_identity(
     driver: Arc<CosmosDriver>,
     container: ContainerReference,
     lease_store_target: ChangeFeedLeaseStoreTarget,
     options: BootstrapOptions,
     cancellation: &RunCancellation,
-) -> Result<(Arc<dyn ChangeFeedLeaseStore>, String)> {
+) -> Result<(Arc<dyn ChangeFeedLeaseStore>, String, ContainerReference)> {
     cancellation.initialize_diagnostics(&options.workload_name, &options.worker_name);
     validate_options(&options)?;
     let clock = Clock::default();
@@ -163,7 +163,7 @@ pub(crate) async fn bootstrap_with_identity(
         .await?;
     let environment = SourceEnvironment {
         driver,
-        container,
+        container: container.clone(),
         clock,
     };
     Bootstrapper {
@@ -177,7 +177,7 @@ pub(crate) async fn bootstrap_with_identity(
     }
     .run()
     .await?;
-    Ok((lease_store, workload_identity))
+    Ok((lease_store, workload_identity, container))
 }
 
 /// Encodes the escaped `_`-joined workload namespace (`workload_account_db_rid_container_rid`).
@@ -429,6 +429,9 @@ impl Bootstrapper<'_> {
             return Err(invalid(
                 "missing lease coverage cannot be recovered from surviving progress",
             ));
+        }
+        if completed && missing.is_empty() {
+            return Ok(None);
         }
         Ok(Some(missing))
     }
@@ -954,7 +957,7 @@ impl Environment for SourceEnvironment {
 
     async fn ranges(&self) -> Result<Vec<PartitionKeyRange>> {
         self.driver
-            .resolve_all_partition_key_ranges(&self.container, true)
+            .resolve_all_partition_key_ranges_strict(&self.container, true)
             .await?
             .ok_or_else(|| invalid("source partition discovery failed"))
     }

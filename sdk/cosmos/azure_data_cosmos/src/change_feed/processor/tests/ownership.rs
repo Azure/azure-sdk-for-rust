@@ -864,3 +864,31 @@ async fn expired_lease_takeover_recovers_crashed_worker_and_preserves_progress()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn unowned_contention_during_startup_does_not_fail_second_worker() -> Result<()> {
+    let (setup, store, ns) = prepare(false).await?;
+    let clock = OwnershipTestClock::real_time();
+    let (a, b) = futures::join!(
+        clock.start(store.clone(), &ns, "worker-a"),
+        clock.start(store.clone(), &ns, "worker-b"),
+    );
+    let a = a?;
+    let b = b?;
+    let mut owners = HashMap::new();
+    for id in IDS {
+        let entry = store.read(&ns, id).await?.unwrap();
+        let owner = body(&entry)["owner"]
+            .as_str()
+            .expect("every lease must be acquired by one of the workers")
+            .to_owned();
+        assert!(owner == "worker-a" || owner == "worker-b");
+        owners.insert(id, owner);
+    }
+    assert_eq!(owners.len(), IDS.len());
+    a.stop().await?;
+    b.stop().await?;
+    setup.assert_no_feed_polls();
+    cleanup(store.as_ref(), &ns).await?;
+    Ok(())
+}

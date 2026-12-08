@@ -4490,6 +4490,29 @@ impl CosmosDriver {
             .build())
     }
 
+    /// Same as [`lookup_partition_topology`](Self::lookup_partition_topology), but propagates
+    /// transient and service errors instead of flattening them to `Ok(None)`.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    async fn lookup_partition_topology_strict(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+        options: OperationOptions,
+    ) -> crate::error::Result<Option<Arc<crate::driver::cache::ContainerRoutingMap>>> {
+        let deadline = self
+            .operation_options_view(&options)
+            .end_to_end_latency_policy()
+            .map(|policy| Instant::now() + policy.timeout());
+        self.pk_range_cache
+            .try_lookup_shared(
+                container,
+                force_refresh,
+                self.pk_range_page_fetcher(options, deadline),
+                deadline,
+            )
+            .await
+    }
+
     async fn lookup_partition_topology(
         &self,
         container: &ContainerReference,
@@ -4987,7 +5010,32 @@ impl CosmosDriver {
         Ok(Some(ranges.to_vec()))
     }
 
-    /// Returns the partition key ranges overlapping `feed_range`.
+    /// Returns all partition key ranges for `container`, propagating transient service errors
+    /// rather than flattening them to `Ok(None)`.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) async fn resolve_all_partition_key_ranges_strict(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+    ) -> crate::error::Result<Option<Vec<crate::models::partition_key_range::PartitionKeyRange>>>
+    {
+        let routing_map = self
+            .lookup_partition_topology_strict(container, force_refresh, OperationOptions::default())
+            .await?;
+
+        let Some(routing_map) = routing_map else {
+            return Ok(None);
+        };
+
+        if routing_map.ranges().is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(routing_map.ranges().to_vec()))
+    }
+
+    /// Returns the partition key ranges overlapping `feed_range`, propagating transient service
+    /// errors so callers can retry 429/5xx responses within their own recovery budgets.
     ///
     /// When `force_refresh` is `true`, the cached routing map is refreshed from the service
     /// before slicing to the overlapping ranges in O(log n + k).
@@ -5000,7 +5048,7 @@ impl CosmosDriver {
     ) -> crate::error::Result<Option<Vec<crate::models::partition_key_range::PartitionKeyRange>>>
     {
         let routing_map = self
-            .lookup_partition_topology(container, force_refresh, OperationOptions::default())
+            .lookup_partition_topology_strict(container, force_refresh, OperationOptions::default())
             .await?;
 
         let Some(routing_map) = routing_map else {

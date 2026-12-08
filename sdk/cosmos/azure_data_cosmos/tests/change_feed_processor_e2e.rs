@@ -1552,3 +1552,101 @@ async fn start_from_beginning_delivers_preexisting_documents() -> Result<()> {
     }
     Ok(())
 }
+
+/// Verifies the default `Deferred` checkpoint policy delivers changes, flushes pending
+/// progress durably on `stop()`, and resumes without replaying already-processed documents.
+#[tokio::test]
+async fn deferred_policy_flushes_on_stop_and_resumes_without_replay() -> Result<()> {
+    for backend in BOTH_BACKENDS {
+        let fixture = E2eFixture::new(backend).await?;
+        let workload = fixture.workload("deferred-flush-resume");
+        let pk = format!("def-{}", fixture.run_id);
+        let first_run = Arc::new(Mutex::new(Vec::<String>::new()));
+        let first_cb = first_run.clone();
+
+        let processor = ChangeFeedProcessorBuilder::new(
+            ChangeFeedMode::LatestVersion,
+            fixture.monitored.clone(),
+            fixture.lease_store_options(),
+            workload.clone(),
+            "worker-1",
+            move |_ctx, items: Vec<ChangeFeedItem<TestDoc>>| {
+                let first_cb = first_cb.clone();
+                async move {
+                    let mut guard = first_cb.lock().expect("first_run mutex");
+                    for item in items {
+                        if let Some(doc) = item.current() {
+                            guard.push(doc.id.clone());
+                        }
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::deferred())
+        .with_feed_poll_delay(Duration::from_millis(25))
+        .build()?;
+
+        processor.start().await?;
+        fixture
+            .wait_until_primed(ChangeFeedMode::LatestVersion, &workload)
+            .await?;
+        for id in ["d1", "d2", "d3"] {
+            fixture.create_doc(id, &pk).await?;
+        }
+        wait_until(Duration::from_secs(30), || {
+            first_run.lock().expect("first_run mutex").len() == 3
+        })
+        .await?;
+        processor.stop().await?;
+        assert_eq!(
+            *first_run.lock().expect("first_run mutex"),
+            vec!["d1", "d2", "d3"]
+        );
+
+        let second_run = Arc::new(Mutex::new(Vec::<String>::new()));
+        let second_cb = second_run.clone();
+        let restarted = ChangeFeedProcessorBuilder::new(
+            ChangeFeedMode::LatestVersion,
+            fixture.monitored.clone(),
+            fixture.lease_store_options(),
+            workload.clone(),
+            "worker-2",
+            move |_ctx, items: Vec<ChangeFeedItem<TestDoc>>| {
+                let second_cb = second_cb.clone();
+                async move {
+                    let mut guard = second_cb.lock().expect("second_run mutex");
+                    for item in items {
+                        if let Some(doc) = item.current() {
+                            guard.push(doc.id.clone());
+                        }
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .with_checkpoint_policy(ChangeFeedCheckpointPolicy::deferred())
+        .with_feed_poll_delay(Duration::from_millis(25))
+        .build()?;
+
+        restarted.start().await?;
+        fixture.create_doc("d4", &pk).await?;
+        wait_until(Duration::from_secs(30), || {
+            second_run
+                .lock()
+                .expect("second_run mutex")
+                .iter()
+                .any(|id| id == "d4")
+        })
+        .await?;
+        restarted.stop().await?;
+
+        assert_eq!(
+            *second_run.lock().expect("second_run mutex"),
+            vec!["d4"],
+            "Deferred stop() must flush pending progress so restart does not replay ({backend:?})"
+        );
+        fixture.cleanup().await;
+    }
+    Ok(())
+}

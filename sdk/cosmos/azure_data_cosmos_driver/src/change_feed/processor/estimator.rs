@@ -6,7 +6,7 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use azure_core::{fmt::SafeDebug, http::StatusCode};
-use futures::future::try_join_all;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::Deserialize;
 
 use crate::{
@@ -137,12 +137,13 @@ impl ChangeFeedEstimator {
             return Ok(Vec::new());
         }
 
-        try_join_all(
-            leases
-                .into_iter()
-                .map(|lease| estimate_lease_lag(&self.source, &resolved_container, lease)),
-        )
-        .await
+        const MAX_CONCURRENT_ESTIMATES: usize = 16;
+
+        stream::iter(leases)
+            .map(|lease| estimate_lease_lag(&self.source, &resolved_container, lease))
+            .buffer_unordered(MAX_CONCURRENT_ESTIMATES)
+            .try_collect()
+            .await
     }
 
     /// Returns the total estimated pending changes summed across all persisted leases.
@@ -182,99 +183,143 @@ async fn estimate_lease_lag(
         });
     };
 
-    let mut operation = match lease.feed_mode {
-        ChangeFeedMode::LatestVersion => {
-            CosmosOperation::change_feed(container.clone(), Some(lease.feed_range.clone()))
-        }
-        ChangeFeedMode::AllVersionsAndDeletes => {
-            CosmosOperation::change_feed_all_versions_and_deletes(
-                container.clone(),
-                Some(lease.feed_range.clone()),
-            )
-        }
-    }
-    .with_max_item_count(MaxItemCountHint::Limit(
-        NonZeroU32::new(1).expect("nonzero limit"),
-    ));
-    operation.change_feed_processing = true;
+    const MAX_EMPTY_OK_PAGES: usize = 8;
+    let mut token = ContinuationToken::from_string(continuation_token);
+    let mut refreshed_routing = false;
 
-    let token = ContinuationToken::from_string(continuation_token);
-    let options = OperationOptions::default();
+    for _ in 0..MAX_EMPTY_OK_PAGES {
+        let mut response = None;
+        let mut next_token = None;
+        for _ in 0..2 {
+            let mut operation = match lease.feed_mode {
+                ChangeFeedMode::LatestVersion => {
+                    CosmosOperation::change_feed(container.clone(), Some(lease.feed_range.clone()))
+                }
+                ChangeFeedMode::AllVersionsAndDeletes => {
+                    CosmosOperation::change_feed_all_versions_and_deletes(
+                        container.clone(),
+                        Some(lease.feed_range.clone()),
+                    )
+                }
+            }
+            .with_max_item_count(MaxItemCountHint::Limit(
+                NonZeroU32::new(1).expect("nonzero limit"),
+            ));
+            operation.change_feed_processing = true;
 
-    let mut plan = match source
-        .plan_operation(operation, &options, Some(&token), &PlanOptions::default())
-        .await
-    {
-        Ok(plan) => plan,
-        Err(error) if is_partition_split_or_merge(&error) => {
-            // Mirror .NET (#4285): dormant partition split reports sentinel lag 1.
-            return Ok(ChangeFeedProcessorState {
-                lease_token: lease.id,
-                owner: lease.owner,
-                estimated_lag: 1,
-            });
+            let options = OperationOptions::default();
+            let mut plan = match source
+                .plan_operation(operation, &options, Some(&token), &PlanOptions::default())
+                .await
+            {
+                Ok(plan) => plan,
+                Err(error) if is_partition_split_or_merge(&error) => {
+                    if !refreshed_routing {
+                        refreshed_routing = true;
+                        let _ = source
+                            .resolve_overlapping_partition_key_ranges(
+                                container,
+                                &lease.feed_range,
+                                true,
+                            )
+                            .await;
+                        continue;
+                    }
+                    return Ok(ChangeFeedProcessorState {
+                        lease_token: lease.id,
+                        owner: lease.owner,
+                        estimated_lag: 1,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+
+            match source
+                .execute_plan(&mut plan, Some(container.clone()), options)
+                .await
+            {
+                Ok(Some(resp)) => {
+                    next_token = plan.to_continuation_token().ok();
+                    response = Some(resp);
+                    break;
+                }
+                Ok(None) => {
+                    return Ok(ChangeFeedProcessorState {
+                        lease_token: lease.id,
+                        owner: lease.owner,
+                        estimated_lag: 0,
+                    });
+                }
+                Err(error) if is_partition_split_or_merge(&error) => {
+                    if !refreshed_routing {
+                        refreshed_routing = true;
+                        // Refresh cached partition routing once so a split elsewhere or merge
+                        // does not leave a separate estimator stuck at sentinel lag 1.
+                        let _ = source
+                            .resolve_overlapping_partition_key_ranges(
+                                container,
+                                &lease.feed_range,
+                                true,
+                            )
+                            .await;
+                        continue;
+                    }
+                    // Mirror .NET (#4285): dormant partition split reports sentinel lag 1.
+                    return Ok(ChangeFeedProcessorState {
+                        lease_token: lease.id,
+                        owner: lease.owner,
+                        estimated_lag: 1,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Err(error) => return Err(error),
-    };
+        let response = response.expect("estimator loop returns or populates response");
 
-    let response = match source
-        .execute_plan(&mut plan, Some(container.clone()), options)
-        .await
-    {
-        Ok(Some(response)) => response,
-        Ok(None) => {
+        if response.status().status_code() == StatusCode::NotModified {
             return Ok(ChangeFeedProcessorState {
                 lease_token: lease.id,
                 owner: lease.owner,
                 estimated_lag: 0,
             });
         }
-        Err(error) if is_partition_split_or_merge(&error) => {
+
+        let session_lsn = response
+            .headers()
+            .session_token
+            .as_ref()
+            .and_then(|token| extract_lsn_from_session_token(token.as_str()));
+
+        let feed: EstimatorFeedBody = response.into_body().into_single()?;
+        if let Some(first_document) = feed.documents.first() {
+            let estimated_lag = match (session_lsn, extract_first_item_lsn(first_document)) {
+                (Some(latest_lsn), Some(first_item_lsn)) if first_item_lsn > 0 => {
+                    let last_query_lsn = first_item_lsn - 1;
+                    // At least one pending document was returned, so lag is never 0 even under LSN skew.
+                    latest_lsn.saturating_sub(last_query_lsn).max(1)
+                }
+                // Missing or unparseable LSN when at least one pending document was returned.
+                _ => 1,
+            };
+
             return Ok(ChangeFeedProcessorState {
                 lease_token: lease.id,
                 owner: lease.owner,
-                estimated_lag: 1,
+                estimated_lag,
             });
         }
-        Err(error) => return Err(error),
-    };
 
-    if response.status().status_code() == StatusCode::NotModified {
-        return Ok(ChangeFeedProcessorState {
-            lease_token: lease.id,
-            owner: lease.owner,
-            estimated_lag: 0,
-        });
-    }
-
-    let session_lsn = response
-        .headers()
-        .session_token
-        .as_ref()
-        .and_then(|token| extract_lsn_from_session_token(token.as_str()));
-
-    let feed: EstimatorFeedBody = response.into_body().into_single()?;
-    let Some(first_document) = feed.documents.first() else {
-        return Ok(ChangeFeedProcessorState {
-            lease_token: lease.id,
-            owner: lease.owner,
-            estimated_lag: 0,
-        });
-    };
-
-    let estimated_lag = match (session_lsn, extract_first_item_lsn(first_document)) {
-        (Some(latest_lsn), Some(first_item_lsn)) if first_item_lsn > 0 => {
-            let last_query_lsn = first_item_lsn - 1;
-            latest_lsn.saturating_sub(last_query_lsn)
+        // Empty 200 OK page: advance if continuation progressed, otherwise caught up.
+        match next_token {
+            Some(advanced) if advanced != token => token = advanced,
+            _ => break,
         }
-        // Missing or unparseable LSN when at least one pending document was returned.
-        _ => 1,
-    };
+    }
 
     Ok(ChangeFeedProcessorState {
         lease_token: lease.id,
         owner: lease.owner,
-        estimated_lag,
+        estimated_lag: 0,
     })
 }
 

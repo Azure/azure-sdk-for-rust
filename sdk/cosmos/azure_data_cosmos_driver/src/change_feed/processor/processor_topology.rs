@@ -431,7 +431,7 @@ async fn delete_split_parent_lease(owned_lease: &Arc<OwnedLease>) -> Result<()> 
             "split authority ended before parent deletion",
         ));
     }
-    owned_lease.deadline(&state, LEASE_OPERATION_TIMEOUT)?;
+    let deadline = deadline.min(owned_lease.deadline(&state, LEASE_OPERATION_TIMEOUT)?);
     let expires = state
         .lease
         .last_heartbeat_at

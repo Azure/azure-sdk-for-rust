@@ -46,10 +46,11 @@ pub enum ChangeFeedCheckpointPolicy {
         /// UTC elapsed-time threshold since the last persisted processing timestamp.
         ///
         /// Checked when handling a page, not by a timer. A null baseline permits
-        /// immediate persistence; empty pages preserve processing time. Must be
-        /// positive and representable. Ordinary successful awaited shutdown flushes
-        /// accepted progress regardless of the interval. A split instead inherits
-        /// only saved progress, so unsaved parent acknowledgments may replay.
+        /// immediate persistence; empty pages advance processing time only when
+        /// their continuation changes. Must be positive and representable. Ordinary
+        /// successful awaited shutdown flushes accepted progress regardless of the
+        /// interval. A split instead inherits only saved progress, so unsaved parent
+        /// acknowledgments may replay.
         max_interval: std::time::Duration,
     },
 }

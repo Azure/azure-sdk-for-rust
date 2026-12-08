@@ -350,3 +350,84 @@ async fn deferred_drain_waits_for_confirmed_renewal_and_preserves_its_version() 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn deferred_transient_not_applied_does_not_poison_lease_and_recovers() -> Result<()> {
+    let capture = Arc::new(Mutex::new(None));
+    let output = capture.clone();
+    let fixture = Fixture::with_store(false, Vec::new(), move |inner| {
+        let store = CheckpointStore::new(inner, false);
+        *output.lock().unwrap() = Some(store.clone());
+        store
+    })
+    .await?;
+    let store = capture.lock().unwrap().take().unwrap();
+    let base = OffsetDateTime::now_utc();
+    let mode = crate::options::ChangeFeedMode::LatestVersion;
+    let (driver, clock, runtime) = controlled(&fixture, mode, base).await?;
+    let lease = entries(fixture.store.as_ref(), &fixture.namespace)
+        .await?
+        .into_iter()
+        .find(|entry| !entry.id.starts_with('.'))
+        .unwrap();
+    let bounds = body(&lease);
+
+    // First item establishes a durable baseline checkpoint.
+    let c1 = in_lease(&fixture, &bounds, "baseline");
+    process(
+        write_and_read(&fixture, &driver, &c1).await?,
+        mode,
+        &c1,
+        base,
+    )
+    .await?;
+    settle_checkpoints(&runtime).await?;
+    let baseline = saved(&fixture, &lease.id).await?;
+
+    // Advance past the Deferred interval and force a transient NotApplied failure (6 retries).
+    clock.adjust_utc(time::Duration::seconds(31));
+    store.retriable.store(true, Ordering::SeqCst);
+    store.fault_count.store(6, Ordering::SeqCst);
+    let c2 = in_lease(&fixture, &bounds, "transient-fail");
+    process(
+        write_and_read(&fixture, &driver, &c2).await?,
+        mode,
+        &c2,
+        base + time::Duration::seconds(1),
+    )
+    .await?;
+    for attempt in 0..5 {
+        let delay = Duration::from_millis(100 << attempt);
+        until(|| async { Ok(clock.timers_due_in(delay) >= 1) }).await?;
+        clock.advance_monotonic(delay);
+    }
+    assert!(
+        settle_checkpoints(&runtime).await.is_err(),
+        "exhausted transient Deferred write should report its failure from the background task"
+    );
+    assert_eq!(
+        saved(&fixture, &lease.id).await?["continuation_token"],
+        baseline["continuation_token"]
+    );
+
+    // Fault clears: the lease must NOT be permanently poisoned — the next batch must process
+    // and persist cleanly, and stop must flush cleanly.
+    store.fault_count.store(0, Ordering::SeqCst);
+    let c3 = in_lease(&fixture, &bounds, "recovered");
+    process(
+        write_and_read(&fixture, &driver, &c3).await?,
+        mode,
+        &c3,
+        base + time::Duration::seconds(2),
+    )
+    .await?;
+    settle_checkpoints(&runtime).await?;
+    assert_ne!(
+        saved(&fixture, &lease.id).await?["continuation_token"],
+        baseline["continuation_token"]
+    );
+
+    driver.stop().await?;
+    fixture.cleanup().await?;
+    Ok(())
+}

@@ -4,7 +4,7 @@
 
 ### Features Added
 
-- Added native change feed processor diagnostics accessors behind the off-by-default `unstable_change_feed_processor` feature.
+- Added native change feed processor diagnostics accessors behind the off-by-default `unstable_change_feed_processor` feature. ([#5689](https://github.com/Azure/azure-sdk-for-rust/pull/5689))
 
 ### Breaking Changes
 

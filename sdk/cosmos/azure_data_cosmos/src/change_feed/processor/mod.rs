@@ -598,9 +598,10 @@ where
     /// requests pages and awaits typed callbacks. Eager persists before acknowledgment;
     /// Deferred accepts safe progress in memory and checks its interval on each page.
     /// Lease-local failures are logged and retried on later turns without
-    /// advancing past failed work. Unowned leases are conditionally acquired and renewed
-    /// every 10 seconds; already-owned leases are not taken over. Calling this
-    /// method while already started is a no-op.
+    /// advancing past failed work. Unowned and expired leases (past the 90-second
+    /// expiration window) are conditionally acquired and renewed every 10 seconds;
+    /// actively owned, unexpired leases are not stolen. Calling this method while
+    /// already started is a no-op.
     ///
     /// # Errors
     ///
@@ -726,6 +727,9 @@ where
         } else {
             Err(error.clone())
         };
+        // Publish `Stopped` before waking `start().await` so an immediate retry never races
+        // with `WorkerState::Starting`.
+        control.mark_stopped();
         let _ = startup.send(Err(error));
         return result;
     }

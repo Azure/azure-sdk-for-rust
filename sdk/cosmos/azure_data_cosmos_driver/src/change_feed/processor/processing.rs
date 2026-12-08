@@ -96,11 +96,20 @@ enum NextPollLease {
 /// Round-robin queue of owned leases waiting for their next change feed poll turn.
 struct PollQueue {
     scheduled_leases: Mutex<VecDeque<ScheduledLease>>,
-    wake_sender: mpsc::UnboundedSender<()>,
+    wake_sender: Mutex<mpsc::Sender<()>>,
     cancellation: Arc<RunCancellation>,
 }
 
 impl PollQueue {
+    /// Signals any waiting consumer without growing unboundedly under sustained load.
+    fn wake(&self) {
+        let _ = self
+            .wake_sender
+            .lock()
+            .expect("poll_queue wake_sender mutex")
+            .try_send(());
+    }
+
     /// Pushes a pollable lease to be polled after `delay` and wakes any waiting consumer.
     fn push_pollable_lease(&self, owned_lease: Arc<OwnedLease>, delay: Duration) {
         let _ = self.cancellation.admit(|| {
@@ -115,7 +124,7 @@ impl PollQueue {
                     });
             }
         });
-        let _ = self.wake_sender.unbounded_send(());
+        self.wake();
     }
 
     /// Pops the first pollable lease whose `poll_at` has elapsed, discarding non-pollable entries.
@@ -230,7 +239,7 @@ enum PollOutcome {
 /// Driver-owned round-robin demand and turn tracking over retained owned leases.
 pub struct ChangeFeedProcessor {
     source: Arc<CosmosDriver>,
-    container: ContainerReference,
+    container: Mutex<ContainerReference>,
     change_feed_mode: ChangeFeedMode,
     options: ChangeFeedProcessingOptions,
     deferred_interval: Option<Duration>,
@@ -238,7 +247,7 @@ pub struct ChangeFeedProcessor {
     lease_ownership_manager: Mutex<Option<Arc<LeaseOwnershipManager>>>,
     poll_queue: Arc<PollQueue>,
     // Wakes `wait_for_next_lease` early when leases are pushed or stop is requested.
-    wake_receiver: futures::lock::Mutex<mpsc::UnboundedReceiver<()>>,
+    wake_receiver: futures::lock::Mutex<mpsc::Receiver<()>>,
     // Enforces single-flight `next_batch(&self)` at runtime (guarded by `NextBatchGuard`).
     next_batch_in_flight: AtomicBool,
     // One-way latch preventing `with_deferred_persistence` from switching policies mid-run.
@@ -277,10 +286,10 @@ impl ChangeFeedProcessor {
             &options.bootstrap.workload_name,
             &options.bootstrap.worker_name,
         );
-        let (wake_sender, wake_receiver) = mpsc::unbounded();
+        let (wake_sender, wake_receiver) = mpsc::channel(1);
         Ok(Self {
             source,
-            container,
+            container: Mutex::new(container),
             change_feed_mode,
             options: options.processing,
             deferred_interval: None,
@@ -291,7 +300,7 @@ impl ChangeFeedProcessor {
             lease_ownership_manager: Mutex::new(None),
             poll_queue: Arc::new(PollQueue {
                 scheduled_leases: Mutex::new(VecDeque::new()),
-                wake_sender,
+                wake_sender: Mutex::new(wake_sender),
                 cancellation,
             }),
             wake_receiver: futures::lock::Mutex::new(wake_receiver),
@@ -321,20 +330,22 @@ impl ChangeFeedProcessor {
         }
         let change_feed_mode = lease_ownership_manager.change_feed_mode();
         validate_processing_options(change_feed_mode, &options)?;
-        let (wake_sender, wake_receiver) = mpsc::unbounded();
+        let (wake_sender, wake_receiver) = mpsc::channel(1);
         let cancellation = lease_ownership_manager.cancellation();
         let owned_leases = lease_ownership_manager.owned_leases();
         let poll_queue = Arc::new(PollQueue {
             scheduled_leases: Mutex::new(VecDeque::new()),
-            wake_sender,
+            wake_sender: Mutex::new(wake_sender),
             cancellation,
         });
+        let queue_for_wake = poll_queue.clone();
+        lease_ownership_manager.set_wake_callback(Arc::new(move || queue_for_wake.wake()));
         for owned_lease in owned_leases {
             poll_queue.push_pollable_lease(owned_lease, Duration::ZERO);
         }
         Ok(Self {
             source,
-            container,
+            container: Mutex::new(container),
             change_feed_mode,
             options,
             deferred_interval: None,
@@ -376,14 +387,15 @@ impl ChangeFeedProcessor {
                 cancellation.check()?;
                 let worker = options.worker_name.clone();
                 let change_feed_mode = options.feed_mode;
-                let (lease_store, workload_identity) = bootstrap_with_identity(
+                let (lease_store, workload_identity, resolved_container) = bootstrap_with_identity(
                     self.source.clone(),
-                    self.container.clone(),
+                    self.resolved_container(),
                     startup.lease_store,
                     options,
                     &cancellation,
                 )
                 .await?;
+                *self.container.lock().expect("driver container mutex") = resolved_container;
                 let lease_ownership_manager = Arc::new(
                     LeaseOwnershipManager::start(
                         lease_store,
@@ -402,6 +414,8 @@ impl ChangeFeedProcessor {
         if let Some(max_interval) = self.deferred_interval {
             lease_ownership_manager.set_deferred(max_interval);
         }
+        let queue_for_wake = self.poll_queue.clone();
+        lease_ownership_manager.set_wake_callback(Arc::new(move || queue_for_wake.wake()));
         let owned_leases = lease_ownership_manager.owned_leases();
         *self
             .lease_ownership_manager
@@ -435,7 +449,7 @@ impl ChangeFeedProcessor {
     /// Prevents new turns and wakes pending eligibility waits.
     pub fn stop_processing(&self) {
         self.poll_queue.cancellation.request();
-        let _ = self.poll_queue.wake_sender.unbounded_send(());
+        self.poll_queue.wake();
     }
 
     /// Reports processor-wide stop, not a lease-local failure.
@@ -496,9 +510,11 @@ impl ChangeFeedProcessor {
                 (None, None) => Duration::from_secs(1),
             };
             // Eligibility wait is outside the source I/O timeout.
-            let timer = azure_core::sleep(
-                time::Duration::try_from(sleep_duration).expect("bounded idle delay"),
-            );
+            let clock = self
+                .lease_ownership_manager()
+                .map(|manager| manager.clock().clone())
+                .unwrap_or_default();
+            let timer = clock.sleep(sleep_duration);
             self.poll_queue
                 .cancellation
                 .wait(async {
@@ -519,15 +535,15 @@ impl ChangeFeedProcessor {
         };
         let now = lease_ownership_manager.clock().now();
         if due <= now {
-            match lease_ownership_manager.acquire_available().await {
-                Ok(newly_owned_leases) => {
-                    for owned_lease in newly_owned_leases {
-                        self.poll_queue
-                            .push_pollable_lease(owned_lease, Duration::ZERO);
-                    }
+            let outcome = lease_ownership_manager.acquire_available().await;
+            for owned_lease in outcome.acquired {
+                self.poll_queue
+                    .push_pollable_lease(owned_lease, Duration::ZERO);
+            }
+            if let Some(err) = outcome.error {
+                if RunCancellation::is_canceled(&err) {
+                    return Err(err);
                 }
-                Err(err) if RunCancellation::is_canceled(&err) => return Err(err),
-                Err(_) => lease_ownership_manager.defer_acquire_check(),
             }
         }
         Ok(lease_ownership_manager
@@ -689,15 +705,11 @@ impl ChangeFeedProcessor {
                 }
             },
         );
+        let container = self.resolved_container();
         let mut operation = match self.change_feed_mode {
-            ChangeFeedMode::LatestVersion => {
-                CosmosOperation::change_feed(self.container.clone(), Some(range))
-            }
+            ChangeFeedMode::LatestVersion => CosmosOperation::change_feed(container, Some(range)),
             ChangeFeedMode::AllVersionsAndDeletes => {
-                CosmosOperation::change_feed_all_versions_and_deletes(
-                    self.container.clone(),
-                    Some(range),
-                )
+                CosmosOperation::change_feed_all_versions_and_deletes(container, Some(range))
             }
         }
         .with_change_feed_start(start)
@@ -833,7 +845,7 @@ impl ChangeFeedProcessor {
             .cancellation
             .wait(
                 self.source
-                    .execute_plan(&mut plan, Some(self.container.clone()), options),
+                    .execute_plan(&mut plan, Some(self.resolved_container()), options),
             )
             .await?
             .ok_or_else(|| {
@@ -855,7 +867,7 @@ impl ChangeFeedProcessor {
     ) -> Result<PollOutcome> {
         owned_lease.suspend();
         let source = self.source.clone();
-        let container = self.container.clone();
+        let container = self.resolved_container();
         let recovered_lease = owned_lease.clone();
         let Some(lease_ownership_manager) = self.lease_ownership_manager() else {
             return Err(error(
@@ -864,32 +876,45 @@ impl ChangeFeedProcessor {
             ));
         };
         let poll_queue = self.poll_queue.clone();
+        let idle_delay = self.options.idle_delay;
+        let retry_delay = idle_delay.max(Duration::from_millis(100));
         let completion = spawn_shared_task("topology", async move {
             recovered_lease.diagnostic_event(
                 DiagnosticEvent::TopologyDecision,
                 DiagnosticPhase::TopologyRecovery,
                 "Source topology changed. Parent polling is suspended while resolving replacement ranges.",
             );
-            processor_topology::recover_split_or_merge(&source, &container, &recovered_lease)
-                .await?;
-            if !recovered_lease.is_deleted() {
-                poll_queue.push_pollable_lease(recovered_lease.clone(), Duration::ZERO);
-            } else {
-                let before = lease_ownership_manager.owned_leases();
-                let result = lease_ownership_manager.acquire_available().await;
-                for child in lease_ownership_manager.owned_leases() {
-                    if !before.iter().any(|old| Arc::ptr_eq(old, &child)) {
-                        poll_queue.push_pollable_lease(child, Duration::ZERO);
-                    }
+            if let Err(recovery_error) =
+                processor_topology::recover_split_or_merge(&source, &container, &recovered_lease)
+                    .await
+            {
+                if !recovered_lease.is_deleted()
+                    && recovered_lease.has_authority()
+                    && !poll_queue.cancellation.is_requested()
+                {
+                    recovered_lease.resume_after_recovery_failure();
+                    poll_queue.push_pollable_lease(recovered_lease.clone(), retry_delay);
                 }
-                result?;
+                return Err(recovery_error);
+            }
+            if !recovered_lease.is_deleted() {
+                poll_queue.push_pollable_lease(recovered_lease.clone(), idle_delay);
+            } else {
+                let outcome = lease_ownership_manager.acquire_available().await;
+                for child in outcome.acquired {
+                    poll_queue.push_pollable_lease(child, Duration::ZERO);
+                }
+                if let Some(error) = outcome.error {
+                    return Err(error);
+                }
             }
             Ok(())
         });
-        self.recoveries
-            .lock()
-            .expect("recovery tasks mutex")
-            .push(completion.clone());
+        {
+            let mut recoveries = self.recoveries.lock().expect("recovery tasks mutex");
+            recoveries.retain(|task| task.peek().is_none());
+            recoveries.push(completion.clone());
+        }
         let result = completion.await;
         lease_poll_turn.suppress_requeue();
         if let Err(recovery) = result {
@@ -903,6 +928,13 @@ impl ChangeFeedProcessor {
     }
 
     // --- Configuration, diagnostics, cancellation & test hooks ---
+
+    fn resolved_container(&self) -> ContainerReference {
+        self.container
+            .lock()
+            .expect("driver container mutex")
+            .clone()
+    }
 
     fn lease_ownership_manager(&self) -> Option<Arc<LeaseOwnershipManager>> {
         self.lease_ownership_manager
