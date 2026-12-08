@@ -20,17 +20,11 @@
 
 - Documented that cancellation or network failures do not roll back distributed writes and require reconciliation before a new submission. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 
-## 1.1.1 (Unreleased)
-
-### Features Added
-
-### Breaking Changes
+## 1.1.1 (2026-12-07)
 
 ### Bugs Fixed
 
 - Restore `c1.` query checkpoints so queries can resume across SDK 1.0 and 1.1.1, including after resuming a `c2.` query checkpoint from 1.1.0. Change-feed checkpoints remain `c2.`. ([#5715](https://github.com/Azure/azure-sdk-for-rust/pull/5715))
-
-### Other Changes
 
 ## 1.1.0 (2026-12-03)
 
