@@ -245,22 +245,18 @@ needed; it does not disable automatic session management.
 
 ## 4. Request path — token resolution
 
-Token preparation happens before each transport attempt. Automatic resolution
-requires effective session consistency and automatic session management enabled.
-Explicit tokens are prepared independently of those gates.
+Token preparation happens before each operation-pipeline attempt. Both paths
+require effective Session consistency and a read, Batch, or multi-write request.
+Automatic resolution also requires automatic session management enabled.
+Inapplicable explicit tokens are stripped without session-related metadata I/O.
 
 The shared attempt resolver applies this precedence for both sequential and
 hedged requests:
 
-1. **Caller-supplied progress wins.** No cached session state is merged into an
-   explicit token. Non-compound tokens retain their existing passthrough
-   behavior. Both gateways scope compound tokens using the attempt's physical
-   range and a routing snapshot, merging known-parent and target vectors with
-   the shared version-aware rules. Unknown, malformed, or duplicate segments
-   outside that lineage do not prevent sending valid target progress.
-   Usable cached progress is sent immediately; unrelated unknown IDs do not
-   trigger a refresh. The original token is retained for retries, hedge legs,
-   and pages.
+1. **Caller-supplied progress wins.** Both gateways merge compound-token progress
+   for the target and its known parents, ignoring unrelated segments.
+   Single-range tokens pass through. The original token is retained for
+   retries, hedges, and pages; cached progress is never substituted.
 2. **Partition-scoped token**, when the attempt has a resolved partition key
    range ID: use that range's cached token, or merge its known parent vectors
    and re-key them to the target range. Gateway additionally requires
@@ -269,55 +265,32 @@ hedged requests:
    vectors come from that snapshot. Gateway V2 uses parent hints only when
    they belong to the attempt's resolved identity.
 
-Classic Gateway's automatic and explicit paths intentionally differ. Automatic
-resolution can retain a cached compound token when the routing snapshot cannot
-safely scope all cached progress. Explicit compound tokens are never passed
-through: they require target-lineage selection and load metadata when needed.
+Explicit compound tokens follow these rules:
 
-If cached metadata cannot resolve an online target, both gateways try one topology
-lookup or refresh before dispatch. When the target is known and online but the
-token has no target or known-parent progress, refresh only if a segment names a
-range ID the snapshot does not know. A known retired parent counts as known even
-when it is absent from the active range index. Segments without `:` do not trigger
-a refresh. If every named ID is known, omit the token without metadata I/O.
+- **Refresh:** use cached target progress immediately. Otherwise, load or refresh
+  only for an unresolved target, or missing target-lineage progress with an
+  unknown range ID. Retired IDs count as known; segments without `:` are ignored.
+  One cold lookup or warm forced refresh is allowed per pipeline call (each page
+  and fan-out partition request), shared by retries and hedges and deadline-bound.
+- **Errors:** required load errors propagate, so Classic Gateway reads that
+  previously passed the token through can now fail.
+- **Unsafe values:** malformed target-lineage values, duplicate relevant IDs or
+  region fields, and mixed token kinds cannot be scoped and do not trigger a
+  warm refresh. Whitespace around IDs and values is ignored.
+- **Fallback:** omit unsafe or missing progress, use Eventual for Session reads,
+  and record `compound_session_token_fallback` with
+  `session_downgraded_to_eventual` or `consistency_unchanged`, never token contents.
+  Pipeline attempts re-evaluate the original token; transport retries within an
+  attempt keep the same token, consistency, and fallback decision.
+  Classic Session reads without a token were already effectively Eventual.
+- **Independence:** scoping ignores `session_capturing_disabled` and never reads
+  or updates the automatic session cache. That option still controls response capture.
+- **Limitation:** unknown descendants of a stale target are not forwarded or used
+  to trigger a refresh when target progress exists; beta.2 forwarded the whole token.
 
-A cold lookup consumes the budget; an initialized snapshot is force-refreshed.
-The budget is per operation-pipeline call: each page and fan-out partition request
-gets its own budget, shared by that call's retries and hedge legs. It is not a
-single budget for a user query. Metadata I/O uses the existing operation options
-and deadline. Required loading errors propagate without silently switching
-transports, so Classic Gateway reads that previously passed tokens through can
-now fail if required metadata cannot be loaded. A successful empty or unchanged
-lookup does not trigger another refresh.
-
-Malformed target or known-parent values, duplicate relevant IDs or region fields,
-and incompatible relevant token kinds remain unsafe. They cannot be repaired
-by topology and do not trigger a warm-cache refresh. Neither gateway validates
-unrelated values as a prerequisite to sending valid target-lineage progress.
-Automatic session-cache progress is never substituted for explicit progress.
-
-If progress still cannot be safely scoped, including when the target has no
-caller progress, both gateways omit the token and explicitly use Eventual for
-reads otherwise configured as Session. Non-session consistency settings are
-preserved. Classic Gateway Session reads without a token were already effectively
-Eventual; normalizing their client settings does not further weaken their
-server-side guarantees. Neither transport provides read-your-writes without
-the required token.
-
-Both gateways record `compound_session_token_fallback` for these omissions.
-Event details report `session_downgraded_to_eventual` or `consistency_unchanged`,
-never token contents. This fallback is attempt-local: later operation attempts
-re-evaluate the original token and configured consistency. Single-range tokens
-remain passthrough, and query-plan requests never carry a session token.
-Explicit-token scoping is independent of `session_capturing_disabled` and does
-not read or update automatic session state. Response-token capture remains
-controlled by that option and can advance cached progress.
-
-Only the target and its known parents are sent. If a stale map still has valid
-target progress but an unknown ID is actually a newer descendant of that target,
-the descendant is not forwarded or used to trigger a refresh. This policy
-preserves known target progress but cannot promise beta.2's full-compound
-behavior for unknown descendants.
+Classic Gateway's automatic path intentionally differs: it can still send a
+cached compound token it cannot fully scope. Query-plan requests never carry
+a session token.
 
 Gateway V2 retains its existing automatic-token behavior for logical-partition
 requests: without a resolved range or an available range/parent token, no

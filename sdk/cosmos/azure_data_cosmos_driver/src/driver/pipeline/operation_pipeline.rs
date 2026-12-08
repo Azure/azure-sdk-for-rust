@@ -280,7 +280,8 @@ async fn load_explicit_session_topology(
                         .as_str()
                         .split(',')
                         .filter_map(|segment| segment.trim().split_once(':'))
-                        .all(|(id, _)| map.range(id).is_some() || map.is_gone(id))
+                        .map(|(id, _)| id.trim())
+                        .all(|id| map.range(id).is_some() || map.is_gone(id))
                 }) =>
         {
             return Ok(())
@@ -378,8 +379,12 @@ fn prepare_session_token_for_attempt(
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
     automatic_resolution_active: bool,
+    session_applicable: bool,
 ) -> AttemptSessionToken {
     if let Some(token) = operation.request_headers().session_token.as_ref() {
+        if !session_applicable {
+            return AttemptSessionToken::Resolved(None);
+        }
         if token.as_str().contains(',') {
             return scope_explicit_compound_token(
                 operation,
@@ -405,53 +410,18 @@ fn prepare_session_token_for_attempt(
     )
 }
 
-/// The first response range is shared across hedge legs; each Gateway leg scopes its own request once.
-pub(crate) struct SessionTokenRetryState<'a> {
-    pub(crate) response_range: &'a OnceLock<PartitionKeyRangeId>,
-    operation: &'a CosmosOperation,
-    overrides: &'a OperationOverrides,
-    pending_token: Option<&'a SessionToken>,
-}
-
-impl<'a> SessionTokenRetryState<'a> {
-    fn new(
-        operation: &'a CosmosOperation,
-        overrides: &'a OperationOverrides,
-        prepared_range: Option<&PartitionKeyRangeId>,
-        response_range: &'a OnceLock<PartitionKeyRangeId>,
-    ) -> Option<Self> {
-        if prepared_range.is_some() {
-            return None;
-        }
-        let token = operation.request_headers().session_token.as_ref()?;
-        token.as_str().contains(',').then_some(Self {
-            response_range,
-            operation,
-            overrides,
-            pending_token: Some(token),
-        })
-    }
-
-    pub(crate) fn scope_gateway_request(&mut self, request: &mut TransportRequest) {
-        if request.transport_mode != TransportMode::Gateway {
-            return;
-        }
-        let Some(target) = self.response_range.get() else {
-            return;
-        };
-        let Some(token) = self.pending_token.take() else {
-            return;
-        };
-        let (token, fallback) =
-            scope_explicit_compound_token(self.operation, token, Some(target), self.overrides)
-                .resolve(
-                    &mut request.effective_consistency,
-                    &mut request.read_consistency_strategy,
-                    self.operation.is_read_only(),
-                );
-        set_session_token_header(&mut request.headers, token.as_ref());
-        request.session_token_fallback = fallback;
-    }
+fn unresolved_session_response_range<'a>(
+    operation: &CosmosOperation,
+    prepared_range: Option<&PartitionKeyRangeId>,
+    response_range: &'a OnceLock<PartitionKeyRangeId>,
+) -> Option<&'a OnceLock<PartitionKeyRangeId>> {
+    (prepared_range.is_none()
+        && operation
+            .request_headers()
+            .session_token
+            .as_ref()
+            .is_some_and(|token| token.as_str().contains(',')))
+    .then_some(response_range)
 }
 
 fn use_classic_gateway(routing: &mut RoutingDecision) {
@@ -1013,12 +983,13 @@ pub(crate) async fn execute_operation_pipeline(
             attempt_read_consistency_strategy,
             account_default_consistency,
         );
-        let attempt_session_token_resolution_active = !session_capturing_disabled
-            && operation_allows_automatic_session_token_resolution(
-                operation,
-                location.account.multiple_write_locations_enabled,
-            )
-            && attempt_read_consistency_strategy.is_session_effective(account_default_consistency);
+        let attempt_session_token_applicable = operation_allows_automatic_session_token_resolution(
+            operation,
+            location.account.multiple_write_locations_enabled,
+        ) && attempt_read_consistency_strategy
+            .is_session_effective(account_default_consistency);
+        let attempt_session_token_resolution_active =
+            !session_capturing_disabled && attempt_session_token_applicable;
         let attempt_session_token_capture_active = session_token_capture_active;
         preserve_logical_session_routing(
             &mut routing,
@@ -1029,16 +1000,18 @@ pub(crate) async fn execute_operation_pipeline(
             attempt_session_token_resolution_active,
             lazy_topology,
         );
-        load_explicit_session_topology(
-            driver,
-            operation,
-            retry_state.partition_key_range_id.as_ref(),
-            &mut overrides,
-            operation_options,
-            deadline,
-            &mut explicit_session_topology_refreshed,
-        )
-        .await?;
+        if attempt_session_token_applicable {
+            load_explicit_session_topology(
+                driver,
+                operation,
+                retry_state.partition_key_range_id.as_ref(),
+                &mut overrides,
+                operation_options,
+                deadline,
+                &mut explicit_session_topology_refreshed,
+            )
+            .await?;
+        }
         let attempt_session_token = prepare_session_token_for_attempt(
             session_manager,
             operation,
@@ -1046,6 +1019,7 @@ pub(crate) async fn execute_operation_pipeline(
             retry_state.partition_key_range_id.as_ref(),
             &overrides,
             attempt_session_token_resolution_active,
+            attempt_session_token_applicable,
         );
 
         // Emit one structured debug record per attempt with the chosen
@@ -1137,6 +1111,7 @@ pub(crate) async fn execute_operation_pipeline(
                     effective_consistency,
                     read_consistency_strategy,
                     session_manager,
+                    session_token_applicable: attempt_session_token_applicable,
                     session_token_resolution_active,
                     session_token_capture_active,
                     options,
@@ -1326,9 +1301,8 @@ pub(crate) async fn execute_operation_pipeline(
                 clock: Default::default(),
             },
             &mut diagnostics,
-            SessionTokenRetryState::new(
+            unresolved_session_response_range(
                 operation,
-                &overrides,
                 retry_state.partition_key_range_id.as_ref(),
                 &session_target,
             ),
@@ -1746,16 +1720,18 @@ pub(crate) async fn execute_operation_pipeline(
                     }
                 };
                 // Retry advancement may change the target before either hedge leg is prepared.
-                load_explicit_session_topology(
-                    driver,
-                    operation,
-                    retry_state.partition_key_range_id.as_ref(),
-                    &mut overrides,
-                    operation_options,
-                    deadline,
-                    &mut explicit_session_topology_refreshed,
-                )
-                .await?;
+                if attempt_session_token_applicable {
+                    load_explicit_session_topology(
+                        driver,
+                        operation,
+                        retry_state.partition_key_range_id.as_ref(),
+                        &mut overrides,
+                        operation_options,
+                        deadline,
+                        &mut explicit_session_topology_refreshed,
+                    )
+                    .await?;
+                }
                 let attempt_ctx = AttemptContext {
                     operation,
                     overrides: &overrides,
@@ -1772,6 +1748,7 @@ pub(crate) async fn execute_operation_pipeline(
                     effective_consistency,
                     read_consistency_strategy,
                     session_manager,
+                    session_token_applicable: attempt_session_token_applicable,
                     session_token_resolution_active,
                     session_token_capture_active,
                     options,
@@ -3505,6 +3482,7 @@ struct AttemptContext<'a> {
     /// rationale as `effective_consistency`.
     read_consistency_strategy: ReadConsistencyStrategy,
     session_manager: &'a SessionManager,
+    session_token_applicable: bool,
     /// Whether cached session-token resolution is active for this operation.
     session_token_resolution_active: bool,
     /// Whether the winning response's session token should be captured.
@@ -3890,7 +3868,7 @@ fn maybe_upgrade_to_hedge<'a>(
 ///
 /// - Hedge legs read `shared_hub_region_latch` before their first send.
 ///   Their transport-local retries reuse that header.
-/// - Hedge legs share the first response range for explicit compound-token scoping.
+/// - Hedge legs preserve their prepared session decision across transport retries.
 ///   Only the winning response advances the automatic session cache.
 async fn perform_single_attempt(
     ctx: &AttemptContext<'_>,
@@ -3908,6 +3886,7 @@ async fn perform_single_attempt(
         ctx.partition_key_range_id.as_ref(),
         ctx.overrides,
         ctx.session_token_resolution_active,
+        ctx.session_token_applicable,
     );
 
     let mut transport_request = {
@@ -3996,9 +3975,8 @@ async fn perform_single_attempt(
             clock: Default::default(),
         },
         diagnostics,
-        SessionTokenRetryState::new(
+        unresolved_session_response_range(
             ctx.operation,
-            ctx.overrides,
             ctx.partition_key_range_id.as_ref(),
             session_target,
         ),
@@ -4435,7 +4413,7 @@ async fn execute_hedged(
 ) -> HedgedRaceResult {
     let primary_region = primary_routing.endpoint.region().cloned();
     let secondary_region = secondary_routing.endpoint.region().cloned();
-    // Transport responses can identify the range before another hedge leg starts sending.
+    // Transport responses can identify the range for pipeline-level recovery and diagnostics.
     let session_target = ctx
         .partition_key_range_id
         .clone()
@@ -6028,6 +6006,7 @@ mod tests {
                     Some(&id),
                     &overrides,
                     automatic,
+                    true,
                 ) else {
                     panic!("trusted explicit progress must resolve");
                 };
@@ -6068,7 +6047,8 @@ mod tests {
                 TransportMode::GatewayV2,
                 None,
                 &OperationOverrides::default(),
-                false
+                false,
+                true,
             ),
             AttemptSessionToken::Resolved(None)
         ));
@@ -6091,7 +6071,7 @@ mod tests {
                 (TransportMode::Gateway, Some(&range), &gateway_overrides),
             ] {
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
-                    &manager, &operation, mode, range, overrides, false,
+                    &manager, &operation, mode, range, overrides, false, true,
                 ) else {
                     panic!("single explicit tokens must keep existing passthrough behavior");
                 };
@@ -6129,6 +6109,7 @@ mod tests {
             range.as_ref(),
             overrides,
             automatic,
+            true,
         )
         .apply(&mut ctx, operation.is_read_only());
         assert_eq!(ctx.effective_consistency, expected_consistency);
@@ -6262,6 +6243,7 @@ mod tests {
                 range.as_ref(),
                 &sibling,
                 false,
+                true,
             ),
             AttemptSessionToken::Resolved(Some(token)) if token.as_str() == "1:1#20#2=19"
         ));
@@ -6332,6 +6314,7 @@ mod tests {
                         range.as_ref(),
                         overrides,
                         automatic,
+                        true,
                     ),
                     AttemptSessionToken::CannotScope
                 ));
@@ -6409,6 +6392,7 @@ mod tests {
                 range.as_ref(),
                 &overrides,
                 false,
+                true,
             ),
             AttemptSessionToken::CannotScope
         ));
@@ -6466,6 +6450,7 @@ mod tests {
                 None,
                 &overrides,
                 automatic,
+                true,
             );
             assert!(matches!(initial, AttemptSessionToken::CannotScope));
             // A response can supply physical identity even while the topology cache stays cold.
@@ -6477,6 +6462,7 @@ mod tests {
                     Some(&range),
                     &overrides,
                     automatic,
+                    true,
                 ),
                 AttemptSessionToken::CannotScope
             ));
@@ -6512,6 +6498,7 @@ mod tests {
                     Some(&id),
                     &OperationOverrides::default(),
                     automatic,
+                    true,
                 ),
                 AttemptSessionToken::CannotScope
             ));

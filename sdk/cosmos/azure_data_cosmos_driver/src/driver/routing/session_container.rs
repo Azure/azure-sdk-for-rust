@@ -83,11 +83,13 @@ impl SessionContainer {
             let segment = segment.trim();
             if !sources
                 .iter()
-                .any(|source| source == segment.split(':').next().unwrap_or_default())
+                .any(|source| source == segment.split(':').next().unwrap_or_default().trim())
             {
                 continue;
             }
             let (id, value) = segment.split_once(':').ok_or(ScopingError::UnsafeScoping)?;
+            let id = id.trim();
+            let value = value.trim();
             // The general parser tolerates repeated region fields; do not discard caller progress.
             let mut regions = HashSet::new();
             for progress in value.split('#').skip(2) {
@@ -473,6 +475,42 @@ mod tests {
         assert_eq!(
             SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn explicit_compound_scoping_trims_ids_and_values() {
+        let map = topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"FF"}
+        ]));
+        for original in ["2:1#7,0 :1#99", "2:1#7,0: 1#99", " 2 : 1#7 , 0 : 1#99 "] {
+            let token = SessionToken::new(original);
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(&token, Some("0"), Some(&map)),
+                Ok(Some(SessionToken::new("0:1#99")))
+            );
+            assert_eq!(token.as_str(), original);
+        }
+        for original in ["0:1#99, 0 : 1#100", "2:1#7,0 : 1#99#1=90#1=80"] {
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(
+                    &SessionToken::new(original),
+                    Some("0"),
+                    Some(&map),
+                ),
+                Err(ScopingError::UnsafeScoping),
+            );
+        }
+        let map = topology(serde_json::json!([
+            {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0"]}
+        ]));
+        assert_eq!(
+            SessionContainer::try_scope_explicit_token(
+                &SessionToken::new("0 : 100,2 : 1#99"),
+                Some("2"),
+                Some(&map),
+            ),
+            Err(ScopingError::UnsafeScoping),
         );
     }
 

@@ -19,11 +19,10 @@
 ### Bugs Fixed
 
 - Preserve valid explicit target-partition session progress despite unrelated unknown or malformed compound-token segments on both gateways. Without usable progress, load or refresh topology only for an unresolved target or unknown token range IDs, not known retired IDs. The one-lookup-or-refresh budget applies per page and fan-out partition request, shared by retries and hedges. ([#5742](https://github.com/Azure/azure-sdk-for-rust/pull/5742))
+- Strip explicit session tokens without session-related metadata loading when Session does not apply to the operation. Transport retries preserve the attempt's token and consistency decision. Ignore whitespace around compound-token range IDs and values. ([#5742](https://github.com/Azure/azure-sdk-for-rust/pull/5742))
 - Restore `c1.` query checkpoints so queries can resume across SDK 1.0 and 1.1.1, including after resuming a `c2.` query checkpoint from 1.1.0. Change-feed checkpoints remain `c2.`. ([#5715](https://github.com/Azure/azure-sdk-for-rust/pull/5715))
 
 ### Other Changes
-
-- Classic Gateway now loads routing metadata when required for explicit compound session tokens instead of passing them through; Session reads use Eventual when the token cannot be scoped. Required topology-loading failures can fail the read. Gateway 2.0 no longer rejects malformed unrelated segments with HTTP 400. ([#5742](https://github.com/Azure/azure-sdk-for-rust/pull/5742))
 
 ## 1.1.0 (2026-12-03)
 

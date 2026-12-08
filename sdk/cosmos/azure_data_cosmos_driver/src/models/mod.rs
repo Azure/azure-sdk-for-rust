@@ -849,13 +849,17 @@ impl AsRef<str> for OperationType {
 /// A token supplied by the caller takes precedence over cached progress. If a
 /// request omits the token, it cannot guarantee read-your-writes for that request.
 ///
+/// Tokens require effective Session consistency and a read, batch, or multi-write request.
+/// Otherwise, they are stripped without session-related metadata loading.
 /// Both gateways scope compound tokens to the target partition and its known
 /// parents. Invalid unrelated segments do not suppress valid target progress.
+/// Whitespace around range IDs and values is ignored.
 /// When no usable progress is available, topology is loaded or refreshed only if
 /// the target is unresolved or the token names an unknown range ID. Known retired
 /// IDs do not trigger a refresh. One lookup or refresh is allowed per page and
 /// fan-out partition request, shared by retries and hedges.
 /// Unresolved or ambiguous progress is omitted and Session reads use Eventual.
+/// Transport retries preserve that attempt's token and consistency decision.
 /// Unknown descendants are not forwarded, even if they contain newer progress.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);

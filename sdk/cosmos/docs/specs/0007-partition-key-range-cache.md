@@ -79,22 +79,15 @@ region exclusions. If routing adopts Gateway 2.0 after cache-only resolution,
 an unresolved logical request with an automatic session token stays on classic
 Gateway so it can send the composite token. This also applies to retry and
 hedge routing; subsequent pages can resolve identity for Gateway 2.0 normally.
-An explicit compound token is different: both gateways scope it to the target
-and known parents. Usable cached caller progress is sent without refreshing
-because unrelated token IDs are unknown or malformed. Otherwise, one lookup or
-refresh is attempted only when the target is unresolved or missing caller
-progress names a range ID unknown to the snapshot. Known retired IDs count as
-known, and segments without `:` do not trigger refreshes. A known online target
-with no caller progress and only known IDs falls back without metadata I/O.
-The budget is per pipeline call (each page and fan-out partition request), bounded
-by the operation deadline and shared across that call's retries and hedge legs;
-it is not per user query.
-Required load failures propagate. If safe progress remains unavailable, the
-token is omitted and Session reads explicitly use Eventual on both transports.
-Classic Session reads without a token were already effectively Eventual; this aligns
-the client settings, not a further reduction in their read guarantees.
-Non-session consistency settings are preserved. Single-range explicit tokens
-do not cause this lookup.
+Explicit compound tokens use target-lineage scoping on both gateways; see
+[session consistency](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0026-session-consistency.md#4-request-path--token-resolution)
+for the selection and refresh rules.
+Inapplicable tokens are stripped without session-related metadata I/O.
+Applicable tokens use cached progress when possible, with at most one lookup
+or refresh per pipeline call, shared by retries and hedges and bounded by its deadline.
+Required load errors propagate; if safe progress remains unavailable, Session reads
+omit the token and use Eventual.
+Single-range explicit tokens do not cause this lookup.
 
 The same decision applies during planning and before each page, using current
 feature and session state. Optional logical-identity recovery invalidates stale

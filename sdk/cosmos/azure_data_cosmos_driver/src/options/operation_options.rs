@@ -99,8 +99,10 @@ pub struct OperationOptions {
     /// and sent on subsequent requests for session consistency. Set to `Some(true)`
     /// to disable both automatic capture and automatic resolution.
     ///
-    /// Explicit tokens still apply. Both gateways send valid target-partition
-    /// progress from compound tokens, ignoring invalid unrelated segments. When
+    /// Explicit tokens are independent of this option but require effective Session
+    /// consistency and a read, batch, or multi-write request. Otherwise, they are
+    /// stripped without session-related metadata loading. Both gateways send valid
+    /// target-partition progress from compound tokens, ignoring invalid unrelated segments. When
     /// the target is unresolved or caller progress is missing and a token range
     /// ID is unknown, one topology lookup or refresh is attempted. Known retired
     /// IDs do not trigger refreshes. The budget applies separately to each page
