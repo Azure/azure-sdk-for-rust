@@ -18,9 +18,9 @@ use azure_data_cosmos_driver::{
         DatabaseReference, ItemReference, PartitionKey, PartitionKeyValue,
     },
     options::{
-        AvailabilityStrategy, ConnectionPoolOptions, DriverOptions, ExcludedRegions,
-        OperationOptions, OperationOptionsBuilder, PartitionFailoverOptions, Region,
-        ServerCertificateValidation,
+        AvailabilityStrategy, ConnectionPoolOptions, DriverOptions, DriverOptionsBuilder,
+        ExcludedRegions, OperationOptions, OperationOptionsBuilder, PartitionFailoverOptions,
+        Region, ServerCertificateValidation,
     },
     CosmosDriver, SubStatusCode,
 };
@@ -891,6 +891,11 @@ impl DriverTestRunContext {
     /// queries, change feed) can build a driver carrying the same
     /// region and fault-injection configuration as the helpers.
     pub fn driver_options(&self) -> Result<DriverOptions, Box<dyn Error>> {
+        Ok(self.driver_options_builder()?.build())
+    }
+
+    /// Returns the same settings before build so a test can attach a transport observer.
+    pub fn driver_options_builder(&self) -> Result<DriverOptionsBuilder, Box<dyn Error>> {
         let mut builder = DriverOptions::builder(self.client.account.clone());
         if !self.client.preferred_regions.is_empty() {
             builder = builder.with_preferred_regions(self.client.preferred_regions.clone());
@@ -903,7 +908,7 @@ impl DriverTestRunContext {
             builder =
                 builder.with_fault_injection_rules(self.client.fault_injection_rules.clone())?;
         }
-        Ok(builder.build())
+        Ok(builder)
     }
 
     async fn driver(&self) -> Result<Arc<CosmosDriver>, Box<dyn Error>> {

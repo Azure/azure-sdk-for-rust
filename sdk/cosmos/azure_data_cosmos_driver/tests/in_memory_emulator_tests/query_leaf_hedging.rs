@@ -52,12 +52,14 @@ enum Alternate {
     #[default]
     Healthy,
     Split,
+    Merge(u32, u32),
     Lag,
 }
 
 #[derive(Debug)]
 struct Attempt {
     leaf: Leaf,
+    epk_bounds: Option<(String, String)>,
     host: String,
     session: String,
     body: Vec<u8>,
@@ -157,6 +159,9 @@ impl Gateway {
         let index = trace.attempts.len();
         trace.attempts.push(Attempt {
             leaf,
+            epk_bounds: header("x-ms-start-epk")
+                .zip(header("x-ms-end-epk"))
+                .map(|(min, max)| (min.to_owned(), max.to_owned())),
             host: host.to_owned(),
             session: session.to_owned(),
             body: request.body.as_ref().unwrap().to_vec(),
@@ -204,6 +209,15 @@ impl TransportClient for Gateway {
                     store.split_partition("db", "coll", parent, Duration::ZERO);
                     store.wait_for_split("db", "coll", parent).await;
                 }
+                Alternate::Merge(left, right) => {
+                    self.emulator
+                        .store()
+                        .begin_manual_merge_partitions("db", "coll", left, right)
+                        .unwrap()
+                        .complete()
+                        .await
+                        .unwrap();
+                }
                 Alternate::Lag => {
                     // Require a future vector version on this replica only. The
                     // emulator echoes it in the real ReadSessionNotAvailable reply.
@@ -223,7 +237,7 @@ impl TransportClient for Gateway {
             .unwrap();
         if let Some((guard, stall)) = leg {
             let expected = match (west, alternate) {
-                (true, Alternate::Split) => 410,
+                (true, Alternate::Split | Alternate::Merge(_, _)) => 410,
                 (true, Alternate::Lag) => 404,
                 _ => 200,
             };
@@ -247,7 +261,7 @@ impl TransportClient for Gateway {
                 .unwrap();
             self.trace.lock().unwrap().attempts[guard.index].charge = charge;
             if stall {
-                // Lag must leave the primary eligible; a split must cancel it.
+                // Lag must leave the primary eligible; a retired range must cancel it.
                 if alternate == Alternate::Lag {
                     self.release_primary.notified().await;
                 } else {
@@ -532,6 +546,61 @@ async fn alternate_range_gone_replaces_the_resumed_parent_page() {
             "resume the failed page on each child"
         );
     }
+}
+
+#[tokio::test]
+async fn alternate_range_gone_after_merge_resumes_only_the_original_slice() {
+    let (gateway, driver, container, owners) = fixture().await;
+    let ranges = driver
+        .resolve_all_partition_key_ranges(&container, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let [left, right] = ranges.as_slice() else {
+        panic!("expected two adjacent physical ranges");
+    };
+    let parents = [left.id.parse().unwrap(), right.id.parse().unwrap()];
+    let scope = FeedRange::new(right.min_inclusive.clone(), right.max_exclusive.clone()).unwrap();
+    let bounds = (right.min_inclusive.to_hex(), right.max_exclusive.to_hex());
+    let expected = expected_rows(&owners, Some(&right.id));
+    assert!(expected.len() > PAGE_SIZE as usize && expected.len() < owners.len());
+    gateway.trace.lock().unwrap().alternate = Alternate::Merge(parents[0], parents[1]);
+
+    let rows = tokio::time::timeout(
+        Duration::from_secs(10),
+        drain(&driver, &container, false, hedging(), scope),
+    )
+    .await
+    .expect("West's 410 must retire the old range even while East holds a successful page");
+    assert_eq!(rows, expected);
+
+    let children = gateway
+        .emulator
+        .store()
+        .child_partition_ids("db", "coll", &parents);
+    let [merged] = children.as_slice() else {
+        panic!("expected a single merged range")
+    };
+    let merged = merged.to_string();
+    let trace = gateway.trace.lock().unwrap();
+    let west = trace.attempts.iter().position(|a| a.host == WEST).unwrap();
+    let failed = &trace.attempts[west];
+    assert!(failed.returned && failed.leaf.0 == right.id && failed.leaf.1.is_some());
+    assert!(trace.attempts[..west]
+        .iter()
+        .any(|a| a.host == EAST && a.leaf == failed.leaf && !a.active && !a.returned));
+    let recovered = &trace.attempts[west + 1..];
+    assert_eq!(
+        recovered
+            .first()
+            .expect("missing replacement request")
+            .leaf
+            .1,
+        failed.leaf.1
+    );
+    assert!(recovered
+        .iter()
+        .all(|a| a.leaf.0 == merged && a.epk_bounds.as_ref() == Some(&bounds)));
 }
 
 #[tokio::test]

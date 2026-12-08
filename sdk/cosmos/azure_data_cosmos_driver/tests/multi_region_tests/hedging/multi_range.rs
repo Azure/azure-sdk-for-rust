@@ -3,6 +3,9 @@
 
 //! #5483: a real hedge winner's range-local state must survive replanning in another region.
 
+#[cfg(feature = "__internal_transport_observer")]
+mod ordered_wire;
+
 use super::{
     alternate_region, excluding, hedge_threshold, hedging_operation_options, page_document_ids,
     primary_read_delay, primary_region, request_trail,
@@ -34,6 +37,13 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const APPROVAL: &str = "AZURE_COSMOS_HEDGE_MULTI_RANGE_RU";
 const THROUGHPUT: u64 = 11_000;
 const ROWS: usize = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeCase {
+    Unordered,
+    OrderedFilter,
+    OrderedBackend,
+}
 
 async fn create_fixture(
     context: &DriverTestRunContext,
@@ -144,25 +154,33 @@ async fn check_resume(
     rule: &FaultInjectionRule,
     primary: &Region,
     alternate: &Region,
-    ordered: bool,
+    case: ResumeCase,
+    #[cfg(feature = "__internal_transport_observer")] wire: &ordered_wire::QueryWire,
 ) -> TestResult {
-    let sql = if ordered {
+    let sql = if case != ResumeCase::Unordered {
         "SELECT c.id FROM c ORDER BY c.rank ASC"
     } else {
         "SELECT c.id FROM c"
     };
-    // Each leaf can fetch two items. In sort order the first two emitted rows
-    // come from different ranges, leaving one unconsumed row in each leaf.
+    // With two rows per leaf the first output leaves both leaf pages partially consumed.
+    // With one, row-00 exhausts its leaf's page, not its range: a backend token is safe.
+    let page_size = if case == ResumeCase::OrderedBackend {
+        1
+    } else {
+        2
+    };
     let query = CosmosOperation::query_items(container.clone(), Some(FeedRange::full()))
         .with_body(serde_json::to_vec(
             &json!({"query": sql, "parameters": []}),
         )?)
-        .with_max_item_count(MaxItemCountHint::Limit(NonZeroU32::new(2).unwrap()));
+        .with_max_item_count(MaxItemCountHint::Limit(NonZeroU32::new(page_size).unwrap()));
     let planning = PlanOptions::default()
         .with_query_plan_mode(QueryPlanMode::GatewayOnly)
         .with_max_fan_out(2);
     let hedged = OperationOptions::default();
     let primary_only = excluding(std::slice::from_ref(alternate));
+    #[cfg(feature = "__internal_transport_observer")]
+    wire.clear();
     rule.enable();
     let mut plan = driver
         .plan_operation(query.clone(), &hedged, None, &planning)
@@ -186,12 +204,12 @@ async fn check_resume(
         &URL_SAFE_NO_PAD.decode(
             token
                 .as_str()
-                .strip_prefix("c2.")
-                .ok_or("expected a driver v2 checkpoint")?,
+                .strip_prefix("c1.")
+                .ok_or("expected a c1 query checkpoint")?,
         )?,
     )?;
     let root = &state["root"];
-    if ordered {
+    if case == ResumeCase::OrderedFilter {
         let ranges = root["ranges"]
             .as_array()
             .ok_or("missing ORDER BY range checkpoints")?;
@@ -220,6 +238,24 @@ async fn check_resume(
         require_alternate_win(&next.diagnostics(), alternate)?;
         if page_document_ids(next) != ["row-02", "row-03"] {
             return Err("hedged resumeFilter did not return the next ordered pair".into());
+        }
+    } else if case == ResumeCase::OrderedBackend {
+        let ranges = root["ranges"]
+            .as_array()
+            .ok_or("missing ORDER BY range checkpoints")?;
+        if seen != ["row-00"]
+            || ranges.len() != 2
+            || !ranges.iter().any(|r| {
+                r["boundary"].is_object()
+                    && r["server_continuation"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+            })
+        {
+            return Err(
+                "expected a nonempty backend continuation for the first emitted ORDER BY row"
+                    .into(),
+            );
         }
     } else if seen.len() != 2
         || root["active_tokens"][0]["server_continuation"]
@@ -256,7 +292,7 @@ async fn check_resume(
             return Err("resumed query did not terminate".into());
         }
     }
-    if !ordered {
+    if case == ResumeCase::Unordered {
         seen.sort();
     }
     let expected: Vec<_> = (0..ROWS).map(|i| format!("row-{i:02}")).collect();
@@ -265,6 +301,37 @@ async fn check_resume(
             "{sql}: primary_replied={primary_replied}, expected {expected:?}, got {seen:?}"
         )
         .into());
+    }
+    #[cfg(feature = "__internal_transport_observer")]
+    if case == ResumeCase::OrderedBackend {
+        let checkpoint = root["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["server_continuation"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            })
+            .ok_or("missing ORDER BY backend continuation")?;
+        let ranges = driver
+            .resolve_all_partition_key_ranges(container, false)
+            .await?
+            .ok_or("missing physical range map")?;
+        let range = ranges
+            .iter()
+            .find(|r| {
+                checkpoint["min_epk"] == r.min_inclusive.to_hex()
+                    && checkpoint["max_epk"] == r.max_exclusive.to_hex()
+            })
+            .ok_or("ORDER BY checkpoint did not match a physical range")?;
+        wire.verify_backend_resume(
+            &range.id,
+            checkpoint["server_continuation"].as_str().unwrap(),
+            sql,
+            alternate,
+            primary,
+        )?;
     }
     Ok(())
 }
@@ -309,13 +376,29 @@ async fn hedged_multi_range_continuations_resume_in_primary() -> TestResult {
             // Return errors (including helper assertion failures) to the harness
             // so its best-effort database deletion runs outside the time limit.
             let scenario = async {
-                let driver = context
-                    .runtime()
-                    .create_driver(context.driver_options()?)
-                    .await?;
+                let options = context.driver_options_builder()?;
+                #[cfg(feature = "__internal_transport_observer")]
+                let wire = Arc::new(ordered_wire::QueryWire::default());
+                #[cfg(feature = "__internal_transport_observer")]
+                let options = options.with_transport_observer(wire.clone());
+                let driver = context.runtime().create_driver(options.build()).await?;
                 let container = create_fixture(&context, &database, &driver).await?;
-                for ordered in [false, true] {
-                    check_resume(&driver, &container, &rule, &primary, &alternate, ordered).await?;
+                for case in [
+                    ResumeCase::Unordered,
+                    ResumeCase::OrderedFilter,
+                    ResumeCase::OrderedBackend,
+                ] {
+                    check_resume(
+                        &driver,
+                        &container,
+                        &rule,
+                        &primary,
+                        &alternate,
+                        case,
+                        #[cfg(feature = "__internal_transport_observer")]
+                        &wire,
+                    )
+                    .await?;
                 }
                 Ok(())
             };
