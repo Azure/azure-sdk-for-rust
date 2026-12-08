@@ -2655,7 +2655,7 @@ impl CosmosDriver {
             .cloned()
     }
 
-    /// Loads the routing map needed for session-token resolution before planning.
+    /// Loads session topology without masking failed refreshes with a cached map.
     ///
     /// The lookup remains bounded by the operation's absolute deadline.
     pub(crate) async fn load_session_token_routing_map(
@@ -2665,7 +2665,7 @@ impl CosmosDriver {
         absolute_deadline: Option<Instant>,
         force_refresh: bool,
     ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
-        let lookup = self.pk_range_cache.try_lookup_shared(
+        let lookup = self.pk_range_cache.try_lookup_shared_for_session(
             container,
             force_refresh,
             self.pk_range_page_fetcher(operation_options, absolute_deadline),

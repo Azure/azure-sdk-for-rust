@@ -270,7 +270,8 @@ explicit single tokens, including range-prefixed values, remain passthrough.
   and fan-out partition request), shared by retries and hedges and deadline-bound.
   A persistent unknown ID costs one cheap refresh per call; concurrent callers share the refresh.
 - **Errors:** automatic load errors omit the token without changing consistency
-  or recording a fallback event. Explicit load errors propagate.
+  or recording a fallback event. Explicit load errors propagate, including failed
+  warm refreshes; the previous routing map stays cached for other callers.
 - **Unsafe values:** malformed target-lineage values, duplicate relevant IDs or
   region fields, and mixed token kinds cannot be scoped and do not themselves
   trigger a refresh. Whitespace around IDs and values is ignored.

@@ -98,6 +98,7 @@ struct ScenarioClient {
     range_requests: AtomicUsize,
     item_requests: AtomicUsize,
     unrelated_range_split: AtomicBool,
+    topology_unavailable: AtomicBool,
     response_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
     range_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
 }
@@ -167,7 +168,9 @@ impl TransportClient for ScenarioClient {
             if let Some(gate) = gate {
                 gate.await.expect("test releases topology response");
             }
-            if self.scenario == Scenario::TopologyUnavailable {
+            if self.scenario == Scenario::TopologyUnavailable
+                || self.topology_unavailable.load(Ordering::SeqCst)
+            {
                 return Ok(HttpResponse {
                     status: 400,
                     headers,
@@ -512,6 +515,7 @@ async fn setup_with_session_token(
         range_requests: AtomicUsize::new(0),
         item_requests: AtomicUsize::new(0),
         unrelated_range_split: AtomicBool::new(false),
+        topology_unavailable: AtomicBool::new(false),
         response_gate: Mutex::new(None),
         range_gate: Mutex::new(None),
     });
@@ -911,6 +915,97 @@ async fn concurrent_automatic_and_explicit_requests_share_a_topology_refresh() {
         for request in requests.iter() {
             assert_eq!(request.thin, v2);
             assert_eq!(request.session.as_deref(), Some("0:1#99"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_warm_session_refresh_propagates_only_for_explicit_tokens() {
+    for v2 in [false, true] {
+        for target_progress in [false, true] {
+            let token = if target_progress {
+                "0:1#99,unknown:1#7"
+            } else {
+                "unknown:1#7,other:1#8"
+            };
+            let (driver, client, read) = setup_with_session_token(
+                account_properties(1, v2, false),
+                Scenario::Success,
+                PartitionTopologyCacheMode::Lazy,
+                Some(token),
+            )
+            .await;
+            driver
+                .resolve_all_partition_key_ranges(read.container().unwrap(), false)
+                .await
+                .unwrap();
+            let previous = driver
+                .pk_range_cache
+                .cached_routing_map(read.container().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            client.topology_unavailable.store(true, Ordering::SeqCst);
+            let mut fetches = client.range_requests.load(Ordering::SeqCst);
+            let mut request_options = options(false);
+            request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+            for (call, refresh_requests) in [2, 1].into_iter().enumerate() {
+                let (release, gate) = futures::channel::oneshot::channel();
+                *client.range_gate.lock().unwrap() = Some(gate);
+                let mut automatic = Box::pin(
+                    driver.execute_singleton_operation(read.clone(), request_options.clone()),
+                );
+                let mut explicit = Box::pin(driver.execute_singleton_operation(
+                    read.clone().with_session_token(token),
+                    request_options.clone(),
+                ));
+                if target_progress {
+                    assert!(futures::poll!(explicit.as_mut()).is_pending());
+                } else {
+                    assert!(futures::poll!(automatic.as_mut()).is_pending());
+                }
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while client.range_requests.load(Ordering::SeqCst) == fetches {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(futures::poll!(automatic.as_mut()).is_pending());
+                assert!(futures::poll!(explicit.as_mut()).is_pending());
+                assert_eq!(client.item_requests.load(Ordering::SeqCst), call);
+                release.send(()).unwrap();
+                let (automatic, explicit) = futures::join!(automatic, explicit);
+                assert_eq!(
+                    explicit.unwrap_err().status().status_code(),
+                    StatusCode::BadRequest
+                );
+                let response = automatic.unwrap();
+                assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
+                fetches += refresh_requests;
+                assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
+                let retained = driver
+                    .pk_range_cache
+                    .cached_routing_map(read.container().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(retained.ranges(), previous.ranges());
+                assert_eq!(retained.change_feed_next_if_none_match, None);
+                let requests = client.requests.lock().unwrap();
+                assert_eq!(requests.len(), call + 1);
+                let request = requests.last().unwrap();
+                assert_eq!(request.thin, v2);
+                assert_eq!(request.session, None);
+                if v2 {
+                    assert_ne!(request.read_consistency_strategy, Some(0x01));
+                } else {
+                    assert_eq!(
+                        request.gateway_read_consistency_strategy.as_deref(),
+                        Some("Session")
+                    );
+                }
+            }
         }
     }
 }
@@ -2150,13 +2245,10 @@ async fn classic_logical_reads_preserve_child_progress_after_stale_parent_routin
                         None
                     }
                 );
-                let expected = if scenario != Scenario::SplitTopologyUnavailable {
-                    "1:1#300#1=30"
-                } else {
-                    "0:1#100#1=10"
-                };
-                assert_eq!(requests[1].session.as_deref(), Some(expected));
-                assert_eq!(requests[2].session.as_deref(), Some(expected));
+                let expected =
+                    (scenario != Scenario::SplitTopologyUnavailable).then_some("1:1#300#1=30");
+                assert_eq!(requests[1].session.as_deref(), expected);
+                assert_eq!(requests[2].session.as_deref(), expected);
                 assert!(requests.iter().all(|request| !request.thin));
             }
         }

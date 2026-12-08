@@ -79,7 +79,8 @@ Inapplicable tokens are stripped without session-related metadata I/O.
 Applicable tokens use cached progress when possible, with at most one lookup
 or refresh per pipeline call, shared by retries and hedges and bounded by its deadline.
 Automatic load errors omit the token without changing consistency; explicit load
-errors propagate, and explicit Session reads without safe progress use Eventual.
+and refresh errors propagate without evicting usable cached topology.
+Explicit Session reads without safe progress use Eventual.
 Single-range explicit tokens do not cause this lookup.
 
 Session-only loading happens in the operation pipeline, not during planning.
