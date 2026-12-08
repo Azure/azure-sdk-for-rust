@@ -329,7 +329,7 @@ They do not request driver batches or manually acknowledge them.
 | --- | --- |
 | `ChangeFeedProcessorBuilder<T>` | `new(...)`, the configuration setters below, and `build()`. Handler and future types are type-erased internally so neither appears on the builder or processor. |
 | `ChangeFeedProcessor<T>` | `start().await`, `stop().await`, `is_started()`, `diagnostics()`, and `Drop`. |
-| `ChangeFeedProcessorContext` | Owned, `Clone` handler context with `lease_token()` and read `diagnostics()`. |
+| `ChangeFeedProcessorContext` | Owned, `Clone` handler context with `lease_token()`, read `diagnostics()`, response `headers()`, and logical `feed_range()`. |
 | `ChangeFeedCheckpointPolicy` | `Eager`, `Deferred { max_interval }`, and `deferred()` for the default five-minute interval. |
 | `LeaseStoreOptions` | `CosmosDb { lease_container }` for the built-in Cosmos lease container, or `DriverConfigured` for a custom driver-registered `ChangeFeedLeaseStore`. |
 | `ChangeFeedEstimator` / `ChangeFeedProcessorState` | Stateless lag estimator (`current_state().await`, `estimated_lag().await`) reporting per-lease `lease_token()`, `owner()`, and `estimated_lag()`. |
@@ -435,9 +435,9 @@ T: DeserializeOwned + Send + 'static,
 `Result<()>`. Both capturing closures and `async fn` items are supported, and
 both `F` and `Fut` are type-erased internally so `ChangeFeedProcessor<T>` is
 parameterized only by `T`. `ChangeFeedItem<T>` represents changes for the
-selected feed mode. `ChangeFeedProcessorContext` provides `lease_token()` and
-read `diagnostics()`. The SDK handles deserialization and invokes handlers
-sequentially within one worker.
+selected feed mode. `ChangeFeedProcessorContext` provides `lease_token()`,
+read `diagnostics()`, response `headers()`, and logical `feed_range()`. The SDK
+handles deserialization and invokes handlers sequentially within one worker.
 
 Callbacks must tolerate replay. Handler errors, deserialization errors, and
 unwinding panics (both synchronous panics and panics during future polling) do
@@ -483,7 +483,7 @@ exposes a separate public receipt type.
 | `ChangeFeedProcessor::configure(source, container, lease_store, options)` | Validates configuration without I/O and returns a driver processor. Chain `.with_deferred_persistence(max_interval)` to enable Deferred persistence. |
 | `start().await` / `stop().await` | Initializes or resumes the workload, starts lease ownership maintenance, and populates `PollQueue`; `stop().await` closes admission, flushes required Deferred progress, settles topology recovery, and conditionally releases leases. |
 | `next_batch().await -> Result<ChangeFeedBatch>` | Pops the next due pollable lease from `PollQueue`, reads the source change feed (handling `304`, retries, and topology recovery internally), and returns a raw `200 OK` `ChangeFeedBatch` or a cancellation/terminal error. |
-| `ChangeFeedBatch::lease_id()` / `take_response()` / `response()` | Exposes lease identity and transfers or borrows the raw `CosmosResponse` (including read diagnostics). Deserialization belongs to the SDK. |
+| `ChangeFeedBatch::lease_id()` / `feed_range()` / `take_response()` / `response()` | Exposes lease identity, logical `FeedRange`, and transfers or borrows the raw `CosmosResponse` (including response headers and read diagnostics). Deserialization belongs to the SDK. |
 | `ChangeFeedBatch::observe_deserialization(...)` / `observe_callback(...)` | Wraps adapter deserialization and callback execution to record phase diagnostics and emit structured `cfp.*` lifecycle logs. |
 | `ChangeFeedBatch::acknowledge(self, processed_at: Option<OffsetDateTime>).await` | Consumes the batch, records safe progress, persists per checkpoint policy (waiting for durability under Eager; checking the persisted-`processed_at` gate under Deferred), and returns the lease to `PollQueue` with zero delay. |
 | `ChangeFeedBatch::abandon(self)` | Drops the batch without accepting progress, letting `LeasePollTurn` return the lease to `PollQueue` after `idle_delay`. |
