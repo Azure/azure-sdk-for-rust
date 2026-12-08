@@ -16,6 +16,9 @@ use crate::{
 use crate::fault_injection::FaultInjectionRule;
 #[cfg(feature = "__internal_transport_observer")]
 use crate::pipeline::transport::observer::TransportObserver;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
+#[cfg(feature = "unstable_change_feed_processor")]
+use crate::change_feed::{ChangeFeedLeaseStore, ConfiguredLeaseStore};
 
 /// Configuration options for a Cosmos DB driver instance.
 ///
@@ -101,9 +104,20 @@ pub struct DriverOptions {
     /// Whether the driver rejects unsafe user-defined resource names before
     /// request planning.
     resource_name_validation_enabled: bool,
+    #[cfg(feature = "unstable_change_feed_processor")]
+    change_feed_lease_store: Option<ConfiguredLeaseStore>,
 }
 
 impl DriverOptions {
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
+    /// Returns the configured change feed store, if any, without invoking it.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub fn change_feed_lease_store(&self) -> Option<&Arc<dyn ChangeFeedLeaseStore>> {
+        self.change_feed_lease_store
+            .as_ref()
+            .map(|binding| &binding.0)
+    }
+
     /// Returns a new builder for creating driver options.
     ///
     /// The account reference is required.
@@ -192,6 +206,8 @@ pub struct DriverOptionsBuilder {
     partition_failover_options: Option<PartitionFailoverOptions>,
     hedging_options: Option<HedgingOptions>,
     resource_name_validation_enabled: bool,
+    #[cfg(feature = "unstable_change_feed_processor")]
+    change_feed_lease_store: Option<ConfiguredLeaseStore>,
 }
 
 impl DriverOptionsBuilder {
@@ -209,7 +225,21 @@ impl DriverOptionsBuilder {
             partition_failover_options: None,
             hedging_options: None,
             resource_name_validation_enabled: true,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            change_feed_lease_store: None,
         }
+    }
+
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
+    /// Supplies the change feed lease-store implementation for this driver.
+    ///
+    /// Retains the supplied instance without I/O, authentication, or provider
+    /// calls. SDK processors selecting `DriverConfigured` use this same binding.
+    /// No registry or implicit fallback is used. The last setter call wins.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub fn with_change_feed_lease_store(mut self, store: Arc<dyn ChangeFeedLeaseStore>) -> Self {
+        self.change_feed_lease_store = Some(ConfiguredLeaseStore(store));
+        self
     }
 
     /// Sets the operation options (e.g., consistency, excluded regions, failover, session retry).
@@ -387,6 +417,8 @@ impl DriverOptionsBuilder {
             partition_failover_options,
             hedging_options: self.hedging_options.unwrap_or_default(),
             resource_name_validation_enabled: self.resource_name_validation_enabled,
+            #[cfg(feature = "unstable_change_feed_processor")]
+            change_feed_lease_store: self.change_feed_lease_store,
         }
     }
 }

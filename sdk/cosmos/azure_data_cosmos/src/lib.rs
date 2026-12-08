@@ -49,6 +49,9 @@ pub mod options;
 
 mod account_endpoint;
 mod account_reference;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01-public-api-and-configuration.md
+#[cfg(feature = "unstable_change_feed_processor")]
+mod change_feed;
 mod constants;
 mod credential;
 mod driver_bridge;

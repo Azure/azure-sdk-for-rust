@@ -2143,6 +2143,13 @@ impl CosmosDriver {
         &self.runtime
     }
 
+    /// Retains the exact runtime for constructing isolated test drivers.
+    #[cfg(feature = "__internal_mocking")]
+    #[doc(hidden)]
+    pub fn runtime_for_testing(&self) -> Arc<CosmosDriverRuntime> {
+        self.runtime.clone()
+    }
+
     /// Returns the driver options.
     pub fn options(&self) -> &DriverOptions {
         &self.options
@@ -4483,6 +4490,29 @@ impl CosmosDriver {
             .build())
     }
 
+    /// Same as [`lookup_partition_topology`](Self::lookup_partition_topology), but propagates
+    /// transient and service errors instead of flattening them to `Ok(None)`.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    async fn lookup_partition_topology_strict(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+        options: OperationOptions,
+    ) -> crate::error::Result<Option<Arc<crate::driver::cache::ContainerRoutingMap>>> {
+        let deadline = self
+            .operation_options_view(&options)
+            .end_to_end_latency_policy()
+            .map(|policy| Instant::now() + policy.timeout());
+        self.pk_range_cache
+            .try_lookup_shared(
+                container,
+                force_refresh,
+                self.pk_range_page_fetcher(options, deadline),
+                deadline,
+            )
+            .await
+    }
+
     async fn lookup_partition_topology(
         &self,
         container: &ContainerReference,
@@ -4978,6 +5008,64 @@ impl CosmosDriver {
             return Ok(None);
         }
         Ok(Some(ranges.to_vec()))
+    }
+
+    /// Returns all partition key ranges for `container`, propagating transient service errors
+    /// rather than flattening them to `Ok(None)`.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) async fn resolve_all_partition_key_ranges_strict(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+    ) -> crate::error::Result<Option<Vec<crate::models::partition_key_range::PartitionKeyRange>>>
+    {
+        let routing_map = self
+            .lookup_partition_topology_strict(container, force_refresh, OperationOptions::default())
+            .await?;
+
+        let Some(routing_map) = routing_map else {
+            return Ok(None);
+        };
+
+        if routing_map.ranges().is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(routing_map.ranges().to_vec()))
+    }
+
+    /// Returns the partition key ranges overlapping `feed_range`, propagating transient service
+    /// errors so callers can retry 429/5xx responses within their own recovery budgets.
+    ///
+    /// When `force_refresh` is `true`, the cached routing map is refreshed from the service
+    /// before slicing to the overlapping ranges in O(log n + k).
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) async fn resolve_overlapping_partition_key_ranges(
+        &self,
+        container: &ContainerReference,
+        feed_range: &crate::models::FeedRange,
+        force_refresh: bool,
+    ) -> crate::error::Result<Option<Vec<crate::models::partition_key_range::PartitionKeyRange>>>
+    {
+        let routing_map = self
+            .lookup_partition_topology_strict(container, force_refresh, OperationOptions::default())
+            .await?;
+
+        let Some(routing_map) = routing_map else {
+            return Ok(None);
+        };
+
+        if routing_map.ranges().is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(
+            routing_map
+                .get_overlapping_ranges(feed_range.min_inclusive()..feed_range.max_exclusive())
+                .into_iter()
+                .cloned()
+                .collect(),
+        ))
     }
 
     /// Returns the partition key ranges covering the given partition key.

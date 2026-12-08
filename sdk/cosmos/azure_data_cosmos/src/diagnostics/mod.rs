@@ -45,6 +45,12 @@ pub use azure_data_cosmos_driver::diagnostics::{
 };
 #[doc(inline)]
 pub use azure_data_cosmos_driver::DiagnosticsThresholds;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
+#[cfg(feature = "unstable_change_feed_processor")]
+pub use azure_data_cosmos_driver::change_feed::processor::diagnostics::{
+    ChangeFeedProcessorDiagnostics, ChangeFeedProcessorDiagnosticsSnapshot,
+    ChangeFeedProcessorFailure, ChangeFeedProcessorPhase,
+};
 pub use handler::{
     ClientLifetimeToken, CosmosClientInfo, DiagnosticsHandler, DiagnosticsHandlerChain,
 };

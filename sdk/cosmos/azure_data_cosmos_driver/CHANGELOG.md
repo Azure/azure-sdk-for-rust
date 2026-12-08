@@ -4,6 +4,8 @@
 
 ### Features Added
 
+- Added single-worker change feed processing, lag estimation (`ChangeFeedEstimator`), pluggable lease storage (`ChangeFeedLeaseStore` and `CosmosLeaseStore`), topology recovery, and processor diagnostics behind the off-by-default `unstable_change_feed_processor` feature. ([#5689](https://github.com/Azure/azure-sdk-for-rust/pull/5689))
+
 ### Breaking Changes
 
 ### Bugs Fixed

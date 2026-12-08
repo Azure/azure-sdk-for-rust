@@ -31,10 +31,10 @@ const SPLIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// `read_feed_ranges` until the topology grows past `starting_partitions`.
 /// Returns the observed physical partition count.
 ///
-/// Pass the partition count observed BEFORE the throughput bump so the wait
-/// loop is robust against accounts that already start at >= 2 physical
-/// partitions — otherwise the loop would return immediately with no actual
-/// topology change.
+/// Pass the partition count observed BEFORE the throughput bump. This default
+/// target is sufficient only for one physical partition. For larger layouts,
+/// call `force_split_and_wait_with_target` with a separately approved target.
+/// Insufficient targets fail before any throughput update.
 ///
 /// Returns [`InconclusiveError::SplitNotCompleted`] if a strictly larger
 /// topology has not appeared within [`SPLIT_POLL_TIMEOUT`].
@@ -45,47 +45,103 @@ pub(crate) async fn force_split_and_wait(
     container_name: &str,
     starting_partitions: usize,
 ) -> Result<usize, Box<dyn Error>> {
+    force_split_and_wait_with_target(
+        run_context,
+        db_client,
+        container_client,
+        container_name,
+        starting_partitions,
+        13000,
+    )
+    .await
+}
+
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
+pub(crate) async fn force_split_and_wait_with_target(
+    run_context: &framework::TestRunContext,
+    db_client: &azure_data_cosmos::clients::DatabaseClient,
+    container_client: &ContainerClient,
+    container_name: &str,
+    starting_partitions: usize,
+    target_ru: u32,
+) -> Result<usize, Box<dyn Error>> {
+    validate_split_target(starting_partitions, target_ru)?;
     let split_start = Instant::now();
-    let new_throughput = ThroughputProperties::manual(13000);
-    let final_throughput = run_context
-        .replace_container_throughput(db_client, container_name, new_throughput)
-        .await?;
-    assert_eq!(Some(13000), final_throughput.throughput());
-    println!(
-        "Throughput update completed, new throughput: {} RU/s",
-        final_throughput.throughput().unwrap_or(0)
-    );
-
-    let mut iterations = 0;
-    let observed_ranges = loop {
-        let ranges = container_client
-            .read_feed_ranges(Some(
-                ReadFeedRangesOptions::default().with_force_refresh(true),
-            ))
+    let split = async {
+        let new_throughput = ThroughputProperties::manual(u64::from(target_ru));
+        let final_throughput = run_context
+            .replace_container_throughput(db_client, container_name, new_throughput)
             .await?;
-        if ranges.len() > starting_partitions {
-            break ranges;
+        if final_throughput.throughput() != Some(u64::from(target_ru)) {
+            return Err(format!(
+                "throughput target {target_ru} was not confirmed: {:?}",
+                final_throughput.throughput()
+            )
+            .into());
         }
-        if split_start.elapsed() >= SPLIT_POLL_TIMEOUT {
-            return Err(InconclusiveError::SplitNotCompleted.into());
-        }
+        println!(
+            "Throughput update completed, new throughput: {} RU/s",
+            final_throughput.throughput().unwrap_or(0)
+        );
 
-        if iterations % 4 == 0 {
-            println!(
+        let mut iterations = 0;
+        let observed_ranges = loop {
+            let ranges = container_client
+                .read_feed_ranges(Some(
+                    ReadFeedRangesOptions::default().with_force_refresh(true),
+                ))
+                .await?;
+            if ranges.len() > starting_partitions {
+                break ranges;
+            }
+            if split_start.elapsed() >= SPLIT_POLL_TIMEOUT {
+                eprintln!("Split observation failed: target_ru={target_ru}, starting_partitions={starting_partitions}, last_ranges={ranges:?}");
+                return Err(InconclusiveError::SplitNotCompleted.into());
+            }
+
+            if iterations % 4 == 0 {
+                println!(
                 "Waiting for split to complete... elapsed: {:?}, last observed physical partition count: {}",
                 split_start.elapsed(),
                 ranges.len()
             );
-        }
-        tokio::time::sleep(SPLIT_POLL_INTERVAL).await;
-        iterations += 1;
+            }
+            tokio::time::sleep(SPLIT_POLL_INTERVAL).await;
+            iterations += 1;
+        };
+        println!(
+            "Split observed after {:?}; physical partition count: {}",
+            split_start.elapsed(),
+            observed_ranges.len()
+        );
+        Ok(observed_ranges.len())
     };
-    println!(
-        "Split observed after {:?}; physical partition count: {}",
-        split_start.elapsed(),
-        observed_ranges.len()
-    );
-    Ok(observed_ranges.len())
+    match tokio::time::timeout(SPLIT_POLL_TIMEOUT, split).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("Split observation timed out, including throughput update/read waits: target_ru={target_ru}, starting_partitions={starting_partitions}, elapsed={:?}",split_start.elapsed());
+            Err(InconclusiveError::SplitNotCompleted.into())
+        }
+    }
+}
+
+fn validate_split_target(starting_partitions: usize, target_ru: u32) -> Result<(), Box<dyn Error>> {
+    let capacity = u64::try_from(starting_partitions)?
+        .checked_mul(10_000)
+        .ok_or("physical partition capacity overflow")?;
+    if starting_partitions == 0 || u64::from(target_ru) <= capacity {
+        return Err(format!("split target {target_ru} RU/s must exceed {starting_partitions} observed partitions * 10,000 RU/s").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn expansion_target_must_exceed_observed_physical_capacity() {
+    assert!(validate_split_target(1, 13_000).is_ok());
+    assert!(validate_split_target(2, 13_000).is_err());
+    assert!(validate_split_target(2, 20_000).is_err());
+    assert!(validate_split_target(2, 21_000).is_ok());
+    assert!(validate_split_target(0, 13_000).is_err());
 }
 
 /// Cross-partition query resume after a split, covering both saved-token

@@ -133,8 +133,9 @@ pub struct ChangeFeedMetadata {
     )]
     conflict_resolution_timestamp: Option<Duration>,
 
-    /// The LSN of the previous image of the item, when a pre-image is available
-    /// (replace and delete operations on containers that retain pre-images).
+    /// The LSN of the preceding item version, when reported for replaces or deletes.
+    ///
+    /// This link may be present even when no pre-image is returned.
     #[serde(rename = "previousImageLSN", default)]
     previous_image_lsn: Option<LogicalSequenceNumber>,
 
@@ -154,10 +155,9 @@ pub struct ChangeFeedMetadata {
     /// The partition key of the deleted item, as returned on the wire.
     ///
     /// Populated for delete operations in full-fidelity reads; absent
-    /// otherwise. Kept as the raw JSON value because the wire representation is
-    /// an array of the partition key component values (one entry per level for
-    /// a hierarchical partition key), which has no path-name context here to
-    /// reshape into a map.
+    /// otherwise. The service returns an object keyed by partition-key property
+    /// names, with the corresponding written values. Kept as raw JSON without
+    /// converting it to the array used in partition-key request headers.
     #[serde(rename = "partitionKey", default)]
     partition_key: Option<serde_json::Value>,
 }
@@ -183,7 +183,9 @@ impl ChangeFeedMetadata {
         self.conflict_resolution_timestamp
     }
 
-    /// The LSN of the previous image of the item, when a pre-image is available.
+    /// The LSN of the preceding item version, when reported.
+    ///
+    /// A returned link does not imply that [`ChangeFeedItem::previous()`] is present.
     pub fn previous_image_lsn(&self) -> Option<LogicalSequenceNumber> {
         self.previous_image_lsn
     }
@@ -205,8 +207,8 @@ impl ChangeFeedMetadata {
     /// The partition key of the deleted item, when reported.
     ///
     /// Populated for delete operations in full-fidelity reads; `None`
-    /// otherwise. Returned as the raw JSON value (an array of the partition
-    /// key component values, one per level for a hierarchical partition key).
+    /// otherwise. Returned as raw service JSON: an object keyed by partition-key
+    /// property names, preserving their values and types without normalization.
     pub fn partition_key(&self) -> Option<&serde_json::Value> {
         self.partition_key.as_ref()
     }

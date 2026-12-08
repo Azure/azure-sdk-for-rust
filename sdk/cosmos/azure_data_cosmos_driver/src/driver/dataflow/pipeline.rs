@@ -157,6 +157,15 @@ impl OperationPlan {
         self.continuation_poisoned = true;
     }
 
+    /// Whether the underlying pipeline has drained all pages.
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn is_drained(&self) -> bool {
+        matches!(
+            self.pipeline.snapshot_state(),
+            Ok(crate::driver::dataflow::snapshot::PipelineNodeState::Drained)
+        )
+    }
+
     /// Whether a page advanced this plan without reaching the caller.
     ///
     /// Read by

@@ -53,6 +53,71 @@ pub(crate) mod query_token_compatibility;
 pub struct ContinuationToken(String);
 
 impl ContinuationToken {
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
+    #[cfg(feature = "unstable_change_feed_processor")]
+    pub(crate) fn for_cfp_range(
+        &self,
+        rid: &str,
+        full_fidelity: bool,
+        parent: &crate::models::FeedRange,
+        child: &crate::models::FeedRange,
+    ) -> crate::Result<Self> {
+        let invalid = || {
+            crate::CosmosError::builder()
+                .with_status(crate::CosmosStatus::new(
+                    azure_core::http::StatusCode::BadRequest,
+                ))
+                .with_message("invalid or incompatible CFP scoped continuation")
+                .build()
+        };
+        let ResolvedToken::Client(mut state) = self.resolve()? else {
+            return Err(invalid());
+        };
+        if state.operation != TokenOperation::ChangeFeed
+            || state.rid != rid
+            || state.change_feed_full_fidelity.unwrap_or(false) != full_fidelity
+            || child.min_inclusive() < parent.min_inclusive()
+            || child.max_exclusive() > parent.max_exclusive()
+        {
+            return Err(invalid());
+        }
+        let PipelineNodeState::UnorderedMerge {
+            active_tokens,
+            next_poll_min_epk,
+            ..
+        } = &mut state.root
+        else {
+            return Err(invalid());
+        };
+        let mut cursor = parent.min_inclusive().clone();
+        let mut clipped = Vec::new();
+        for token in active_tokens.iter() {
+            let range = crate::models::FeedRange::new(
+                token.min_epk.as_str().try_into()?,
+                token.max_epk.as_str().try_into()?,
+            )?;
+            if range.min_inclusive() != &cursor || range.max_exclusive() > parent.max_exclusive() {
+                return Err(invalid());
+            }
+            cursor = range.max_exclusive().clone();
+            if let Some(range) = crate::driver::dataflow::intersect_feed_ranges(&range, child) {
+                let mut token = token.clone();
+                token.min_epk = range.min_inclusive().to_string();
+                token.max_epk = range.max_exclusive().to_string();
+                clipped.push(token);
+            }
+        }
+        if &cursor != parent.max_exclusive() {
+            return Err(invalid());
+        }
+        *active_tokens = clipped;
+        *next_poll_min_epk = Some(child.min_inclusive().to_string());
+        let json = serde_json::to_vec(&state)?;
+        Ok(Self(format!(
+            "{SDK_V2_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        )))
+    }
     /// Wraps an opaque continuation string.
     ///
     /// No validation is performed here; the string is validated when it is

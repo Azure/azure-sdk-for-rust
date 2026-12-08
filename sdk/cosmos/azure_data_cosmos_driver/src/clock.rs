@@ -1,15 +1,20 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Monotonic time and sleeps with test-controlled clocks.
+//! Monotonic and UTC time with test-controlled clocks.
 
-#[cfg(test)]
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-#[cfg(test)]
-use tokio::sync::watch;
+#[cfg(any(test, feature = "__internal_mocking"))]
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+};
 
-/// A real clock by default, or a shared, manually advanced clock in unit tests.
+use time::OffsetDateTime;
+
+/// A real clock by default, or a shared, manually advanced clock in tests.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Clock(ClockKind);
 
@@ -17,17 +22,88 @@ pub(crate) struct Clock(ClockKind);
 enum ClockKind {
     #[default]
     Real,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__internal_mocking"))]
     Fake(Arc<FakeClock>),
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "__internal_mocking")))]
 const _: () = assert!(std::mem::size_of::<Clock>() == 0);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "__internal_mocking"))]
 #[derive(Debug)]
 struct FakeClock {
-    time: watch::Sender<Instant>,
+    state: Mutex<FakeClockState>,
+}
+
+#[cfg(any(test, feature = "__internal_mocking"))]
+#[derive(Debug)]
+struct FakeClockState {
+    now: Instant,
+    utc: OffsetDateTime,
+    next_id: u64,
+    sleepers: Vec<FakeSleeper>,
+}
+
+#[cfg(any(test, feature = "__internal_mocking"))]
+#[derive(Debug)]
+struct FakeSleeper {
+    id: u64,
+    deadline: Instant,
+    waker: Option<Waker>,
+}
+
+#[cfg(any(test, feature = "__internal_mocking"))]
+struct FakeSleep {
+    clock: Arc<FakeClock>,
+    duration: Duration,
+    registration: Option<(u64, Instant)>,
+}
+
+#[cfg(any(test, feature = "__internal_mocking"))]
+impl Future for FakeSleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let mut state = this.clock.state.lock().expect("fake clock mutex");
+        if let Some((id, deadline)) = this.registration {
+            if state.now >= deadline {
+                state.sleepers.retain(|sleeper| sleeper.id != id);
+                this.registration = None;
+                return Poll::Ready(());
+            }
+            if let Some(sleeper) = state.sleepers.iter_mut().find(|sleeper| sleeper.id == id) {
+                sleeper.waker = Some(cx.waker().clone());
+            }
+            return Poll::Pending;
+        }
+        if this.duration.is_zero() {
+            return Poll::Ready(());
+        }
+        let Some(deadline) = state.now.checked_add(this.duration) else {
+            return Poll::Ready(());
+        };
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.sleepers.push(FakeSleeper {
+            id,
+            deadline,
+            waker: Some(cx.waker().clone()),
+        });
+        this.registration = Some((id, deadline));
+        Poll::Pending
+    }
+}
+
+#[cfg(any(test, feature = "__internal_mocking"))]
+impl Drop for FakeSleep {
+    fn drop(&mut self) {
+        if let Some((id, _)) = self.registration.take() {
+            if let Ok(mut state) = self.clock.state.lock() {
+                state.sleepers.retain(|sleeper| sleeper.id != id);
+            }
+        }
+    }
 }
 
 impl Clock {
@@ -35,8 +111,18 @@ impl Clock {
     pub fn now(&self) -> Instant {
         match &self.0 {
             ClockKind::Real => Instant::now(),
-            #[cfg(test)]
-            ClockKind::Fake(inner) => *inner.time.borrow(),
+            #[cfg(any(test, feature = "__internal_mocking"))]
+            ClockKind::Fake(inner) => inner.state.lock().expect("fake clock mutex").now,
+        }
+    }
+
+    /// Returns the current UTC wall-clock time from this clock.
+    #[cfg_attr(not(feature = "unstable_change_feed_processor"), allow(dead_code))]
+    pub fn utc_now(&self) -> OffsetDateTime {
+        match &self.0 {
+            ClockKind::Real => OffsetDateTime::now_utc(),
+            #[cfg(any(test, feature = "__internal_mocking"))]
+            ClockKind::Fake(inner) => inner.state.lock().expect("fake clock mutex").utc,
         }
     }
 
@@ -48,43 +134,146 @@ impl Clock {
             .unwrap_or(azure_core::time::Duration::ZERO);
         match &self.0 {
             ClockKind::Real => azure_core::sleep(duration).await,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "__internal_mocking"))]
             ClockKind::Fake(inner) => {
-                let mut updates = inner.time.subscribe();
-                let deadline = *updates.borrow()
-                    + Duration::try_from(duration).expect("sleep duration is nonnegative");
-                updates
-                    .wait_for(|now| *now >= deadline)
-                    .await
-                    .expect("the clock remains alive while sleeping");
+                let duration = Duration::try_from(duration).expect("sleep duration is nonnegative");
+                FakeSleep {
+                    clock: Arc::clone(inner),
+                    duration,
+                    registration: None,
+                }
+                .await;
             }
         }
     }
 
     /// Creates an independent fake clock that moves only when advanced; clones share its time.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__internal_mocking"))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new_test() -> Self {
+        Self::new_test_at(OffsetDateTime::now_utc())
+    }
+
+    /// Creates an independent fake clock initialized at `utc`.
+    #[cfg(any(test, feature = "__internal_mocking"))]
+    #[cfg_attr(
+        not(all(
+            feature = "unstable_change_feed_processor",
+            feature = "__internal_mocking"
+        )),
+        allow(dead_code)
+    )]
+    pub fn new_test_at(utc: OffsetDateTime) -> Self {
         Self(ClockKind::Fake(Arc::new(FakeClock {
-            time: watch::channel(Instant::now()).0,
+            state: Mutex::new(FakeClockState {
+                now: Instant::now(),
+                utc,
+                next_id: 0,
+                sleepers: Vec::new(),
+            }),
         })))
     }
 
-    /// Moves a fake clock forward and wakes pending sleeps to recheck their deadlines.
+    /// Moves both monotonic and UTC time forward and wakes elapsed monotonic sleeps.
     ///
     /// Panics for a real clock or if the resulting instant cannot be represented.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__internal_mocking"))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable_change_feed_processor")),
+        allow(dead_code)
+    )]
     pub fn advance(&self, duration: Duration) {
-        self.fake().time.send_modify(|now| *now += duration);
+        if let Ok(utc_delta) = time::Duration::try_from(duration) {
+            self.adjust_utc(utc_delta);
+        }
+        self.advance_monotonic(duration);
+    }
+
+    /// Moves monotonic time forward only and wakes elapsed monotonic sleeps.
+    ///
+    /// Panics for a real clock or if the resulting instant cannot be represented.
+    #[cfg(any(test, feature = "__internal_mocking"))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable_change_feed_processor")),
+        allow(dead_code)
+    )]
+    pub fn advance_monotonic(&self, duration: Duration) {
+        let wakers: Vec<Waker> = {
+            let mut state = self.fake().state.lock().expect("fake clock mutex");
+            state.now += duration;
+            state
+                .sleepers
+                .iter_mut()
+                .filter_map(|sleeper| sleeper.waker.take())
+                .collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Adjusts UTC time only without advancing monotonic time or waking timers.
+    ///
+    /// Panics for a real clock.
+    #[cfg(any(test, feature = "__internal_mocking"))]
+    #[cfg_attr(
+        not(any(test, feature = "unstable_change_feed_processor")),
+        allow(dead_code)
+    )]
+    pub fn adjust_utc(&self, duration: time::Duration) {
+        let mut state = self.fake().state.lock().expect("fake clock mutex");
+        state.utc += duration;
     }
 
     /// Returns the number of registered fake-clock sleeps. Panics for a real clock.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__internal_mocking"))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pending_sleep_count(&self) -> usize {
-        self.fake().time.receiver_count()
+        self.fake()
+            .state
+            .lock()
+            .expect("fake clock mutex")
+            .sleepers
+            .len()
+    }
+
+    /// Counts registered, live timers due after the specified monotonic interval.
+    #[cfg(any(test, feature = "__internal_mocking"))]
+    #[cfg_attr(
+        not(all(
+            feature = "unstable_change_feed_processor",
+            feature = "__internal_mocking"
+        )),
+        allow(dead_code)
+    )]
+    pub fn timers_due_in(&self, duration: Duration) -> usize {
+        let state = self.fake().state.lock().expect("fake clock mutex");
+        state
+            .sleepers
+            .iter()
+            .filter(|sleeper| sleeper.deadline == state.now + duration)
+            .count()
+    }
+
+    /// Returns whether any registered, live timer is due within `max_delay`.
+    #[cfg(any(test, feature = "__internal_mocking"))]
+    #[cfg_attr(
+        not(all(
+            feature = "unstable_change_feed_processor",
+            feature = "__internal_mocking"
+        )),
+        allow(dead_code)
+    )]
+    pub fn has_timer_within(&self, max_delay: Duration) -> bool {
+        let state = self.fake().state.lock().expect("fake clock mutex");
+        state
+            .sleepers
+            .iter()
+            .any(|sleeper| sleeper.deadline.saturating_duration_since(state.now) <= max_delay)
     }
 
     /// Borrows the fake clock state, rejecting test controls on a real clock.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__internal_mocking"))]
     fn fake(&self) -> &FakeClock {
         match &self.0 {
             ClockKind::Real => panic!("test controls require a fake clock"),

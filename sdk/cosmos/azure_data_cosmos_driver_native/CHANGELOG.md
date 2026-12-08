@@ -1,5 +1,17 @@
 # Release History
 
+## 0.5.0 (Unreleased)
+
+### Features Added
+
+- Added native change feed processor diagnostics accessors behind the off-by-default `unstable_change_feed_processor` feature. ([#5689](https://github.com/Azure/azure-sdk-for-rust/pull/5689))
+
+### Breaking Changes
+
+### Bugs Fixed
+
+### Other Changes
+
 ## 0.4.0 (2026-12-07)
 
 ### Features Added

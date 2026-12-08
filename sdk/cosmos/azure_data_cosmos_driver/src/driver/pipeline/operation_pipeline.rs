@@ -2889,7 +2889,16 @@ fn build_transport_request_with_fault_injection(
         execution_context: ctx.execution_context,
         routing_fallback: ctx.routing.routing_fallback,
         session_token_fallback,
-        deadline: ctx.deadline.into(),
+        // CFP bounds each transport attempt, not planning or retry backoff.
+        deadline: if operation.change_feed_processing {
+            Some(ctx.deadline.map_or_else(
+                || Instant::now() + Duration::from_secs(6),
+                |deadline| deadline.min(Instant::now() + Duration::from_secs(6)),
+            ))
+        } else {
+            ctx.deadline
+        }
+        .into(),
     })
 }
 

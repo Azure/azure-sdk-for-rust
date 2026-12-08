@@ -234,6 +234,18 @@ impl PipelineNode for Request {
             .await
         {
             Ok(response) => Ok(self.handle_response(response)),
+            // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/06-topology-changes.md
+            #[cfg(feature = "unstable_change_feed_processor")]
+            Err(error)
+                if self.operation.change_feed_processing
+                    && crate::change_feed::processor::processor_topology::is_partition_split_or_merge(
+                        &error,
+                    ) =>
+            {
+                Err(crate::CosmosErrorBuilder::from_error(error)
+                    .with_context(format!("CFP topology target: {:?}", self.target))
+                    .build())
+            }
             Err(error) if error.status().is_partition_topology_change() => {
                 self.handle_partition_topology_change(context, error, continuation)
                     .await
@@ -674,6 +686,54 @@ mod tests {
             partition_key_range_id: id.to_string(),
             parents: parents.iter().map(|parent| (*parent).to_string()).collect(),
             range: FeedRange::full(),
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "unstable_change_feed_processor")]
+    async fn cfp_topology_events_preserve_original_status_without_hidden_replacement_reads() {
+        for full in [false, true] {
+            for substatus in [1002, 1007, 1008] {
+                let base = logical_partition_operation();
+                let mut operation = if full {
+                    CosmosOperation::change_feed_all_versions_and_deletes(
+                        base.container().unwrap().clone(),
+                        Some(FeedRange::full()),
+                    )
+                } else {
+                    CosmosOperation::change_feed(
+                        base.container().unwrap().clone(),
+                        Some(FeedRange::full()),
+                    )
+                };
+                operation.change_feed_processing = true;
+                let error = crate::CosmosError::builder()
+                    .with_status(
+                        crate::CosmosStatus::new(azure_core::http::StatusCode::Gone)
+                            .with_sub_status(substatus),
+                    )
+                    .with_message("original topology event")
+                    .build();
+                let expected = error.status();
+                let target = RequestTarget::effective_partition_key_range(
+                    FeedRange::full(),
+                    "0".into(),
+                    FeedRange::full(),
+                );
+                let mut request = Request::new(Arc::new(operation), target, None);
+                let mut executor = MockRequestExecutor::new(vec![Err(error)]);
+                let mut topology =
+                    MockTopologyProvider::new(vec![Ok(vec![logical_resolved_range("1", &["0"])])]);
+                let mut context = PipelineContext::new(&mut executor, Some(&mut topology));
+                let error = request
+                    .next_page(&mut context)
+                    .await
+                    .err()
+                    .expect("CFP sees topology");
+                assert_eq!(error.status(), expected);
+                assert_eq!(executor.target_calls.len(), 1);
+                assert!(topology.refresh_calls.is_empty());
+            }
         }
     }
 

@@ -34,6 +34,10 @@ directly by Rust source remain with their crates.
 
 ## Specifications
 
+The single-worker CFP specification suite is in
+`specs/cfp-single-worker/index.md` (implemented behind the off-by-default
+`unstable_change_feed_processor` feature).
+
 | Number | Specification |
 | --- | --- |
 | 0001 | Configuration options (`specs/0001-configuration-options.md`) |

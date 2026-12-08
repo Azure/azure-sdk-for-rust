@@ -28,6 +28,25 @@ enum ChangeFeedFactoryMode {
     FullFidelity,
 }
 
+/// Selects which change feed mode to read.
+///
+/// * [`LatestVersion`](Self::LatestVersion) (default) returns the latest
+///   version of each created or replaced item ("incremental" feed).
+/// * [`AllVersionsAndDeletes`](Self::AllVersionsAndDeletes) returns every
+///   intermediate version plus deletes ("full-fidelity" feed). Reading from the
+///   beginning is not supported for this mode because intermediate versions and
+///   deletes are only retained within the container's retention window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangeFeedMode {
+    /// Returns the latest version of each changed item ("incremental" feed).
+    #[default]
+    LatestVersion,
+
+    /// Returns every intermediate version plus deletes ("full-fidelity" feed).
+    AllVersionsAndDeletes,
+}
+
 /// The position a change feed is started from.
 ///
 /// Passed explicitly when starting a change feed read and persisted inside the
@@ -160,6 +179,8 @@ pub struct CosmosOperation {
     /// token so never-polled partitions can re-apply it on resume. `None` for
     /// non-change-feed operations.
     change_feed_start: Option<ChangeFeedStartFrom>,
+    // Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/04-single-batch-eager-processing.md
+    pub(crate) change_feed_processing: bool,
     /// `true` when this operation is one of the internal sub-operations the
     /// PATCH handler's Read-Modify-Write loop dispatches, rather than an
     /// operation the caller requested directly. Set by
@@ -807,6 +828,7 @@ impl CosmosOperation {
             patch_tracking_retention_seconds: None,
             is_change_feed: false,
             change_feed_start: None,
+            change_feed_processing: false,
             is_patch_sub_operation: false,
             patch_retry_safe: None,
             transcodes_response_to_text: false,

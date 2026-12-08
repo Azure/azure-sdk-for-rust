@@ -23,6 +23,9 @@
 //! the consuming SDK in its native language.
 
 pub mod binary_json;
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
+#[cfg(feature = "unstable_change_feed_processor")]
+pub mod change_feed;
 pub mod diagnostics;
 pub mod driver;
 pub mod error;

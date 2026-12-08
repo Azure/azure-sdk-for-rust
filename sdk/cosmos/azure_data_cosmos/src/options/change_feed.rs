@@ -3,11 +3,74 @@
 
 //! Change feed options: start position and paging.
 
+#[cfg(feature = "unstable_change_feed_processor")]
+use azure_core::fmt::SafeDebug;
 use azure_data_cosmos_driver::models::{MaxItemCountHint, SessionToken};
 use azure_data_cosmos_driver::options::OperationOptions;
 
 use crate::feed::ContinuationToken;
 use crate::options::FeedOptions;
+
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01a-lease-store-abstraction.md
+/// Selects storage for a change feed processor without invoking a provider.
+#[cfg(feature = "unstable_change_feed_processor")]
+#[derive(Clone, SafeDebug)]
+#[non_exhaustive]
+pub enum LeaseStoreOptions {
+    /// Uses the built-in Cosmos provider with the supplied container's connection.
+    CosmosDb {
+        /// Container partitioned by `/id` with no positive default TTL.
+        lease_container: crate::ContainerClient,
+    },
+    /// Uses the provider already supplied in the source driver's configuration.
+    ///
+    /// Building a processor fails if no provider is configured. This option
+    /// receives no implementation, name, trait object, or storage callback.
+    DriverConfigured,
+}
+
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/01-public-api-and-configuration.md
+// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/07-deferred-persistence.md
+/// Configures when a change feed processor persists successfully processed progress.
+///
+/// Eager waits for durable persistence; Deferred accepts safe progress in memory.
+/// Neither policy makes application effects and checkpoints one transaction.
+#[cfg(feature = "unstable_change_feed_processor")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangeFeedCheckpointPolicy {
+    /// Persist safe progress before acknowledging a successfully handled batch.
+    Eager,
+    /// Allow acknowledgment before persistence, permitting replay after interruption.
+    Deferred {
+        /// UTC elapsed-time threshold since the last persisted processing timestamp.
+        ///
+        /// Checked when handling a page, not by a timer. A null baseline permits
+        /// immediate persistence; empty pages advance processing time only when
+        /// their continuation changes. Must be positive and representable. Ordinary
+        /// successful awaited shutdown flushes accepted progress regardless of the
+        /// interval. A split instead inherits only saved progress, so unsaved parent
+        /// acknowledgments may replay.
+        max_interval: std::time::Duration,
+    },
+}
+
+#[cfg(feature = "unstable_change_feed_processor")]
+impl ChangeFeedCheckpointPolicy {
+    /// Returns Deferred persistence with a five-minute elapsed-time threshold.
+    pub fn deferred() -> Self {
+        Self::Deferred {
+            max_interval: std::time::Duration::from_secs(300),
+        }
+    }
+}
+
+#[cfg(feature = "unstable_change_feed_processor")]
+impl Default for ChangeFeedCheckpointPolicy {
+    fn default() -> Self {
+        Self::deferred()
+    }
+}
 
 /// Determines where the change feed starts reading from.
 ///
@@ -49,6 +112,20 @@ pub enum ChangeFeedMode {
     /// beginning is not supported for this mode because intermediate versions
     /// and deletes are only retained within the container's retention window.
     AllVersionsAndDeletes,
+}
+
+#[cfg(feature = "unstable_change_feed_processor")]
+impl ChangeFeedMode {
+    pub(crate) fn to_driver(self) -> azure_data_cosmos_driver::models::ChangeFeedMode {
+        match self {
+            ChangeFeedMode::LatestVersion => {
+                azure_data_cosmos_driver::models::ChangeFeedMode::LatestVersion
+            }
+            ChangeFeedMode::AllVersionsAndDeletes => {
+                azure_data_cosmos_driver::models::ChangeFeedMode::AllVersionsAndDeletes
+            }
+        }
+    }
 }
 
 /// Options for change feed operations.

@@ -196,7 +196,7 @@ impl LiveState {
 /// envelope is preserved rather than stripped.
 ///
 /// [`CosmosOperation::change_feed`]: azure_data_cosmos_driver::models::CosmosOperation
-fn deserialize_change_feed_items<T: DeserializeOwned>(
+pub(crate) fn deserialize_change_feed_items<T: DeserializeOwned>(
     response: CosmosResponse,
 ) -> crate::Result<Vec<T>> {
     let body: FeedBody<T> = response.into_model()?;
