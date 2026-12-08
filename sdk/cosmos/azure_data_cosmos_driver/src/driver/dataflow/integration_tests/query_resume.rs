@@ -38,9 +38,10 @@ use crate::{
     diagnostics::DiagnosticsContextBuilder,
     error::Result,
     models::{
-        effective_partition_key::EffectivePartitionKey, AccountReference, ActivityId,
-        ContainerProperties, ContainerReference, ContinuationToken, CosmosOperation,
-        CosmosResponseHeaders, CosmosStatus, FeedRange, ResolvedToken, SystemProperties,
+        effective_partition_key::EffectivePartitionKey, query_token_compatibility,
+        AccountReference, ActivityId, ContainerProperties, ContainerReference, ContinuationToken,
+        CosmosOperation, CosmosResponseHeaders, CosmosStatus, FeedRange, ResolvedToken,
+        SystemProperties,
     },
     options::DiagnosticsOptions,
 };
@@ -59,6 +60,7 @@ fn test_container_props() -> ContainerProperties {
     ContainerProperties {
         id: Cow::Owned("coll".into()),
         partition_key: serde_json::from_str(r#"{"paths":["/pk"]}"#).unwrap(),
+        vector_embedding_policy: None,
         system_properties: SystemProperties::default(),
     }
 }
@@ -167,6 +169,11 @@ async fn drain_pages(
 /// `plan_operation(resume = ...)`.
 fn round_trip_state(state: PipelineNodeState, op: &CosmosOperation) -> PipelineNodeState {
     let token = ContinuationToken::encode(op, &state).expect("encode succeeds");
+    assert!(token.as_str().starts_with("c1."));
+    assert_eq!(
+        query_token_compatibility::read_query(token.as_str(), "coll_rid"),
+        state
+    );
     let resolved = token.resolve().expect("decode succeeds");
     match resolved {
         ResolvedToken::Client(token_state) => {
@@ -180,6 +187,63 @@ fn round_trip_state(state: PipelineNodeState, op: &CosmosOperation) -> PipelineN
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn rolling_query_checkpoints_cross_the_released_v1_codec_without_replay() -> Result<()> {
+    for seed_v2 in [false, true] {
+        let operation = cross_partition_query_operation();
+        let plan = full_range_plan();
+        let mut state = None;
+        let mut pages = Vec::new();
+        for session in 0..3 {
+            let mut topology = MockTopologyProvider::new(vec![Ok(vec![
+                resolved("", "80", "left")?,
+                resolved("80", "FF", "right")?,
+            ])]);
+            let mut pipeline =
+                build_sequential_drain(&plan, &mut topology, &operation, state.take()).await?;
+            let (body, continuation, expected_request) = match session {
+                0 => ("page-1", Some("after-1"), None),
+                1 => ("page-2", None, Some("after-1".to_owned())),
+                _ => ("page-3", None, None),
+            };
+            let mut executor =
+                MockRequestExecutor::new(vec![Ok(page_response(body.as_bytes(), continuation))]);
+            pages.extend(drain_pages(&mut pipeline, &mut executor, 1).await);
+            assert_eq!(executor.continuation_calls, vec![expected_request]);
+            let snapshot = pipeline.snapshot_state()?;
+            if session == 0 {
+                let c1 = query_token_compatibility::write_query(&snapshot, "coll_rid");
+                let wire = if seed_v2 {
+                    format!("c2.{}", c1.strip_prefix("c1.").unwrap())
+                } else {
+                    c1
+                };
+                let ResolvedToken::Client(decoded) =
+                    ContinuationToken::from_string(wire).resolve()?
+                else {
+                    panic!("client query checkpoint");
+                };
+                decoded.is_valid_for_operation(&operation)?;
+                state = Some(decoded.into_root_node_state());
+            } else {
+                let token = ContinuationToken::encode(&operation, &snapshot)?;
+                assert!(token.as_str().starts_with("c1."));
+                state = Some(query_token_compatibility::read_query(
+                    token.as_str(),
+                    "coll_rid",
+                ));
+            }
+        }
+        assert_eq!(
+            pages,
+            vec![b"page-1".to_vec(), b"page-2".to_vec(), b"page-3".to_vec()],
+            "rolling resume must neither repeat nor omit pages (seed_v2={seed_v2})",
+        );
+        assert_eq!(state, Some(PipelineNodeState::Drained));
+    }
+    Ok(())
+}
 
 /// Baseline: a single-partition query that pages once, serializes, resumes,
 /// and drains. No topology change. Sanity-checks the end-to-end round-trip

@@ -19,7 +19,7 @@ use azure_data_cosmos::{
     models::{ContainerProperties, PartitionKeyDefinition, PartitionKeyVersion},
     options::{
         ConnectionPoolOptions, ExcludedRegions, MaxItemCountHint, OperationOptions, QueryOptions,
-        QueryPlanMode, Region, ServerCertificateValidation,
+        QueryPlanMode, Region,
     },
     AccountEndpoint, AccountReference, ContainerClient, CosmosClient, CosmosClientBuilder,
     CosmosRuntimeBuilder, FeedScope, PartitionKey, Query, RoutingStrategy,
@@ -268,13 +268,7 @@ async fn build_external_driver(
 }
 
 fn connection_pool(endpoint: &str) -> Result<ConnectionPoolOptions, Box<dyn Error>> {
-    let mut builder = ConnectionPoolOptions::builder();
-    if endpoint.contains("localhost") || endpoint.contains("127.0.0.1") {
-        builder = builder.with_server_certificate_validation(
-            ServerCertificateValidation::RequiredUnlessEmulator,
-        );
-    }
-    Ok(builder.build()?)
+    Ok(super::external_connection_pool(endpoint)?)
 }
 
 async fn resolve_hub_region_and_exclusions(
@@ -749,7 +743,10 @@ struct Scenario {
 
 #[tokio::test]
 #[cfg_attr(
-    test_category = "emulator_vnext",
+    any(
+        test_category = "emulator_vnext",
+        test_category = "emulator_vnext_gateway_v2"
+    ),
     ignore = "vnext emulator partition-scoped query pages do not expose LSN metadata: https://github.com/Azure/azure-cosmos-db-emulator-docker/issues/385"
 )]
 async fn query_results_plans_and_resume_paths_match() -> Result<(), Box<dyn Error>> {
@@ -891,7 +888,8 @@ async fn query_resume_survives_mid_query_split() -> Result<(), Box<dyn Error>> {
         .ok_or_else(|| std::io::Error::other("expected at least one page before splitting"))??;
     collected.extend(first_page.into_items());
     let token = pages.to_continuation_token()?;
-    let raw = token.as_str().to_owned();
+    assert!(token.as_str().starts_with("c1."));
+    let raw = format!("c2.{}", token.as_str().strip_prefix("c1.").unwrap());
     drop(pages);
     let mut continuation = Some(ContinuationToken::from_string(raw));
 
@@ -919,6 +917,7 @@ async fn query_resume_survives_mid_query_split() -> Result<(), Box<dyn Error>> {
         let page = page?;
         collected.extend(page.into_items());
         let token = pages.to_continuation_token()?;
+        assert!(token.as_str().starts_with("c1."));
         let raw = token.as_str().to_owned();
         drop(pages);
         continuation = Some(ContinuationToken::from_string(raw));
@@ -1586,6 +1585,7 @@ async fn drain_resume(
         items.extend(page.into_items());
 
         let token = pages.to_continuation_token()?;
+        assert!(token.as_str().starts_with("c1."));
         let raw = token.as_str().to_owned();
         drop(pages);
         continuation = Some(ContinuationToken::from_string(raw));

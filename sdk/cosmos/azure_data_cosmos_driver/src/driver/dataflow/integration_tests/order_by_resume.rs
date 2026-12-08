@@ -27,10 +27,10 @@ use super::super::{
 use crate::{
     diagnostics::DiagnosticsContextBuilder,
     models::{
-        effective_partition_key::EffectivePartitionKey, AccountReference, ActivityId,
-        ContainerProperties, ContainerReference, ContinuationToken, CosmosOperation,
-        CosmosResponseHeaders, CosmosStatus, FeedRange, MaxItemCountHint, ResolvedToken,
-        SystemProperties,
+        effective_partition_key::EffectivePartitionKey, query_token_compatibility,
+        AccountReference, ActivityId, ContainerProperties, ContainerReference, ContinuationToken,
+        CosmosOperation, CosmosResponseHeaders, CosmosStatus, FeedRange, MaxItemCountHint,
+        ResolvedToken, SystemProperties,
     },
     options::DiagnosticsOptions,
 };
@@ -49,6 +49,7 @@ fn test_container_props() -> ContainerProperties {
     ContainerProperties {
         id: Cow::Owned("coll".into()),
         partition_key: serde_json::from_str(r#"{"paths":["/pk"]}"#).unwrap(),
+        vector_embedding_policy: None,
         system_properties: SystemProperties::default(),
     }
 }
@@ -452,6 +453,11 @@ async fn drain_one(pipeline: &mut Pipeline, executor: &mut MockRequestExecutor) 
 
 fn round_trip_state(state: PipelineNodeState, op: &CosmosOperation) -> PipelineNodeState {
     let token = ContinuationToken::encode(op, &state).expect("encode succeeds");
+    assert!(token.as_str().starts_with("c1."));
+    assert_eq!(
+        query_token_compatibility::read_query(token.as_str(), "coll_rid"),
+        state
+    );
     let resolved = token.resolve().expect("decode succeeds");
     match resolved {
         ResolvedToken::Client(token_state) => {

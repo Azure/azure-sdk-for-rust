@@ -35,8 +35,11 @@ static EXEMPTIONS: &[(&str, &str)] = &[
     ("azure_core", "ureq"),
     ("azure_core_test", "dotenvy"),
     ("azure_canary", "serde"),
+    ("azure_data_cosmos_driver", "azure_cosmos_queryplan_sys"),
     ("azure_data_cosmos_driver_native", "cbindgen"),
     ("azure_data_cosmos_driver_native", "mimalloc"),
+    ("cosspec", "libtest-mimic"),
+    ("cosspec", "linkme"),
     (
         "azure_messaging_eventhubs_checkpointstore_blob",
         "azure_storage_blob",

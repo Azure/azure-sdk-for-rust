@@ -293,6 +293,13 @@ impl EventProcessor {
     /// among consumers.
     /// The event processor will run until it is stopped or interrupted.
     ///
+    /// Each partition receiver starts its attach when
+    /// [`PartitionClient::stream_events`](crate::processor::PartitionClient::stream_events)
+    /// is polled and the partition needs one, and that polling can return `Pending`
+    /// while the work runs. This
+    /// method does not report an invalid consumer group. The partition stream
+    /// reports it as a stream error.
+    ///
     /// After [`shutdown()`](Self::shutdown), this loop completes its current
     /// dispatch and sleeps for the configured update interval before returning.
     /// Dispatch can wait for network operations or partition-client queue capacity,
@@ -633,13 +640,14 @@ impl EventProcessor {
             ));
         }
 
-        // Since we can only have a single EventReceiver on a partition, we don't actually attempt to create the receiver until
         let start_position = self.get_start_position(&partition_id, checkpoints);
         debug!(
             partition_id = %partition_id,
             start_position = ?start_position,
             "Start position for partition."
         );
+        // The attach for this partition starts when `stream_events()` is polled,
+        // so this call only builds the receiver.
         let receiver = self
             .consumer_client
             .open_receiver_on_partition(

@@ -10,16 +10,24 @@ use super::{
 use crate::{
     common::{
         authorizer::Authorizer,
+        diagnostics::Diagnostics,
         retry::ErrorRecoveryAction,
         user_agent::{get_package_name, get_package_version, get_platform_info, get_user_agent},
     },
+    consumer::StartPosition,
     error::Result,
     models::AmqpValue,
     producer::DEFAULT_EVENTHUBS_APPLICATION,
     RetryOptions,
 };
 use async_lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OnceCell, RwLock};
-use azure_core::{credentials::TokenCredential, http::Url, time::Duration, Uuid};
+use azure_core::{
+    credentials::TokenCredential,
+    http::Url,
+    time::Duration,
+    tracing::{Span, TracerProvider},
+    Uuid,
+};
 use azure_core_amqp::{
     error::{AmqpErrorCondition, AmqpErrorKind},
     AmqpClaimsBasedSecurity, AmqpConnection, AmqpConnectionApis, AmqpConnectionOptions, AmqpError,
@@ -27,15 +35,14 @@ use azure_core_amqp::{
     AmqpSenderApis, AmqpSession, AmqpSessionApis, AmqpSessionOptions, AmqpSource, AmqpSymbol,
     AmqpTransport,
 };
-use futures::{pin_mut, select_biased, FutureExt};
-#[cfg(test)]
+use futures::{channel::oneshot, future::Shared, pin_mut, select_biased, FutureExt};
 use std::sync::Mutex;
 use std::{
     collections::HashMap,
     future::Future,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock, Weak,
     },
 };
 use tracing::{debug, info, instrument, trace, warn};
@@ -45,6 +52,9 @@ use tracing::{debug, info, instrument, trace, warn};
 /// support for geographic replication, allowing clients and Event Hubs to coordinate failover and replication
 /// scenarios for high availability.
 const GEODR_REPLICATION_CAPABILITY: &str = "com.microsoft.georeplication";
+
+/// The default AMQP connection idle timeout, matching the .NET Event Hubs SDK.
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::seconds(60);
 
 /// The recoverable connection is responsible for managing the connection to the Event Hubs service.
 /// It also handles authorization and connection recovery.
@@ -77,6 +87,7 @@ const GEODR_REPLICATION_CAPABILITY: &str = "com.microsoft.georeplication";
 /// struct, while the `get_*` methods are public(crate) to allow clients to retrieve the underlying objects.
 ///
 pub(crate) struct RecoverableConnection {
+    diagnostics: OnceLock<Arc<Diagnostics>>,
     pub(super) url: Url,
     application_id: Option<String>,
     custom_endpoint: Option<Url>,
@@ -105,6 +116,10 @@ pub(crate) struct RecoverableConnection {
     sender_instances: RwLock<HashMap<Url, GenerationalCell<AmqpSender>>>,
     session_instances: RwLock<HashMap<Url, GenerationalCell<AmqpSession>>>,
     receiver_instances: RwLock<HashMap<Url, GenerationalCell<AmqpReceiver>>>,
+    // Logical receiver progress survives link, session, and connection recovery.
+    // Handles sharing the cached receiver must serialize receives and advance
+    // the same cursor, even when the physical receiver is replaced.
+    receiver_resume_positions: RwLock<HashMap<Url, Arc<ReceiverCell>>>,
     pub(super) authorizer: Arc<Authorizer>,
     // The service permits one `$cbs` link for each connection. Every
     // authorization attaches a link, uses it, and then drops it, so two
@@ -233,6 +248,40 @@ async fn or_init_cell<T>(
     }
 }
 
+/// Shared cursor and close gate for one logical receiver path.
+///
+/// A pending receive holds this cell by `Arc`, so closing one handle on the same
+/// path cannot abandon the in-flight receive's cursor in place. The gate is
+/// broadcast to every stream on the path: `close_receiver` drops the cell and
+/// fires the sender, which wakes every pending stream so it can terminate
+/// instead of recording deliveries in an orphaned cursor. The sender is taken
+/// once so the gate cannot be reused after close.
+pub(crate) struct ReceiverCell {
+    position: AsyncMutex<Option<StartPosition>>,
+    closed: AtomicBool,
+    pub(crate) closing: Shared<oneshot::Receiver<()>>,
+    close_sender: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl ReceiverCell {
+    pub(crate) async fn lock(&self) -> AsyncMutexGuard<'_, Option<StartPosition>> {
+        self.position.lock().await
+    }
+
+    /// Reports whether the path was closed while the caller had the cell.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Marks the cell closed and wakes every pending stream on the path.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(sender) = self.close_sender.lock().unwrap().take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
 /// Describes which per-connection caches an [`ErrorRecoveryAction`] must invalidate.
 ///
 /// Splitting "which caches" from "actually clearing them" lets the cache-clearing happen
@@ -285,6 +334,17 @@ impl RecoveryPlan {
 }
 
 impl RecoverableConnection {
+    pub(crate) fn configure_tracing(&self, provider: Option<Arc<dyn TracerProvider>>) {
+        let _ = self
+            .diagnostics
+            .set(Arc::new(Diagnostics::new(&self.url, provider)));
+    }
+
+    pub(crate) fn diagnostics(&self) -> &Arc<Diagnostics> {
+        self.diagnostics
+            .get_or_init(|| Arc::new(Diagnostics::new(&self.url, None)))
+    }
+
     /// Creates a recoverable connection. `cbs_token_type` is `None` for
     /// JWT/Entra credentials and `Some("servicebus.windows.net:sastoken")` for
     /// SAS (connection-string) credentials.
@@ -307,6 +367,7 @@ impl RecoverableConnection {
             let authorizer = Arc::new(Authorizer::new(weak_rc.clone(), credential, cbs_token_type));
 
             Self {
+                diagnostics: OnceLock::new(),
                 url,
                 application_id,
                 connection_name,
@@ -320,6 +381,7 @@ impl RecoverableConnection {
                 session_instances: RwLock::new(HashMap::new()),
                 sender_instances: RwLock::new(HashMap::new()),
                 receiver_instances: RwLock::new(HashMap::new()),
+                receiver_resume_positions: RwLock::new(HashMap::new()),
                 mgmt_client: RwLock::new(Arc::new(OnceCell::new())),
                 authorizer,
                 generation: AtomicU64::new(0),
@@ -551,6 +613,27 @@ impl RecoverableConnection {
         Ok(RecoverableSender::new(Arc::downgrade(self), path))
     }
 
+    /// Returns the shared cursor, close gate, and receive lock for one logical receiver path.
+    pub(crate) async fn receiver_resume_position(&self, source_url: &Url) -> Arc<ReceiverCell> {
+        if let Some(position) = self.receiver_resume_positions.read().await.get(source_url) {
+            return position.clone();
+        }
+        let (sender, receiver) = oneshot::channel();
+        self.receiver_resume_positions
+            .write()
+            .await
+            .entry(source_url.clone())
+            .or_insert_with(|| {
+                Arc::new(ReceiverCell {
+                    position: AsyncMutex::new(None),
+                    closed: AtomicBool::new(false),
+                    closing: receiver.shared(),
+                    close_sender: Mutex::new(Some(sender)),
+                })
+            })
+            .clone()
+    }
+
     pub(crate) async fn get_receiver(
         self: &Arc<Self>,
         source_url: &Url,
@@ -558,8 +641,9 @@ impl RecoverableConnection {
         receiver_options: AmqpReceiverOptions,
         partition_id: &str,
         timeout: Option<Duration>,
+        parent: Option<Arc<dyn Span>>,
     ) -> Result<RecoverableReceiver> {
-        self.ensure_receiver(source_url, &message_source, &receiver_options)
+        self.ensure_receiver(source_url, &message_source, &receiver_options, parent)
             .await?;
 
         Ok(RecoverableReceiver::new(
@@ -574,6 +658,18 @@ impl RecoverableConnection {
     }
 
     pub(crate) async fn close_receiver(self: &Arc<Self>, source_url: &Url) -> Result<()> {
+        // Explicit close ends the logical receiver lifetime. Recovery only clears
+        // the physical receiver cache and must retain this cursor.
+        // Close the path's gate before the cell is dropped so any receive already
+        // in flight is woken and cannot keep advancing a cursor in an orphaned cell.
+        if let Some(cell) = self
+            .receiver_resume_positions
+            .write()
+            .await
+            .remove(source_url)
+        {
+            cell.close();
+        }
         // Drop the map's write lock as soon as the cell is removed so the detach
         // (network I/O) doesn't hold it.
         let Some(GenerationalCell { cell, .. }) =
@@ -775,12 +871,20 @@ impl RecoverableConnection {
                     debug!(source_url = %source_url, "Creating session for partition.");
 
                     let session = AmqpSession::new();
-                    session
+                    let mut telemetry = self.diagnostics().lifecycle(
+                        "session",
+                        source_url,
+                        self.current_generation(),
+                        None,
+                    );
+                    let result = session
                         .begin(
                             connection.as_ref(),
                             Some(AmqpSessionOptions::with_unbounded_windows()),
                         )
-                        .await?;
+                        .await;
+                    telemetry.finish(&result, 0);
+                    result?;
                     Ok::<_, AmqpError>(Arc::new(session))
                 },
             )
@@ -821,7 +925,7 @@ impl RecoverableConnection {
             desired_capabilities: Some(vec![GEODR_REPLICATION_CAPABILITY.into()]),
             custom_endpoint: self.custom_endpoint.clone(),
             transport: Some(self.transport),
-            idle_timeout: self.idle_timeout,
+            idle_timeout: Some(self.idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT)),
             ..Default::default()
         }
     }
@@ -843,13 +947,18 @@ impl RecoverableConnection {
         );
         let connection = Arc::new(AmqpConnection::new());
 
-        connection
+        let mut telemetry =
+            self.diagnostics()
+                .lifecycle("connection", &self.url, self.current_generation(), None);
+        let result = connection
             .open(
                 self.connection_name.clone(),
                 self.url.clone(),
                 Some(self.connection_options()),
             )
-            .await?;
+            .await;
+        telemetry.finish(&result, 0);
+        result?;
         info!(
             connection_id = %self.connection_name,
             url = %self.url,
@@ -933,6 +1042,7 @@ impl RecoverableConnection {
         source_url: &Url,
         message_source: &AmqpSource,
         receiver_options: &AmqpReceiverOptions,
+        parent: Option<Arc<dyn Span>>,
     ) -> azure_core_amqp::Result<Arc<AmqpReceiver>> {
         // Resolve the per-path cell while holding the map lock only briefly, then
         // attach (ensure connection + authorize + session begin + link attach)
@@ -955,31 +1065,41 @@ impl RecoverableConnection {
 
                     self.get_session(source_url).await
                 },
-                |session| async move {
-                    debug!(source_url = %source_url, "Creating receiver on partition.");
-                    let receiver = AmqpReceiver::new();
-                    if let Err(e) = receiver
-                        .attach(
-                            &session,
-                            message_source.clone(),
-                            Some(receiver_options.clone()),
-                        )
-                        .await
-                    {
-                        warn!(
+                |session| {
+                    let parent = parent.clone();
+                    async move {
+                        debug!(source_url = %source_url, "Creating receiver on partition.");
+                        let mut telemetry = self.diagnostics().lifecycle(
+                            "receiver",
+                            source_url,
+                            self.current_generation(),
+                            parent.clone(),
+                        );
+                        let receiver = AmqpReceiver::new();
+                        let result = receiver
+                            .attach(
+                                &session,
+                                message_source.clone(),
+                                Some(receiver_options.clone()),
+                            )
+                            .await;
+                        telemetry.finish(&result, 0);
+                        if let Err(e) = result {
+                            warn!(
+                                connection_id = %self.get_connection_id(),
+                                source_url = %source_url,
+                                err = %e,
+                                "Failed to attach receiver on partition."
+                            );
+                            return Err(e);
+                        }
+                        info!(
                             connection_id = %self.get_connection_id(),
                             source_url = %source_url,
-                            err = %e,
-                            "Failed to attach receiver on partition."
+                            "Attached receiver on partition."
                         );
-                        return Err(e);
+                        Ok::<_, AmqpError>(Arc::new(receiver))
                     }
-                    info!(
-                        connection_id = %self.get_connection_id(),
-                        source_url = %source_url,
-                        "Attached receiver on partition."
-                    );
-                    Ok::<_, AmqpError>(Arc::new(receiver))
                 },
             )
             .await?;
@@ -1012,6 +1132,7 @@ impl RecoverableConnection {
     pub(super) async fn ensure_sender(
         self: &Arc<Self>,
         path: &Url,
+        parent: Option<Arc<dyn Span>>,
     ) -> azure_core_amqp::Result<Arc<AmqpSender>> {
         // Resolve the per-path cell while holding the map lock only briefly, then
         // attach (authorize + session begin + link attach) without holding it, so
@@ -1034,37 +1155,47 @@ impl RecoverableConnection {
                     // Retrieve a session for the sender from the session cache.
                     self.get_session(path).await
                 },
-                |session| async move {
-                    debug!(path = %path, "Creating sender on path.");
-                    let sender = AmqpSender::new();
-                    if let Err(e) = sender
-                        .attach(
-                            &session,
-                            format!(
-                                "{}-rust-sender",
-                                self.application_id
-                                    .as_ref()
-                                    .unwrap_or(&DEFAULT_EVENTHUBS_APPLICATION.to_string())
-                            ),
-                            path.to_string(),
-                            None,
-                        )
-                        .await
-                    {
-                        warn!(
+                |session| {
+                    let parent = parent.clone();
+                    async move {
+                        debug!(path = %path, "Creating sender on path.");
+                        let mut telemetry = self.diagnostics().lifecycle(
+                            "sender",
+                            path,
+                            self.current_generation(),
+                            parent.clone(),
+                        );
+                        let sender = AmqpSender::new();
+                        let result = sender
+                            .attach(
+                                &session,
+                                format!(
+                                    "{}-rust-sender",
+                                    self.application_id
+                                        .as_ref()
+                                        .unwrap_or(&DEFAULT_EVENTHUBS_APPLICATION.to_string())
+                                ),
+                                path.to_string(),
+                                None,
+                            )
+                            .await;
+                        telemetry.finish(&result, 0);
+                        if let Err(e) = result {
+                            warn!(
+                                connection_id = %self.get_connection_id(),
+                                path = %path,
+                                err = %e,
+                                "Failed to attach sender on path."
+                            );
+                            return Err(e);
+                        }
+                        info!(
                             connection_id = %self.get_connection_id(),
                             path = %path,
-                            err = %e,
-                            "Failed to attach sender on path."
+                            "Attached sender on path."
                         );
-                        return Err(e);
+                        Ok::<_, AmqpError>(Arc::new(sender))
                     }
-                    info!(
-                        connection_id = %self.get_connection_id(),
-                        path = %path,
-                        "Attached sender on path."
-                    );
-                    Ok::<_, AmqpError>(Arc::new(sender))
                 },
             )
             .await?;
@@ -1183,6 +1314,16 @@ impl RecoverableConnection {
             || plan.clear_receivers;
 
         if invalidates {
+            self.diagnostics().recovery(
+                self.current_generation(),
+                if plan.drop_connection {
+                    "connection"
+                } else if plan.clear_sessions {
+                    "session"
+                } else {
+                    "link"
+                },
+            );
             invalidated.get_or_init(|| async {}).await;
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
@@ -1519,6 +1660,7 @@ impl Drop for RecoverableConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consumer::StartLocation;
     use azure_core::{
         credentials::{AccessToken, TokenCredential, TokenRequestOptions},
         http::Url,
@@ -1962,6 +2104,43 @@ mod tests {
         assert!(connection.sender_cell(&path_a).await.get().is_none());
         assert!(connection.session_cell(&path_a).await.get().is_none());
         assert!(connection.receiver_cell(&path_a).await.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn receiver_progress_survives_recovery_until_explicit_close() {
+        let connection = connection_for_generation_invalidation();
+        let path = Url::parse("amqps://example.com/eh/Partitions/0").unwrap();
+        let other_path = Url::parse("amqps://example.com/eh/Partitions/1").unwrap();
+        let first = connection.receiver_resume_position(&path).await;
+        let second = connection.receiver_resume_position(&path).await;
+        let other = connection.receiver_resume_position(&other_path).await;
+        let mut position = first.lock().await;
+        *position = Some(StartPosition {
+            location: StartLocation::Offset("1".to_string()),
+            inclusive: false,
+        });
+        assert!(
+            second.position.try_lock().is_none(),
+            "one path must serialize receives"
+        );
+        assert!(
+            other.position.try_lock().is_some(),
+            "other partitions must remain independent"
+        );
+        drop(position);
+        drop((first, second));
+
+        connection.simulate_reconnect().await;
+        let recovered = connection.receiver_resume_position(&path).await;
+        assert_eq!(
+            StartPosition::start_expression(&*recovered.lock().await),
+            "amqp.annotation.x-opt-offset >'1'"
+        );
+        assert!(other.lock().await.is_none());
+
+        connection.close_receiver(&path).await.unwrap();
+        let reopened = connection.receiver_resume_position(&path).await;
+        assert!(reopened.lock().await.is_none());
     }
 
     // #4454: a recovery that clears the per-path caches must bump the recovery
@@ -2509,21 +2688,26 @@ mod tests {
     }
 
     #[test]
-    fn connection_options_carry_the_idle_timeout() {
-        let idle_timeout = Duration::seconds(60);
-        let connection_manager = RecoverableConnection::new(
-            Url::parse("amqps://example.com").unwrap(),
-            None,
-            None,
-            AmqpTransport::Tcp,
-            Some(idle_timeout),
-            Arc::new(MockCredential),
-            Default::default(),
-            None,
-        );
+    fn connection_options_resolve_the_idle_timeout() {
+        for (idle_timeout, expected) in [
+            (None, Duration::seconds(60)),
+            (Some(Duration::seconds(30)), Duration::seconds(30)),
+            (Some(Duration::seconds(120)), Duration::seconds(120)),
+        ] {
+            let connection_manager = RecoverableConnection::new(
+                Url::parse("amqps://example.com").unwrap(),
+                None,
+                None,
+                AmqpTransport::Tcp,
+                idle_timeout,
+                Arc::new(MockCredential),
+                Default::default(),
+                None,
+            );
 
-        let options = connection_manager.connection_options();
-        assert_eq!(options.idle_timeout, Some(idle_timeout));
+            let options = connection_manager.connection_options();
+            assert_eq!(options.idle_timeout, Some(expected));
+        }
     }
 
     #[test]

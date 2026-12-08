@@ -67,11 +67,14 @@ pub struct OperationOptions {
     /// Set to `Some(empty)` to clear exclusions; `None` inherits from a lower level.
     pub excluded_regions: Option<ExcludedRegions>,
 
-    /// Whether write responses include the resource body.
+    /// Whether item write responses include the resource body.
     ///
     /// [`ContentResponseOnWrite::Enabled`] returns the written resource in the response.
     /// [`ContentResponseOnWrite::Disabled`] suppresses the body to reduce bandwidth.
     /// `None` inherits from a lower level (default: disabled).
+    ///
+    /// Applies only to item writes, including batches. Database, container,
+    /// script and offer writes are not affected by this setting.
     #[option(env = "AZURE_COSMOS_CONTENT_RESPONSE_ON_WRITE")]
     pub content_response_on_write: Option<ContentResponseOnWrite>,
 
@@ -259,6 +262,13 @@ impl OperationOptions {
 /// with a fresh throttle-retry budget. To bound the **total** time an
 /// operation can spend on retries, configure
 /// [`OperationOptions::end_to_end_latency_policy`].
+///
+/// Partition-key-range metadata reads are not bounded by these retry budgets.
+/// The SDK retains successful pages and continues retrying throttled pages even
+/// after a caller stops waiting. Retries stop when the metadata request succeeds,
+/// fails for another reason, or the client/cache is invalidated or disposed.
+/// Throttling and credential acquisition may wait indefinitely while the client
+/// remains active; transport timeouts still apply.
 #[derive(CosmosOptions, Clone, Debug)]
 #[options(layers(runtime, account, operation))]
 #[non_exhaustive]
@@ -272,6 +282,7 @@ pub struct ThrottlingRetryOptions {
     ///
     /// **Default**: `9`. A value of `0` disables retrying throttled requests
     /// (the first 429 is surfaced to the caller).
+    /// Partition-key-range metadata page reads are exempt; see the type's scope.
     ///
     /// **Wire-request semantics**: a configured `max_retry_count = N`
     /// produces up to `N + 1` total HTTP requests on the wire (1 initial
@@ -293,6 +304,7 @@ pub struct ThrottlingRetryOptions {
     /// throttle retry is attempted.
     ///
     /// **Default**: 30 seconds.
+    /// Partition-key-range metadata page reads are exempt; see the type's scope.
     pub max_retry_wait_time: Option<Duration>,
 }
 

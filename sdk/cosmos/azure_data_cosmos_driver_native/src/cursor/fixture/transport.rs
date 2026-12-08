@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 use async_trait::async_trait;
-use azure_core::http::headers::{HeaderName, Headers};
+use azure_core::http::{
+    headers::{HeaderName, Headers},
+    Method,
+};
 use azure_data_cosmos_driver::binary_json::{encode, markers, PREAMBLE};
 use azure_data_cosmos_driver::models::{FeedRange, PartitionKey, PartitionKeyDefinition};
 use azure_data_cosmos_driver::test::{
@@ -10,12 +13,17 @@ use azure_data_cosmos_driver::test::{
     TransportClient, TransportError,
 };
 use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
+    pub(crate) routing_reads: AtomicUsize,
+    pub(crate) routing_failure: AtomicBool,
+    pub(crate) empty_routing: AtomicBool,
+    pub(crate) expected_scope: Mutex<Option<(String, String)>>,
+    pub(crate) scoped_reads: AtomicUsize,
     pub(crate) entered: tokio::sync::Notify,
     pub(crate) release: tokio::sync::Notify,
     pub(crate) failure: AtomicU8,
@@ -48,6 +56,41 @@ fn header<'a>(request: &'a HttpRequest, name: &'static str) -> Option<&'a str> {
     request
         .headers
         .get_optional_str(&HeaderName::from_static(name))
+}
+
+fn scoped_change_page(request: &HttpRequest, min: &str, max: &str) -> HttpResponse {
+    let changes = [
+        ("0F", "below"),
+        ("10", "first"),
+        ("0E", "also-below"),
+        ("20", "above"),
+        ("1F", "second"),
+    ];
+    let offset = header(request, "if-none-match")
+        .map(|etag| etag.parse::<usize>().unwrap())
+        .unwrap_or(0);
+    let mut headers = Headers::new();
+    let next = changes
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .find(|(_, (epk, _))| min <= *epk && *epk < max);
+    if let Some((index, (_, id))) = next {
+        headers.insert("etag", (index + 1).to_string());
+        HttpResponse {
+            status: 200,
+            headers,
+            body: serde_json::to_vec(&serde_json::json!({"Documents":[{"id":id}],"_count":1}))
+                .unwrap(),
+        }
+    } else {
+        headers.insert("etag", changes.len().to_string());
+        HttpResponse {
+            status: 304,
+            headers,
+            body: Vec::new(),
+        }
+    }
 }
 
 fn referenced_feed(body: &serde_json::Value) -> Vec<u8> {
@@ -96,6 +139,152 @@ fn referenced_feed(body: &serde_json::Value) -> Vec<u8> {
     bytes
 }
 
+#[derive(Clone, Copy)]
+enum QueryScenario {
+    Aggregate(&'static str),
+    Aliases,
+    GroupBy,
+    DistinctCount,
+}
+
+fn query_scenario(sql: &str) -> Option<QueryScenario> {
+    if sql.contains("FROM (SELECT DISTINCT VALUE c.category FROM c") {
+        Some(QueryScenario::DistinctCount)
+    } else if sql.contains("GROUP BY c.category") {
+        Some(QueryScenario::GroupBy)
+    } else if sql.starts_with("SELECT COUNT(1) AS count, SUM(c.amount) AS total") {
+        Some(QueryScenario::Aliases)
+    } else {
+        [
+            ("COUNT(1)", "Count"),
+            ("SUM(c.amount)", "Sum"),
+            ("MIN(c.amount)", "Min"),
+            ("MAX(c.amount)", "Max"),
+            ("AVG(c.amount)", "Average"),
+        ]
+        .into_iter()
+        .find_map(|(expression, operator)| {
+            sql.starts_with(&format!("SELECT VALUE {expression} FROM c"))
+                .then_some(QueryScenario::Aggregate(operator))
+        })
+        .or_else(|| {
+            sql.starts_with("SELECT DISTINCT VALUE c.category FROM c")
+                .then_some(QueryScenario::DistinctCount)
+        })
+    }
+}
+
+fn query_info(scenario: QueryScenario, sql: &str) -> serde_json::Value {
+    match scenario {
+        QueryScenario::Aggregate(operator) => serde_json::json!({
+            "aggregates":[operator], "hasSelectValue":true, "rewrittenQuery":sql
+        }),
+        QueryScenario::Aliases => serde_json::json!({
+            "groupByAliases":["count","total","min","max","avg"],
+            "groupByAliasToAggregateType":{
+                "count":"Count","total":"Sum","min":"Min","max":"Max","avg":"Average"
+            },
+            "rewrittenQuery":sql
+        }),
+        QueryScenario::GroupBy => serde_json::json!({
+            "groupByExpressions":["c.category"],
+            "groupByAliases":["category","count","total","min","max","avg"],
+            "groupByAliasToAggregateType":{
+                "category":null,"count":"Count","total":"Sum","min":"Min","max":"Max","avg":"Average"
+            },
+            "rewrittenQuery":sql
+        }),
+        QueryScenario::DistinctCount => serde_json::json!({
+            "dCountInfo":{"dCountAlias":null}, "distinctType":"Unordered",
+            "hasSelectValue":true,
+            "rewrittenQuery": if sql.contains("WHERE false") {
+                "SELECT DISTINCT VALUE c.category FROM c WHERE false"
+            } else {
+                "SELECT DISTINCT VALUE c.category FROM c"
+            }
+        }),
+    }
+}
+
+fn query_documents(
+    scenario: QueryScenario,
+    first_range: bool,
+    empty: bool,
+) -> Vec<serde_json::Value> {
+    if empty {
+        return match scenario {
+            QueryScenario::Aggregate("Count") => vec![serde_json::json!([{"item":0}])],
+            _ => Vec::new(),
+        };
+    }
+    let partials = if first_range {
+        [(2, 30, 10, 20), (1, 30, 30, 30)]
+    } else {
+        [(1, 5, 5, 5), (2, 115, 15, 100)]
+    };
+    match scenario {
+        QueryScenario::Aggregate(operator) => partials
+            .into_iter()
+            .map(|(count, sum, min, max)| {
+                let value = match operator {
+                    "Count" => serde_json::json!(count),
+                    "Sum" => serde_json::json!(sum),
+                    "Min" => serde_json::json!(min),
+                    "Max" => serde_json::json!(max),
+                    "Average" => serde_json::json!({"sum":sum,"count":count}),
+                    _ => unreachable!(),
+                };
+                serde_json::json!([{"item":value}])
+            })
+            .collect(),
+        QueryScenario::Aliases => partials
+            .into_iter()
+            .map(|(count, sum, min, max)| {
+                serde_json::json!({"payload":{
+                    "count":{"item":count}, "total":{"item":sum},
+                    "min":{"item":min}, "max":{"item":max},
+                    "avg":{"item":{"sum":sum,"count":count}}
+                }})
+            })
+            .collect(),
+        QueryScenario::GroupBy => {
+            let groups = if first_range {
+                vec![("a", 2, 30, 10, 20), ("b", 1, 5, 5, 5)]
+            } else {
+                vec![
+                    ("a", 1, 30, 30, 30),
+                    ("b", 1, 15, 15, 15),
+                    ("c", 1, 100, 100, 100),
+                ]
+            };
+            groups
+                .into_iter()
+                .map(|(category, count, sum, min, max)| {
+                    serde_json::json!({
+                        "groupByItems":[{"item":category}],
+                        "payload":{
+                            "category":category,"count":{"item":count},"total":{"item":sum},
+                            "min":{"item":min},"max":{"item":max},
+                            "avg":{"item":{"sum":sum,"count":count}}
+                        }
+                    })
+                })
+                .collect()
+        }
+        QueryScenario::DistinctCount => {
+            let categories = if first_range {
+                ["a", "b", "a"]
+            } else {
+                ["a", "c", "b"]
+            };
+            categories
+                .into_iter()
+                .map(|category| serde_json::json!(category))
+                .collect()
+        }
+    }
+}
+
 #[async_trait]
 impl TransportClient for ScriptedTransport {
     async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
@@ -104,8 +293,30 @@ impl TransportClient for ScriptedTransport {
             && header(request, "x-ms-cosmos-is-query-plan-request").is_none()
         {
             if let Some(gate) = &self.0 {
-                gate.entered.notify_one();
-                gate.release.notified().await;
+                let expected_scope = gate.expected_scope.lock().unwrap().clone();
+                if let Some((min, max)) = expected_scope {
+                    assert_eq!(header(request, "x-ms-start-epk"), Some(min.as_str()));
+                    assert_eq!(header(request, "x-ms-end-epk"), Some(max.as_str()));
+                    assert_eq!(
+                        header(request, "x-ms-read-key-type"),
+                        Some("EffectivePartitionKeyRange")
+                    );
+                    assert!(header(request, "x-ms-documentdb-partitionkey").is_none());
+                    gate.scoped_reads.fetch_add(1, Ordering::SeqCst);
+                    if header(request, "a-im").is_some() {
+                        let mut headers = Headers::new();
+                        headers.insert("x-ms-substatus", "1001");
+                        return Ok(HttpResponse {
+                            status: 400,
+                            headers,
+                            body: br#"{"code":"BadRequest","message":"unsupported EPK scope"}"#
+                                .to_vec(),
+                        });
+                    }
+                } else {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
                 match gate.failure.load(Ordering::Acquire) {
                     1 => panic!("scripted transport panic"),
                     2 => {
@@ -124,6 +335,27 @@ impl TransportClient for ScriptedTransport {
         let mut headers = Headers::new();
         let mut status = 200;
         let body = match request.url.path() {
+            path @ ("/dbs" | "/dbs/testdb/colls") if request.method == Method::Post => {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body.as_deref().expect("create body")).unwrap();
+                let expected = if path == "/dbs" {
+                    serde_json::json!({"id":"created"})
+                } else {
+                    serde_json::json!({
+                        "id":"created",
+                        "partitionKey":{"paths":["/pk"],"kind":"Hash","version":2}
+                    })
+                };
+                assert_eq!(body, expected);
+                status = 201;
+                serde_json::json!({
+                    "id":"created",
+                    "inherited":header(request, "x-test-inherited"),
+                    "throughput":header(request, "x-ms-offer-throughput"),
+                    "autoscale":header(request, "x-ms-cosmos-offer-autopilot-settings"),
+                    "ifMatch":header(request, "if-match")
+                })
+            }
             "/" => serde_json::json!({
                 "id":"cursor-fixture", "_rid":"cursor-fixture", "_self":"",
                 "writableLocations":[{"name":"East US","databaseAccountEndpoint":"https://eastus.emulator.local/"}],
@@ -140,6 +372,37 @@ impl TransportClient for ScriptedTransport {
                 "partitionKey":{"paths":["/pk"],"kind":"Hash","version":2}
             }),
             path if path.ends_with("/pkranges") => {
+                if let Some(gate) = &self.0 {
+                    gate.routing_reads.fetch_add(1, Ordering::SeqCst);
+                    if gate.routing_failure.load(Ordering::Acquire) {
+                        headers.insert("x-ms-substatus", "1001");
+                        headers.insert("x-ms-request-charge", "3.5");
+                        return Ok(HttpResponse {
+                            status: 400,
+                            headers,
+                            body:
+                                br#"{"code":"BadRequest","message":"scripted discovery failure"}"#
+                                    .to_vec(),
+                        });
+                    }
+                }
+                if self
+                    .0
+                    .as_ref()
+                    .is_some_and(|gate| gate.empty_routing.load(Ordering::Acquire))
+                {
+                    headers.insert("etag", "\"empty\"");
+                    let status = if header(request, "if-none-match").is_some() {
+                        304
+                    } else {
+                        200
+                    };
+                    return Ok(HttpResponse {
+                        status,
+                        headers,
+                        body: br#"{"PartitionKeyRanges":[],"_count":0}"#.to_vec(),
+                    });
+                }
                 if header(request, "if-none-match").is_some() {
                     status = 304;
                 }
@@ -155,14 +418,29 @@ impl TransportClient for ScriptedTransport {
                 ],"_count":2})
             }
             path if path.ends_with("/docs") => {
+                let query: serde_json::Value = request
+                    .body
+                    .as_ref()
+                    .and_then(|body| serde_json::from_slice(body).ok())
+                    .unwrap_or_default();
+                let sql = query["query"].as_str().unwrap_or_default();
+                let scenario = query_scenario(sql);
                 if header(request, "x-ms-cosmos-is-query-plan-request") == Some("True")
                     || header(request, "x-ms-cosmos-is-query-plan-request") == Some("true")
                 {
-                    serde_json::json!({
-                        "partitionedQueryExecutionInfoVersion":1,
-                        "queryInfo":{"hasNonStreamingOrderBy":true,"orderBy":["Ascending"],"orderByExpressions":["c.rank"],"top":6,"rewrittenQuery":"SELECT TOP 6 * FROM c ORDER BY c.rank"},
-                        "queryRanges":[{"min":"","max":"FF","isMinInclusive":true,"isMaxInclusive":false}]
-                    })
+                    if let Some(scenario) = scenario {
+                        serde_json::json!({
+                            "partitionedQueryExecutionInfoVersion":1,
+                            "queryInfo":query_info(scenario, sql),
+                            "queryRanges":[{"min":"","max":"FF","isMinInclusive":true,"isMaxInclusive":false}]
+                        })
+                    } else {
+                        serde_json::json!({
+                            "partitionedQueryExecutionInfoVersion":1,
+                            "queryInfo":{"hasNonStreamingOrderBy":true,"orderBy":["Ascending"],"orderByExpressions":["c.rank"],"top":6,"rewrittenQuery":"SELECT TOP 6 * FROM c ORDER BY c.rank"},
+                            "queryRanges":[{"min":"","max":"FF","isMinInclusive":true,"isMaxInclusive":false}]
+                        })
+                    }
                 } else if let Some(mode) = header(request, "a-im") {
                     if self.1 {
                         assert!(header(request, "x-ms-documentdb-partitionkey").is_none());
@@ -170,6 +448,16 @@ impl TransportClient for ScriptedTransport {
                             header(request, "x-ms-start-epk").expect("prefix EPK lower bound");
                         let max = header(request, "x-ms-end-epk").expect("prefix EPK upper bound");
                         assert!(!min.is_empty() && max != "FF" && min < max);
+                    } else if let (Some(min), Some(max)) = (
+                        header(request, "x-ms-start-epk"),
+                        header(request, "x-ms-end-epk"),
+                    ) {
+                        assert_eq!(
+                            header(request, "x-ms-read-key-type"),
+                            Some("EffectivePartitionKeyRange")
+                        );
+                        assert!(header(request, "x-ms-documentdb-partitionkey").is_none());
+                        return Ok(scoped_change_page(request, min, max));
                     }
                     let continuation = header(request, "if-none-match");
                     if mode == "Full-Fidelity Feed"
@@ -204,6 +492,24 @@ impl TransportClient for ScriptedTransport {
                         }).collect();
                         serde_json::json!({"Documents":docs,"_count":2})
                     }
+                } else if let Some(scenario) = scenario {
+                    let docs = query_documents(
+                        scenario,
+                        header(request, "x-ms-documentdb-partitionkeyrangeid") == Some("0"),
+                        sql.contains("WHERE false"),
+                    );
+                    let start: usize = header(request, "x-ms-continuation")
+                        .unwrap_or("0")
+                        .parse()
+                        .unwrap();
+                    let count: usize = header(request, "x-ms-max-item-count")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(docs.len());
+                    let end = start.saturating_add(count).min(docs.len());
+                    if end < docs.len() {
+                        headers.insert("x-ms-continuation", end.to_string());
+                    }
+                    serde_json::json!({"Documents":docs[start..end],"_count":end-start})
                 } else {
                     let ranks =
                         if header(request, "x-ms-documentdb-partitionkeyrangeid") == Some("0") {
@@ -238,7 +544,7 @@ impl TransportClient for ScriptedTransport {
             path => panic!("unexpected scripted request {path}"),
         };
         headers.insert("x-ms-request-charge", "1.5");
-        let binary_ordered = request.url.path().ends_with("/docs")
+        let binary_response = request.url.path().ends_with("/docs")
             && header(request, "x-ms-cosmos-is-query-plan-request").is_none()
             && header(request, "a-im").is_none()
             && header(request, "x-ms-cosmos-supported-serialization-formats")
@@ -248,8 +554,16 @@ impl TransportClient for ScriptedTransport {
             headers,
             body: if status == 304 {
                 Vec::new()
-            } else if binary_ordered {
-                referenced_feed(&body)
+            } else if binary_response {
+                if body["Documents"].as_array().is_some_and(|documents| {
+                    documents
+                        .iter()
+                        .any(|row| row.get("orderByItems").is_some())
+                }) {
+                    referenced_feed(&body)
+                } else {
+                    encode(&body)
+                }
             } else {
                 serde_json::to_vec(&body).unwrap()
             },

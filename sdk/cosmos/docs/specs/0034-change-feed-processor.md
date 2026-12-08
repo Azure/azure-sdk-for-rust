@@ -124,7 +124,7 @@ let batch = processor.next_batch().await?;
 `ChangeFeedProcessor::next_batch()` drives polling directly from the worker's
 round-robin ready queue (`PollQueue`) without per-lease background polling
 loops or a multi-channel distributor. A lightweight guard enforces at most one
-active `next_batch()` call at a time, and an internal wakeup channel notifies
+active `next_batch()` call at a time, and an internal wake-up channel notifies
 the waiting call whenever a lease is acquired, resumed after topology recovery,
 or returned to the queue.
 
@@ -133,6 +133,8 @@ in a FIFO `VecDeque`. When `next_batch()` checks out a due lease, it wraps the
 checkout in an RAII `LeasePollTurn` guard that keeps the lease out of the queue
 while reading, handling, and acknowledging, and returns it to the back of the
 queue on completion or drop.
+
+<!-- cspell:ignore pollable -->
 
 ```text
 SDK boundary       Driver boundary
@@ -143,7 +145,7 @@ SDK consumer       ChangeFeedProcessor::next_batch()            PollQueue
  |----------------------------->|                                  |
  |                              | pop_pollable_lease()             |
  |                              |--------------------------------->|
- |                              |  skip non-pollable; rotate       |
+ |                              |  skip ineligible; rotate         |
  |                              |  unready; pop first due lease    |
  |                              |<-------- OwnedLease + LeasePollTurn
  |                              |                                  |
@@ -167,7 +169,7 @@ SDK consumer       ChangeFeedProcessor::next_batch()            PollQueue
 These components have distinct roles:
 
 - `PollQueue` holds owned leases scheduled for their next change-feed poll in
-  FIFO order with a monotonic `poll_at` timestamp, plus an unbounded wakeup
+  FIFO order with a monotonic `poll_at` timestamp, plus an unbounded wake-up
   sender so `next_batch()` sleeps asynchronously when no lease is due.
 - `LeasePollTurn` is an RAII checkout guard for one popped lease. While it is
   alive (across source read, callback execution, and acknowledgment), the lease
@@ -175,14 +177,14 @@ These components have distinct roles:
   handled turn pushes the lease to the back with zero delay; dropping or
   abandoning it pushes the lease back after `idle_delay` (unless suppressed by
   topology recovery).
-- `ChangeFeedProcessor::next_batch()` pops the next due pollable lease, executes
+- `ChangeFeedProcessor::next_batch()` pops the next due eligible lease, executes
   the bounded source change-feed read (including Retry-After retries and
   topology recovery dispatch), handles `304 Not Modified` internally, and
   returns raw `200 OK` pages wrapped in `ChangeFeedBatch`. It never invokes
   application handlers.
 
 - If no lease is due, `next_batch()` waits asynchronously until the earliest
-  `poll_at` expires, a wakeup arrives (for example, a newly acquired lease or
+  `poll_at` expires, a wake-up arrives (for example, a newly acquired lease or
   completed turn), or run cancellation fires. The queue stores scheduled lease
   handles, not prefetched batches.
 - A `304 Not Modified` response invokes no application callback: under Eager it
@@ -211,20 +213,20 @@ state machine in the queue—queue presence and the `LeasePollTurn` checkout
 guard enforce mutual exclusion directly:
 
 1. When a lease is acquired (or resumes after a physical merge), the driver
-   pushes it to the back of `PollQueue` with zero delay and signals wakeup.
+   pushes it to the back of `PollQueue` with zero delay and signals wake-up.
 2. The SDK calls `next_batch().await`. The driver scans `PollQueue` in FIFO
-   order: any lease that is no longer pollable (ended, releasing, or suspended
+   order: any lease that is no longer eligible (ended, releasing, or suspended
    for topology recovery) is lazily discarded; any lease whose `poll_at` has not
-   yet elapsed is rotated to the back while tracking the soonest wakeup time;
-   the first due pollable lease is popped and wrapped in a `LeasePollTurn`.
+   yet elapsed is rotated to the back while tracking the soonest wake-up time;
+   the first due eligible lease is popped and wrapped in a `LeasePollTurn`.
 3. If no lease is due, `next_batch()` waits asynchronously until the soonest
-   `poll_at`, a wakeup notification, or run cancellation.
+   `poll_at`, a wake-up notification, or run cancellation.
 4. While the `LeasePollTurn` is held across source reading, SDK deserialization,
    callback execution, and acknowledgment, that lease is absent from `PollQueue`.
    On completion or drop, `LeasePollTurn` returns the lease to the back of
    `PollQueue` (with zero delay after acknowledged `200 OK` batches, or after
    `idle_delay` on `304`, empty, failed, or abandoned turns), provided the lease
-   is still pollable and run cancellation has not closed admission.
+   is still eligible and run cancellation has not closed admission.
 
 ### 6.2 How queue readiness relates to checkpoints
 
@@ -460,7 +462,7 @@ builder.
 Lease ownership maintenance is driver-managed: defaults are **90-second**
 ownership expiration (`last_heartbeat_at + 90s`), **10-second** heartbeat
 renewal interval, **10-second** expired-lease re-acquisition scan interval (only
-while unacquired owned leases remain), **30-second** unified internal
+while unowned or expired leases remain), **30-second** unified internal
 lease-operation timeout, and **6-second** per-attempt source I/O timeout. These
 are not public SDK tuning setters.
 
@@ -482,7 +484,7 @@ exposes a separate public receipt type.
 | `ChangeFeedStartOptions` (`BootstrapOptions` + `ChangeFeedProcessingOptions`) | Configures shared `ChangeFeedMode`, workload/worker names, bootstrap timeout, start position (`ChangeFeedStartFrom`), item-count hint, and idle delay. |
 | `ChangeFeedProcessor::configure(source, container, lease_store, options)` | Validates configuration without I/O and returns a driver processor. Chain `.with_deferred_persistence(max_interval)` to enable Deferred persistence. |
 | `start().await` / `stop().await` | Initializes or resumes the workload, starts lease ownership maintenance, and populates `PollQueue`; `stop().await` closes admission, flushes required Deferred progress, settles topology recovery, and conditionally releases leases. |
-| `next_batch().await -> Result<ChangeFeedBatch>` | Pops the next due pollable lease from `PollQueue`, reads the source change feed (handling `304`, retries, and topology recovery internally), and returns a raw `200 OK` `ChangeFeedBatch` or a cancellation/terminal error. |
+| `next_batch().await -> Result<ChangeFeedBatch>` | Pops the next due eligible lease from `PollQueue`, reads the source change feed (handling `304`, retries, and topology recovery internally), and returns a raw `200 OK` `ChangeFeedBatch` or a cancellation/terminal error. |
 | `ChangeFeedBatch::lease_id()` / `feed_range()` / `take_response()` / `response()` | Exposes lease identity, logical `FeedRange`, and transfers or borrows the raw `CosmosResponse` (including response headers and read diagnostics). Deserialization belongs to the SDK. |
 | `ChangeFeedBatch::observe_deserialization(...)` / `observe_callback(...)` | Wraps adapter deserialization and callback execution to record phase diagnostics and emit structured `cfp.*` lifecycle logs. |
 | `ChangeFeedBatch::acknowledge(self, processed_at: Option<OffsetDateTime>).await` | Consumes the batch, records safe progress, persists per checkpoint policy (waiting for durability under Eager; checking the persisted-`processed_at` gate under Deferred), and returns the lease to `PollQueue` with zero delay. |
