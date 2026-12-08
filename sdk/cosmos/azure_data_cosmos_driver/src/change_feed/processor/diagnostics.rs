@@ -35,35 +35,31 @@ pub(crate) enum DiagnosticEvent {
 }
 
 /// Lifecycle phase that owns a processor failure.
-///
-/// Numeric codes are stable across the native snapshot boundary. Unknown codes
-/// must be rejected rather than converted to an enum by unchecked casting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
-#[repr(u32)]
 pub enum ChangeFeedProcessorPhase {
     /// Workload initialization.
-    Initialization = 1,
+    Initialization,
     /// Conditional lease acquisition.
-    Acquisition = 2,
+    Acquisition,
     /// Ownership maintenance.
-    Renewal = 3,
+    Renewal,
     /// Source page planning and reading.
-    SourceRead = 4,
+    SourceRead,
     /// Typed page decoding.
-    Deserialization = 5,
+    Deserialization,
     /// Application processing.
-    ApplicationCallback = 6,
+    ApplicationCallback,
     /// Acceptance of safely processed progress.
-    Acknowledgment = 7,
+    Acknowledgment,
     /// Conditional checkpoint persistence.
-    Checkpoint = 8,
+    Checkpoint,
     /// Partition handoff or remapping.
-    TopologyRecovery = 9,
+    TopologyRecovery,
     /// Conditional owner release.
-    Release = 10,
+    Release,
     /// Worker shutdown.
-    Shutdown = 11,
+    Shutdown,
 }
 impl ChangeFeedProcessorPhase {
     pub(crate) fn name(self) -> &'static str {
@@ -79,25 +75,6 @@ impl ChangeFeedProcessorPhase {
             Self::TopologyRecovery => "topology_recovery",
             Self::Release => "release",
             Self::Shutdown => "shutdown",
-        }
-    }
-}
-impl TryFrom<u32> for ChangeFeedProcessorPhase {
-    type Error = CosmosError;
-    fn try_from(value: u32) -> Result<Self> {
-        match value {
-            1 => Ok(Self::Initialization),
-            2 => Ok(Self::Acquisition),
-            3 => Ok(Self::Renewal),
-            4 => Ok(Self::SourceRead),
-            5 => Ok(Self::Deserialization),
-            6 => Ok(Self::ApplicationCallback),
-            7 => Ok(Self::Acknowledgment),
-            8 => Ok(Self::Checkpoint),
-            9 => Ok(Self::TopologyRecovery),
-            10 => Ok(Self::Release),
-            11 => Ok(Self::Shutdown),
-            _ => Err(copy_error("unknown processor diagnostic phase")),
         }
     }
 }
@@ -209,24 +186,6 @@ impl ChangeFeedProcessorDiagnostics {
             worker_name: self.0.worker_name.clone(),
             failures: failures.values().cloned().collect(),
         })
-    }
-
-    /// Copies driver-owned slots for a host that owns its adapter failures.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same required-store errors as [`snapshot()`](Self::snapshot).
-    #[doc(hidden)]
-    pub fn driver_snapshot(&self) -> Result<ChangeFeedProcessorDiagnosticsSnapshot> {
-        let mut snapshot = self.snapshot()?;
-        snapshot.failures.retain(|failure| {
-            !matches!(
-                failure.phase,
-                ChangeFeedProcessorPhase::Deserialization
-                    | ChangeFeedProcessorPhase::ApplicationCallback
-            )
-        });
-        Ok(snapshot)
     }
 
     /// Records an SDK or host-adapter phase without retaining the supplied error.

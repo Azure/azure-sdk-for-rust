@@ -166,7 +166,6 @@ fn unavailable_required_state_is_an_error_not_an_empty_snapshot() {
     })
     .join();
     assert!(reader.snapshot().is_err());
-    assert!(reader.driver_snapshot().is_err());
     assert!(reader
         .record_adapter_failure(P::ApplicationCallback, "lease", &error())
         .is_err());

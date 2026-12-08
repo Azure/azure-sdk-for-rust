@@ -27,10 +27,6 @@ use azure_data_cosmos_driver::{options::DiagnosticsVerbosity, DiagnosticsContext
 
 use crate::error::{CosmosErrorCode, CosmosStatusCode, COSMOS_STATUS_SUCCESS};
 
-// Governing spec: sdk/cosmos/docs/specs/cfp-single-worker/08-health-and-persistent-failures.md
-#[cfg(feature = "unstable_change_feed_processor")]
-pub mod processor;
-
 /// Opaque, read-only diagnostics handle borrowed from a completion.
 ///
 /// Obtained through a completion's `diagnostics` field. The handle is owned by

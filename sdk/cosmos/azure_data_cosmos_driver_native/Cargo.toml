@@ -57,7 +57,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macr
 cbindgen = "0.29.2"
 
 [features]
-unstable_change_feed_processor = ["azure_data_cosmos_driver/unstable_change_feed_processor"]
 default = ["mimalloc"]
 # Uses mimalloc as Rust's `#[global_allocator]` for this library only; it does
 # not override the host process's `malloc`/`free`. Build with

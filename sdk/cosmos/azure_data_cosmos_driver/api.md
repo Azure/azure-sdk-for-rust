@@ -363,23 +363,18 @@ pub mod change_feed {
             }
             #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
             #[non_exhaustive]
-            #[repr(u32)]
             pub enum ChangeFeedProcessorPhase {
-                Initialization = 1,
-                Acquisition = 2,
-                Renewal = 3,
-                SourceRead = 4,
-                Deserialization = 5,
-                ApplicationCallback = 6,
-                Acknowledgment = 7,
-                Checkpoint = 8,
-                TopologyRecovery = 9,
-                Release = 10,
-                Shutdown = 11,
-            }
-            impl TryFrom<u32> for ChangeFeedProcessorPhase {
-                type Error = CosmosError;
-                fn try_from(value: u32) -> Result<Self>;
+                Initialization,
+                Acquisition,
+                Renewal,
+                SourceRead,
+                Deserialization,
+                ApplicationCallback,
+                Acknowledgment,
+                Checkpoint,
+                TopologyRecovery,
+                Release,
+                Shutdown,
             }
         }
         pub mod ownership {
@@ -2442,6 +2437,7 @@ pub mod models {
     impl Display for UserAgent {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
     }
+    #[cfg(feature = "unstable_change_feed_processor")]
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum ChangeFeedMode {

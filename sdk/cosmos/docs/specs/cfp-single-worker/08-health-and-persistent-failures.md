@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processor::diagnostics`), `azure_data_cosmos`, `azure_data_cosmos_driver_native`
-> **Updated:** 2026-12-06
+> **Target crates:** `azure_data_cosmos_driver` (`change_feed::processor::diagnostics`), `azure_data_cosmos`
+> **Updated:** 2026-12-08
 
 ## 1. What customers need to explain
 
@@ -379,37 +379,8 @@ The existing callback contract is in `azure_data_cosmos/src/diagnostics/handler.
 
 ### 4.4 Native and host extraction
 
-The native adapter makes the same run association available through the
-`CosmosDiagnostics` accompanying a delivered change feed batch. Its pull operation
-copies the driver-owned portion of that run's snapshot. It exports codes, scalar
-values, presence flags, and text with explicit lengths for the same minimal fields. Rust
-references, trait objects, futures, containers, and exception graphs never cross
-the ABI.
-
-A host processing callback requests the copy through the batch diagnostics, then
-combines it with that host's own deserialization and callback records for the same
-run before presenting the customer snapshot. The
-driver does not call arbitrary foreign application code from its runtime threads
-and does not introduce a CFP event queue. A host may also request the same copy
-independently when no completion is arriving.
-
-The copied snapshot must survive release of the originating completion. Existing native
-request diagnostics are borrowed from a completion until that completion is
-freed, and the new association does not extend that pointer's lifetime. Before
-freeing the completion, the host must copy the snapshot or obtain a separately
-owned run reader through the processor-level API. Retaining a borrowed pointer
-does not satisfy this requirement. The native accessor must make ownership,
-buffer lengths, and handle lifetimes explicit while preserving this copy contract.
-A missing run, insufficient capacity, and an export error
-must be distinguishable from a successful snapshot with an empty failure list.
-Unknown codes must be handled without invalid enum construction.
-Buffer-capacity checks prevent invalid writes and do not impose a processor
-memory quota. If caller-provided storage is too small, report the required size
-rather than truncate strings or return a partial snapshot as success.
-
-This specifies the diagnostic boundary without authorizing a full native or Go
-processor implementation. ABI-only checks must report missing processor or host
-integration rather than claim end-to-end coverage.
+Native and C ABI diagnostic extraction is deferred until a native/Go change feed
+processor is designed and implemented.
 
 ## 5. Logs are the historical record
 
@@ -643,9 +614,8 @@ continuations remain excluded from ordinary logs and the exported failure snapsh
 
 ## 6. Verification
 
-Covered by `azure_data_cosmos_driver::change_feed::processor::tests::diagnostics`,
-`azure_data_cosmos::change_feed::processor::tests::diagnostics`, and the native
-C ABI tests in `azure_data_cosmos_driver_native`:
+Covered by `azure_data_cosmos_driver::change_feed::processor::tests::diagnostics`
+and `azure_data_cosmos::change_feed::processor::tests::diagnostics`:
 
 - Bounded per-phase latest-failure retention under concurrent multi-lease
   failures (no per-lease history, exception-graph retention, or truncation of
@@ -657,6 +627,5 @@ C ABI tests in `azure_data_cosmos_driver_native`:
   and observer panics, no synthetic callbacks for empty/failed polls, snapshots
   unaffected when logging is disabled, and fresh empty slots on restart).
 - Structured `cfp.*` tracing events emitted via typed `DiagnosticEvent` with
-  standardized structured fields and severity, confirmed vs. unknown
-  persistence wording, and C ABI snapshot copying, buffer-capacity checks, and
-  lifetime isolation.
+  standardized structured fields and severity, and confirmed vs. unknown
+  persistence wording.

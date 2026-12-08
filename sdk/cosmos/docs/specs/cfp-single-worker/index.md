@@ -2,8 +2,8 @@
 
 > **Status:** Implemented (behind `unstable_change_feed_processor`)
 > **Owners:** Cosmos DB Rust SDK team
-> **Target crates:** `azure_data_cosmos`, `azure_data_cosmos_driver`, `azure_data_cosmos_driver_native`
-> **Updated:** 2026-12-06
+> **Target crates:** `azure_data_cosmos`, `azure_data_cosmos_driver`
+> **Updated:** 2026-12-08
 
 These specifications describe the single-worker Cosmos DB Change Feed Processor
 (CFP) where one worker processes all leases for a workload (including crash
@@ -71,7 +71,7 @@ tagged JSON schema with `record_type`:
 6. `05-shutdown-and-restart.md` — Cancellation admission, cleanup ordering, lifecycle transitions, and restart.
 7. `06-topology-changes.md` — Partition splits (create children then delete parent) and physical merges.
 8. `07-deferred-persistence.md` — Persisted-`processed_at` checkpoint gate, coalesced progress, and shutdown flush.
-9. `08-health-and-persistent-failures.md` — Per-phase latest failure snapshots (SDK + C ABI) and structured logs.
+9. `08-health-and-persistent-failures.md` — Per-phase latest failure snapshots and structured logs.
 
 ## Contract authority
 
@@ -89,7 +89,7 @@ helper types remain implementation choices.
 | Cancellation admission, stop settlement, cleanup ordering, restart | `05-shutdown-and-restart.md`, sections 1-9 |
 | 3-step split protocol, physical merges, stage deadlines | `06-topology-changes.md`, sections 1-6 |
 | Deferred gate, progress snapshots, final flush, split replay boundary | `07-deferred-persistence.md`, sections 1-5 |
-| Failure snapshots, customer dimensions, C ABI boundary, logging | `08-health-and-persistent-failures.md` |
+| Failure snapshots, customer dimensions, logging | `08-health-and-persistent-failures.md` |
 
 ## Verification
 

@@ -982,25 +982,6 @@ typedef struct cosmos_completion_queue_t cosmos_completion_queue_t;
  */
 typedef struct cosmos_container_ref_t cosmos_container_ref_t;
 
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Owned run reader, independent of a borrowed batch completion.
- *
- * Release exactly once with [`cosmos_cfp_diagnostics_reader_free`].
- */
-typedef struct cosmos_cfp_diagnostics_reader_t cosmos_cfp_diagnostics_reader_t;
-#endif
-
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Owned copy of driver phase records, independent of reader and completion lifetimes.
- *
- * A host must combine this with its own adapter records for the same run.
- * Release exactly once with [`cosmos_cfp_diagnostics_snapshot_free`].
- */
-typedef struct cosmos_cfp_diagnostics_snapshot_t cosmos_cfp_diagnostics_snapshot_t;
-#endif
-
 /**
  * Opaque owner of a completion's heap allocations.
  *
@@ -2014,38 +1995,6 @@ typedef int32_t cosmos_diagnostics_verbosity_t;
  */
 #define cosmos_diagnostics_verbosity_t_DETAILED 2
 
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Scalar metadata for one copied failure. Text is UTF-8 without a terminator.
- */
-typedef struct cosmos_cfp_failure_t {
-  /**
-   * Stable phase code; use [`cosmos_cfp_diagnostics_phase_is_known`] before decoding.
-   */
-  uint32_t phase;
-  /**
-   * UTC observation time, Unix seconds.
-   */
-  int64_t observed_at_seconds;
-  /**
-   * Nanoseconds within that second.
-   */
-  uint32_t observed_at_nanoseconds;
-  /**
-   * Whether the record is lease-scoped.
-   */
-  bool has_lease_token;
-  /**
-   * Bytes of lease text at the beginning of the caller's buffer.
-   */
-  uintptr_t lease_token_len;
-  /**
-   * Bytes of message text immediately after lease text.
-   */
-  uintptr_t message_len;
-} cosmos_cfp_failure_t;
-#endif
-
 /**
  * Flat C ABI config for building a `cosmos_driver_options_t` in a single call.
  *
@@ -2891,93 +2840,6 @@ cosmos_status_code_t cosmos_diagnostics_to_json(const struct cosmos_diagnostics_
                                                 cosmos_diagnostics_verbosity_t verbosity,
                                                 const uint8_t **out_data,
                                                 uintptr_t *out_len);
-
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Obtains an owned reader before freeing the completion that owns `diagnostics`.
- *
- * Returns 404 for no associated run, 400 for null arguments, and success with
- * a non-null owned reader otherwise. The borrowed diagnostics pointer must
- * remain valid for this call. This never extends the completion's lifetime.
- */
-cosmos_status_code_t cosmos_diagnostics_processor_reader(const struct cosmos_diagnostics_t *diagnostics,
-                                                         struct cosmos_cfp_diagnostics_reader_t **out_reader);
-#endif
-
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Copies the reader's current driver-owned records with no network or lease I/O.
- *
- * Returns 400 for null arguments, 500 for an unavailable required diagnostic
- * store, or success with an owned snapshot (including when there are no failures).
- */
-cosmos_status_code_t cosmos_cfp_diagnostics_snapshot(const struct cosmos_cfp_diagnostics_reader_t *reader,
-                                                     struct cosmos_cfp_diagnostics_snapshot_t **out_snapshot);
-#endif
-
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Copies workload then worker UTF-8 bytes into caller storage, without terminators.
- *
- * Both length outputs are required and report complete lengths even on 413
- * (insufficient capacity). On 413 the buffer is untouched. A null buffer is
- * allowed only for a zero-capacity sizing query; 400 denotes invalid arguments.
- * The snapshot and all writable pointers must be live and must not overlap.
- */
-cosmos_status_code_t cosmos_cfp_diagnostics_copy_names(const struct cosmos_cfp_diagnostics_snapshot_t *snapshot,
-                                                       uint8_t *buffer,
-                                                       uintptr_t capacity,
-                                                       uintptr_t *workload_len,
-                                                       uintptr_t *worker_len);
-#endif
-
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Returns the number of populated driver phase records.
- *
- * Returns 400 for null arguments; success with zero means an empty snapshot.
- */
-cosmos_status_code_t cosmos_cfp_diagnostics_failure_count(const struct cosmos_cfp_diagnostics_snapshot_t *snapshot,
-                                                          uintptr_t *out_count);
-#endif
-
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Copies one failure's scalar fields and lease/message text, without truncation.
- *
- * `required` receives the complete buffer size. A sizing query uses null buffer
- * and zero capacity. On 413 neither `record` nor the buffer is modified.
- * Returns 400 for invalid pointers, 416 for an invalid index, and success for a
- * complete record only. Pointers must be live, disjoint, and sized as declared.
- */
-cosmos_status_code_t cosmos_cfp_diagnostics_copy_failure(const struct cosmos_cfp_diagnostics_snapshot_t *snapshot,
-                                                         uintptr_t index,
-                                                         struct cosmos_cfp_failure_t *record,
-                                                         uint8_t *buffer,
-                                                         uintptr_t capacity,
-                                                         uintptr_t *required);
-#endif
-
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Returns whether a phase code can be decoded by this library version.
- */
-bool cosmos_cfp_diagnostics_phase_is_known(uint32_t code);
-#endif
-
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Frees a library-owned reader once; null is a no-op.
- */
-void cosmos_cfp_diagnostics_reader_free(struct cosmos_cfp_diagnostics_reader_t *reader);
-#endif
-
-#if defined(COSMOS_FEATURE_CHANGE_FEED_PROCESSOR)
-/**
- * Frees a library-owned snapshot once; null is a no-op.
- */
-void cosmos_cfp_diagnostics_snapshot_free(struct cosmos_cfp_diagnostics_snapshot_t *snapshot);
-#endif
 
 /**
  * Frees a driver handle. In-flight operations retain their own references.

@@ -36,6 +36,7 @@ enum ChangeFeedFactoryMode {
 ///   intermediate version plus deletes ("full-fidelity" feed). Reading from the
 ///   beginning is not supported for this mode because intermediate versions and
 ///   deletes are only retained within the container's retention window.
+#[cfg(feature = "unstable_change_feed_processor")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChangeFeedMode {

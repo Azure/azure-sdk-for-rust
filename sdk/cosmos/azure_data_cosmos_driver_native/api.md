@@ -10,7 +10,6 @@
   - `mimalloc`
 - `mimalloc`
 - `test-abi`
-- `unstable_change_feed_processor`
 
 ```rust
 #![crate_name = "azurecosmosdriver"]
@@ -256,36 +255,6 @@ pub mod diagnostics {
         const DEFAULT: Self = _;
         const DETAILED: Self = _;
         const SUMMARY: Self = _;
-    }
-    #[cfg(feature = "unstable_change_feed_processor")]
-    pub mod processor {
-        #[no_mangle]
-        pub extern "C" fn cosmos_cfp_diagnostics_copy_failure(snapshot: *const CosmosCfpDiagnosticsSnapshot, index: usize, record: *mut CosmosCfpFailure, buffer: *mut u8, capacity: usize, required: *mut usize) -> crate::error::CosmosStatusCode;
-        #[no_mangle]
-        pub extern "C" fn cosmos_cfp_diagnostics_copy_names(snapshot: *const CosmosCfpDiagnosticsSnapshot, buffer: *mut u8, capacity: usize, workload_len: *mut usize, worker_len: *mut usize) -> crate::error::CosmosStatusCode;
-        #[no_mangle]
-        pub extern "C" fn cosmos_cfp_diagnostics_failure_count(snapshot: *const CosmosCfpDiagnosticsSnapshot, out_count: *mut usize) -> crate::error::CosmosStatusCode;
-        #[no_mangle]
-        pub extern "C" fn cosmos_cfp_diagnostics_phase_is_known(code: u32) -> bool;
-        #[no_mangle]
-        pub extern "C" fn cosmos_cfp_diagnostics_reader_free(reader: *mut CosmosCfpDiagnosticsReader);
-        #[no_mangle]
-        pub extern "C" fn cosmos_cfp_diagnostics_snapshot(reader: *const CosmosCfpDiagnosticsReader, out_snapshot: *mut *mut CosmosCfpDiagnosticsSnapshot) -> crate::error::CosmosStatusCode;
-        #[no_mangle]
-        pub extern "C" fn cosmos_cfp_diagnostics_snapshot_free(snapshot: *mut CosmosCfpDiagnosticsSnapshot);
-        #[no_mangle]
-        pub extern "C" fn cosmos_diagnostics_processor_reader(diagnostics: *const super::CosmosDiagnostics, out_reader: *mut *mut CosmosCfpDiagnosticsReader) -> crate::error::CosmosStatusCode;
-        pub struct CosmosCfpDiagnosticsReader(/* private fields */);
-        pub struct CosmosCfpDiagnosticsSnapshot(/* private fields */);
-        #[repr(C)]
-        pub struct CosmosCfpFailure {
-            pub phase: u32,
-            pub observed_at_seconds: i64,
-            pub observed_at_nanoseconds: u32,
-            pub has_lease_token: bool,
-            pub lease_token_len: usize,
-            pub message_len: usize,
-        }
     }
 }
 pub mod driver {

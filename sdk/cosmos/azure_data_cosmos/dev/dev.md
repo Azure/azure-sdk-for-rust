@@ -24,7 +24,7 @@ Change feed processor (CFP) support is gated behind the `unstable_change_feed_pr
 ```powershell
 cargo test -p azure_data_cosmos --all-features --lib change_feed::
 cargo test -p azure_data_cosmos --all-features --test change_feed_lease_store --test change_feed_processor_e2e
-cargo test -p azure_data_cosmos_driver -p azure_data_cosmos_driver_native --all-features --lib -- change_feed diagnostics::processor
+cargo test -p azure_data_cosmos_driver --all-features --lib -- change_feed
 ```
 
 Common narrower `--lib` selectors in `azure_data_cosmos`: `change_feed::processor::tests::builder`, `change_feed::processor::tests::initialization`, `change_feed::processor::tests::ownership`, `change_feed::processor::tests::processing`, `change_feed::processor::tests::shutdown`, `change_feed::processor::tests::deferred`, `change_feed::processor::tests::topology`, and `change_feed::processor::tests::diagnostics`.

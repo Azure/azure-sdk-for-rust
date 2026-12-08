@@ -761,24 +761,18 @@ pub mod diagnostics {
     #[cfg(feature = "unstable_change_feed_processor")]
     #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
     #[non_exhaustive]
-    #[repr(u32)]
     pub enum ChangeFeedProcessorPhase {
-        Initialization = 1,
-        Acquisition = 2,
-        Renewal = 3,
-        SourceRead = 4,
-        Deserialization = 5,
-        ApplicationCallback = 6,
-        Acknowledgment = 7,
-        Checkpoint = 8,
-        TopologyRecovery = 9,
-        Release = 10,
-        Shutdown = 11,
-    }
-    #[cfg(feature = "unstable_change_feed_processor")]
-    impl TryFrom<u32> for ChangeFeedProcessorPhase {
-        type Error = CosmosError;
-        fn try_from(value: u32) -> Result<Self>;
+        Initialization,
+        Acquisition,
+        Renewal,
+        SourceRead,
+        Deserialization,
+        ApplicationCallback,
+        Acknowledgment,
+        Checkpoint,
+        TopologyRecovery,
+        Release,
+        Shutdown,
     }
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     #[non_exhaustive]
