@@ -10,6 +10,8 @@
 
 ### Other Changes
 
+- Updated dependencies.
+
 ## 1.2.0-beta.2 (2026-11-05)
 
 ### Bugs Fixed
