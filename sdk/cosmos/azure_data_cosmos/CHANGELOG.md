@@ -8,7 +8,7 @@
 
 ### Bugs Fixed
 
-- Preserve valid explicit target-partition session progress despite unrelated unknown or malformed compound-token segments on both gateways, with one topology refresh when needed and consistent fallback when progress cannot be sent.
+- Preserve valid explicit target-partition session progress despite unrelated unknown or malformed compound-token segments on both gateways, with one topology refresh when needed and consistent fallback when progress cannot be sent. ([#5742](https://github.com/Azure/azure-sdk-for-rust/pull/5742))
 
 ### Other Changes
 
