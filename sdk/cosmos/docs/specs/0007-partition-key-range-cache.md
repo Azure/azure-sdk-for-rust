@@ -77,8 +77,10 @@ Both gateways scope automatic and range-prefixed explicit tokens to target-linea
 for details.
 Missing target-lineage progress allows one deadline-bound lookup or refresh per pipeline call,
 shared by retries and hedges; usable progress avoids refresh despite unrelated IDs.
+After refresh, automatic resolution keeps Session without a token when the target is online
+and cached progress belongs only to other known ranges.
 Unsafe or unavailable progress, including topology-loading failures, uses structured fallback:
-omit the token and use Eventual for Session reads without discarding usable cached topology.
+omit the token and use Eventual for Session attempts without discarding usable cached topology.
 Cancellation and exhausted end-to-end deadlines still fail.
 Inapplicable tokens and single range-local values without a range ID cause no session-only lookup.
 

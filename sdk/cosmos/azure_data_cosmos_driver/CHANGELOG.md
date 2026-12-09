@@ -8,6 +8,7 @@
 
 ### Bugs Fixed
 
+- Preserve Session consistency for operations on untouched partition ranges when cached progress belongs only to other known ranges. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
 - Apply client identity and throttling retry defaults to initial account discovery and retain client identity during HTTP version fallback. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
 
 ### Other Changes

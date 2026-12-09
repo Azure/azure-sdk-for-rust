@@ -2,6 +2,11 @@
 // Licensed under the MIT License.
 
 use super::{CosmosDriver, OperationOverrides};
+#[cfg(feature = "__internal_in_memory_emulator")]
+use crate::in_memory_emulator::{
+    ConsistencyLevel, ContainerConfig, InMemoryEmulatorHttpClient, VirtualAccountConfig,
+    VirtualRegion,
+};
 use crate::{
     diagnostics::{RequestDiagnostics, RequestEventType},
     driver::{cache::AccountProperties, CosmosDriverRuntimeBuilder},
@@ -2031,6 +2036,256 @@ async fn unknown_caller_range_without_target_progress_refreshes_once_on_both_gat
             );
         }
     }
+}
+
+#[tokio::test]
+async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
+    for v2 in [false, true] {
+        let mut properties = account_properties(1, v2, false);
+        properties["thinClientWritableLocations"] =
+            properties["thinClientReadableLocations"].clone();
+        let (driver, client, read) = setup_with_session_token(
+            properties,
+            Scenario::UnrelatedRangeSplit,
+            PartitionTopologyCacheMode::Lazy,
+            None,
+        )
+        .await;
+        let container = read.container().unwrap().clone();
+        driver
+            .resolve_all_partition_key_ranges(&container, true)
+            .await
+            .unwrap();
+        let mut keys = [None, None];
+        for candidate in 0..100 {
+            let key = format!("key-{candidate}");
+            let ranges = driver
+                .resolve_partition_key_ranges_for_key(
+                    &container,
+                    &PartitionKey::from(key.clone()),
+                    false,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let index: usize = ranges[0].id.parse().unwrap();
+            keys[index].get_or_insert(key);
+            if keys.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        let [Some(first), Some(second)] = keys else {
+            panic!("test topology must resolve keys in both ranges");
+        };
+        let first = CosmosOperation::read_item(ItemReference::from_name(
+            &container,
+            PartitionKey::from(first),
+            "one",
+        ));
+        driver
+            .execute_singleton_operation(first, options(false))
+            .await
+            .unwrap();
+        let batch = CosmosOperation::batch(container, PartitionKey::from(second))
+            .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec());
+        let response = driver
+            .execute_singleton_operation(batch, options(false))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::Ok);
+        assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].thin, v2);
+        assert_eq!(requests[1].session, None);
+        if v2 {
+            assert_eq!(requests[1].consistency_level, Some(0x02));
+        }
+    }
+}
+
+#[cfg(feature = "__internal_in_memory_emulator")]
+#[derive(Debug)]
+struct GatewayEmulatorTransport {
+    emulator: Arc<crate::in_memory_emulator::InMemoryEmulatorHttpClient>,
+    batch_frames: Mutex<Vec<RntbdRequestFrame>>,
+}
+
+#[cfg(feature = "__internal_in_memory_emulator")]
+#[async_trait]
+impl TransportClient for GatewayEmulatorTransport {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        if request.url.path()
+            == crate::pipeline::transport::connectivity_probe::CONNECTIVITY_PROBE_PATH
+        {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: Headers::new(),
+                body: Vec::new(),
+            });
+        }
+        let thin = request.url.host_str() == Some("east-thin.emulator.local");
+        if thin {
+            let frame = RntbdRequestFrame::read(request.body.as_ref().unwrap()).unwrap();
+            if frame.operation_type == crate::models::OperationType::Batch {
+                self.batch_frames.lock().unwrap().push(frame);
+            }
+        }
+        let mut core = azure_core::http::Request::new(request.url.clone(), request.method);
+        for (name, value) in request.headers.iter() {
+            core.headers_mut().insert(name.clone(), value.clone());
+        }
+        if let Some(body) = &request.body {
+            core.set_body(body.to_vec());
+        }
+        let response = if thin {
+            self.emulator.execute_gateway_v2_request(&core).await
+        } else {
+            self.emulator.execute_request(&core).await
+        }
+        .map_err(|error| {
+            TransportError::new(error, crate::diagnostics::RequestSentStatus::Unknown)
+        })?;
+        let response = response.try_into_raw_response().await.map_err(|error| {
+            TransportError::new(
+                crate::error::CosmosError::builder()
+                    .with_status(crate::error::status_codes::TRANSPORT_BODY_READ_FAILED)
+                    .with_message(error.to_string())
+                    .build(),
+                crate::diagnostics::RequestSentStatus::Sent,
+            )
+        })?;
+        Ok(HttpResponse {
+            status: u16::from(response.status()),
+            headers: response.headers().clone(),
+            body: response.body().as_ref().to_vec(),
+        })
+    }
+}
+
+#[cfg(feature = "__internal_in_memory_emulator")]
+#[derive(Debug)]
+struct GatewayEmulatorFactory(Arc<GatewayEmulatorTransport>);
+
+#[cfg(feature = "__internal_in_memory_emulator")]
+impl HttpClientFactory for GatewayEmulatorFactory {
+    fn build(
+        &self,
+        _: &ConnectionPoolOptions,
+        _: HttpClientConfig,
+    ) -> crate::error::Result<Arc<dyn TransportClient>> {
+        Ok(self.0.clone())
+    }
+}
+
+#[cfg(feature = "__internal_in_memory_emulator")]
+#[tokio::test]
+async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
+    let gateway = Url::parse("https://east.emulator.local/").unwrap();
+    let thin = Url::parse("https://east-thin.emulator.local/").unwrap();
+    let emulator = Arc::new(InMemoryEmulatorHttpClient::new(
+        VirtualAccountConfig::new(vec![
+            VirtualRegion::new("East US", gateway.clone()).with_gateway_v2_url(thin)
+        ])
+        .unwrap()
+        .with_consistency(ConsistencyLevel::Session),
+    ));
+    emulator.store().create_database("db");
+    emulator.store().create_container_with_config(
+        "db",
+        "items",
+        serde_json::from_value(serde_json::json!({"paths":["/pk"],"kind":"Hash","version":2}))
+            .unwrap(),
+        ContainerConfig::new()
+            .with_partition_count(2)
+            .build()
+            .unwrap(),
+    );
+    let transport = Arc::new(GatewayEmulatorTransport {
+        emulator,
+        batch_frames: Mutex::new(Vec::new()),
+    });
+    let runtime = CosmosDriverRuntimeBuilder::new()
+        .with_http_client_factory(Arc::new(GatewayEmulatorFactory(transport.clone())))
+        .with_connection_pool(
+            ConnectionPoolOptions::builder()
+                .with_is_http2_allowed(true)
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let driver = runtime
+        .create_driver(
+            DriverOptions::builder(AccountReference::with_account_key(
+                gateway,
+                "ZW11bGF0b3JrZXk=",
+            ))
+            .build(),
+        )
+        .await
+        .unwrap();
+    let container = driver
+        .resolve_container("db", "items", OperationOptions::default())
+        .await
+        .unwrap();
+    let mut keys = std::collections::BTreeMap::new();
+    for candidate in 0..100 {
+        let key = format!("key-{candidate}");
+        let ranges = driver
+            .resolve_partition_key_ranges_for_key(
+                &container,
+                &PartitionKey::from(key.clone()),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        keys.entry(ranges[0].id.clone()).or_insert(key);
+        if keys.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(keys.len(), 2);
+    let mut keys = keys.into_values();
+    let first = CosmosOperation::read_item(ItemReference::from_name(
+        &container,
+        PartitionKey::from(keys.next().unwrap()),
+        "missing",
+    ));
+    let error = driver
+        .execute_singleton_operation(first.clone(), OperationOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status().status_code(), StatusCode::NotFound);
+    assert!(driver.session_manager.has_session_token(&first));
+    let key = keys.next().unwrap();
+    let batch = CosmosOperation::batch(container, PartitionKey::from(key.clone())).with_body(
+        serde_json::to_vec(&serde_json::json!([
+            {"operationType":"Create","resourceBody":{"id":"created","pk":key}},
+            {"operationType":"Read","id":"created"}
+        ]))
+        .unwrap(),
+    );
+    let response = driver
+        .execute_singleton_operation(batch, OperationOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::Ok);
+    assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
+    let frames = transport.batch_frames.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(!frames[0]
+        .metadata
+        .iter()
+        .any(|token| token.id == RntbdRequestToken::SessionToken.into()));
+    assert!(frames[0].metadata.iter().any(|token| {
+        token.id == RntbdRequestToken::ConsistencyLevel.into() && token.as_byte() == Some(0x02)
+    }));
+    let results: serde_json::Value = response.into_body().into_single().unwrap();
+    assert_eq!(results[0]["statusCode"], 201);
+    assert_eq!(results[1]["statusCode"], 200);
 }
 
 #[tokio::test]

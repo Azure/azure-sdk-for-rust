@@ -25,6 +25,7 @@ use crate::{
             partition_endpoint_state::{HealthStatus, PartitionStateUpdate},
             partition_key_range_id::PartitionKeyRangeId,
             remove_probe_succeeded_entry,
+            session_container::ScopingError,
             session_manager::SessionManager,
             AccountEndpointState, CosmosEndpoint, LocationEffect, LocationSnapshot,
             LocationStateStore,
@@ -156,6 +157,7 @@ fn partition_key_range_id_from_overrides(
         .map(|id| PartitionKeyRangeId::from(id.to_owned()))
 }
 
+#[cfg(test)]
 fn resolve_session_token_for_attempt(
     session_manager: &SessionManager,
     operation: &CosmosOperation,
@@ -293,7 +295,7 @@ async fn load_session_topology(
         } else {
             return Ok(());
         };
-        if !matches!(scoped, Ok(None)) {
+        if !matches!(scoped, Ok(None) | Err(ScopingError::UnknownProgress)) {
             return Ok(());
         }
     }
@@ -390,7 +392,7 @@ fn scope_explicit_session_token(
 fn prepare_session_token_for_attempt(
     session_manager: &SessionManager,
     operation: &CosmosOperation,
-    transport_mode: TransportMode,
+    _transport_mode: TransportMode,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
     automatic_resolution_active: bool,
@@ -410,23 +412,18 @@ fn prepare_session_token_for_attempt(
         }
         return AttemptSessionToken::Resolved(Some(token.clone()));
     }
-    let resolved = automatic_resolution_active
-        .then(|| {
-            resolve_session_token_for_attempt(
-                session_manager,
-                operation,
-                transport_mode,
-                partition_key_range_id,
-                overrides,
-            )
-        })
-        .flatten();
-    match resolved {
-        Some(token) => AttemptSessionToken::Resolved(Some(token)),
-        None if automatic_resolution_active && session_manager.has_session_token(operation) => {
-            AttemptSessionToken::CannotScope
-        }
-        None => AttemptSessionToken::Resolved(None),
+    if !automatic_resolution_active {
+        return AttemptSessionToken::Resolved(None);
+    }
+    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
+    match session_manager.try_resolve_gateway_session_token(
+        operation,
+        None,
+        target.as_deref(),
+        overrides.session_token_routing_map.as_deref(),
+    ) {
+        Ok(token) => AttemptSessionToken::Resolved(token),
+        Err(_) => AttemptSessionToken::CannotScope,
     }
 }
 
@@ -6089,6 +6086,75 @@ mod tests {
             partition_key_range_id: Some(id.to_owned()),
             session_token_routing_map: routing_map,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn automatic_session_on_untouched_range_preserves_consistency() {
+        let map = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80"},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        let offline = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80","status":"offline"},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        let nested_split = test_session_topology(serde_json::json!([
+            {"id":"3","minInclusive":"","maxExclusive":"40","parents":["1"]},
+            {"id":"4","minInclusive":"40","maxExclusive":"80","parents":["1"]},
+            {"id":"2","minInclusive":"80","maxExclusive":"FF","parents":["0"]}
+        ]));
+        let batch = CosmosOperation::batch(test_container(), PartitionKey::from("pk"));
+        let read = CosmosOperation::read_item(ItemReference::from_name(
+            &test_container(),
+            PartitionKey::from("pk"),
+            "item",
+        ));
+        for operation in [&batch, &read] {
+            for mode in [TransportMode::Gateway, TransportMode::GatewayV2] {
+                for (token, topology, target, expected_fallback) in [
+                    ("1:1#20", Some(Arc::clone(&map)), "0", false),
+                    ("0:1#20", Some(Arc::clone(&nested_split)), "3", true),
+                    ("unknown:1#20", Some(Arc::clone(&map)), "0", true),
+                    ("1:1#20", None, "0", true),
+                    ("1:1#20", Some(Arc::clone(&map)), "unknown", true),
+                    ("1:1#20", Some(Arc::clone(&offline)), "0", true),
+                ] {
+                    let manager = SessionManager::new();
+                    capture_session_token(&manager, operation, token);
+                    let overrides = gateway_range_overrides(target, topology);
+                    let range = partition_key_range_id_from_overrides(&overrides);
+                    let mut consistency = DefaultConsistencyLevel::Session;
+                    let mut strategy = ReadConsistencyStrategy::Default;
+                    let (token, fallback) = prepare_session_token_for_attempt(
+                        &manager,
+                        operation,
+                        mode,
+                        range.as_ref(),
+                        &overrides,
+                        true,
+                        true,
+                    )
+                    .resolve(
+                        &mut consistency,
+                        &mut strategy,
+                        operation.is_read_only(),
+                    );
+                    assert!(token.is_none());
+                    assert_eq!(
+                        consistency,
+                        if expected_fallback {
+                            DefaultConsistencyLevel::Eventual
+                        } else {
+                            DefaultConsistencyLevel::Session
+                        }
+                    );
+                    assert_eq!(
+                        fallback.map(|fallback| fallback.as_str()),
+                        expected_fallback.then_some("session_downgraded_to_eventual")
+                    );
+                }
+            }
         }
     }
 
