@@ -67,18 +67,19 @@ for the full design.
 
 ## Runtime and client configuration
 
-Initialize one `cosmos_runtime_options_v2_t` with `cosmos_runtime_options_v2_init`,
-set its fields, and pass it to `cosmos_runtime_build_v2`. Initialize one
-`cosmos_driver_options_config_v3_t` with `cosmos_driver_options_config_v3_init`
-and pass it to `cosmos_driver_options_build_v3`. These self-contained records
-have no nested configuration records or initializers. Runtime fields expose
+Zero-initialize `cosmos_runtime_options_v2_t` and `cosmos_driver_options_config_v3_t`,
+set each record's `struct_size_bytes` to its size and `abi_version` to 1,
+then pass them to `cosmos_runtime_build_v2` and `cosmos_driver_options_build_v3`.
+If supplying fault-injection rules, set `fault_injection_rule_stride` to the rule
+record size. The optional error output receives a rich error when available;
+free it with `cosmos_error_free`. Validation failures return a status without a
+rich error. Runtime fields expose
 identity, transport/pooling, and diagnostics defaults/retention. Client fields
 expose regions, fault-injection rules, resource-name validation, topology/failover,
 ordered bootstrap backups, and independent identity. Both accept the existing
 optional `cosmos_operation_options_t` pointer; NULL inherits.
 All borrowed strings, arrays, rules, and operation options are copied during
-construction. Initializers set the size/version prefix and unset sentinels;
-the client initializer also sets the fault-injection rule stride.
+construction.
 Declared bytes beyond the known record must be readable, initialized, and zero,
 including any padding in an extended record.
 Native builders retain environment/default precedence and validation.

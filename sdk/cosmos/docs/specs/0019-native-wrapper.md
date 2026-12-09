@@ -21,6 +21,14 @@
 > and defines additive retained-plan paging, complete payload access, and
 > explicit EOF/checkpoint semantics. The `cosmos_cursor_*` exports implement
 > that contract without replacing legacy record layouts.
+>
+> **Runtime and client configuration:** Zero-initialize
+> `cosmos_runtime_options_v2_t` and `cosmos_driver_options_config_v3_t`, then set
+> their size and ABI version to 1. Set the fault-injection rule stride when
+> supplying rules. The v3 builder's optional error output carries available
+> driver errors; validation failures return a status alone. Exact duration defaults
+> preserve sub-millisecond precision. The legacy v2 client record and its
+> by-value default function retain their existing layouts.
 
 ---
 

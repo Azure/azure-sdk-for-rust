@@ -316,52 +316,87 @@ pub extern "C" fn cosmos_driver_options_build_v2(
     config: *const CosmosDriverOptionsConfigV2,
     out_options: *mut *mut DriverOptionsHandle,
 ) -> CosmosStatusCode {
-    if account.is_null()
-        || config.is_null()
-        || out_options.is_null()
-        || !config.is_aligned()
-        || !out_options.is_aligned()
-    {
+    if out_options.is_null() || !out_options.is_aligned() {
         return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
     }
-    let Some(account_inner) = AccountRefHandle::from_ptr(account) else {
-        return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
+    // SAFETY: caller supplies readable account and config records.
+    let options = match unsafe { build_v2_options(account, config) } {
+        Ok(options) => options,
+        Err(error) => return error.status(),
     };
+    let handle = DriverOptionsHandle::into_raw(options);
+    // SAFETY: caller guarantees one writable output pointer.
+    unsafe {
+        *out_options = handle;
+    }
+    CosmosErrorCode::CosmosErrorCodeSuccess.as_status_code()
+}
+
+pub(crate) enum DriverOptionsBuildError {
+    Status(CosmosStatusCode),
+    Driver(azure_data_cosmos_driver::error::CosmosError),
+}
+
+impl DriverOptionsBuildError {
+    fn status(&self) -> CosmosStatusCode {
+        match self {
+            Self::Status(status) => *status,
+            Self::Driver(error) => CosmosStatusCode::from_driver_error(error),
+        }
+    }
+}
+
+impl From<CosmosStatusCode> for DriverOptionsBuildError {
+    fn from(status: CosmosStatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+/// Builds legacy options while retaining driver errors for newer callers.
+///
+/// # Safety
+///
+/// Non-NULL inputs and their borrowed payloads must be valid during the call.
+pub(crate) unsafe fn build_v2_options(
+    account: *const AccountRefHandle,
+    config: *const CosmosDriverOptionsConfigV2,
+) -> Result<DriverOptions, DriverOptionsBuildError> {
+    if account.is_null() || config.is_null() || !config.is_aligned() {
+        return Err(CosmosErrorCode::CosmosErrorCodeInvalidArgument
+            .as_status_code()
+            .into());
+    }
+    let account_inner = AccountRefHandle::from_ptr(account)
+        .ok_or(CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code())?;
     // SAFETY: the caller supplies a complete record from the matching native
     // release.
     let header = unsafe { (*config).header };
     if header.version != COSMOS_FAULT_INJECTION_ABI_VERSION_1
         || header.struct_size < std::mem::size_of::<CosmosDriverOptionsConfigV2>()
     {
-        return CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code();
+        return Err(CosmosErrorCode::CosmosErrorCodeInvalidOptionValue
+            .as_status_code()
+            .into());
     }
 
     // SAFETY: the validated record size covers every field.
     let cfg = unsafe { &*config };
     let resource_name_validation_enabled =
-        match decode_tristate_bool(cfg.resource_name_validation_enabled) {
-            Ok(enabled) => enabled,
-            Err(code) => return code.as_status_code(),
-        };
+        decode_tristate_bool(cfg.resource_name_validation_enabled)
+            .map_err(CosmosErrorCode::as_status_code)?;
 
     // SAFETY: caller contract on the region array pointer + length.
     let regions =
-        match unsafe { decode_preferred_regions(cfg.preferred_regions, cfg.preferred_regions_len) }
-        {
-            Ok(regions) => regions,
-            Err(code) => return code.as_status_code(),
-        };
+        unsafe { decode_preferred_regions(cfg.preferred_regions, cfg.preferred_regions_len) }
+            .map_err(CosmosErrorCode::as_status_code)?;
     // SAFETY: caller contract on the strided rules and nested borrowed inputs.
-    let rules = match unsafe {
+    let rules = unsafe {
         decode_rules(
             cfg.fault_injection_rules,
             cfg.fault_injection_rules_len,
             cfg.fault_injection_rule_stride,
         )
-    } {
-        Ok(rules) => rules,
-        Err(status) => return status,
-    };
+    }?;
 
     let mut builder = DriverOptionsBuilder::new(account_inner.inner.clone());
     if !regions.is_empty() {
@@ -369,28 +404,19 @@ pub extern "C" fn cosmos_driver_options_build_v2(
     }
     if !cfg.operation_options.is_null() {
         // SAFETY: caller guarantees a valid operation-options record.
-        let operation_options = match unsafe { (*cfg.operation_options).to_driver() } {
-            Ok(options) => options,
-            Err(code) => return code.as_status_code(),
-        };
+        let operation_options = unsafe { (*cfg.operation_options).to_driver() }
+            .map_err(CosmosErrorCode::as_status_code)?;
         builder = builder.with_operation_options(operation_options);
     }
     if let Some(enabled) = resource_name_validation_enabled {
         builder = builder.with_resource_name_validation(enabled);
     }
     if !rules.is_empty() {
-        builder = match builder.with_fault_injection_rules(rules) {
-            Ok(builder) => builder,
-            Err(error) => return CosmosStatusCode::from_driver_error(&error),
-        };
+        builder = builder
+            .with_fault_injection_rules(rules)
+            .map_err(DriverOptionsBuildError::Driver)?;
     }
-
-    let handle = DriverOptionsHandle::into_raw(builder.build());
-    // SAFETY: caller guarantees one writable output pointer.
-    unsafe {
-        *out_options = handle;
-    }
-    CosmosErrorCode::CosmosErrorCodeSuccess.as_status_code()
+    Ok(builder.build())
 }
 
 #[cfg(test)]

@@ -2,9 +2,9 @@
 // Licensed under the MIT License.
 
 use super::{
-    cosmos_driver_options_build_v3, cosmos_driver_options_config_v3_init, cosmos_runtime_build_v2,
-    cosmos_runtime_options_v2_init, record, runtime_builder, CosmosDriverOptionsConfigV3,
-    CosmosDuration, CosmosOptionalU64, CosmosRuntimeOptionsV2, INVALID,
+    cosmos_driver_options_build_v3, cosmos_runtime_build_v2, record, runtime_builder,
+    CosmosDriverOptionsConfigV3, CosmosDuration, CosmosOptionalU64, CosmosRuntimeOptionsV2,
+    INVALID,
 };
 use crate::{
     account_ref::{cosmos_account_ref_free, cosmos_account_ref_with_master_key, AccountRefHandle},
@@ -33,7 +33,6 @@ use azure_data_cosmos_driver::{
     },
 };
 use std::{
-    mem::MaybeUninit,
     ptr::{self, NonNull},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -42,11 +41,20 @@ use std::{
     time::Duration,
 };
 
-fn initialized<T>(init: extern "C" fn(*mut T)) -> T {
-    let mut value = MaybeUninit::uninit();
-    init(value.as_mut_ptr());
-    // SAFETY: typed initializer wrote the complete record.
-    unsafe { value.assume_init() }
+fn runtime_options() -> CosmosRuntimeOptionsV2 {
+    // SAFETY: all fields have valid zero representations.
+    let mut options: CosmosRuntimeOptionsV2 = unsafe { std::mem::zeroed() };
+    options.struct_size_bytes = std::mem::size_of::<CosmosRuntimeOptionsV2>() as u32;
+    options.abi_version = 1;
+    options
+}
+
+fn client_options() -> CosmosDriverOptionsConfigV3 {
+    // SAFETY: all fields have valid zero representations.
+    let mut options: CosmosDriverOptionsConfigV3 = unsafe { std::mem::zeroed() };
+    options.struct_size_bytes = std::mem::size_of::<CosmosDriverOptionsConfigV3>() as u32;
+    options.abi_version = 1;
+    options
 }
 
 fn duration(seconds: u64, nanoseconds: u32) -> CosmosDuration {
@@ -86,7 +94,7 @@ fn runtime_build_inside_tokio_returns_error() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let options: CosmosRuntimeOptionsV2 = initialized(cosmos_runtime_options_v2_init);
+        let options: CosmosRuntimeOptionsV2 = runtime_options();
         for build in 0..2 {
             let mut out = ptr::null_mut();
             let mut error = ptr::null_mut();
@@ -117,7 +125,7 @@ fn runtime_record_validates_version_size_and_extensions() {
     }
 
     let mut extended = Extended {
-        options: initialized(cosmos_runtime_options_v2_init),
+        options: runtime_options(),
         extension: 0,
     };
     extended.options.struct_size_bytes = std::mem::size_of::<Extended>() as u32;
@@ -170,7 +178,7 @@ fn exact_durations_reject_invalid_payload_and_clock_overflow() {
 fn runtime_construction_reaches_pool_diagnostics_and_exact_defaults() {
     let mut operation = cosmos_operation_options_default();
     operation.max_failover_retry_count = 7;
-    let mut options: CosmosRuntimeOptionsV2 = initialized(cosmos_runtime_options_v2_init);
+    let mut options: CosmosRuntimeOptionsV2 = runtime_options();
     options.workload_id = 7;
     options.correlation_id = view(b"native-flat");
     options.user_agent_suffix = view(b"native-flat");
@@ -243,7 +251,7 @@ fn runtime_construction_reaches_pool_diagnostics_and_exact_defaults() {
 
 #[test]
 fn runtime_rejects_invalid_enums_and_native_bounds() {
-    let mut options: CosmosRuntimeOptionsV2 = initialized(cosmos_runtime_options_v2_init);
+    let mut options: CosmosRuntimeOptionsV2 = runtime_options();
     for field in [0, 1, 2, 3] {
         match field {
             0 => options.proxy_allowed = 3,
@@ -281,7 +289,7 @@ fn client_configuration_copies_backups_preserves_identity_and_uses_native_topolo
         ),
         COSMOS_STATUS_SUCCESS
     );
-    let mut config: CosmosDriverOptionsConfigV3 = initialized(cosmos_driver_options_config_v3_init);
+    let mut config: CosmosDriverOptionsConfigV3 = client_options();
     config.topology_cache_mode = 2;
     config.read_failure_threshold = integer(2);
     config.circuit_breaker_enabled = 1;
@@ -298,7 +306,7 @@ fn client_configuration_copies_backups_preserves_identity_and_uses_native_topolo
             suffix.map_or(Default::default(), |suffix| view(suffix.as_bytes()));
         let mut options = ptr::null_mut();
         assert_eq!(
-            cosmos_driver_options_build_v3(account, &config, &mut options),
+            cosmos_driver_options_build_v3(account, &config, &mut options, ptr::null_mut()),
             COSMOS_STATUS_SUCCESS
         );
         overrides.push(DriverOptionsHandle::inner_arc(options).unwrap());
@@ -320,7 +328,7 @@ fn client_exact_overrides_preserve_legacy_defaults_and_allow_explicit_backup_cle
     let mut operation = cosmos_operation_options_default();
     operation.max_failover_retry_count = 7;
     operation.max_throttle_retry_count = 19;
-    let mut input: CosmosDriverOptionsConfigV3 = initialized(cosmos_driver_options_config_v3_init);
+    let mut input: CosmosDriverOptionsConfigV3 = client_options();
     input.operation_options = &operation;
     input.hedge_threshold = duration(0, 1);
     let empty = [view(b"unused")];
@@ -328,7 +336,7 @@ fn client_exact_overrides_preserve_legacy_defaults_and_allow_explicit_backup_cle
         input.backup_endpoints = if clear { empty.as_ptr() } else { ptr::null() };
         let mut handle = ptr::null_mut();
         assert_eq!(
-            cosmos_driver_options_build_v3(account, &input, &mut handle),
+            cosmos_driver_options_build_v3(account, &input, &mut handle, ptr::null_mut()),
             COSMOS_STATUS_SUCCESS
         );
         let copied = DriverOptionsHandle::inner_arc(handle).unwrap();
@@ -380,17 +388,18 @@ fn flat_client_copies_regions_rules_and_operation_defaults() {
         rule.result = &result;
         let mut operation = cosmos_operation_options_default();
         operation.max_failover_retry_count = 7;
-        let mut input: CosmosDriverOptionsConfigV3 =
-            initialized(cosmos_driver_options_config_v3_init);
+        let mut input: CosmosDriverOptionsConfigV3 = client_options();
         input.preferred_regions = regions.as_ptr();
         input.preferred_regions_len = regions.len();
         input.operation_options = &operation;
         input.fault_injection_rules = &rule;
         input.fault_injection_rules_len = 1;
+        input.fault_injection_rule_stride =
+            std::mem::size_of::<crate::fault_injection::CosmosFaultInjectionRule>();
         input.resource_name_validation_enabled = 1;
         let mut handle = ptr::null_mut();
         assert_eq!(
-            cosmos_driver_options_build_v3(account, &input, &mut handle),
+            cosmos_driver_options_build_v3(account, &input, &mut handle, ptr::null_mut()),
             COSMOS_STATUS_SUCCESS
         );
         let copied = DriverOptionsHandle::inner_arc(handle).unwrap();
@@ -436,16 +445,16 @@ fn unset_client_topology_preserves_native_environment_fallback() {
             "ZW11bGF0b3Ita2V5",
         ),
     }));
-    let mut input: CosmosDriverOptionsConfigV3 = initialized(cosmos_driver_options_config_v3_init);
+    let mut input: CosmosDriverOptionsConfigV3 = client_options();
     let mut handle = ptr::null_mut();
     assert_eq!(
-        cosmos_driver_options_build_v3(account, &input, &mut handle),
+        cosmos_driver_options_build_v3(account, &input, &mut handle, ptr::null_mut()),
         COSMOS_STATUS_SUCCESS
     );
     cosmos_driver_options_free(handle);
     input.topology_cache_mode = 2;
     assert_ne!(
-        cosmos_driver_options_build_v3(account, &input, &mut handle),
+        cosmos_driver_options_build_v3(account, &input, &mut handle, ptr::null_mut()),
         COSMOS_STATUS_SUCCESS
     );
     assert!(handle.is_null());
@@ -625,8 +634,7 @@ async fn client_identity_and_retry_wait_apply_to_bootstrap() {
         ),
     ] {
         let transport = Arc::new(BootstrapTransport::default());
-        let mut runtime_options: CosmosRuntimeOptionsV2 =
-            initialized(cosmos_runtime_options_v2_init);
+        let mut runtime_options: CosmosRuntimeOptionsV2 = runtime_options();
         runtime_options.user_agent_suffix = view(b"runtime-tag");
         runtime_options.is_http2_allowed = http2;
         runtime_options.max_throttle_retry_wait_time = duration(1, 0);
@@ -647,8 +655,7 @@ async fn client_identity_and_retry_wait_apply_to_bootstrap() {
             ),
             COSMOS_STATUS_SUCCESS
         );
-        let mut input: CosmosDriverOptionsConfigV3 =
-            initialized(cosmos_driver_options_config_v3_init);
+        let mut input: CosmosDriverOptionsConfigV3 = client_options();
         if let Some(suffix) = suffix {
             input.user_agent_suffix = view(suffix);
         }
@@ -657,7 +664,7 @@ async fn client_identity_and_retry_wait_apply_to_bootstrap() {
         }
         let mut client = ptr::null_mut();
         assert_eq!(
-            cosmos_driver_options_build_v3(account, &input, &mut client),
+            cosmos_driver_options_build_v3(account, &input, &mut client, ptr::null_mut()),
             COSMOS_STATUS_SUCCESS
         );
         let options = DriverOptionsHandle::inner_arc(client).unwrap();
@@ -688,7 +695,7 @@ async fn configured_consumers_bootstrap_in_order_load_lazy_and_retain_diagnostic
     let mut legacy_operation = cosmos_operation_options_default();
     legacy_operation.binary_encoding_enabled = 1;
     legacy_operation.max_throttle_retry_count = 30;
-    let mut runtime_options: CosmosRuntimeOptionsV2 = initialized(cosmos_runtime_options_v2_init);
+    let mut runtime_options: CosmosRuntimeOptionsV2 = runtime_options();
     runtime_options.is_http2_allowed = 1;
     runtime_options.max_connect_timeout = duration(4, 17);
     runtime_options.diagnostics_verbosity = 2;
@@ -718,14 +725,14 @@ async fn configured_consumers_bootstrap_in_order_load_lazy_and_retain_diagnostic
         view(b"https://backup-one.invalid"),
         view(b"https://backup-two.invalid"),
     ];
-    let mut input: CosmosDriverOptionsConfigV3 = initialized(cosmos_driver_options_config_v3_init);
+    let mut input: CosmosDriverOptionsConfigV3 = client_options();
     input.backup_endpoints = endpoints.as_ptr();
     input.backup_endpoints_len = endpoints.len();
     input.user_agent_suffix = view(b"backup-client");
     input.topology_cache_mode = 2;
     let mut client = ptr::null_mut();
     assert_eq!(
-        cosmos_driver_options_build_v3(account, &input, &mut client),
+        cosmos_driver_options_build_v3(account, &input, &mut client, ptr::null_mut()),
         COSMOS_STATUS_SUCCESS
     );
     let options = DriverOptionsHandle::inner_arc(client).unwrap();
@@ -887,6 +894,78 @@ fn invalid_argument() -> CosmosStatusCode {
 }
 
 #[test]
+fn client_build_reports_driver_error_and_clears_error_output() {
+    let account = Box::into_raw(Box::new(AccountRefHandle {
+        inner: azure_data_cosmos_driver::models::AccountReference::with_account_key(
+            "https://primary.invalid".parse().unwrap(),
+            "ZW11bGF0b3Ita2V5",
+        ),
+    }));
+    let mut input = client_options();
+    let mut out = ptr::null_mut();
+    let mut error: *mut CosmosError = NonNull::dangling().as_ptr();
+    assert_eq!(
+        cosmos_driver_options_build_v3(account, &input, &mut out, &mut error),
+        COSMOS_STATUS_SUCCESS
+    );
+    assert!(error.is_null());
+    cosmos_driver_options_free(out);
+
+    input.read_failure_threshold = integer(0);
+    let status = cosmos_driver_options_build_v3(account, &input, &mut out, &mut error);
+    assert_ne!(status, COSMOS_STATUS_SUCCESS);
+    assert!(out.is_null());
+    assert!(!error.is_null());
+    // SAFETY: the error is a live owned output from the failed build.
+    assert_eq!(unsafe { (*error).status }, status);
+    cosmos_error_free(error);
+
+    input.abi_version = 2;
+    error = NonNull::dangling().as_ptr();
+    assert_eq!(
+        cosmos_driver_options_build_v3(account, &input, &mut out, &mut error),
+        INVALID.as_status_code()
+    );
+    assert!(error.is_null());
+    cosmos_account_ref_free(account);
+}
+
+#[test]
+fn client_build_preserves_legacy_fault_injection_error() {
+    let account = Box::into_raw(Box::new(AccountRefHandle {
+        inner: azure_data_cosmos_driver::models::AccountReference::with_account_key(
+            "https://primary.invalid".parse().unwrap(),
+            "ZW11bGF0b3Ita2V5",
+        ),
+    }));
+    let condition = cosmos_fault_injection_condition_default();
+    let mut result = cosmos_fault_injection_result_default();
+    result.error_type =
+        crate::fault_injection::CosmosFaultInjectionErrorType::CosmosFaultInjectionErrorTypeTimeout
+            as i32;
+    let mut rule = cosmos_fault_injection_rule_default();
+    rule.id = view(b"duplicate");
+    rule.condition = &condition;
+    rule.result = &result;
+    let rules = [rule, rule];
+    let mut input = client_options();
+    input.fault_injection_rules = rules.as_ptr();
+    input.fault_injection_rules_len = rules.len();
+    input.fault_injection_rule_stride =
+        std::mem::size_of::<crate::fault_injection::CosmosFaultInjectionRule>();
+    let mut out = ptr::null_mut();
+    let mut error: *mut CosmosError = ptr::null_mut();
+    let status = cosmos_driver_options_build_v3(account, &input, &mut out, &mut error);
+    assert_ne!(status, COSMOS_STATUS_SUCCESS);
+    assert!(out.is_null());
+    assert!(!error.is_null());
+    // SAFETY: the error is a live owned output from the failed build.
+    assert_eq!(unsafe { (*error).status }, status);
+    cosmos_error_free(error);
+    cosmos_account_ref_free(account);
+}
+
+#[test]
 fn client_rejections_return_exact_codes_and_null_output() {
     let account = Box::into_raw(Box::new(AccountRefHandle {
         inner: azure_data_cosmos_driver::models::AccountReference::with_account_key(
@@ -924,25 +1003,24 @@ fn client_rejections_return_exact_codes_and_null_output() {
         (&|c| c.circuit_breaker_enabled = 3, INVALID.as_status_code()),
     ];
     for (edit, expected) in cases {
-        let mut input: CosmosDriverOptionsConfigV3 =
-            initialized(cosmos_driver_options_config_v3_init);
+        let mut input: CosmosDriverOptionsConfigV3 = client_options();
         edit(&mut input);
         let mut out = NonNull::dangling().as_ptr();
         assert_eq!(
-            cosmos_driver_options_build_v3(account, &input, &mut out),
+            cosmos_driver_options_build_v3(account, &input, &mut out, ptr::null_mut()),
             expected
         );
         assert!(out.is_null());
     }
-    let input: CosmosDriverOptionsConfigV3 = initialized(cosmos_driver_options_config_v3_init);
+    let input: CosmosDriverOptionsConfigV3 = client_options();
     let mut out = NonNull::dangling().as_ptr();
     assert_eq!(
-        cosmos_driver_options_build_v3(account, ptr::null(), &mut out),
+        cosmos_driver_options_build_v3(account, ptr::null(), &mut out, ptr::null_mut()),
         invalid_argument()
     );
     assert!(out.is_null());
     assert_eq!(
-        cosmos_driver_options_build_v3(account, &input, ptr::null_mut()),
+        cosmos_driver_options_build_v3(account, &input, ptr::null_mut(), ptr::null_mut()),
         invalid_argument()
     );
     cosmos_account_ref_free(account);
@@ -967,12 +1045,12 @@ fn runtime_rejections_return_exact_codes_and_null_outputs() {
             INVALID.as_status_code(),
         ),
     ] {
-        let mut input: CosmosRuntimeOptionsV2 = initialized(cosmos_runtime_options_v2_init);
+        let mut input: CosmosRuntimeOptionsV2 = runtime_options();
         edit(&mut input);
         assert_eq!(build(&input), expected);
     }
     assert_eq!(build(ptr::null()), invalid_argument());
-    let input: CosmosRuntimeOptionsV2 = initialized(cosmos_runtime_options_v2_init);
+    let input: CosmosRuntimeOptionsV2 = runtime_options();
     assert_eq!(
         cosmos_runtime_build_v2(&input, ptr::null_mut(), ptr::null_mut()),
         invalid_argument()

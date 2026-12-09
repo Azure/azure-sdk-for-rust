@@ -9,8 +9,8 @@ mod tests;
 use crate::{
     account_ref::AccountRefHandle,
     driver_options::{
-        cosmos_driver_options_build_v2, cosmos_driver_options_config_v2_default,
-        cosmos_driver_options_free, DriverOptionsHandle,
+        build_v2_options, cosmos_driver_options_config_v2_default, DriverOptionsBuildError,
+        DriverOptionsHandle,
     },
     error::{CosmosError, CosmosErrorCode, CosmosStatusCode, COSMOS_STATUS_SUCCESS},
     fault_injection::CosmosFaultInjectionRule,
@@ -108,8 +108,10 @@ fn operation_options(
     Ok(options)
 }
 
-/// Self-contained runtime construction options. Initialize with [`cosmos_runtime_options_v2_init()`].
+/// Self-contained runtime construction options.
 ///
+/// Zero-initialize the record and set `struct_size_bytes` and `abi_version` to
+/// its size and 1, respectively.
 /// Boolean fields use 0 unset, 1 false, 2 true. Duration and numeric bounds are
 /// validated by the native builders. All borrowed strings, arrays, and operation
 /// options are copied during construction. Unset fields retain native defaults.
@@ -254,8 +256,10 @@ impl CosmosRuntimeOptionsV2 {
     }
 }
 
-/// Self-contained client configuration. Initialize with [`cosmos_driver_options_config_v3_init()`].
+/// Self-contained client configuration.
 ///
+/// Zero-initialize the record and set `struct_size_bytes` and `abi_version` to
+/// its size and 1, respectively. Set the rule stride when rules are supplied.
 /// Construction copies all strings, arrays, rules, and operation options. Unset
 /// fields retain native defaults; no runtime or sibling client is mutated.
 /// Any declared bytes beyond this record must be readable, initialized, and zero,
@@ -316,36 +320,6 @@ unsafe fn record<'a, T>(input: *const T) -> Result<&'a T, CosmosStatusCode> {
             return Err(INVALID.as_status_code());
         }
         Ok(&*input)
-    }
-}
-
-unsafe fn initialize<T>(out: *mut T) {
-    if !out.is_null() {
-        // SAFETY: internal callers use zero-valid records with a two-u32 prefix.
-        unsafe {
-            out.write(std::mem::zeroed());
-            out.cast::<u32>().write(size_of::<T>() as u32);
-            out.cast::<u32>().add(1).write(1);
-        }
-    }
-}
-
-/// Initializes runtime construction options to inherited defaults.
-#[no_mangle]
-pub extern "C" fn cosmos_runtime_options_v2_init(out: *mut CosmosRuntimeOptionsV2) {
-    // SAFETY: caller provides full writable storage for this zero-valid record.
-    unsafe { initialize(out) };
-}
-
-/// Initializes client construction options to inherited defaults.
-#[no_mangle]
-pub extern "C" fn cosmos_driver_options_config_v3_init(out: *mut CosmosDriverOptionsConfigV3) {
-    // SAFETY: caller provides full writable storage for this zero-valid record.
-    unsafe {
-        initialize(out);
-        if let Some(out) = out.as_mut() {
-            out.fault_injection_rule_stride = size_of::<CosmosFaultInjectionRule>();
-        }
     }
 }
 
@@ -433,18 +407,29 @@ pub extern "C" fn cosmos_runtime_build_v2(
 }
 
 /// Builds independent client options with ordered backups, identity, and topology overrides.
+///
+/// `input` and `out` must be non-NULL. When `out` is non-NULL, `error` is
+/// cleared if supplied and receives a rich error when one is available.
+/// Validation failures return a status without a rich error. Free a returned
+/// error with [`cosmos_error_free()`](crate::error::cosmos_error_free).
 #[no_mangle]
 pub extern "C" fn cosmos_driver_options_build_v3(
     account: *const AccountRefHandle,
     input: *const CosmosDriverOptionsConfigV3,
     out: *mut *mut DriverOptionsHandle,
+    error: *mut *mut CosmosError,
 ) -> CosmosStatusCode {
     if out.is_null() {
         return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
     }
     // SAFETY: caller supplies a writable output slot.
-    unsafe { *out = std::ptr::null_mut() };
-    let build = || {
+    unsafe {
+        *out = std::ptr::null_mut();
+        if !error.is_null() {
+            *error = std::ptr::null_mut();
+        }
+    };
+    let build = || -> Result<DriverOptions, DriverOptionsBuildError> {
         // SAFETY: caller supplies a readable versioned record and borrowed payloads.
         let input = unsafe { record(input)? };
         let legacy = crate::driver_options::CosmosDriverOptionsConfigV2 {
@@ -457,15 +442,8 @@ pub extern "C" fn cosmos_driver_options_build_v3(
             resource_name_validation_enabled: input.resource_name_validation_enabled,
             ..cosmos_driver_options_config_v2_default()
         };
-        let mut base = std::ptr::null_mut();
-        let status = cosmos_driver_options_build_v2(account, &legacy, &mut base);
-        if status != COSMOS_STATUS_SUCCESS {
-            return Err(status);
-        }
-        let base_owned = DriverOptionsHandle::inner_arc(base)
-            .ok_or(CosmosErrorCode::CosmosErrorCodeInternalError.as_status_code())?;
-        cosmos_driver_options_free(base);
-        let base = &base_owned.inner;
+        // SAFETY: the legacy record and its borrowed inputs remain valid during this call.
+        let base = unsafe { build_v2_options(account, &legacy)? };
         let mut account = base.account().clone();
         validate_array(input.backup_endpoints, input.backup_endpoints_len)
             .map_err(|e| e.as_status_code())?;
@@ -477,7 +455,7 @@ pub extern "C" fn cosmos_driver_options_build_v3(
                     .map_err(|e| e.as_status_code())?;
                 let endpoint = Url::parse(&text).map_err(|_| INVALID.as_status_code())?;
                 if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() {
-                    return Err(INVALID.as_status_code());
+                    return Err(INVALID.as_status_code().into());
                 }
                 endpoints.push(endpoint);
             }
@@ -492,7 +470,7 @@ pub extern "C" fn cosmos_driver_options_build_v3(
         if let Some(rules) = base.fault_injection_rules() {
             builder = builder
                 .with_fault_injection_rules(rules.to_vec())
-                .map_err(|e| CosmosStatusCode::from_driver_error(&e))?;
+                .map_err(DriverOptionsBuildError::Driver)?;
         }
         // SAFETY: counted identity view remains live until return.
         if let Some(suffix) = unsafe { optional_text(input.user_agent_suffix, INVALID) }
@@ -517,7 +495,7 @@ pub extern "C" fn cosmos_driver_options_build_v3(
                 0 => options,
                 1 => options.with_partition_topology_cache_mode(PartitionTopologyCacheMode::Eager),
                 2 => options.with_partition_topology_cache_mode(PartitionTopologyCacheMode::Lazy),
-                _ => return Err(INVALID.as_status_code()),
+                _ => return Err(INVALID.as_status_code().into()),
             };
             if let Some(value) = decode_tristate_bool(config.circuit_breaker_enabled)
                 .map_err(|e| e.as_status_code())?
@@ -542,9 +520,7 @@ pub extern "C" fn cosmos_driver_options_build_v3(
             );
             if configured {
                 builder = builder.with_partition_failover_options(
-                    options
-                        .build()
-                        .map_err(|e| CosmosStatusCode::from_driver_error(&e))?,
+                    options.build().map_err(DriverOptionsBuildError::Driver)?,
                 );
             }
         }
@@ -556,6 +532,14 @@ pub extern "C" fn cosmos_driver_options_build_v3(
             unsafe { *out = DriverOptionsHandle::into_raw(options) };
             COSMOS_STATUS_SUCCESS
         }
-        Err(status) => status,
+        Err(DriverOptionsBuildError::Status(status)) => status,
+        Err(DriverOptionsBuildError::Driver(driver_error)) => {
+            let status = CosmosStatusCode::from_driver_error(&driver_error);
+            if !error.is_null() {
+                // SAFETY: caller supplies a writable error slot.
+                unsafe { *error = CosmosError::into_raw(driver_error) };
+            }
+            status
+        }
     }
 }

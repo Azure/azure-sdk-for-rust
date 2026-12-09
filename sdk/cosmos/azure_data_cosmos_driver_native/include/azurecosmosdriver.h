@@ -1693,8 +1693,10 @@ typedef struct cosmos_optional_u64_t {
 } cosmos_optional_u64_t;
 
 /**
- * Self-contained runtime construction options. Initialize with [`cosmos_runtime_options_v2_init()`].
+ * Self-contained runtime construction options.
  *
+ * Zero-initialize the record and set `struct_size_bytes` and `abi_version` to
+ * its size and 1, respectively.
  * Boolean fields use 0 unset, 1 false, 2 true. Duration and numeric bounds are
  * validated by the native builders. All borrowed strings, arrays, and operation
  * options are copied during construction. Unset fields retain native defaults.
@@ -1851,8 +1853,10 @@ typedef struct cosmos_fault_injection_rule_t {
 } cosmos_fault_injection_rule_t;
 
 /**
- * Self-contained client configuration. Initialize with [`cosmos_driver_options_config_v3_init()`].
+ * Self-contained client configuration.
  *
+ * Zero-initialize the record and set `struct_size_bytes` and `abi_version` to
+ * its size and 1, respectively. Set the rule stride when rules are supplied.
  * Construction copies all strings, arrays, rules, and operation options. Unset
  * fields retain native defaults; no runtime or sibling client is mutated.
  * Any declared bytes beyond this record must be readable, initialized, and zero,
@@ -2724,16 +2728,6 @@ cosmos_operation_handle_state_t cosmos_operation_handle_state(const struct cosmo
 void cosmos_operation_handle_free(struct cosmos_operation_handle_t *op);
 
 /**
- * Initializes runtime construction options to inherited defaults.
- */
-void cosmos_runtime_options_v2_init(struct cosmos_runtime_options_v2_t *out);
-
-/**
- * Initializes client construction options to inherited defaults.
- */
-void cosmos_driver_options_config_v3_init(struct cosmos_driver_options_config_v3_t *out);
-
-/**
  * Builds a runtime with typed transport, diagnostics, and precision-preserving defaults.
  *
  * No runtime or sibling client is mutated. All nested inputs are copied before return.
@@ -2744,10 +2738,16 @@ cosmos_status_code_t cosmos_runtime_build_v2(const struct cosmos_runtime_options
 
 /**
  * Builds independent client options with ordered backups, identity, and topology overrides.
+ *
+ * `input` and `out` must be non-NULL. When `out` is non-NULL, `error` is
+ * cleared if supplied and receives a rich error when one is available.
+ * Validation failures return a status without a rich error. Free a returned
+ * error with [`cosmos_error_free()`](crate::error::cosmos_error_free).
  */
 cosmos_status_code_t cosmos_driver_options_build_v3(const struct cosmos_account_ref_t *account,
                                                     const struct cosmos_driver_options_config_v3_t *input,
-                                                    struct cosmos_driver_options_t **out);
+                                                    struct cosmos_driver_options_t **out,
+                                                    struct cosmos_error_t **error);
 
 /**
  * Frees a container-reference handle. NULL is a no-op.

@@ -137,13 +137,9 @@ pub mod completion {
 }
 pub mod configuration {
     #[no_mangle]
-    pub extern "C" fn cosmos_driver_options_build_v3(account: *const crate::account_ref::AccountRefHandle, input: *const CosmosDriverOptionsConfigV3, out: *mut *mut crate::driver_options::DriverOptionsHandle) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_driver_options_config_v3_init(out: *mut CosmosDriverOptionsConfigV3);
+    pub extern "C" fn cosmos_driver_options_build_v3(account: *const crate::account_ref::AccountRefHandle, input: *const CosmosDriverOptionsConfigV3, out: *mut *mut crate::driver_options::DriverOptionsHandle, error: *mut *mut crate::error::CosmosError) -> crate::error::CosmosStatusCode;
     #[no_mangle]
     pub extern "C" fn cosmos_runtime_build_v2(input: *const CosmosRuntimeOptionsV2, out: *mut *mut crate::runtime::RuntimeContext, error: *mut *mut crate::error::CosmosError) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_runtime_options_v2_init(out: *mut CosmosRuntimeOptionsV2);
     #[repr(C)]
     pub struct CosmosDriverOptionsConfigV3 {
         pub struct_size_bytes: u32,
