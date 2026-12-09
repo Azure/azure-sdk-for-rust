@@ -5,8 +5,9 @@
 //! failover behavior tested against the local emulator via fault injection.
 //!
 //! These tests cover:
-//!   1. Lazy logical-key operations without partition-level failover do not
-//!      depend on partition topology, even when the metadata endpoint fails.
+//!   1. Lazy logical-key operations without partition-level failover or
+//!      automatic session scoping do not depend on partition topology, even
+//!      when the metadata endpoint fails.
 //!   2. Partition split / 410 Gone handling — when a data operation returns 410
 //!      (PartitionIsGone), the pipeline performs a failover retry and the operation
 //!      ultimately succeeds.
@@ -21,7 +22,9 @@
 
 use crate::framework::DriverTestClient;
 use azure_data_cosmos_driver::fault_injection::*;
-use azure_data_cosmos_driver::options::{PartitionFailoverOptions, PartitionTopologyCacheMode};
+use azure_data_cosmos_driver::options::{
+    OperationOptionsBuilder, PartitionFailoverOptions, PartitionTopologyCacheMode,
+};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -30,6 +33,8 @@ use std::sync::Arc;
 // ────────────────────────────────────────────────────────────────────────────
 
 /// Lazy point operations without partition failover must not fetch optional topology.
+///
+/// Automatic Session scoping needs topology when progress is cached, so the read disables it.
 #[tokio::test]
 #[cfg_attr(
     not(test_category = "emulator"),
@@ -75,8 +80,11 @@ pub async fn lazy_point_operations_do_not_fetch_optional_partition_topology(
                 .await
                 .expect("CreateItem must succeed even when pkrange metadata fetch returns 503");
 
+            let read_options = OperationOptionsBuilder::new()
+                .with_session_capturing_disabled(true)
+                .build();
             context
-                .read_item(&container, "pkrange-fallback-1", "pk1")
+                .read_item_with_options(&container, "pkrange-fallback-1", "pk1", read_options)
                 .await
                 .expect("ReadItem must succeed even when pkrange metadata fetch returns 503");
 
