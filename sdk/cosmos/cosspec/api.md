@@ -165,6 +165,7 @@ pub mod backend {
     }
     impl EmulatorBackend {
         pub fn new(config: &EmulatorConfig) -> Self;
+        pub fn new_vnext(config: &EmulatorConfig) -> Self;
     }
     #[async_trait]
     impl Backend for EmulatorBackend {
@@ -259,6 +260,8 @@ pub mod config {
         pub inmemory: InMemoryConfig,
         #[serde(default)]
         pub emulator: EmulatorConfig,
+        #[serde(default, rename = "emulator-vnext")]
+        pub emulator_vnext: EmulatorConfig,
         #[serde(default)]
         pub live: LiveConfig,
     }
