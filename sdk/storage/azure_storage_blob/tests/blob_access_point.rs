@@ -250,33 +250,6 @@ async fn blob_access_point_create_and_verify_container_properties() -> Result<()
     Ok(())
 }
 
-// Preserves the observed name-only creation error.
-// The draft spec instead requires the service to resolve the omitted ID.
-#[tokio::test]
-async fn blob_access_point_create_name_only() -> Result<(), Box<dyn Error>> {
-    let error = create_with_invalid_binding(
-        Some(CONFIGURATION_NAME),
-        None,
-        StatusCode::BadRequest,
-        StorageErrorCode::MissingRequiredHeader,
-        Some("x-ms-blob-access-point-configuration-unique-id"),
-    )
-    .await?;
-    assert_eq!(error.status_code, StatusCode::BadRequest);
-    assert_eq!(
-        error.error_code,
-        Some(StorageErrorCode::MissingRequiredHeader)
-    );
-    assert_eq!(
-        error
-            .additional_error_info
-            .get("HeaderName")
-            .map(String::as_str),
-        Some("x-ms-blob-access-point-configuration-unique-id")
-    );
-    Ok(())
-}
-
 // Lists and reads the reference blob through existing and newly created access-point containers.
 // Expected: matching properties and exact full and ranged content.
 #[tokio::test]
@@ -504,6 +477,33 @@ async fn blob_access_point_create_without_configuration_name() -> Result<(), Box
             .get("HeaderName")
             .map(String::as_str),
         Some("x-ms-blob-access-point-configuration-name")
+    );
+    Ok(())
+}
+
+// Creates with a configuration name but no configuration ID.
+// Expected: HTTP 400 with MissingRequiredHeader and the missing header name.
+#[tokio::test]
+async fn blob_access_point_create_without_configuration_id() -> Result<(), Box<dyn Error>> {
+    let error = create_with_invalid_binding(
+        Some(CONFIGURATION_NAME),
+        None,
+        StatusCode::BadRequest,
+        StorageErrorCode::MissingRequiredHeader,
+        Some("x-ms-blob-access-point-configuration-unique-id"),
+    )
+    .await?;
+    assert_eq!(error.status_code, StatusCode::BadRequest);
+    assert_eq!(
+        error.error_code,
+        Some(StorageErrorCode::MissingRequiredHeader)
+    );
+    assert_eq!(
+        error
+            .additional_error_info
+            .get("HeaderName")
+            .map(String::as_str),
+        Some("x-ms-blob-access-point-configuration-unique-id")
     );
     Ok(())
 }
