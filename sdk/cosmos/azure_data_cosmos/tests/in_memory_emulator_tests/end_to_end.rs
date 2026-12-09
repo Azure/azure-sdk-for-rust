@@ -1331,6 +1331,11 @@ async fn sdk_transactional_batch_create_read_and_rollback() {
                 .collect::<Vec<_>>(),
             vec![424, 404]
         );
+        let err = real
+            .read_item("pk1", "batch-rollback", None)
+            .await
+            .expect_err("rolled-back batch item must not exist");
+        assert_eq!(err.status().status_code(), StatusCode::NotFound);
     }
 
     backend.cleanup_real_database(&db_name).await;
@@ -2204,9 +2209,17 @@ async fn resolve_container_when_ready(
     // missing item returns `404 / 1003 NotFound` once the container is ready,
     // versus `404 / 1013` while it is still provisioning.
     backoff = Duration::from_millis(250);
+    // The setup probe's partition must not seed the session cache for the test.
+    let mut operation = OperationOptions::default();
+    operation.session_capturing_disabled = Some(true);
+    let probe_options = ItemReadOptions::default().with_operation_options(operation);
     loop {
         match container
-            .read_item("readiness-probe", "readiness-probe", None)
+            .read_item(
+                "readiness-probe",
+                "readiness-probe",
+                Some(probe_options.clone()),
+            )
             .await
         {
             Ok(_) => return Ok(container),
