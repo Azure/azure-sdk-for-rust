@@ -2,29 +2,43 @@
 // Licensed under the MIT License.
 
 #include "test_common.h"
-#include <stddef.h>
 
-_Static_assert(offsetof(cosmos_runtime_options_v2_t, abi_version) == 4, "runtime version prefix");
-_Static_assert(offsetof(cosmos_driver_options_config_v3_t, abi_version) == 4, "client version prefix");
-
-static int test_versioned_runtime_validation(void) {
+static int test_runtime_configuration_validation(void) {
     int result = TEST_PASS;
     cosmos_runtime_t *runtime = NULL;
-    cosmos_runtime_options_v2_t options = {
-        .struct_size_bytes = sizeof(cosmos_runtime_options_v2_t), .abi_version = 1
-    };
-    options.hedge_threshold.is_set = 1;
-    options.hedge_threshold.nanoseconds = 1;
-    REQUIRE(!cosmos_runtime_build_v2(&options, &runtime, NULL), "build exact nanosecond defaults");
+    cosmos_operation_options_t operation_options = cosmos_operation_options_default();
+    operation_options.endpoint_unavailability_ttl =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 1};
+    operation_options.max_throttle_retry_wait_time =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 1};
+    operation_options.hedge_threshold =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 1};
+    operation_options.hedging_enabled = 2;
+    operation_options.availability_strategy = 2;
+    cosmos_runtime_options_t options = {0};
+    options.operation_options = &operation_options;
+    REQUIRE(!cosmos_runtime_build(&options, &runtime, NULL),
+            "runtime accepts exact sub-ms defaults through operation_options");
     cosmos_runtime_free(runtime);
     runtime = NULL;
+    options = (cosmos_runtime_options_t){0};
     options.proxy_allowed = 9;
-    ASSERT(cosmos_runtime_build_v2(&options, &runtime, NULL) != 0 && !runtime,
+    ASSERT(cosmos_runtime_build(&options, &runtime, NULL) != 0 && !runtime,
         "malformed tri-state rejects without runtime");
-    options.proxy_allowed = 0;
-    options.hedge_threshold.nanoseconds = 1000000000;
-    ASSERT(cosmos_runtime_build_v2(&options, &runtime, NULL) != 0 && !runtime,
-        "unnormalized duration rejects");
+    operation_options = cosmos_operation_options_default();
+    operation_options.max_throttle_retry_wait_time =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 1000000000};
+    options = (cosmos_runtime_options_t){0};
+    options.operation_options = &operation_options;
+    ASSERT(cosmos_runtime_build(&options, &runtime, NULL) != 0 && !runtime,
+        "runtime rejects non-normalized duration through operation_options");
+    operation_options = cosmos_operation_options_default();
+    operation_options.hedge_threshold =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 0};
+    options = (cosmos_runtime_options_t){0};
+    options.operation_options = &operation_options;
+    ASSERT(cosmos_runtime_build(&options, &runtime, NULL) != 0 && !runtime,
+        "runtime rejects an explicit zero hedge threshold");
 cleanup:
     cosmos_runtime_free(runtime);
     return result;
@@ -37,36 +51,48 @@ static int test_flat_client_validation(void) {
     cosmos_error_t *error = NULL;
     REQUIRE(!cosmos_account_ref_with_master_key(SV("https://primary.invalid"),
         SV("ZW11bGF0b3Ita2V5"), &account, NULL), "create client account");
-    cosmos_driver_options_config_v3_t options = {
-        .struct_size_bytes = sizeof(cosmos_driver_options_config_v3_t), .abi_version = 1
-    };
+    cosmos_driver_options_config_t options = {0};
+    cosmos_operation_options_t operation_options = cosmos_operation_options_default();
+    operation_options.endpoint_unavailability_ttl =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 500000};
+    operation_options.max_throttle_retry_wait_time =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 250000};
+    operation_options.hedge_threshold =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 1};
+    operation_options.hedging_enabled = 2;
+    operation_options.availability_strategy = 2;
+    options.operation_options = &operation_options;
     cosmos_string_view_t regions[] = {SV("East US")};
     options.preferred_regions = regions;
     options.preferred_regions_len = 1;
     options.resource_name_validation_enabled = 1;
     options.topology_cache_mode = 2;
-    options.hedge_threshold.is_set = 1;
-    options.hedge_threshold.nanoseconds = 1;
-    REQUIRE(!cosmos_driver_options_build_v3(account, &options, &built, NULL),
+    REQUIRE(!cosmos_driver_options_build(account, &options, &built, NULL),
         "zero-initialized client configures regions, topology, and exact defaults");
     cosmos_driver_options_free(built);
     built = NULL;
-    options = (cosmos_driver_options_config_v3_t){
-        .struct_size_bytes = sizeof(cosmos_driver_options_config_v3_t), .abi_version = 1
-    };
+    options = (cosmos_driver_options_config_t){0};
     options.read_failure_threshold.value = 2;
-    ASSERT(cosmos_driver_options_build_v3(account, &options, &built, NULL) != 0 && !built,
+    ASSERT(cosmos_driver_options_build(account, &options, &built, NULL) != 0 && !built,
         "unset inline field rejects nonzero payload");
-    options = (cosmos_driver_options_config_v3_t){
-        .struct_size_bytes = sizeof(cosmos_driver_options_config_v3_t), .abi_version = 1
-    };
-    options.abi_version = 99;
-    ASSERT(cosmos_driver_options_build_v3(account, &options, &built, NULL) != 0 && !built,
-        "unknown client version rejects");
-    options.abi_version = 1;
+    operation_options = cosmos_operation_options_default();
+    operation_options.endpoint_unavailability_ttl =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 1000000000};
+    options = (cosmos_driver_options_config_t){0};
+    options.operation_options = &operation_options;
+    ASSERT(cosmos_driver_options_build(account, &options, &built, NULL) != 0 && !built,
+        "client rejects non-normalized duration through operation_options");
+    operation_options = cosmos_operation_options_default();
+    operation_options.hedge_threshold =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 0};
+    options = (cosmos_driver_options_config_t){0};
+    options.operation_options = &operation_options;
+    ASSERT(cosmos_driver_options_build(account, &options, &built, NULL) != 0 && !built,
+        "client rejects an explicit zero hedge threshold");
+    options = (cosmos_driver_options_config_t){0};
     options.read_failure_threshold.is_set = 1;
     options.read_failure_threshold.value = 0;
-    cosmos_status_code_t status = cosmos_driver_options_build_v3(account, &options, &built, &error);
+    cosmos_status_code_t status = cosmos_driver_options_build(account, &options, &built, &error);
     ASSERT(status != 0 && !built && error && error->status == status,
         "driver build failure returns matching rich error");
 cleanup:
@@ -77,6 +103,6 @@ cleanup:
 }
 
 TEST_SUITE_BEGIN("native_parity")
-    TEST_REGISTER(versioned_runtime_validation)
+    TEST_REGISTER(runtime_configuration_validation)
     TEST_REGISTER(flat_client_validation)
 TEST_SUITE_END("native_parity")

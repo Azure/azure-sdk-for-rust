@@ -9,10 +9,12 @@
 //! value / NULL pointer means "driver defaults for everything") and hands it to
 //! [`cosmos_runtime_build`], which validates each set field, bridges the
 //! driver-side build through the wrapper's own Tokio runtime, and returns a
-//! fresh `cosmos_runtime_t *`. For connection pools, diagnostics, and exact
-//! operation durations, use [`cosmos_runtime_build_v2()`](crate::configuration::cosmos_runtime_build_v2).
+//! fresh `cosmos_runtime_t *`.
 //!
-use crate::string::{optional_text, CosmosStringView};
+use crate::{
+    configuration::{runtime_builder, CosmosDuration, CosmosOptionalU64},
+    string::{optional_text, CosmosStringView},
+};
 use std::time::Duration;
 
 use azure_data_cosmos_driver::driver::CosmosDriverRuntimeBuilder;
@@ -130,10 +132,10 @@ pub(crate) enum RuntimeBuildError {
 /// - `cpu_refresh_interval_ms`: `0` = unset (valid range otherwise
 ///   `1000`–`60000`).
 ///
-/// Construct with [`cosmos_runtime_options_default`] to obtain an all-unset
-/// value, then set the fields you care about.
+/// Zero-initialize the record and set the fields you care about. Boolean fields
+/// use 0 for inherit, 1 for false, and 2 for true.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct CosmosRuntimeOptions {
     /// Workload identifier (valid range `1`–`50`). `0` = unset.
     pub workload_id: u8,
@@ -149,6 +151,40 @@ pub struct CosmosRuntimeOptions {
     pub cpu_refresh_interval_ms: u64,
     /// Runtime operation defaults, copied during construction. NULL inherits.
     pub operation_options: *const CosmosOperationOptions,
+    pub proxy_allowed: i8,
+    pub is_http2_allowed: i8,
+    pub gateway_v2_disabled: i8,
+    /// 0 inherits, 1 requires validation, 2 requires validation except for the emulator.
+    pub server_certificate_validation: u32,
+    /// 0 inherits; 1 selects Rustls. Other values are rejected.
+    pub tls_backend: u32,
+    /// Optional IP address, copied before construction returns.
+    pub local_address: CosmosStringView,
+    pub min_connect_timeout: CosmosDuration,
+    pub max_connect_timeout: CosmosDuration,
+    pub min_dataplane_request_timeout: CosmosDuration,
+    pub max_dataplane_request_timeout: CosmosDuration,
+    pub min_metadata_request_timeout: CosmosDuration,
+    pub max_metadata_request_timeout: CosmosDuration,
+    pub idle_connection_timeout: CosmosDuration,
+    pub idle_http2_client_timeout: CosmosDuration,
+    pub http2_health_check_interval: CosmosDuration,
+    pub http2_eviction_grace_period: CosmosDuration,
+    pub http2_keep_alive_interval: CosmosDuration,
+    pub http2_keep_alive_timeout: CosmosDuration,
+    pub tcp_keepalive_time: CosmosDuration,
+    pub tcp_keepalive_interval: CosmosDuration,
+    pub max_idle_connections_per_endpoint: CosmosOptionalU64,
+    pub max_http2_streams_per_client: CosmosOptionalU64,
+    pub http2_fan_out_threshold_percent: CosmosOptionalU64,
+    pub max_http2_connections_per_endpoint: CosmosOptionalU64,
+    pub min_http2_connections_per_endpoint: CosmosOptionalU64,
+    pub http2_consecutive_failure_threshold: CosmosOptionalU64,
+    pub tcp_keepalive_retries: CosmosOptionalU64,
+    /// 0 inherits; 1 selects summary; 2 selects detailed.
+    pub diagnostics_verbosity: u32,
+    pub max_summary_size_bytes: CosmosOptionalU64,
+    pub max_request_diagnostics: CosmosOptionalU64,
 }
 
 impl CosmosRuntimeOptions {
@@ -165,7 +201,7 @@ impl CosmosRuntimeOptions {
         mut builder: CosmosDriverRuntimeBuilder,
     ) -> Result<CosmosDriverRuntimeBuilder, CosmosErrorCode> {
         if !self.operation_options.is_null() {
-            // SAFETY: options and their borrowed arrays are valid throughout this call.
+            // SAFETY: options and their borrowed arrays are valid during this call.
             builder = builder
                 .with_default_operation_options(unsafe { (*self.operation_options).to_driver()? });
         }
@@ -221,27 +257,13 @@ impl CosmosRuntimeOptions {
     }
 }
 
-/// Returns an all-unset [`CosmosRuntimeOptions`] by value. The host mutates the
-/// fields it cares about and leaves the rest at their default sentinels.
-#[no_mangle]
-pub extern "C" fn cosmos_runtime_options_default() -> CosmosRuntimeOptions {
-    CosmosRuntimeOptions {
-        workload_id: 0,
-        correlation_id: CosmosStringView::default(),
-        user_agent_suffix: CosmosStringView::default(),
-        wrapping_sdk_identifier: CosmosStringView::default(),
-        cpu_refresh_interval_ms: 0,
-        operation_options: std::ptr::null(),
-    }
-}
-
 /// Builds a `cosmos_runtime_t *` from a flat [`CosmosRuntimeOptions`] in a
 /// single call.
 ///
 /// # Parameters
 ///
 /// - `options` — the flat options. A NULL pointer uses the driver defaults for
-///   every field (equivalent to [`cosmos_runtime_options_default`]).
+///   every field.
 /// - `out_runtime` — on success, receives the new runtime handle. Must be
 ///   non-NULL.
 /// - `out_error` — optional, and populated **only for runtime-construction
@@ -249,8 +271,8 @@ pub extern "C" fn cosmos_runtime_options_default() -> CosmosRuntimeOptions {
 ///   those paths it receives a rich `cosmos_error_t *` whose `status` field
 ///   equals the returned packed status code. Pre-flight rejections (NULL
 ///   `out_runtime`, invalid UTF-8, out-of-range option values) return the
-///   packed status code alone and do **not** write `out_error`. If NULL the
-///   rich error is dropped. Never populated on success.
+///   packed status code alone. If NULL the rich error is dropped. A supplied
+///   output is cleared before construction and populated only on failure.
 ///
 /// # Returns
 ///
@@ -271,18 +293,34 @@ pub extern "C" fn cosmos_runtime_build(
     out_runtime: *mut *mut RuntimeContext,
     out_error: *mut *mut CosmosError,
 ) -> CosmosStatusCode {
-    if out_runtime.is_null() {
+    if out_runtime.is_null()
+        || !out_runtime.is_aligned()
+        || (!out_error.is_null() && !out_error.is_aligned())
+    {
         return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
     }
-    let mut builder = CosmosDriverRuntimeBuilder::new();
-    if !options.is_null() {
-        // SAFETY: caller guarantees `options` points at a valid
-        // `CosmosRuntimeOptions` whose counted views remain readable throughout the call.
-        builder = match unsafe { (*options).apply_to(builder) } {
-            Ok(b) => b,
-            Err(code) => return code.as_status_code(),
-        };
+    // SAFETY: caller supplies writable output slots.
+    unsafe {
+        *out_runtime = std::ptr::null_mut();
+        if !out_error.is_null() {
+            *out_error = std::ptr::null_mut();
+        }
     }
+    if !options.is_null() && !options.is_aligned() {
+        return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
+    }
+    let defaults = CosmosRuntimeOptions::default();
+    let options = if options.is_null() {
+        &defaults
+    } else {
+        // SAFETY: caller supplies a readable options record.
+        unsafe { &*options }
+    };
+    // SAFETY: all borrowed inputs remain valid during this call.
+    let builder = match unsafe { runtime_builder(options) } {
+        Ok(builder) => builder,
+        Err(status) => return status,
+    };
     finish_runtime_build(
         RuntimeContext::new_with_builder(builder),
         out_runtime,
@@ -313,7 +351,7 @@ mod tests {
                     CosmosErrorCode::CosmosErrorCodeInvalidUtf8,
                 ),
             ] {
-                let mut options = cosmos_runtime_options_default();
+                let mut options = CosmosRuntimeOptions::default();
                 set(&mut options, view(bytes));
                 // SAFETY: views reference live literals for the duration of the call.
                 let result = unsafe { options.apply_to(CosmosDriverRuntimeBuilder::new()) };
@@ -332,7 +370,7 @@ mod tests {
 
     #[test]
     fn runtime_options_default_is_all_unset() {
-        let o = cosmos_runtime_options_default();
+        let o = CosmosRuntimeOptions::default();
         assert_eq!(o.workload_id, 0);
         assert!(o.correlation_id.is_unset());
         assert!(o.user_agent_suffix.is_unset());
@@ -342,7 +380,7 @@ mod tests {
 
     #[test]
     fn flat_build_rejects_null_out_runtime() {
-        let opts = cosmos_runtime_options_default();
+        let opts = CosmosRuntimeOptions::default();
         let mut err: *mut CosmosError = ptr::null_mut();
         let code = cosmos_runtime_build(&opts, ptr::null_mut(), &mut err);
         assert_eq!(
@@ -362,7 +400,7 @@ mod tests {
         );
         crate::runtime::cosmos_runtime_free(runtime);
         runtime = ptr::null_mut();
-        let mut options = cosmos_runtime_options_default();
+        let mut options = CosmosRuntimeOptions::default();
         options.cpu_refresh_interval_ms = 1000;
         let mut error = ptr::null_mut();
         assert_eq!(
@@ -377,7 +415,7 @@ mod tests {
     #[test]
     fn flat_build_validates_fields() {
         // Out-of-range workload id.
-        let mut opts = cosmos_runtime_options_default();
+        let mut opts = CosmosRuntimeOptions::default();
         opts.workload_id = 51;
         let mut runtime: *mut RuntimeContext = ptr::null_mut();
         let mut err: *mut CosmosError = ptr::null_mut();
@@ -389,7 +427,7 @@ mod tests {
 
         // Invalid correlation id (contains a space).
         let bad = ok_cstr("has space");
-        let mut opts = cosmos_runtime_options_default();
+        let mut opts = CosmosRuntimeOptions::default();
         opts.correlation_id = view(bad.as_bytes());
         assert_eq!(
             cosmos_runtime_build(&opts, &mut runtime, &mut err),
@@ -398,7 +436,7 @@ mod tests {
         assert!(runtime.is_null());
 
         // Out-of-range cpu refresh interval.
-        let mut opts = cosmos_runtime_options_default();
+        let mut opts = CosmosRuntimeOptions::default();
         opts.cpu_refresh_interval_ms = 999;
         assert_eq!(
             cosmos_runtime_build(&opts, &mut runtime, &mut err),
@@ -428,7 +466,7 @@ mod tests {
         // resulting runtime is usable by creating a queue against it — the
         // single-call analog of `build_produces_runtime_compatible_with_cq`.
         let ua = ok_cstr("driver-native-flat-tests");
-        let mut opts = cosmos_runtime_options_default();
+        let mut opts = CosmosRuntimeOptions::default();
         opts.workload_id = 7;
         opts.user_agent_suffix = view(ua.as_bytes());
         opts.cpu_refresh_interval_ms = 5_000;

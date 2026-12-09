@@ -4,9 +4,12 @@
 
 ### Features Added
 
-- Added flat versioned runtime and client construction for transport, diagnostics retention, topology/failover, ordered backup endpoints, per-client identity, and nanosecond-precision operation-duration defaults. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
+- Added flat runtime and client configuration for transport, diagnostics retention, topology/failover, ordered backup endpoints, per-client identity, and shared nanosecond-precision operation-duration defaults. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
 
 ### Breaking Changes
+
+- Consolidated `cosmos_runtime_options_t` and `cosmos_driver_options_config_t` into unversioned layouts; removed `cosmos_runtime_options_v2_t`, `cosmos_driver_options_config_v2_t`, `cosmos_driver_options_config_v3_t`, `cosmos_runtime_options_default`, `cosmos_runtime_build_v2`, `cosmos_driver_options_config_default`, `cosmos_driver_options_config_v2_default`, `cosmos_driver_options_build_v2`, and `cosmos_driver_options_build_v3`. `cosmos_driver_options_build` now accepts an error output. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
+- Consolidated endpoint-unavailability TTL, throttle-wait, and hedge-threshold durations in `cosmos_operation_options_t`; runtime and client records configure them through `operation_options`. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
 
 ### Bugs Fixed
 

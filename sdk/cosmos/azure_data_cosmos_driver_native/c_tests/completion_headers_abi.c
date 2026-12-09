@@ -59,7 +59,7 @@ static int make_runtime_and_cq(cosmos_runtime_t **out_runtime,
     *out_runtime = NULL;
     *out_cq = NULL;
 
-    cosmos_runtime_options_t opts = cosmos_runtime_options_default();
+    cosmos_runtime_options_t opts = {0};
     opts.user_agent_suffix = SV("abi-headers-c-tests");
 
     cosmos_runtime_t *runtime = NULL;

@@ -1,36 +1,29 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Additive construction records. Legacy by-value records remain unchanged.
+//! Native runtime and client construction options.
 
 #[cfg(test)]
 mod tests;
 
 use crate::{
     account_ref::AccountRefHandle,
-    driver_options::{
-        build_v2_options, cosmos_driver_options_config_v2_default, DriverOptionsBuildError,
-        DriverOptionsHandle,
-    },
+    driver_options::{build_options, DriverOptionsBuildError, DriverOptionsHandle},
     error::{CosmosError, CosmosErrorCode, CosmosStatusCode, COSMOS_STATUS_SUCCESS},
     fault_injection::CosmosFaultInjectionRule,
     op_request::{decode_tristate_bool, CosmosOperationOptions},
-    runtime::RuntimeContext,
-    runtime_builder::{finish_runtime_build, CosmosRuntimeOptions},
+    runtime_builder::CosmosRuntimeOptions,
     string::{optional_text, required_text, validate_array, CosmosStringView},
 };
 use azure_data_cosmos_driver::{
     options::{
-        AvailabilityStrategy, ConnectionPoolOptions, DiagnosticsOptions, DiagnosticsVerbosity,
-        DriverOptions, HedgeThreshold, HedgingStrategy, OperationOptions, PartitionFailoverOptions,
-        PartitionTopologyCacheMode, ServerCertificateValidation, TlsBackend, UserAgentSuffix,
+        ConnectionPoolOptions, DiagnosticsOptions, DiagnosticsVerbosity, DriverOptions,
+        PartitionFailoverOptions, PartitionTopologyCacheMode, ServerCertificateValidation,
+        TlsBackend, UserAgentSuffix,
     },
     CosmosDriverRuntimeBuilder,
 };
-use std::{
-    mem::size_of,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use url::Url;
 
 const INVALID: CosmosErrorCode = CosmosErrorCode::CosmosErrorCodeInvalidOptionValue;
@@ -84,93 +77,7 @@ impl CosmosDuration {
     }
 }
 
-fn operation_options(
-    mut options: OperationOptions,
-    endpoint_unavailability_ttl: CosmosDuration,
-    max_throttle_retry_wait_time: CosmosDuration,
-    hedge_threshold: CosmosDuration,
-) -> Result<OperationOptions, CosmosStatusCode> {
-    if let Some(duration) = endpoint_unavailability_ttl.decode()? {
-        options.endpoint_unavailability_ttl = Some(duration);
-    }
-    if let Some(duration) = max_throttle_retry_wait_time.decode()? {
-        options
-            .throttling_retry_options
-            .get_or_insert_default()
-            .max_retry_wait_time = Some(duration);
-    }
-    if let Some(duration) = hedge_threshold.decode()? {
-        let threshold = HedgeThreshold::new(duration).ok_or(INVALID.as_status_code())?;
-        options.availability_strategy = Some(AvailabilityStrategy::Hedging(HedgingStrategy::new(
-            threshold,
-        )));
-    }
-    Ok(options)
-}
-
-/// Self-contained runtime construction options.
-///
-/// Zero-initialize the record and set `struct_size_bytes` and `abi_version` to
-/// its size and 1, respectively.
-/// Boolean fields use 0 unset, 1 false, 2 true. Duration and numeric bounds are
-/// validated by the native builders. All borrowed strings, arrays, and operation
-/// options are copied during construction. Unset fields retain native defaults.
-/// Any declared bytes beyond this record must be readable, initialized, and zero,
-/// including padding in an extended record.
-#[repr(C)]
-pub struct CosmosRuntimeOptionsV2 {
-    pub struct_size_bytes: u32,
-    pub abi_version: u32,
-    /// 0 inherits; otherwise a workload identifier from 1 through 50.
-    pub workload_id: u8,
-    pub correlation_id: CosmosStringView,
-    pub user_agent_suffix: CosmosStringView,
-    pub wrapping_sdk_identifier: CosmosStringView,
-    /// 0 inherits; otherwise 1000 through 60000 milliseconds.
-    pub cpu_refresh_interval_ms: u64,
-    /// NULL inherits. Borrowed options and their inputs are copied during construction.
-    pub operation_options: *const CosmosOperationOptions,
-    pub endpoint_unavailability_ttl: CosmosDuration,
-    pub max_throttle_retry_wait_time: CosmosDuration,
-    /// A positive threshold enables hedging; explicit zero is rejected.
-    pub hedge_threshold: CosmosDuration,
-    pub proxy_allowed: i8,
-    pub is_http2_allowed: i8,
-    pub gateway_v2_disabled: i8,
-    /// 0 inherits, 1 requires validation, 2 requires validation except for the emulator.
-    pub server_certificate_validation: u32,
-    /// 0 inherits; 1 selects Rustls. Other values are rejected.
-    pub tls_backend: u32,
-    /// Optional IP address, copied before construction returns.
-    pub local_address: CosmosStringView,
-    pub min_connect_timeout: CosmosDuration,
-    pub max_connect_timeout: CosmosDuration,
-    pub min_dataplane_request_timeout: CosmosDuration,
-    pub max_dataplane_request_timeout: CosmosDuration,
-    pub min_metadata_request_timeout: CosmosDuration,
-    pub max_metadata_request_timeout: CosmosDuration,
-    pub idle_connection_timeout: CosmosDuration,
-    pub idle_http2_client_timeout: CosmosDuration,
-    pub http2_health_check_interval: CosmosDuration,
-    pub http2_eviction_grace_period: CosmosDuration,
-    pub http2_keep_alive_interval: CosmosDuration,
-    pub http2_keep_alive_timeout: CosmosDuration,
-    pub tcp_keepalive_time: CosmosDuration,
-    pub tcp_keepalive_interval: CosmosDuration,
-    pub max_idle_connections_per_endpoint: CosmosOptionalU64,
-    pub max_http2_streams_per_client: CosmosOptionalU64,
-    pub http2_fan_out_threshold_percent: CosmosOptionalU64,
-    pub max_http2_connections_per_endpoint: CosmosOptionalU64,
-    pub min_http2_connections_per_endpoint: CosmosOptionalU64,
-    pub http2_consecutive_failure_threshold: CosmosOptionalU64,
-    pub tcp_keepalive_retries: CosmosOptionalU64,
-    /// 0 inherits; 1 selects summary; 2 selects detailed.
-    pub diagnostics_verbosity: u32,
-    pub max_summary_size_bytes: CosmosOptionalU64,
-    pub max_request_diagnostics: CosmosOptionalU64,
-}
-
-impl CosmosRuntimeOptionsV2 {
+impl CosmosRuntimeOptions {
     unsafe fn connection_pool(&self) -> Result<Option<ConnectionPoolOptions>, CosmosStatusCode> {
         let mut builder = ConnectionPoolOptions::builder();
         let mut configured = false;
@@ -258,16 +165,12 @@ impl CosmosRuntimeOptionsV2 {
 
 /// Self-contained client configuration.
 ///
-/// Zero-initialize the record and set `struct_size_bytes` and `abi_version` to
-/// its size and 1, respectively. Set the rule stride when rules are supplied.
+/// Zero-initialize the record. Set the rule stride when rules are supplied.
 /// Construction copies all strings, arrays, rules, and operation options. Unset
 /// fields retain native defaults; no runtime or sibling client is mutated.
-/// Any declared bytes beyond this record must be readable, initialized, and zero,
-/// including padding in an extended record.
 #[repr(C)]
-pub struct CosmosDriverOptionsConfigV3 {
-    pub struct_size_bytes: u32,
-    pub abi_version: u32,
+#[derive(Clone, Copy, Default)]
+pub struct CosmosDriverOptionsConfig {
     pub preferred_regions: *const CosmosStringView,
     pub preferred_regions_len: usize,
     /// NULL inherits. Borrowed options and their inputs are copied during construction.
@@ -292,52 +195,13 @@ pub struct CosmosDriverOptionsConfigV3 {
     pub counter_reset_window: CosmosDuration,
     pub partition_unavailability_duration: CosmosDuration,
     pub failback_sweep_interval: CosmosDuration,
-    pub endpoint_unavailability_ttl: CosmosDuration,
-    pub max_throttle_retry_wait_time: CosmosDuration,
-    /// A positive threshold enables hedging; explicit zero is rejected.
-    pub hedge_threshold: CosmosDuration,
 }
 
-unsafe fn record<'a, T>(input: *const T) -> Result<&'a T, CosmosStatusCode> {
-    if input.is_null() || !input.is_aligned() {
-        return Err(CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code());
-    }
-    // SAFETY: all versioned records begin with two readable u32 fields.
-    let size = unsafe { input.cast::<u32>().read() } as usize;
-    if size < size_of::<T>() || size > isize::MAX as usize {
-        return Err(INVALID.as_status_code());
-    }
-    // SAFETY: declared size covers the prefix, known record, and extension.
-    unsafe {
-        if input.cast::<u32>().add(1).read() != 1
-            || std::slice::from_raw_parts(
-                input.cast::<u8>().add(size_of::<T>()),
-                size - size_of::<T>(),
-            )
-            .iter()
-            .any(|byte| *byte != 0)
-        {
-            return Err(INVALID.as_status_code());
-        }
-        Ok(&*input)
-    }
-}
-
-unsafe fn runtime_builder(
-    input: *const CosmosRuntimeOptionsV2,
+pub(crate) unsafe fn runtime_builder(
+    input: &CosmosRuntimeOptions,
 ) -> Result<CosmosDriverRuntimeBuilder, CosmosStatusCode> {
-    // SAFETY: input and its borrowed payloads are readable until return.
-    let input = unsafe { record(input)? };
-    let legacy = CosmosRuntimeOptions {
-        workload_id: input.workload_id,
-        correlation_id: input.correlation_id,
-        user_agent_suffix: input.user_agent_suffix,
-        wrapping_sdk_identifier: input.wrapping_sdk_identifier,
-        cpu_refresh_interval_ms: input.cpu_refresh_interval_ms,
-        operation_options: std::ptr::null(),
-    };
     // SAFETY: the input string views remain readable throughout construction.
-    let mut builder = unsafe { legacy.apply_to(CosmosDriverRuntimeBuilder::new()) }
+    let mut builder = unsafe { input.apply_to(CosmosDriverRuntimeBuilder::new()) }
         .map_err(|e| e.as_status_code())?;
     let mut diagnostics = DiagnosticsOptions::builder();
     let mut configured = input.diagnostics_verbosity != 0;
@@ -366,60 +230,23 @@ unsafe fn runtime_builder(
     if let Some(pool) = unsafe { input.connection_pool()? } {
         builder = builder.with_connection_pool(pool);
     }
-    let operation = if input.operation_options.is_null() {
-        OperationOptions::default()
-    } else {
-        // SAFETY: the operation record and its borrowed payloads remain readable.
-        unsafe { (*input.operation_options).to_driver() }.map_err(|e| e.as_status_code())?
-    };
-    Ok(builder.with_default_operation_options(operation_options(
-        operation,
-        input.endpoint_unavailability_ttl,
-        input.max_throttle_retry_wait_time,
-        input.hedge_threshold,
-    )?))
-}
-
-/// Builds a runtime with typed transport, diagnostics, and precision-preserving defaults.
-///
-/// No runtime or sibling client is mutated. All nested inputs are copied before return.
-#[no_mangle]
-pub extern "C" fn cosmos_runtime_build_v2(
-    input: *const CosmosRuntimeOptionsV2,
-    out: *mut *mut RuntimeContext,
-    error: *mut *mut CosmosError,
-) -> CosmosStatusCode {
-    if out.is_null() {
-        return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
-    }
-    // SAFETY: caller supplies writable output slots.
-    unsafe {
-        *out = std::ptr::null_mut();
-        if !error.is_null() {
-            *error = std::ptr::null_mut();
-        }
-    }
-    // SAFETY: input and all nested records are readable until return.
-    match unsafe { runtime_builder(input) } {
-        Ok(builder) => finish_runtime_build(RuntimeContext::new_with_builder(builder), out, error),
-        Err(status) => status,
-    }
+    Ok(builder)
 }
 
 /// Builds independent client options with ordered backups, identity, and topology overrides.
 ///
-/// `input` and `out` must be non-NULL. When `out` is non-NULL, `error` is
+/// A NULL `input` inherits defaults. `out` must be non-NULL. When `out` is non-NULL, `error` is
 /// cleared if supplied and receives a rich error when one is available.
 /// Validation failures return a status without a rich error. Free a returned
 /// error with [`cosmos_error_free()`](crate::error::cosmos_error_free).
 #[no_mangle]
-pub extern "C" fn cosmos_driver_options_build_v3(
+pub extern "C" fn cosmos_driver_options_build(
     account: *const AccountRefHandle,
-    input: *const CosmosDriverOptionsConfigV3,
+    input: *const CosmosDriverOptionsConfig,
     out: *mut *mut DriverOptionsHandle,
     error: *mut *mut CosmosError,
 ) -> CosmosStatusCode {
-    if out.is_null() {
+    if out.is_null() || !out.is_aligned() || (!error.is_null() && !error.is_aligned()) {
         return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
     }
     // SAFETY: caller supplies a writable output slot.
@@ -430,20 +257,20 @@ pub extern "C" fn cosmos_driver_options_build_v3(
         }
     };
     let build = || -> Result<DriverOptions, DriverOptionsBuildError> {
-        // SAFETY: caller supplies a readable versioned record and borrowed payloads.
-        let input = unsafe { record(input)? };
-        let legacy = crate::driver_options::CosmosDriverOptionsConfigV2 {
-            preferred_regions: input.preferred_regions,
-            preferred_regions_len: input.preferred_regions_len,
-            operation_options: input.operation_options,
-            fault_injection_rules: input.fault_injection_rules,
-            fault_injection_rules_len: input.fault_injection_rules_len,
-            fault_injection_rule_stride: input.fault_injection_rule_stride,
-            resource_name_validation_enabled: input.resource_name_validation_enabled,
-            ..cosmos_driver_options_config_v2_default()
+        if !input.is_null() && !input.is_aligned() {
+            return Err(CosmosErrorCode::CosmosErrorCodeInvalidArgument
+                .as_status_code()
+                .into());
+        }
+        let defaults = CosmosDriverOptionsConfig::default();
+        let input = if input.is_null() {
+            &defaults
+        } else {
+            // SAFETY: caller supplies a readable record and borrowed payloads.
+            unsafe { &*input }
         };
-        // SAFETY: the legacy record and its borrowed inputs remain valid during this call.
-        let base = unsafe { build_v2_options(account, &legacy)? };
+        // SAFETY: the record and its borrowed inputs remain valid during this call.
+        let base = unsafe { build_options(account, input)? };
         let mut account = base.account().clone();
         validate_array(input.backup_endpoints, input.backup_endpoints_len)
             .map_err(|e| e.as_status_code())?;
@@ -480,12 +307,6 @@ pub extern "C" fn cosmos_driver_options_build_v3(
                 UserAgentSuffix::try_new(suffix).ok_or(INVALID.as_status_code())?,
             );
         }
-        builder = builder.with_operation_options(operation_options(
-            (**base.operation_options()).clone(),
-            input.endpoint_unavailability_ttl,
-            input.max_throttle_retry_wait_time,
-            input.hedge_threshold,
-        )?);
         {
             let config = input;
             let mut options = PartitionFailoverOptions::builder();

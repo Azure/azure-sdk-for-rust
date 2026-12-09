@@ -137,13 +137,10 @@ pub mod completion {
 }
 pub mod configuration {
     #[no_mangle]
-    pub extern "C" fn cosmos_driver_options_build_v3(account: *const crate::account_ref::AccountRefHandle, input: *const CosmosDriverOptionsConfigV3, out: *mut *mut crate::driver_options::DriverOptionsHandle, error: *mut *mut crate::error::CosmosError) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_runtime_build_v2(input: *const CosmosRuntimeOptionsV2, out: *mut *mut crate::runtime::RuntimeContext, error: *mut *mut crate::error::CosmosError) -> crate::error::CosmosStatusCode;
+    pub extern "C" fn cosmos_driver_options_build(account: *const crate::account_ref::AccountRefHandle, input: *const CosmosDriverOptionsConfig, out: *mut *mut crate::driver_options::DriverOptionsHandle, error: *mut *mut crate::error::CosmosError) -> crate::error::CosmosStatusCode;
+    #[derive(Clone, Copy, Default)]
     #[repr(C)]
-    pub struct CosmosDriverOptionsConfigV3 {
-        pub struct_size_bytes: u32,
-        pub abi_version: u32,
+    pub struct CosmosDriverOptionsConfig {
         pub preferred_regions: *const crate::string::CosmosStringView,
         pub preferred_regions_len: usize,
         pub operation_options: *const crate::op_request::CosmosOperationOptions,
@@ -162,9 +159,6 @@ pub mod configuration {
         pub counter_reset_window: CosmosDuration,
         pub partition_unavailability_duration: CosmosDuration,
         pub failback_sweep_interval: CosmosDuration,
-        pub endpoint_unavailability_ttl: CosmosDuration,
-        pub max_throttle_retry_wait_time: CosmosDuration,
-        pub hedge_threshold: CosmosDuration,
     }
     #[derive(Clone, Copy, Default)]
     #[repr(C)]
@@ -178,50 +172,6 @@ pub mod configuration {
     pub struct CosmosOptionalU64 {
         pub is_set: u8,
         pub value: u64,
-    }
-    #[repr(C)]
-    pub struct CosmosRuntimeOptionsV2 {
-        pub struct_size_bytes: u32,
-        pub abi_version: u32,
-        pub workload_id: u8,
-        pub correlation_id: crate::string::CosmosStringView,
-        pub user_agent_suffix: crate::string::CosmosStringView,
-        pub wrapping_sdk_identifier: crate::string::CosmosStringView,
-        pub cpu_refresh_interval_ms: u64,
-        pub operation_options: *const crate::op_request::CosmosOperationOptions,
-        pub endpoint_unavailability_ttl: CosmosDuration,
-        pub max_throttle_retry_wait_time: CosmosDuration,
-        pub hedge_threshold: CosmosDuration,
-        pub proxy_allowed: i8,
-        pub is_http2_allowed: i8,
-        pub gateway_v2_disabled: i8,
-        pub server_certificate_validation: u32,
-        pub tls_backend: u32,
-        pub local_address: crate::string::CosmosStringView,
-        pub min_connect_timeout: CosmosDuration,
-        pub max_connect_timeout: CosmosDuration,
-        pub min_dataplane_request_timeout: CosmosDuration,
-        pub max_dataplane_request_timeout: CosmosDuration,
-        pub min_metadata_request_timeout: CosmosDuration,
-        pub max_metadata_request_timeout: CosmosDuration,
-        pub idle_connection_timeout: CosmosDuration,
-        pub idle_http2_client_timeout: CosmosDuration,
-        pub http2_health_check_interval: CosmosDuration,
-        pub http2_eviction_grace_period: CosmosDuration,
-        pub http2_keep_alive_interval: CosmosDuration,
-        pub http2_keep_alive_timeout: CosmosDuration,
-        pub tcp_keepalive_time: CosmosDuration,
-        pub tcp_keepalive_interval: CosmosDuration,
-        pub max_idle_connections_per_endpoint: CosmosOptionalU64,
-        pub max_http2_streams_per_client: CosmosOptionalU64,
-        pub http2_fan_out_threshold_percent: CosmosOptionalU64,
-        pub max_http2_connections_per_endpoint: CosmosOptionalU64,
-        pub min_http2_connections_per_endpoint: CosmosOptionalU64,
-        pub http2_consecutive_failure_threshold: CosmosOptionalU64,
-        pub tcp_keepalive_retries: CosmosOptionalU64,
-        pub diagnostics_verbosity: u32,
-        pub max_summary_size_bytes: CosmosOptionalU64,
-        pub max_request_diagnostics: CosmosOptionalU64,
     }
 }
 pub mod container_ref {
@@ -356,34 +306,7 @@ pub mod driver {
 }
 pub mod driver_options {
     #[no_mangle]
-    pub extern "C" fn cosmos_driver_options_build(account: *const crate::account_ref::AccountRefHandle, config: *const CosmosDriverOptionsConfig, out_options: *mut *mut DriverOptionsHandle) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_driver_options_build_v2(account: *const crate::account_ref::AccountRefHandle, config: *const CosmosDriverOptionsConfigV2, out_options: *mut *mut DriverOptionsHandle) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_driver_options_config_default() -> CosmosDriverOptionsConfig;
-    #[no_mangle]
-    pub extern "C" fn cosmos_driver_options_config_v2_default() -> CosmosDriverOptionsConfigV2;
-    #[no_mangle]
     pub extern "C" fn cosmos_driver_options_free(options: *mut DriverOptionsHandle);
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    pub struct CosmosDriverOptionsConfig {
-        pub preferred_regions: *const crate::string::CosmosStringView,
-        pub preferred_regions_len: usize,
-        pub operation_options: *const crate::op_request::CosmosOperationOptions,
-    }
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    pub struct CosmosDriverOptionsConfigV2 {
-        pub header: crate::fault_injection::CosmosFaultInjectionRecordHeader,
-        pub preferred_regions: *const crate::string::CosmosStringView,
-        pub preferred_regions_len: usize,
-        pub operation_options: *const crate::op_request::CosmosOperationOptions,
-        pub fault_injection_rules: *const crate::fault_injection::CosmosFaultInjectionRule,
-        pub fault_injection_rules_len: usize,
-        pub fault_injection_rule_stride: usize,
-        pub resource_name_validation_enabled: i8,
-    }
     pub struct DriverOptionsHandle {
     }
 }
@@ -621,7 +544,7 @@ pub mod op_request {
         pub max_failover_retry_count: i64,
         pub max_session_retry_count: i64,
         pub end_to_end_timeout_ms: i64,
-        pub endpoint_unavailability_ttl_ms: i64,
+        pub endpoint_unavailability_ttl: crate::configuration::CosmosDuration,
         pub excluded_regions: *const crate::string::CosmosStringView,
         pub excluded_regions_len: usize,
         pub custom_headers: *const CosmosHeaderKv,
@@ -632,10 +555,10 @@ pub mod op_request {
         pub throughput_bucket: i64,
         pub priority_level: i32,
         pub max_throttle_retry_count: i64,
-        pub max_throttle_retry_wait_time_ms: i64,
+        pub max_throttle_retry_wait_time: crate::configuration::CosmosDuration,
         pub hedging_enabled: i8,
         pub availability_strategy: i32,
-        pub hedge_threshold_ms: i64,
+        pub hedge_threshold: crate::configuration::CosmosDuration,
     }
     #[repr(C)]
     pub struct CosmosOperationRequest {
@@ -887,9 +810,7 @@ pub mod runtime {
 pub mod runtime_builder {
     #[no_mangle]
     pub extern "C" fn cosmos_runtime_build(options: *const CosmosRuntimeOptions, out_runtime: *mut *mut crate::runtime::RuntimeContext, out_error: *mut *mut crate::error::CosmosError) -> crate::error::CosmosStatusCode;
-    #[no_mangle]
-    pub extern "C" fn cosmos_runtime_options_default() -> CosmosRuntimeOptions;
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     #[repr(C)]
     pub struct CosmosRuntimeOptions {
         pub workload_id: u8,
@@ -898,6 +819,36 @@ pub mod runtime_builder {
         pub wrapping_sdk_identifier: crate::string::CosmosStringView,
         pub cpu_refresh_interval_ms: u64,
         pub operation_options: *const crate::op_request::CosmosOperationOptions,
+        pub proxy_allowed: i8,
+        pub is_http2_allowed: i8,
+        pub gateway_v2_disabled: i8,
+        pub server_certificate_validation: u32,
+        pub tls_backend: u32,
+        pub local_address: crate::string::CosmosStringView,
+        pub min_connect_timeout: crate::configuration::CosmosDuration,
+        pub max_connect_timeout: crate::configuration::CosmosDuration,
+        pub min_dataplane_request_timeout: crate::configuration::CosmosDuration,
+        pub max_dataplane_request_timeout: crate::configuration::CosmosDuration,
+        pub min_metadata_request_timeout: crate::configuration::CosmosDuration,
+        pub max_metadata_request_timeout: crate::configuration::CosmosDuration,
+        pub idle_connection_timeout: crate::configuration::CosmosDuration,
+        pub idle_http2_client_timeout: crate::configuration::CosmosDuration,
+        pub http2_health_check_interval: crate::configuration::CosmosDuration,
+        pub http2_eviction_grace_period: crate::configuration::CosmosDuration,
+        pub http2_keep_alive_interval: crate::configuration::CosmosDuration,
+        pub http2_keep_alive_timeout: crate::configuration::CosmosDuration,
+        pub tcp_keepalive_time: crate::configuration::CosmosDuration,
+        pub tcp_keepalive_interval: crate::configuration::CosmosDuration,
+        pub max_idle_connections_per_endpoint: crate::configuration::CosmosOptionalU64,
+        pub max_http2_streams_per_client: crate::configuration::CosmosOptionalU64,
+        pub http2_fan_out_threshold_percent: crate::configuration::CosmosOptionalU64,
+        pub max_http2_connections_per_endpoint: crate::configuration::CosmosOptionalU64,
+        pub min_http2_connections_per_endpoint: crate::configuration::CosmosOptionalU64,
+        pub http2_consecutive_failure_threshold: crate::configuration::CosmosOptionalU64,
+        pub tcp_keepalive_retries: crate::configuration::CosmosOptionalU64,
+        pub diagnostics_verbosity: u32,
+        pub max_summary_size_bytes: crate::configuration::CosmosOptionalU64,
+        pub max_request_diagnostics: crate::configuration::CosmosOptionalU64,
     }
 }
 #[attr = MacroUse {arguments:UseAll}]

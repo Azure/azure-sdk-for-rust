@@ -1504,6 +1504,19 @@ typedef struct cosmos_completion_queue_options_t {
 } cosmos_completion_queue_options_t;
 
 /**
+ * Optional exact Rust duration: seconds plus nanoseconds less than 1,000,000,000.
+ *
+ * `is_set` is 0 or 1. Unset payloads must be zero. The full Rust Duration domain
+ * is represented, but durations that overflow the platform monotonic clock are
+ * rejected. Each consuming driver option also applies its own bounds.
+ */
+typedef struct cosmos_duration_t {
+  uint8_t is_set;
+  uint64_t seconds;
+  uint32_t nanoseconds;
+} cosmos_duration_t;
+
+/**
  * A single custom request/operation header. Both views are
  * counted UTF-8 and borrowed for the duration of the submit call;
  * the wrapper copies them before returning.
@@ -1567,9 +1580,9 @@ typedef struct cosmos_operation_options_t {
    */
   int64_t end_to_end_timeout_ms;
   /**
-   * Endpoint unavailability TTL (milliseconds). `< 0` = unset.
+   * Endpoint unavailability TTL. An unset value inherits.
    */
-  int64_t endpoint_unavailability_ttl_ms;
+  struct cosmos_duration_t endpoint_unavailability_ttl;
   /**
    * Excluded regions — array of counted UTF-8 region ids.
    * NULL / `0` length = unset; non-NULL with `0` length clears exclusions.
@@ -1652,10 +1665,10 @@ typedef struct cosmos_operation_options_t {
    */
   int64_t max_throttle_retry_count;
   /**
-   * Cumulative throttle retry wait per transport invocation, in milliseconds.
-   * `< 0` inherits; `0` explicitly disables waiting.
+   * Cumulative throttle retry wait per transport invocation.
+   * Unset inherits; an explicitly set zero disables waiting.
    */
-  int64_t max_throttle_retry_wait_time_ms;
+  struct cosmos_duration_t max_throttle_retry_wait_time;
   /**
    * Hedging master switch: `0` inherits, `1` false, `2` true.
    */
@@ -1665,111 +1678,10 @@ typedef struct cosmos_operation_options_t {
    */
   int32_t availability_strategy;
   /**
-   * Positive hedge threshold in milliseconds for strategy `2`.
-   * Must be negative (unset) for any other strategy.
-   */
-  int64_t hedge_threshold_ms;
-} cosmos_operation_options_t;
-
-/**
- * Optional exact Rust duration: seconds plus nanoseconds less than 1,000,000,000.
- *
- * `is_set` is 0 or 1. Unset payloads must be zero. The full Rust Duration domain
- * is represented, but durations that overflow the platform monotonic clock are
- * rejected. Each consuming driver option also applies its own bounds.
- */
-typedef struct cosmos_duration_t {
-  uint8_t is_set;
-  uint64_t seconds;
-  uint32_t nanoseconds;
-} cosmos_duration_t;
-
-/**
- * Optional integer. `is_set` is 0 or 1; an unset value must be zero.
- */
-typedef struct cosmos_optional_u64_t {
-  uint8_t is_set;
-  uint64_t value;
-} cosmos_optional_u64_t;
-
-/**
- * Self-contained runtime construction options.
- *
- * Zero-initialize the record and set `struct_size_bytes` and `abi_version` to
- * its size and 1, respectively.
- * Boolean fields use 0 unset, 1 false, 2 true. Duration and numeric bounds are
- * validated by the native builders. All borrowed strings, arrays, and operation
- * options are copied during construction. Unset fields retain native defaults.
- * Any declared bytes beyond this record must be readable, initialized, and zero,
- * including padding in an extended record.
- */
-typedef struct cosmos_runtime_options_v2_t {
-  uint32_t struct_size_bytes;
-  uint32_t abi_version;
-  /**
-   * 0 inherits; otherwise a workload identifier from 1 through 50.
-   */
-  uint8_t workload_id;
-  struct cosmos_string_view_t correlation_id;
-  struct cosmos_string_view_t user_agent_suffix;
-  struct cosmos_string_view_t wrapping_sdk_identifier;
-  /**
-   * 0 inherits; otherwise 1000 through 60000 milliseconds.
-   */
-  uint64_t cpu_refresh_interval_ms;
-  /**
-   * NULL inherits. Borrowed options and their inputs are copied during construction.
-   */
-  const struct cosmos_operation_options_t *operation_options;
-  struct cosmos_duration_t endpoint_unavailability_ttl;
-  struct cosmos_duration_t max_throttle_retry_wait_time;
-  /**
-   * A positive threshold enables hedging; explicit zero is rejected.
+   * Positive hedge threshold; setting it enables hedging unless disabled.
    */
   struct cosmos_duration_t hedge_threshold;
-  int8_t proxy_allowed;
-  int8_t is_http2_allowed;
-  int8_t gateway_v2_disabled;
-  /**
-   * 0 inherits, 1 requires validation, 2 requires validation except for the emulator.
-   */
-  uint32_t server_certificate_validation;
-  /**
-   * 0 inherits; 1 selects Rustls. Other values are rejected.
-   */
-  uint32_t tls_backend;
-  /**
-   * Optional IP address, copied before construction returns.
-   */
-  struct cosmos_string_view_t local_address;
-  struct cosmos_duration_t min_connect_timeout;
-  struct cosmos_duration_t max_connect_timeout;
-  struct cosmos_duration_t min_dataplane_request_timeout;
-  struct cosmos_duration_t max_dataplane_request_timeout;
-  struct cosmos_duration_t min_metadata_request_timeout;
-  struct cosmos_duration_t max_metadata_request_timeout;
-  struct cosmos_duration_t idle_connection_timeout;
-  struct cosmos_duration_t idle_http2_client_timeout;
-  struct cosmos_duration_t http2_health_check_interval;
-  struct cosmos_duration_t http2_eviction_grace_period;
-  struct cosmos_duration_t http2_keep_alive_interval;
-  struct cosmos_duration_t http2_keep_alive_timeout;
-  struct cosmos_duration_t tcp_keepalive_time;
-  struct cosmos_duration_t tcp_keepalive_interval;
-  struct cosmos_optional_u64_t max_idle_connections_per_endpoint;
-  struct cosmos_optional_u64_t max_http2_streams_per_client;
-  struct cosmos_optional_u64_t http2_fan_out_threshold_percent;
-  struct cosmos_optional_u64_t max_http2_connections_per_endpoint;
-  struct cosmos_optional_u64_t min_http2_connections_per_endpoint;
-  struct cosmos_optional_u64_t http2_consecutive_failure_threshold;
-  struct cosmos_optional_u64_t tcp_keepalive_retries;
-  /**
-   * 0 inherits; 1 selects summary; 2 selects detailed.
-   */
-  uint32_t diagnostics_verbosity;
-  struct cosmos_optional_u64_t max_summary_size_bytes;
-  struct cosmos_optional_u64_t max_request_diagnostics;
-} cosmos_runtime_options_v2_t;
+} cosmos_operation_options_t;
 
 /**
  * Size/version prefix shared by native fault-injection records.
@@ -1853,18 +1765,21 @@ typedef struct cosmos_fault_injection_rule_t {
 } cosmos_fault_injection_rule_t;
 
 /**
+ * Optional integer. `is_set` is 0 or 1; an unset value must be zero.
+ */
+typedef struct cosmos_optional_u64_t {
+  uint8_t is_set;
+  uint64_t value;
+} cosmos_optional_u64_t;
+
+/**
  * Self-contained client configuration.
  *
- * Zero-initialize the record and set `struct_size_bytes` and `abi_version` to
- * its size and 1, respectively. Set the rule stride when rules are supplied.
+ * Zero-initialize the record. Set the rule stride when rules are supplied.
  * Construction copies all strings, arrays, rules, and operation options. Unset
  * fields retain native defaults; no runtime or sibling client is mutated.
- * Any declared bytes beyond this record must be readable, initialized, and zero,
- * including padding in an extended record.
  */
-typedef struct cosmos_driver_options_config_v3_t {
-  uint32_t struct_size_bytes;
-  uint32_t abi_version;
+typedef struct cosmos_driver_options_config_t {
   const struct cosmos_string_view_t *preferred_regions;
   uintptr_t preferred_regions_len;
   /**
@@ -1901,13 +1816,7 @@ typedef struct cosmos_driver_options_config_v3_t {
   struct cosmos_duration_t counter_reset_window;
   struct cosmos_duration_t partition_unavailability_duration;
   struct cosmos_duration_t failback_sweep_interval;
-  struct cosmos_duration_t endpoint_unavailability_ttl;
-  struct cosmos_duration_t max_throttle_retry_wait_time;
-  /**
-   * A positive threshold enables hedging; explicit zero is rejected.
-   */
-  struct cosmos_duration_t hedge_threshold;
-} cosmos_driver_options_config_v3_t;
+} cosmos_driver_options_config_t;
 
 /**
  * Payload half of a [`CosmosPartitionKeyComponent`] — a C `union` whose
@@ -2234,74 +2143,6 @@ typedef int32_t cosmos_diagnostics_verbosity_t;
 #define cosmos_diagnostics_verbosity_t_DETAILED 2
 
 /**
- * Flat C ABI config for building a `cosmos_driver_options_t` in a single call.
- *
- * All fields are sentinel-encoded so a zeroed struct (or a NULL pointer passed
- * to [`cosmos_driver_options_build`]) means "no preferred regions and the
- * driver's default operation options":
- *
- * - `preferred_regions` / `preferred_regions_len`: NULL / `0` = no preferred
- *   regions. A non-NULL pointer with `0` length is treated as empty.
- * - `operation_options`: pointer to a flat
- *   [`cosmos_operation_options_t`](crate::op_request::CosmosOperationOptions),
- *   or NULL to inherit the driver defaults.
- * The account reference stays a separate handle parameter on
- * [`cosmos_driver_options_build`] — it owns `Arc`-shared state and cannot be
- * flattened into bytes.
- *
- * Construct with [`cosmos_driver_options_config_default`] to obtain an
- * all-unset value, then set the fields you care about.
- */
-typedef struct cosmos_driver_options_config_t {
-  /**
-   * Preferred regions for routing — array of counted UTF-8 region
-   * names. NULL / `0` length = none.
-   */
-  const struct cosmos_string_view_t *preferred_regions;
-  /**
-   * Number of entries in `preferred_regions`.
-   */
-  uintptr_t preferred_regions_len;
-  /**
-   * Per-driver default operation options, or NULL to inherit the driver
-   * defaults.
-   */
-  const struct cosmos_operation_options_t *operation_options;
-} cosmos_driver_options_config_t;
-
-/**
- * Versioned driver-options record with native fault-injection rules.
- *
- * The caller owns every pointer reachable from this record. The build call
- * validates and copies all regions, operation options, rules, headers, and
- * body bytes before returning; none of those input buffers need to outlive
- * [`cosmos_driver_options_build_v2`].
- *
- * `fault_injection_rules` is a strided array. For v1 records set
- * `fault_injection_rule_stride` to `sizeof(cosmos_fault_injection_rule_t)`.
- * A future larger rule record can be passed without changing this layout by
- * increasing its own `struct_size` and the stride while retaining ABI version
- * 1. A new ABI version is rejected until the native wrapper supports it.
- */
-typedef struct cosmos_driver_options_config_v2_t {
-  struct cosmos_fault_injection_record_header_t header;
-  const struct cosmos_string_view_t *preferred_regions;
-  uintptr_t preferred_regions_len;
-  const struct cosmos_operation_options_t *operation_options;
-  const struct cosmos_fault_injection_rule_t *fault_injection_rules;
-  uintptr_t fault_injection_rules_len;
-  uintptr_t fault_injection_rule_stride;
-  /**
-   * Whether to reject unsafe user-defined names before request planning,
-   * including item names supplied to Create and Upsert.
-   *
-   * Tri-state bool: `0` leaves the driver default unchanged, `1` disables
-   * validation, and `2` enables validation. The driver default is enabled.
-   */
-  int8_t resource_name_validation_enabled;
-} cosmos_driver_options_config_v2_t;
-
-/**
  * Computed bounds and their library-allocated backing buffer.
  *
  * `range` borrows from `storage`, which contains `min\0max\0` in uppercase
@@ -2416,8 +2257,8 @@ typedef struct cosmos_read_many_request_t {
  * - `cpu_refresh_interval_ms`: `0` = unset (valid range otherwise
  *   `1000`–`60000`).
  *
- * Construct with [`cosmos_runtime_options_default`] to obtain an all-unset
- * value, then set the fields you care about.
+ * Zero-initialize the record and set the fields you care about. Boolean fields
+ * use 0 for inherit, 1 for false, and 2 for true.
  */
 typedef struct cosmos_runtime_options_t {
   /**
@@ -2446,6 +2287,48 @@ typedef struct cosmos_runtime_options_t {
    * Runtime operation defaults, copied during construction. NULL inherits.
    */
   const struct cosmos_operation_options_t *operation_options;
+  int8_t proxy_allowed;
+  int8_t is_http2_allowed;
+  int8_t gateway_v2_disabled;
+  /**
+   * 0 inherits, 1 requires validation, 2 requires validation except for the emulator.
+   */
+  uint32_t server_certificate_validation;
+  /**
+   * 0 inherits; 1 selects Rustls. Other values are rejected.
+   */
+  uint32_t tls_backend;
+  /**
+   * Optional IP address, copied before construction returns.
+   */
+  struct cosmos_string_view_t local_address;
+  struct cosmos_duration_t min_connect_timeout;
+  struct cosmos_duration_t max_connect_timeout;
+  struct cosmos_duration_t min_dataplane_request_timeout;
+  struct cosmos_duration_t max_dataplane_request_timeout;
+  struct cosmos_duration_t min_metadata_request_timeout;
+  struct cosmos_duration_t max_metadata_request_timeout;
+  struct cosmos_duration_t idle_connection_timeout;
+  struct cosmos_duration_t idle_http2_client_timeout;
+  struct cosmos_duration_t http2_health_check_interval;
+  struct cosmos_duration_t http2_eviction_grace_period;
+  struct cosmos_duration_t http2_keep_alive_interval;
+  struct cosmos_duration_t http2_keep_alive_timeout;
+  struct cosmos_duration_t tcp_keepalive_time;
+  struct cosmos_duration_t tcp_keepalive_interval;
+  struct cosmos_optional_u64_t max_idle_connections_per_endpoint;
+  struct cosmos_optional_u64_t max_http2_streams_per_client;
+  struct cosmos_optional_u64_t http2_fan_out_threshold_percent;
+  struct cosmos_optional_u64_t max_http2_connections_per_endpoint;
+  struct cosmos_optional_u64_t min_http2_connections_per_endpoint;
+  struct cosmos_optional_u64_t http2_consecutive_failure_threshold;
+  struct cosmos_optional_u64_t tcp_keepalive_retries;
+  /**
+   * 0 inherits; 1 selects summary; 2 selects detailed.
+   */
+  uint32_t diagnostics_verbosity;
+  struct cosmos_optional_u64_t max_summary_size_bytes;
+  struct cosmos_optional_u64_t max_request_diagnostics;
 } cosmos_runtime_options_t;
 
 /**
@@ -2728,26 +2611,17 @@ cosmos_operation_handle_state_t cosmos_operation_handle_state(const struct cosmo
 void cosmos_operation_handle_free(struct cosmos_operation_handle_t *op);
 
 /**
- * Builds a runtime with typed transport, diagnostics, and precision-preserving defaults.
- *
- * No runtime or sibling client is mutated. All nested inputs are copied before return.
- */
-cosmos_status_code_t cosmos_runtime_build_v2(const struct cosmos_runtime_options_v2_t *input,
-                                             struct cosmos_runtime_t **out,
-                                             struct cosmos_error_t **error);
-
-/**
  * Builds independent client options with ordered backups, identity, and topology overrides.
  *
- * `input` and `out` must be non-NULL. When `out` is non-NULL, `error` is
+ * A NULL `input` inherits defaults. `out` must be non-NULL. When `out` is non-NULL, `error` is
  * cleared if supplied and receives a rich error when one is available.
  * Validation failures return a status without a rich error. Free a returned
  * error with [`cosmos_error_free()`](crate::error::cosmos_error_free).
  */
-cosmos_status_code_t cosmos_driver_options_build_v3(const struct cosmos_account_ref_t *account,
-                                                    const struct cosmos_driver_options_config_v3_t *input,
-                                                    struct cosmos_driver_options_t **out,
-                                                    struct cosmos_error_t **error);
+cosmos_status_code_t cosmos_driver_options_build(const struct cosmos_account_ref_t *account,
+                                                 const struct cosmos_driver_options_config_t *input,
+                                                 struct cosmos_driver_options_t **out,
+                                                 struct cosmos_error_t **error);
 
 /**
  * Frees a container-reference handle. NULL is a no-op.
@@ -3074,59 +2948,6 @@ cosmos_status_code_t cosmos_driver_get_or_create_blocking(const struct cosmos_ru
 void cosmos_driver_options_free(struct cosmos_driver_options_t *options);
 
 /**
- * Returns an all-unset [`CosmosDriverOptionsConfig`] by value. The host
- * mutates the fields it cares about and leaves the rest at their default
- * sentinels.
- */
-struct cosmos_driver_options_config_t cosmos_driver_options_config_default(void);
-
-/**
- * Returns an all-unset versioned driver-options record.
- */
-struct cosmos_driver_options_config_v2_t cosmos_driver_options_config_v2_default(void);
-
-/**
- * Builds a `cosmos_driver_options_t *` from an account reference and a flat
- * [`CosmosDriverOptionsConfig`] in a single call.
- *
- * # Parameters
- *
- * - `account` — non-NULL account reference. Cloned into the options, so
- *   freeing `account` afterwards does not invalidate the result.
- * - `config` — the flat config. A NULL pointer means "no preferred regions,
- *   default operation options" (equivalent to
- *   [`cosmos_driver_options_config_default`]).
- * - `out_options` — on success, receives the new options handle. Must be
- *   non-NULL.
- *
- * # Returns
- *
- * A packed [`crate::error::CosmosStatusCode`] (`(http << 16) | sub_status`;
- * decode with `COSMOS_STATUS_HTTP` / `COSMOS_STATUS_SUB`):
- *
- * - `COSMOS_STATUS_SUCCESS` (`0`) with `*out_options` populated.
- * - `400` / `CLIENT_FFI_NULL_ARGUMENT` when `account` or `out_options` is
- *   NULL, or a region entry is NULL.
- * - `400` / `CLIENT_FFI_INVALID_UTF8` when a region name is not valid UTF-8.
- * - `400` / `CLIENT_FFI_INVALID_OPTION_VALUE` when an operation-option value
- *   is out of range.
- */
-cosmos_status_code_t cosmos_driver_options_build(const struct cosmos_account_ref_t *account,
-                                                 const struct cosmos_driver_options_config_t *config,
-                                                 struct cosmos_driver_options_t **out_options);
-
-/**
- * Builds driver options from the versioned v2 record.
- *
- * On success the returned handle owns Rust copies of every configured rule.
- * The handle may be freed immediately after driver construction because the
- * driver clones the rules' `Arc` ownership.
- */
-cosmos_status_code_t cosmos_driver_options_build_v2(const struct cosmos_account_ref_t *account,
-                                                    const struct cosmos_driver_options_config_v2_t *config,
-                                                    struct cosmos_driver_options_t **out_options);
-
-/**
  * Frees a `cosmos_error_t *` obtained from a synchronous `out_error` slot,
  * including all of its owned strings. NULL is a no-op.
  */
@@ -3338,19 +3159,13 @@ const char *cosmos_header_name(cosmos_header_id_t id);
 void cosmos_runtime_free(struct cosmos_runtime_t *runtime);
 
 /**
- * Returns an all-unset [`CosmosRuntimeOptions`] by value. The host mutates the
- * fields it cares about and leaves the rest at their default sentinels.
- */
-struct cosmos_runtime_options_t cosmos_runtime_options_default(void);
-
-/**
  * Builds a `cosmos_runtime_t *` from a flat [`CosmosRuntimeOptions`] in a
  * single call.
  *
  * # Parameters
  *
  * - `options` — the flat options. A NULL pointer uses the driver defaults for
- *   every field (equivalent to [`cosmos_runtime_options_default`]).
+ *   every field.
  * - `out_runtime` — on success, receives the new runtime handle. Must be
  *   non-NULL.
  * - `out_error` — optional, and populated **only for runtime-construction
@@ -3358,8 +3173,8 @@ struct cosmos_runtime_options_t cosmos_runtime_options_default(void);
  *   those paths it receives a rich `cosmos_error_t *` whose `status` field
  *   equals the returned packed status code. Pre-flight rejections (NULL
  *   `out_runtime`, invalid UTF-8, out-of-range option values) return the
- *   packed status code alone and do **not** write `out_error`. If NULL the
- *   rich error is dropped. Never populated on success.
+ *   packed status code alone. If NULL the rich error is dropped. A supplied
+ *   output is cleared before construction and populated only on failure.
  *
  * # Returns
  *

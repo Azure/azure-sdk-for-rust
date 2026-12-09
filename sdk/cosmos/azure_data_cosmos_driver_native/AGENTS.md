@@ -4,7 +4,9 @@ applyTo: "sdk/cosmos/azure_data_cosmos_driver_native/**/*.*"
 
 # Native Cosmos driver instructions
 
-- Prefer zero-initialized options and Rust defaults over new constructors; set required size/version fields. [#5663](https://github.com/Azure/azure-sdk-for-rust/pull/5663#discussion_r4684748087)
+- Prefer zero-initialized options and NULL for driver defaults over constructors. [#5663](https://github.com/Azure/azure-sdk-for-rust/pull/5663#discussion_r4684748087)
+- For pre-adoption runtime/client configuration, use one API per operation without versioned variants or size/version headers; make breaking changes instead. Preserve explicit optional values and unrelated ABI records.
+- Keep exact operation durations on `cosmos_operation_options_t`; configure runtime and client defaults through `operation_options`.
 - Keep FFI calls per operation constant, ideally one; return complete Rust-owned lists for hosts to copy and free. [#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662#discussion_r4684704189)
 - Avoid shortcut functions that duplicate existing options; use operation-specific inputs. [#5181](https://github.com/Azure/azure-sdk-for-rust/pull/5181#discussion_r3936651466), [#5663](https://github.com/Azure/azure-sdk-for-rust/pull/5663#discussion_r4684763294)
 - Re-export equivalent driver types; avoid one-off timeouts without a broader policy. [#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385#discussion_r4474156258), [#5385](https://github.com/Azure/azure-sdk-for-rust/pull/5385#discussion_r4474111837)
