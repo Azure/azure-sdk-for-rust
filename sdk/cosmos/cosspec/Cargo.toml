@@ -9,6 +9,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[package.metadata.azsdk]
+test-only = true
+
 [dependencies]
 async-trait.workspace = true
 azure_core = { workspace = true, default-features = false }
