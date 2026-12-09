@@ -9,6 +9,7 @@
 // Specs favor plain `.await` over boxing large futures so they read as specifications.
 #![allow(clippy::large_futures)]
 
+mod authentication;
 mod framework;
 mod items;
 mod query;

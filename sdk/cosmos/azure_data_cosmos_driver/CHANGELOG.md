@@ -1,5 +1,20 @@
 # Release History
 
+## 1.2.0 (Unreleased)
+
+### Features Added
+
+- Added `models::AccountEndpoint` and `ContainerReference::account_endpoint()` for credential-independent account identity.
+
+### Bugs Fixed
+
+- Use the executing driver's credentials rather than credentials retained in shared container metadata, including cross-driver references and recreated containers. ([#5745](https://github.com/Azure/azure-sdk-for-rust/issues/5745))
+
+### Other Changes
+
+- Deprecated `account()` on `ContainerReference`, `ItemReference`, `StoredProcedureReference`, `TriggerReference`, `UdfReference`, and `PartitionKeyRangeReference`; use the container's `account_endpoint()` for identity or `CosmosDriver::account()` for execution credentials.
+- Reject references for a different account endpoint before credential acquisition or operation-related network requests.
+
 ## 1.1.1 (2026-12-07)
 
 ### Bugs Fixed

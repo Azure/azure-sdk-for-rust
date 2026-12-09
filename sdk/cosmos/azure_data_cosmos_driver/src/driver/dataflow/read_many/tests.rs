@@ -45,10 +45,7 @@ fn read_many_operation(
 
 fn container() -> ContainerReference {
     ContainerReference::new(
-        AccountReference::with_account_key(
-            "https://test.documents.azure.com".parse().unwrap(),
-            "dGVzdA==",
-        ),
+        account(),
         "db",
         "db_rid",
         "items",
@@ -59,6 +56,13 @@ fn container() -> ContainerReference {
             vector_embedding_policy: None,
             system_properties: Default::default(),
         },
+    )
+}
+
+fn account() -> AccountReference {
+    AccountReference::with_account_key(
+        "https://test.documents.azure.com".parse().unwrap(),
+        "dGVzdA==",
     )
 }
 
@@ -298,14 +302,13 @@ fn normalization_preserves_order_and_moves_surviving_owned_ids() {
 
 #[tokio::test]
 async fn prefix_routes_to_all_intersecting_ranges_and_rejects_gaps() {
-    let mut container = container();
     // Build a real MultiHash metadata reference, not a hash-key approximation.
     let definition: PartitionKeyDefinition = serde_json::from_value(json!({
         "paths":["/tenant","/user"],"kind":"MultiHash","version":2
     }))
     .unwrap();
-    container = ContainerReference::new(
-        container.account().clone(),
+    let container = ContainerReference::new(
+        account(),
         "db",
         "db_rid",
         "items",
@@ -407,9 +410,8 @@ async fn rid_addressed_singletons_use_queries_with_or_without_filters() {
 
 #[tokio::test]
 async fn id_partition_singleton_keeps_point_read_optimization() {
-    let original = container();
     let container = ContainerReference::new(
-        original.account().clone(),
+        account(),
         "db",
         "db_rid",
         "items",

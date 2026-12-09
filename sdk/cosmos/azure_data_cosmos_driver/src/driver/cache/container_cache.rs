@@ -31,7 +31,7 @@ impl ContainerNameKey {
     /// was addressed by RID (no database name is available to key on).
     fn from_container(c: &ContainerReference) -> Option<Self> {
         Some(Self {
-            account_endpoint: c.account().endpoint().as_str().to_owned(),
+            account_endpoint: c.account_endpoint().url().as_str().to_owned(),
             db_name: c.database_name()?.to_owned(),
             container_name: c.name().to_owned(),
         })
@@ -51,7 +51,7 @@ struct ContainerRidKey {
 impl ContainerRidKey {
     fn from_container(c: &ContainerReference) -> Self {
         Self {
-            account_endpoint: c.account().endpoint().as_str().to_owned(),
+            account_endpoint: c.account_endpoint().url().as_str().to_owned(),
             container_rid: c.rid().to_owned(),
         }
     }

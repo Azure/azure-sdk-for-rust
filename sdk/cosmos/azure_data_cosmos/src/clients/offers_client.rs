@@ -116,7 +116,7 @@ pub(crate) async fn find_offer_for_container(
 ) -> crate::Result<Option<ThroughputProperties>> {
     let first = match query_offer(
         context,
-        container.account(),
+        context.driver.account(),
         container.rid(),
         operation_options.clone(),
     )
@@ -153,7 +153,7 @@ pub(crate) async fn find_offer_for_container(
 
     match query_offer(
         context,
-        replacement.account(),
+        context.driver.account(),
         replacement.rid(),
         operation_options,
     )
@@ -243,9 +243,10 @@ pub(crate) async fn begin_replace_for_container(
         op_context.clone(),
     )
     .await?;
+    let account = context.driver.account().clone();
     begin_replace_with_offer(
         context,
-        container.account().clone(),
+        account,
         current_throughput,
         throughput,
         operation_options,

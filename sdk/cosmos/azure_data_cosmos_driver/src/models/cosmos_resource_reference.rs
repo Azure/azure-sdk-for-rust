@@ -10,8 +10,8 @@
 
 use crate::models::{
     resource_id::{ResourceId, ResourceIdentifier, ResourceName},
-    AccountReference, ContainerReference, DatabaseReference, ItemReference, ResourceType,
-    StoredProcedureReference, TriggerReference, UdfReference,
+    AccountEndpoint, AccountReference, ContainerReference, DatabaseReference, ItemReference,
+    ResourceType, StoredProcedureReference, TriggerReference, UdfReference,
 };
 
 use std::borrow::Cow;
@@ -132,9 +132,15 @@ impl CosmosResourceReference {
         self.resource_type
     }
 
-    /// Returns a reference to the parent account.
+    /// Returns the stored parent account.
+    ///
+    /// Operations use the executing driver's credentials, not this account's.
     pub fn account(&self) -> &AccountReference {
         &self.account
+    }
+
+    pub(crate) fn account_endpoint(&self) -> &AccountEndpoint {
+        self.account.account_endpoint()
     }
 
     /// Returns the container reference, if this operation targets a container-level
@@ -160,7 +166,7 @@ impl CosmosResourceReference {
 
         let same_logical_container = !current.is_by_rid()
             && !replacement.is_by_rid()
-            && current.account().endpoint() == replacement.account().endpoint()
+            && current.account_endpoint() == replacement.account_endpoint()
             && current.database_name() == replacement.database_name()
             && current.name() == replacement.name();
         if !same_logical_container {
@@ -170,7 +176,7 @@ impl CosmosResourceReference {
                 .build());
         }
 
-        self.account = replacement.account().clone();
+        self.account = replacement.legacy_account().clone();
         self.scope = ResourceScope::Container(replacement);
         Ok(())
     }
@@ -851,7 +857,7 @@ impl From<DatabaseReference> for CosmosResourceReference {
 
 impl From<ContainerReference> for CosmosResourceReference {
     fn from(container: ContainerReference) -> Self {
-        let account = container.account().clone();
+        let account = container.legacy_account().clone();
         Self {
             resource_type: ResourceType::DocumentCollection,
             account,
@@ -864,7 +870,7 @@ impl From<ContainerReference> for CosmosResourceReference {
 
 impl From<ItemReference> for CosmosResourceReference {
     fn from(item: ItemReference) -> Self {
-        let account = item.account().clone();
+        let account = item.container().legacy_account().clone();
         let container = item.container().clone();
         let id = if let Some(name) = item.name() {
             Some(ResourceIdentifier::by_name(ResourceName::new(
@@ -886,7 +892,7 @@ impl From<ItemReference> for CosmosResourceReference {
 
 impl From<StoredProcedureReference> for CosmosResourceReference {
     fn from(sp: StoredProcedureReference) -> Self {
-        let account = sp.account().clone();
+        let account = sp.container().legacy_account().clone();
         let container = sp.container().clone();
         let id = if let Some(name) = sp.name() {
             Some(ResourceIdentifier::by_name(ResourceName::new(
@@ -908,7 +914,7 @@ impl From<StoredProcedureReference> for CosmosResourceReference {
 
 impl From<TriggerReference> for CosmosResourceReference {
     fn from(trigger: TriggerReference) -> Self {
-        let account = trigger.account().clone();
+        let account = trigger.container().legacy_account().clone();
         let container = trigger.container().clone();
         let id = if let Some(name) = trigger.name() {
             Some(ResourceIdentifier::by_name(ResourceName::new(
@@ -931,7 +937,7 @@ impl From<TriggerReference> for CosmosResourceReference {
 
 impl From<UdfReference> for CosmosResourceReference {
     fn from(udf: UdfReference) -> Self {
-        let account = udf.account().clone();
+        let account = udf.container().legacy_account().clone();
         let container = udf.container().clone();
         let id = if let Some(name) = udf.name() {
             Some(ResourceIdentifier::by_name(ResourceName::new(

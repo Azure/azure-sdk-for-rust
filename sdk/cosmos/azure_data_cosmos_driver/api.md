@@ -1361,6 +1361,35 @@ pub mod models {
     pub fn is_database_rid(rid: &str) -> bool;
     pub fn partition_key_bounds(partition_key: &crate::models::PartitionKey, definition: &crate::models::PartitionKeyDefinition) -> crate::error::Result<FeedRange>;
     #[derive(Clone, Debug)]
+    pub struct AccountEndpoint(/* private fields */);
+    impl AccountEndpoint {
+        pub fn url(&self) -> &Url;
+    }
+    impl Display for AccountEndpoint {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+    }
+    impl Eq for AccountEndpoint {
+    }
+    impl From<&AccountReference> for AccountEndpoint {
+        fn from(account: &AccountReference) -> Self;
+    }
+    impl From<Url> for AccountEndpoint {
+        fn from(url: Url) -> Self;
+    }
+    impl Hash for AccountEndpoint {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H);
+    }
+    impl PartialEq for AccountEndpoint {
+        fn eq(&self, other: &Self) -> bool;
+    }
+    impl TryFrom<&str> for AccountEndpoint {
+        type Error = ParseError;
+        fn try_from(value: &str) -> Result<Self, <Self as >::Error>;
+    }
+    impl<'de> Deserialize<'de> for AccountEndpoint {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, <D as >::Error>;
+    }
+    #[derive(Clone, Debug)]
     #[non_exhaustive]
     pub struct AccountReference(/* private fields */);
     impl AccountReference {
@@ -1455,6 +1484,7 @@ pub mod models {
     pub struct ContainerReference(/* private fields */);
     impl ContainerReference {
         pub fn account(&self) -> &AccountReference;
+        pub fn account_endpoint(&self) -> &AccountEndpoint;
         pub fn base_path(&self) -> &str;
         pub fn database_name(&self) -> Option<&str>;
         pub fn database_rid(&self) -> &str;
