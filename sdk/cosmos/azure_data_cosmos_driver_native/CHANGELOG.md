@@ -1,5 +1,25 @@
 # Release History
 
+## 0.4.0 (2026-12-07)
+
+### Features Added
+
+- Added completion-borrowed native feed-range discovery, caller-constructed EPK bounds, and partition-key-derived bounds backed by `cosmos_bytes_t`. Key conversion accepts complete keys and MultiHash prefixes; invalid arity returns an error and clears the output. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
+- Added `CosmosOperationKindDeleteByPartitionKey` through the existing operation submission and completion APIs. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
+- Added `cosmos_submit_singleton_operation_with_throughput_submit` and size/version-stamped `cosmos_throughput_options_t` for typed manual/autoscale database and container creation throughput with complete auto-upgrade policies, preserving inherited custom headers and native header precedence. ([#5663](https://github.com/Azure/azure-sdk-for-rust/pull/5663))
+
+### Breaking Changes
+
+- Replaced native feed-range handles with counted bounds values; query and change-feed bounds and partition keys are mutually exclusive. Native 0.4.0 requires matching rebuilt bindings; cursor request version 2 rejects version 1. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
+
+### Bugs Fixed
+
+- Restore `c1.` query cursor checkpoints for compatibility with older readers, including after resuming `c2.` query checkpoints; change-feed checkpoints remain `c2.`. ([#5716](https://github.com/Azure/azure-sdk-for-rust/pull/5716))
+
+### Other Changes
+
+- Updated the bundled `azure_data_cosmos_driver` from 1.1.0-beta.3 to 1.1.1, which includes its query aggregate and `GROUP BY`, session-token scoping, `Prefer: return=minimal`, throttling retry, and diagnostics timestamp fixes and features.
+
 ## 0.3.0 (2026-11-11)
 
 ### Features Added

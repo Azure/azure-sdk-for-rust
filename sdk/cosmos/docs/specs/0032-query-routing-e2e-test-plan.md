@@ -37,12 +37,20 @@ be reported as prerequisites, not skipped and counted as passes.
 
 Rust also does not yet emit the PPK HTTP header or RNTBD token. Tier A PPK
 carrier tests and Q2–Q4 are blocked until public partial-HPK query scope is
-projected to those wire carriers. Tier A PPK result tests additionally require
+projected to those wire carriers together with full-prefix EPK fallback.
+Tier A PPK result tests additionally require
 hosted-emulator HTTP parsing, V2 token decoding, and backend HPK-prefix and
 PPK-plus-EPK-R intersection semantics. Verify prefix enforcement with
-`SELECT * FROM c` scoped only by PPK, with nonmatching prefixes on the same
-physical partition. These prerequisites are independent of distributed
-aggregate support.
+`SELECT * FROM c` with PPK plus its full-prefix fallback, with nonmatching
+prefixes on the same physical partition. Also use raw PPK-only requests to
+verify that a PPK-capable backend enforces PPK independently of the fallback.
+These prerequisites are independent of distributed aggregate support.
+
+A current Gateway V2 service bug rewrites backend filters and can block PPK
+efficiency qualification even when the SDK sends correct full-prefix bounds.
+Report affected cases explicitly as service-blocked, not passing; keep SDK wire
+assertions and all unaffected cases active. Re-enable affected qualification
+after the service fix, without raising RU limits or broadening proxy hashes.
 
 Malformed wire combinations and internal scope-plus-range combinations that
 cannot be constructed through the public SDK belong in driver component or raw
@@ -87,7 +95,7 @@ root engineering-system provisioning.
 
 ## Indexing policy
 
-Keep `/tenantId/?` and `/id/?` indexed in every container. Keep all other
+Keep `/tenantId/?` indexed in every container. Keep all other
 included and excluded paths identical between the EPK-index pair. Do not use a
 policy difference that independently prevents the aggregate from being served
 from the ordinary path index.
@@ -187,6 +195,16 @@ metadata. Routing hashes alone must not create backend start/end EPK filters;
 explicit PPK and EPK-R filters must survive unchanged. Consumed proxy-only
 routing metadata must not become backend filter metadata.
 
+For PPK queries, assert both PPK and full-prefix backend start/end plus range
+key type on every leaf. Use a prefix spanning physical partitions: backend
+bounds must remain the full prefix, while PKRID and proxy hashes remain
+physical-leaf-specific. Cover a prefix inside one physical partition, a prefix
+spanning partitions, and a physical partition wholly inside a prefix. Never
+clip a redundant fallback to the physical boundary, including after retries
+or splits; keep necessary narrower explicit/continuation slices unchanged.
+Also verify correct scoped results when the backend ignores PPK, proving the
+fallback works independently.
+
 The RNTBD oracle must decode raw frame bytes with an independent, test-owned
 token catalog rather than importing production token constants. Pin these IDs,
 types, and encodings:
@@ -216,7 +234,7 @@ topology loads remain unchanged.
 | ------------------------------- | ----------------------- | ------------------------------ | ----------------- | ------------------ | --------------- |
 | Point with complete PK          | PK                      | Absent                         | SHOULD            | Required           | Absent          |
 | Query with complete PK          | PK                      | Absent                         | SHOULD            | Required           | Absent          |
-| Query with partial HPK          | PPK                     | Absent for planner-derived SQL | Required per leaf | Absent             | Required        |
+| Query with partial HPK          | PPK                     | Full-prefix fallback; narrower only for required slices | Required per leaf | Absent             | Required        |
 | Query over whole physical range | None                    | Absent                         | Required          | Absent             | Required        |
 | Query over strict FeedRange     | None                    | Present                        | Required          | Absent             | Required        |
 | Query over one EPK              | None                    | Present                        | Required          | Absent             | Required        |
@@ -242,13 +260,15 @@ Separately, add a positive `[MIN, X)` test proving that a logical empty minimum
 is preserved as a zero-byte routing hash even when the empty backend text token
 is omitted.
 
-Add operation-specific PPK tests: query emits PPK, while change feed converts
-the same HPK prefix to EPK-R and returns equivalent scoped results.
+Add operation-specific PPK tests: query emits PPK plus full-prefix fallback,
+while change feed converts the same HPK prefix to EPK-R and returns equivalent
+scoped results.
 
 ### Explicit semantic-scope and EPK-R component matrix
 
 WHERE-derived ranges alone are routing metadata, not a reason to add backend
-EPK-R. Correctness-required independent work boundaries remain protected. Test
+EPK-R. PPK's full-prefix compatibility fallback is independent of SQL planning.
+Correctness-required independent work boundaries remain protected. Test
 the separate explicit `S` plus `F` relation rules at driver planning and
 serialization boundaries. PKRID is required for every PPK combination below.
 Only the complete-PK row uses SHOULD with the cache-unavailable exception:
@@ -256,7 +276,7 @@ Only the complete-PK row uses SHOULD with the cache-unavailable exception:
 | Semantic scope `S` | Explicit `F` relation | Backend carriers | Proxy EPK `0x005A` | Gateway V2 TC-R |
 | ------------------ | --------------------- | ---------------- | ------------------ | --------------- |
 | PK                 | Equal or containing   | PK only          | Required           | Absent          |
-| PPK                | Equal or containing   | PPK only         | Absent             | Required        |
+| PPK                | Equal or containing   | PPK + full-prefix EPK-R fallback | Absent             | Required        |
 | PPK                | Strict subset         | PPK + EPK-R      | Absent             | Required        |
 | PPK                | Partial overlap       | PPK + EPK-R      | Absent             | Required        |
 | PPK                | Disjoint              | PPK + EPK-R      | Absent             | Required        |
@@ -369,9 +389,9 @@ Do not treat this as an unconstrained cross-product.
 | ID  | Query                                                 | Public request scope       | Range relation             | Expected result              | Expected backend carrier |
 | --- | ----------------------------------------------------- | -------------------------- | -------------------------- | ---------------------------- | ------------------------ |
 | Q1  | `SELECT VALUE COUNT(1) FROM c WHERE c.tenantId = "abc"`     | Full container             | N/A                        | `100000`                     | SQL only                 |
-| Q2  | `SELECT VALUE COUNT(1) FROM c`                              | PPK `["abc"]`              | Exact prefix               | `100000`                     | PPK                      |
-| Q3  | `SELECT VALUE COUNT(1) FROM c WHERE c.tenantId = "abc"`     | PPK `["abc"]`              | Matching                   | `100000`                     | PPK + SQL                |
-| Q4  | `SELECT VALUE COUNT(1) FROM c WHERE c.tenantId = "missing"` | PPK `["abc"]`              | Disjoint SQL               | One row with value `0`       | PPK + SQL                |
+| Q2  | `SELECT VALUE COUNT(1) FROM c`                              | PPK `["abc"]`              | Exact prefix               | `100000`                     | PPK + full-prefix EPK-R fallback |
+| Q3  | `SELECT VALUE COUNT(1) FROM c WHERE c.tenantId = "abc"`     | PPK `["abc"]`              | Matching                   | `100000`                     | PPK + full-prefix EPK-R + SQL |
+| Q4  | `SELECT VALUE COUNT(1) FROM c WHERE c.tenantId = "missing"` | PPK `["abc"]`              | Disjoint SQL               | One row with value `0`       | PPK + full-prefix EPK-R + SQL |
 | Q5  | `SELECT * FROM c WHERE c.tenantId = "abc"`            | Full container             | N/A                        | Exact target IDs             | SQL only                 |
 | Q6a | `SELECT VALUE COUNT(1) FROM c`                              | Complete HPK `["abc", id]` | One logical partition      | `1`                          | PK                       |
 | Q6b | `SELECT VALUE COUNT(1) FROM c`                              | Hash PK `["abc"]`          | One logical partition      | `100000`                     | PK                       |
@@ -388,13 +408,15 @@ complete-key case; Q6b is the Hash V1/V2 complete-key case.
 
 For a FeedRange spanning several physical partitions, validate each generated
 leaf. Interior leaves that cover a whole physical partition must omit backend
-EPK-R filtering; strict edge leaves must retain it.
+EPK-R filtering unless they carry PPK's compatibility fallback; strict edge
+leaves must retain their necessary filters.
 
 Public PK/PPK plus WHERE scenarios cover planner-derived routing and verify
 that SQL ranges alone do not become backend EPK-R filters. Explicit EPK-R
 relationships belong in the component matrix above because the public API
 cannot express arbitrary PK/PPK-plus-FeedRange pairs. PPK-plus-range cases test
-valid scope intersections; raw PK-plus-range cases test backend rejection.
+valid scope intersections and full-prefix fallback; raw PK-plus-range cases
+test backend rejection.
 
 ### Change-feed set
 
@@ -468,9 +490,15 @@ optimized threshold.
 | Pair | Optimized cell            | Control cell                                 | Equal result         | Required evidence                                                    |
 | ---- | ------------------------- | -------------------------------------------- | -------------------- | -------------------------------------------------------------------- |
 | P1   | Q1, SQL-only HPK prefix   | Same SQL forced through exact prefix EPK-R   | `100000`             | Optimized fixed RU/latency maxima; control remains measurably higher |
-| P2   | Q2, PPK-only aggregate    | Same scope forced through prefix EPK-R       | `100000`             | PPK carrier versus EPK-R carrier                                     |
-| P3   | Q3, PPK plus matching SQL | Same query and scope forced through EPK-R    | `100000`             | PPK + SQL versus PPK + SQL + EPK-R                                   |
+| P2   | Q2, PPK-scoped aggregate | Same prefix EPK-R without PPK                | `100000`             | PPK + full-prefix fallback versus EPK-R alone                        |
+| P3   | Q3, PPK plus matching SQL | Same SQL and prefix EPK-R without PPK        | `100000`             | PPK + SQL + full-prefix fallback versus SQL + EPK-R alone             |
 | P4   | Q7, whole PKRID           | Same physical range forced through start/end | Manifest PKRID count | PKRID-only versus redundant EPK-R                                    |
+| P5   | Q2/Q3, full-prefix fallback | Same PPK/query with fallback clipped to each physical partition | `100000` | Full-prefix backend bounds preserve PPK preference; clipping must not become the optimized implementation |
+
+P2, P3, and P5 require a backend honoring PPK preference. Keep physical PKRID
+and proxy routing identical across each pair; change only the indicated backend
+carriers. Correctness on backends that ignore PPK remains covered independently
+by the full-prefix fallback tests.
 
 If the public API cannot force a control carrier without changing semantics,
 run that control through a test-only driver operation in the manual

@@ -25,6 +25,7 @@ pub(crate) enum OperationType {
     ReadContainer,
     ReplaceContainer,
     DeleteContainer,
+    DeleteByPartitionKey,
     ReadPKRanges,
     ReadFeedItems,
     Create,
@@ -262,8 +263,14 @@ pub(crate) fn parse_request(request: &Request) -> ParsedRequest {
     let binary_response = headers
         .get_optional_str(&SUPPORTED_SERIALIZATION_FORMATS)
         .map(|v| {
-            v.split(',')
-                .any(|fmt| fmt.trim().eq_ignore_ascii_case("CosmosBinary"))
+            // A token may carry `+feature` suffixes (e.g. the .NET SDK sends
+            // `CosmosBinary+Base64Strings+NumberArrays+UInt64`); only the base
+            // format name before the first `+` selects the encoding.
+            v.split(',').any(|fmt| {
+                fmt.split('+')
+                    .next()
+                    .is_some_and(|base| base.trim().eq_ignore_ascii_case("CosmosBinary"))
+            })
         })
         .unwrap_or(false);
 
@@ -471,6 +478,15 @@ fn resolve_operation(
             OperationType::DeleteContainer
         }
 
+        ("POST", 6)
+            if segments[0] == "dbs"
+                && segments[2] == "colls"
+                && segments[4] == "operations"
+                && segments[5] == "partitionkeydelete" =>
+        {
+            OperationType::DeleteByPartitionKey
+        }
+
         // GET /dbs/{db}/colls/{coll}/pkranges → ReadPKRanges
         ("GET", 5)
             if segments[0] == "dbs" && segments[2] == "colls" && segments[4] == "pkranges" =>
@@ -637,6 +653,23 @@ mod tests {
         let req = make_request("POST", "/dbs");
         let parsed = parse_request(&req);
         assert_eq!(parsed.operation, OperationType::CreateDatabase);
+    }
+
+    #[test]
+    fn delete_by_partition_key_requires_post_and_exact_suffix() {
+        let path = "/dbs/db/colls/coll/operations/partitionkeydelete";
+        let request = make_request("POST", path);
+        let parsed = parse_request(&request);
+        assert_eq!(parsed.operation, OperationType::DeleteByPartitionKey);
+        assert_eq!(parsed.db_id.as_deref(), Some("db"));
+        assert_eq!(parsed.coll_id.as_deref(), Some("coll"));
+        assert!(parsed.doc_id.is_none());
+        for method in ["GET", "DELETE"] {
+            assert!(matches!(
+                parse_request(&make_request(method, path)).operation,
+                OperationType::Unsupported(_),
+            ));
+        }
     }
 
     #[test]
@@ -861,6 +894,41 @@ mod tests {
             assert!(
                 parse_request(&req).binary_response,
                 "value {value:?} should negotiate a binary response",
+            );
+        }
+    }
+
+    #[test]
+    fn binary_response_detects_feature_qualified_cosmosbinary() {
+        // The .NET SDK appends `+feature` flags to the format token; the base
+        // format must still negotiate a binary response.
+        for value in [
+            "CosmosBinary+Base64Strings+NumberArrays+UInt64",
+            "JsonText, cosmosbinary+UInt64",
+            " CosmosBinary +NumberArrays",
+        ] {
+            let mut req = make_request("GET", "/dbs/mydb/colls/mycoll/docs/doc1");
+            insert_header(&mut req, SUPPORTED_SERIALIZATION_FORMATS.clone(), value);
+            assert!(
+                parse_request(&req).binary_response,
+                "value {value:?} should negotiate a binary response",
+            );
+        }
+    }
+
+    #[test]
+    fn binary_response_rejects_non_binary_base_formats() {
+        for value in [
+            "JsonText+UInt64",
+            "CosmosBinaryX+UInt64",
+            "NotCosmosBinary",
+            "JsonText,UInt64+CosmosBinary",
+        ] {
+            let mut req = make_request("GET", "/dbs/mydb/colls/mycoll/docs/doc1");
+            insert_header(&mut req, SUPPORTED_SERIALIZATION_FORMATS.clone(), value);
+            assert!(
+                !parse_request(&req).binary_response,
+                "value {value:?} must not negotiate a binary response",
             );
         }
     }

@@ -628,6 +628,8 @@ pub struct TestOptions {
     /// If `None`, uses [`DEFAULT_TEST_TIMEOUT`], or 180 seconds for live AAD
     /// tests whose resource lifecycle uses an external control plane.
     pub timeout: Option<Duration>,
+    /// Return a terminal 429 instead of replaying the test body with a new fixture.
+    pub disable_throttle_replay: bool,
     /// When `true`, builds the underlying [`CosmosClient`]s with a
     /// [`CosmosRuntime`] configured for
     /// [`ServerCertificateValidation::RequiredUnlessEmulator`], so that
@@ -795,20 +797,35 @@ impl AuthMode {
     }
 }
 
+pub(crate) fn partition_delete_skip_reason(
+    auth: AuthMode,
+    targets_emulator: bool,
+) -> Option<&'static str> {
+    (auth == AuthMode::Aad && !targets_emulator)
+        .then_some("fresh per-run AAD accounts do not have partition-key delete enabled")
+}
+
 const DEFAULT_EMULATOR_DATABASE_NAME: &str = "emulator-test-db";
 
 /// Resolves the connection string from the environment, handling the `"emulator"` shorthand.
 pub fn resolve_connection_string() -> Option<ConnectionString> {
-    let env_var = std::env::var(CONNECTION_STRING_ENV_VAR).ok()?;
-    if env_var.trim().is_empty() {
-        return None;
-    }
-    let raw = if env_var == "emulator" {
+    configured_connection_string().ok().flatten()
+}
+
+fn configured_connection_string() -> Result<Option<ConnectionString>, BoxError> {
+    let value = match std::env::var(CONNECTION_STRING_ENV_VAR) {
+        Ok(value) if !value.trim().is_empty() => value,
+        Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("{CONNECTION_STRING_ENV_VAR} is not valid Unicode").into());
+        }
+    };
+    let raw = if value == "emulator" {
         EMULATOR_CONNECTION_STRING
     } else {
-        &env_var
+        &value
     };
-    raw.parse().ok()
+    Ok(Some(raw.parse()?))
 }
 
 fn get_shared_database_id() -> &'static str {
@@ -1233,7 +1250,7 @@ impl TestClient {
                         let is_429 = e.to_string().contains("TooManyRequests")
                             || e.to_string().contains("Too Many Requests");
 
-                        if is_429 {
+                        if is_429 && !options.disable_throttle_replay {
                             println!(
                                 "Test got 429 (Too Many Requests). Retrying after {:?}...",
                                 backoff
@@ -1813,18 +1830,27 @@ impl TestRunContext {
         db_client: &DatabaseClient,
         container_id: &str,
     ) -> azure_data_cosmos::Result<ContainerClient> {
+        Self::retry_container_metadata_read(container_id, || async {
+            let container_client = db_client.container_client(container_id, None).await?;
+            container_client.read(None).await?;
+            Ok(container_client)
+        })
+        .await
+    }
+
+    pub(crate) async fn retry_container_metadata_read<T, Fut>(
+        container_id: &str,
+        mut read: impl FnMut() -> Fut,
+    ) -> azure_data_cosmos::Result<T>
+    where
+        Fut: Future<Output = azure_data_cosmos::Result<T>>,
+    {
         const MAX_ATTEMPTS: u32 = 60;
         const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
         for attempt in 0..MAX_ATTEMPTS {
-            let error = match retry_setup_dns("test container readiness", || async {
-                let container_client = db_client.container_client(container_id, None).await?;
-                container_client.read(None).await?;
-                Ok(container_client)
-            })
-            .await
-            {
-                Ok(container_client) => return Ok(container_client),
+            let error = match retry_setup_dns("test container readiness", &mut read).await {
+                Ok(value) => return Ok(value),
                 Err(error) => error,
             };
 
@@ -2440,47 +2466,61 @@ fn resource_manager_error(error: ResourceManagerError) -> CosmosError {
         .build()
 }
 
-/// Returns `true` if `endpoint`'s host is a loopback/local host, indicating the
-/// Cosmos DB emulator rather than a live account.
-fn host_is_local(endpoint: &str) -> bool {
-    match url::Url::parse(endpoint) {
-        Ok(url) => matches!(
-            url.host_str(),
-            Some("127.0.0.1") | Some("localhost") | Some("::1") | Some("[::1]")
-        ),
-        Err(_) => false,
+fn configured_endpoint(
+    auth: AuthMode,
+    connection: Option<&ConnectionString>,
+) -> Result<Option<url::Url>, BoxError> {
+    let account_host = match auth {
+        AuthMode::Aad => std::env::var(ACCOUNT_HOST_ENV_VAR)
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        AuthMode::Key => None,
+    };
+    let Some(value) = account_host
+        .as_deref()
+        .or_else(|| connection.map(ConnectionString::account_endpoint))
+    else {
+        return Ok(None);
+    };
+    let url = url::Url::parse(value)?;
+    if url.host_str().is_none() || !matches!(url.scheme(), "http" | "https") {
+        return Err("Cosmos test account endpoint must be an HTTP(S) URL with a host".into());
     }
+    if !is_emulator_endpoint(&url) {
+        if url.scheme() != "https" {
+            return Err("live Cosmos test accounts require HTTPS".into());
+        }
+        if auth == AuthMode::Aad
+            && std::env::var(CONNECTION_STRING_ENV_VAR).as_deref() == Ok("emulator")
+        {
+            return Err(
+                format!("emulator shorthand conflicts with live {ACCOUNT_HOST_ENV_VAR}").into(),
+            );
+        }
+    }
+    Ok(Some(url))
+}
+
+fn is_emulator_endpoint(endpoint: &url::Url) -> bool {
+    let host = endpoint
+        .host_str()
+        .expect("Cosmos test endpoint must have a host");
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        || std::env::var("AZURE_COSMOS_EMULATOR_HOST")
+            .is_ok_and(|value| host.eq_ignore_ascii_case(&value))
 }
 
 /// Returns `true` when the configured target is the Cosmos DB emulator rather
 /// than a live Azure Cosmos DB account.
 ///
-/// Detects both the `AZURE_COSMOS_CONNECTION_STRING=emulator` shorthand and an
-/// explicit connection string pointing at a loopback host. Tests use this to
-/// account for behavior the emulator and the service do not share — most
-/// notably container-level full-fidelity change feed retention, which the
-/// emulator requires but which live continuous-backup accounts reject, and
-/// prefix HPK queries, which the classic emulator rejects with 400.
-///
-/// Defaults to `true` when no connection string is configured, matching the
-/// rest of the harness (which falls back to the emulator).
+/// Checks the effective endpoint for the selected auth mode, including custom emulator hosts.
+/// Defaults to `true` when no endpoint is configured, leaving missing-account handling to the harness.
 pub fn targets_emulator() -> bool {
-    if let Some(env_var) = std::env::var(CONNECTION_STRING_ENV_VAR)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    {
-        if env_var == "emulator" {
-            return true;
-        }
-        return match env_var.parse::<ConnectionString>() {
-            Ok(parsed) => host_is_local(parsed.account_endpoint()),
-            Err(_) => false,
-        };
-    }
-    match std::env::var(ACCOUNT_HOST_ENV_VAR) {
-        Ok(endpoint) => host_is_local(&endpoint),
-        Err(_) => true,
-    }
+    let connection = configured_connection_string().expect("invalid Cosmos test connection string");
+    configured_endpoint(AuthMode::from_env(), connection.as_ref())
+        .expect("invalid Cosmos test account endpoint")
+        .as_ref()
+        .is_none_or(is_emulator_endpoint)
 }
 
 /// Builds a [`CosmosClient`] authenticated with an Entra ID (AAD) token
@@ -2488,8 +2528,7 @@ pub fn targets_emulator() -> bool {
 /// and `AZURE_COSMOS_CONNECTION_STRING` for the emulator.
 ///
 /// Credential selection is based on the target host:
-/// - **Emulator** (`AZURE_COSMOS_CONNECTION_STRING=emulator`, or an endpoint
-///   whose host is `127.0.0.1`/`localhost`): uses [`CosmosEmulatorCredential`],
+/// - **Emulator** (loopback or `AZURE_COSMOS_EMULATOR_HOST`): uses [`CosmosEmulatorCredential`],
 ///   which mints the emulator's fake JWT signed with the account's master key,
 ///   and enables invalid-certificate acceptance. A [`CredentialRecorder`] is
 ///   returned so tests can assert the AAD path (not key auth) was exercised.
@@ -2509,30 +2548,12 @@ pub async fn build_aad_client_from_env(
     use super::CosmosEmulatorCredential;
 
     let gateway_v2_disabled = gateway_v2_disabled || cfg!(test_category = "emulator_vnext");
-    let connection_string = std::env::var(CONNECTION_STRING_ENV_VAR)
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    let is_emulator_shorthand = connection_string.as_deref() == Some("emulator");
-    let parsed = match connection_string.as_deref() {
-        Some("emulator") => Some(EMULATOR_CONNECTION_STRING.parse::<ConnectionString>()?),
-        Some(value) => Some(value.parse::<ConnectionString>()?),
-        None => None,
-    };
-    let endpoint_str = match std::env::var(ACCOUNT_HOST_ENV_VAR) {
-        Ok(endpoint) if !endpoint.trim().is_empty() => endpoint,
-        _ => parsed
-            .as_ref()
-            .map(|connection| connection.account_endpoint().to_string())
-            .ok_or_else(|| {
-                format!(
-                    "{} or {} must be set for AAD Cosmos tests",
-                    ACCOUNT_HOST_ENV_VAR, CONNECTION_STRING_ENV_VAR
-                )
-            })?,
-    };
-    let endpoint: azure_data_cosmos::AccountEndpoint = endpoint_str.parse()?;
-
-    let is_emulator = is_emulator_shorthand || host_is_local(&endpoint_str);
+    let parsed = configured_connection_string()?;
+    let url = configured_endpoint(AuthMode::Aad, parsed.as_ref())?.ok_or_else(|| {
+        format!("{ACCOUNT_HOST_ENV_VAR} or {CONNECTION_STRING_ENV_VAR} must be set for AAD Cosmos tests")
+    })?;
+    let is_emulator = is_emulator_endpoint(&url);
+    let endpoint = azure_data_cosmos::AccountEndpoint::from(url);
 
     let binary_encoding = effective_binary_encoding(binary_encoding);
     let strategy = RoutingStrategy::ProximityTo(region);
@@ -2609,12 +2630,12 @@ mod tests {
     use super::{
         aad_token_invalid_issuer, combine_test_and_cleanup_results, data_plane_probe_should_retry,
         effective_binary_encoding, from_resource_throughput, item_not_found,
-        rbac_name_based_data_not_ready, read_replication_pending, resolve_test_timeout,
-        retry_container_readiness, retry_fault_client_initialization, retry_setup_dns,
-        satellite_probe_should_retry, setup_dns_failure, to_management_container_resource,
-        transient_satellite_readiness_error, AuthMode, BinaryEncodingOptions, ResourceThroughput,
-        DEFAULT_RESOURCE_TEST_TIMEOUT, DEFAULT_TEST_TIMEOUT, FAULT_CLIENT_INITIALIZATION_TIMEOUT,
-        SETUP_DNS_TIMEOUT,
+        partition_delete_skip_reason, rbac_name_based_data_not_ready, read_replication_pending,
+        resolve_test_timeout, retry_container_readiness, retry_fault_client_initialization,
+        retry_setup_dns, satellite_probe_should_retry, setup_dns_failure,
+        to_management_container_resource, transient_satellite_readiness_error, AuthMode,
+        BinaryEncodingOptions, ResourceThroughput, DEFAULT_RESOURCE_TEST_TIMEOUT,
+        DEFAULT_TEST_TIMEOUT, FAULT_CLIENT_INITIALIZATION_TIMEOUT, SETUP_DNS_TIMEOUT,
     };
     use azure_core::http::StatusCode;
     use azure_data_cosmos::{
@@ -2643,6 +2664,18 @@ mod tests {
         let configured = Duration::from_secs(42);
         assert_eq!(resolve_test_timeout(Some(configured), false), configured);
         assert_eq!(resolve_test_timeout(Some(configured), true), configured);
+    }
+
+    #[test]
+    fn partition_delete_skips_only_aad_live_targets() {
+        assert!(partition_delete_skip_reason(AuthMode::Aad, false).is_some());
+        for (auth, emulator) in [
+            (AuthMode::Aad, true),
+            (AuthMode::Key, false),
+            (AuthMode::Key, true),
+        ] {
+            assert_eq!(partition_delete_skip_reason(auth, emulator), None);
+        }
     }
 
     #[test]

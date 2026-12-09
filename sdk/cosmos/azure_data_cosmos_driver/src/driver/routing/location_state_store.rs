@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use azure_core::http::StatusCode;
 use crossbeam_epoch::{self as epoch, Atomic, Owned};
 use futures::future::BoxFuture;
 use url::Url;
@@ -20,6 +21,7 @@ use url::Url;
 use crate::background_task_manager::BackgroundTaskManager;
 use crate::{
     driver::cache::{AccountMetadataCache, AccountProperties},
+    error::{CosmosError, CosmosStatus},
     models::AccountEndpoint,
     options::{OperationOptionsView, PartitionFailoverOptions, Region, ThrottlingRetryOptions},
     pipeline::transport::connectivity_probe::{ConnectivityProbe, ProbeOutcome, ProbeRole},
@@ -569,7 +571,11 @@ impl LocationStateStore {
             committed: false,
         };
 
-        if self.refresh_account_properties_inner(throttling).await {
+        if self
+            .refresh_account_properties_inner(throttling)
+            .await
+            .is_ok()
+        {
             claim.commit();
         }
     }
@@ -606,12 +612,12 @@ impl LocationStateStore {
     /// rate-limit timestamp are left intact so the event-driven path can
     /// retry recovery immediately.
     ///
-    /// Returns `true` only when a fresh snapshot was actually applied, so
+    /// Returns `Ok(())` only when a fresh snapshot was actually applied, so
     /// callers that pre-claimed the rate-limit clock can roll it back.
-    async fn refresh_account_properties_inner(
+    pub(crate) async fn refresh_account_properties_inner(
         &self,
         throttling: Option<ThrottlingRetryOptions>,
-    ) -> bool {
+    ) -> crate::error::Result<()> {
         // Capture the previous properties so the refresh callback can use
         // them for regional fallback if the primary endpoint fails. We
         // intentionally do NOT invalidate the cache here — concurrent
@@ -634,7 +640,7 @@ impl LocationStateStore {
                     error = %e,
                     "LocationStateStore: account metadata refresh failed; routing snapshot not updated",
                 );
-                return false;
+                return Err(e);
             }
         };
 
@@ -659,7 +665,10 @@ impl LocationStateStore {
                 endpoint = %self.account_endpoint,
                 "LocationStateStore: account metadata cache produced no value after refresh; routing snapshot not updated",
             );
-            return false;
+            return Err(CosmosError::builder()
+                .with_status(CosmosStatus::new(StatusCode::InternalServerError))
+                .with_message("account metadata cache produced no value after refresh")
+                .build());
         };
 
         // Probe Gateway 2.0 proxy endpoints BEFORE syncing into the routing
@@ -678,7 +687,7 @@ impl LocationStateStore {
         // path for a full `refresh_interval` against unsynced routing.
         self.last_refresh_epoch_ms
             .store(epoch_millis(), Ordering::Release);
-        true
+        Ok(())
     }
 
     /// Runs the Gateway 2.0 connectivity probe, then syncs the routing
@@ -979,9 +988,10 @@ impl LocationStateStore {
     pub fn start_failback_loop(self: &Arc<Self>) {
         let weak_store: Weak<LocationStateStore> = Arc::downgrade(self);
         let config = self.snapshot().partitions.config.clone();
-        self.background_task_manager.spawn(async move {
-            failback_loop(weak_store, config).await;
-        });
+        self.background_task_manager
+            .spawn(tracing::Instrument::in_current_span(async move {
+                failback_loop(weak_store, config).await;
+            }));
     }
 
     /// Starts the background account-metadata refresh loop.
@@ -995,9 +1005,10 @@ impl LocationStateStore {
     #[cfg(feature = "tokio")]
     pub fn start_account_refresh_loop(self: &Arc<Self>, interval: Duration) {
         let weak_store: Weak<LocationStateStore> = Arc::downgrade(self);
-        self.background_task_manager.spawn(async move {
-            account_refresh_loop(weak_store, interval).await;
-        });
+        self.background_task_manager
+            .spawn(tracing::Instrument::in_current_span(async move {
+                account_refresh_loop(weak_store, interval).await;
+            }));
     }
 
     /// Starts the background endpoint-probe loop.
@@ -1016,9 +1027,10 @@ impl LocationStateStore {
     #[cfg(feature = "tokio")]
     pub fn start_endpoint_probe_loop(self: &Arc<Self>, probe_fn: EndpointProbeFn) {
         let weak_store: Weak<LocationStateStore> = Arc::downgrade(self);
-        self.background_task_manager.spawn(async move {
-            endpoint_probe_loop(weak_store, probe_fn, ENDPOINT_PROBE_INTERVAL).await;
-        });
+        self.background_task_manager
+            .spawn(tracing::Instrument::in_current_span(async move {
+                endpoint_probe_loop(weak_store, probe_fn, ENDPOINT_PROBE_INTERVAL).await;
+            }));
     }
 
     /// Probes every account-level unavailable endpoint whose cooldown has

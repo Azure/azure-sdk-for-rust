@@ -1,17 +1,23 @@
-# Cargo configuration used by CI builds to route crates.io traffic through the
-# Centralized Feed Service (CFS) instead of the public internet.
+# Redirects crates.io to the Azure SDK for Rust Azure Artifacts feed.
 #
-# This file should be copied to $CARGO_HOME/config.toml
+# Microsoft developers should copy this file to (or merge its tables into) $CARGO_HOME/config.toml,
+# which defaults to ~/.cargo/config.toml. See CONTRIBUTING.md for details. CI copies it to
+# $CARGO_HOME/config.toml in eng/pipelines/templates/steps/use-rust.yml.
+#
+# The registry is also defined in .cargo/config.toml, which takes precedence within this repository.
+# It is defined here as well so cargo keeps working outside this repository.
+#
+# The feed is publicly readable for crates already saved from upstream. Saving new crates or versions
+# from crates.io requires authentication and the `~force-auth` suffix on the feed name, which CI adds
+# by overriding the index with the CARGO_REGISTRIES_AZURE_SDK_FOR_RUST_PUBLIC_INDEX environment
+# variable. See https://learn.microsoft.com/azure/devops/artifacts/cargo/cargo-upstream-source.
 #
 # CargoAuthenticate@0 parses the [registries] table below and exports the
 # CARGO_REGISTRIES_AZURE_SDK_FOR_RUST_PUBLIC_TOKEN / _CREDENTIAL_PROVIDER variables that
 # cargo needs to authenticate against the feed.
-#
-# The `~force-auth` suffix on the feed name is required. See
-# https://learn.microsoft.com/azure/devops/artifacts/cargo/cargo-upstream-source.
 
 [registries]
-azure-sdk-for-rust-public = { index = "sparse+https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-rust-public~force-auth/Cargo/index/" }
+azure-sdk-for-rust-public = { index = "sparse+https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-rust-public/Cargo/index/" }
 
 [source.crates-io]
 replace-with = "azure-sdk-for-rust-public"

@@ -41,6 +41,8 @@ pub use azure_data_cosmos_driver::diagnostics::diagnostics_context::RequestHandl
 pub use azure_data_cosmos_driver::models::response_body::ResponseBody;
 pub use azure_data_cosmos_driver::error::Result;
 pub use azure_data_cosmos_driver::error::cosmos_status::SubStatusCode;
+#[cfg(feature = "__internal_transport_observer")]
+pub use azure_data_cosmos_driver::pipeline::transport::observer as transport_observer;
 pub mod binary_json {
     pub use azure_data_cosmos_driver::binary_json::error::BinaryError;
     pub use azure_data_cosmos_driver::binary_json::error::Result;
@@ -183,6 +185,10 @@ pub mod diagnostics {
         pub status: crate::models::CosmosStatus,
         pub execution_context: super::diagnostics_context::ExecutionContext,
         pub count: usize,
+        #[serde(serialize_with = "azure_core::time::rfc3339::serialize")]
+        pub first_start_time_utc: azure_core::time::OffsetDateTime,
+        #[serde(serialize_with = "azure_core::time::rfc3339::serialize")]
+        pub last_start_time_utc: azure_core::time::OffsetDateTime,
         pub total_request_charge: crate::models::RequestCharge,
         pub min_duration_ms: u64,
         pub max_duration_ms: u64,
@@ -229,6 +235,7 @@ pub mod diagnostics {
         pub fn requests(&self) -> Arc<Vec<RequestDiagnostics>>;
         pub fn responded_regions(&self) -> Vec<&Region>;
         pub fn retained_request_count(&self) -> usize;
+        pub fn start_time(&self) -> OffsetDateTime;
         pub fn status(&self) -> Option<&CosmosStatus>;
         pub fn threshold_breach_for(&self, thresholds: &DiagnosticsThresholds, operation_name: Option<&str>) -> Option<ThresholdBreach>;
         pub fn to_json_string(&self, verbosity: Option<DiagnosticsVerbosity>) -> &str;
@@ -309,6 +316,7 @@ pub mod diagnostics {
         pub fn request_sent(&self) -> RequestSentStatus;
         pub fn server_duration_ms(&self) -> Option<f64>;
         pub fn session_token(&self) -> Option<&str>;
+        pub fn start_time(&self) -> OffsetDateTime;
         pub fn started_at(&self) -> Instant;
         pub fn status(&self) -> &CosmosStatus;
         pub fn timed_out(&self) -> bool;
@@ -327,6 +335,7 @@ pub mod diagnostics {
         pub fn event_type(&self) -> &RequestEventType;
         pub fn new(event_type: RequestEventType) -> Self;
         pub fn timestamp(&self) -> Instant;
+        pub fn timestamp_utc(&self) -> OffsetDateTime;
         pub fn with_details<impl Into<String>: Into<String>>(self, details: impl Into<String>) -> Self;
         pub fn with_duration(event_type: RequestEventType, duration: Duration) -> Self;
     }
@@ -415,6 +424,7 @@ pub mod diagnostics {
         ResponseHeadersReceived,
         TransportComplete,
         TransportFailed,
+        CompoundSessionTokenFallback,
     }
     impl RequestEventType {
         pub fn as_str(&self) -> &str;
@@ -725,6 +735,7 @@ pub mod error {
         pub const AUTHENTICATION_TOKEN_ACQUISITION_FAILED: crate::error::CosmosStatus = _;
         pub const CLIENT_BAD_REQUEST: crate::error::CosmosStatus = _;
         pub const CLIENT_BUFFERED_QUERY_CONTINUATION_UNSUPPORTED: crate::error::CosmosStatus = _;
+        pub const CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED: crate::error::CosmosStatus = _;
         pub const CLIENT_BUFFERED_QUERY_REQUIRES_FINITE_WINDOW: crate::error::CosmosStatus = _;
         pub const CLIENT_BUILD_RESPONSE_INVOKED_ON_FAILURE: crate::error::CosmosStatus = _;
         pub const CLIENT_CHANGE_FEED_PIPELINE_UNEXPECTEDLY_DRAINED: crate::error::CosmosStatus = _;
@@ -1284,6 +1295,7 @@ pub mod in_memory_emulator {
         pub fn throttling_enabled(&self) -> bool;
         pub fn topology_snapshot(&self) -> TopologySnapshot;
         pub fn with_consistency(self, level: ConsistencyLevel) -> Self;
+        pub fn with_continuous_backup(self, enabled: bool) -> Self;
         pub fn with_cross_region_hedging_disabled(self, disabled: bool) -> Self;
         pub fn with_per_partition_failover(self, enabled: bool) -> Self;
         pub fn with_replication_config(self, config: ReplicationConfig) -> Self;
@@ -1347,6 +1359,7 @@ pub mod in_memory_emulator {
 pub mod models {
     pub use azure_data_cosmos_driver::models::effective_partition_key::EffectivePartitionKey;
     pub fn is_database_rid(rid: &str) -> bool;
+    pub fn partition_key_bounds(partition_key: &crate::models::PartitionKey, definition: &crate::models::PartitionKeyDefinition) -> crate::error::Result<FeedRange>;
     #[derive(Clone, Debug)]
     #[non_exhaustive]
     pub struct AccountReference(/* private fields */);
@@ -1488,6 +1501,7 @@ pub mod models {
         pub fn create_database(account: AccountReference) -> Self;
         pub fn create_item(item: ItemReference) -> Self;
         pub fn db_operation_name(&self) -> Option<&'static str>;
+        pub fn delete_by_partition_key(container: ContainerReference, partition_key: PartitionKey) -> Self;
         pub fn delete_container(container: ContainerReference) -> Self;
         pub fn delete_database(database: DatabaseReference) -> Self;
         pub fn delete_item(item: ItemReference) -> Self;
@@ -2312,6 +2326,7 @@ pub mod models {
         CommitDistributedTransaction,
         #[cfg(feature = "unstable_dtx")]
         ReadDistributedTransaction,
+        DeleteByPartitionKey,
     }
     impl OperationType {
         pub fn as_str(self) -> &'static str;
@@ -2702,6 +2717,8 @@ pub mod options {
         pub fn partition_failover_options(&self) -> &PartitionFailoverOptions;
         pub fn preferred_regions(&self) -> &[Region];
         pub fn resource_name_validation_enabled(&self) -> bool;
+        #[cfg(feature = "__internal_transport_observer")]
+        pub fn transport_observer(&self) -> Option<&Arc<dyn TransportObserver>>;
         pub fn user_agent_suffix(&self) -> Option<&UserAgentSuffix>;
     }
     #[derive(Clone, Debug)]
@@ -2718,6 +2735,8 @@ pub mod options {
         pub fn with_partition_failover_options(self, options: PartitionFailoverOptions) -> Self;
         pub fn with_preferred_regions(self, regions: Vec<Region>) -> Self;
         pub fn with_resource_name_validation(self, enabled: bool) -> Self;
+        #[cfg(feature = "__internal_transport_observer")]
+        pub fn with_transport_observer(self, observer: Arc<dyn TransportObserver>) -> Self;
         pub fn with_user_agent_suffix(self, suffix: UserAgentSuffix) -> Self;
     }
     #[derive(Clone, Debug, Eq, PartialEq)]

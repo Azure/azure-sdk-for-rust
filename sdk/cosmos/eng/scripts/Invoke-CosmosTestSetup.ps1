@@ -5,6 +5,7 @@
 
 # Load common ES scripts
 . "$PSScriptRoot\..\..\..\..\eng\common\scripts\common.ps1"
+. ([System.IO.Path]::Combine($PSScriptRoot, 'CosmosSpecConfig.ps1'))
 
 # Work around a temporary issue where Invoke-LoggedCommand, which calls us, needs LASTEXITCODE to be set
 $global:LASTEXITCODE = 0
@@ -479,12 +480,16 @@ if ($env:AZURE_COSMOS_EMULATOR_FLAVOR -in @('inmemory-v1', 'inmemory-v2')) {
 if ($env:AZURE_COSMOS_EMULATOR_FLAVOR -eq 'vnext') {
     . ([System.IO.Path]::Combine($PSScriptRoot, 'CosmosVNext.ps1'))
     Start-CosmosVNext -Gateway $env:AZURE_COSMOS_VNEXT_GATEWAY -Encoding $env:AZURE_COSMOS_VNEXT_ENCODING
+    Set-CosmosSpecEmulatorConfig -Backend emulator-vnext
     return
 }
 
 # Skip emulator setup when a live account is already configured. Federated live
 # legs intentionally have no connection string because local auth is disabled.
 if ($env:AZURE_COSMOS_CONNECTION_STRING) {
+    if ($env:AZURE_COSMOS_E2E_BACKEND -eq 'azureLive' -and -not $env:AZURE_COSMOS_TEST_MODE) {
+        $env:AZURE_COSMOS_TEST_MODE = 'required'
+    }
     Write-Host "AZURE_COSMOS_CONNECTION_STRING is already set. Skipping Cosmos DB Emulator setup."
     return
 }
@@ -574,6 +579,7 @@ if ($IsWindows) {
 
     # Set environment variables for the tests
     $env:AZURE_COSMOS_CONNECTION_STRING = "emulator"
+    Set-CosmosSpecEmulatorConfig
     $env:RUSTFLAGS = "$($env:RUSTFLAGS) --cfg=test_category=`"emulator`" --cfg=cosmos_aad_supported"
     Write-Host "RUSTFLAGS set to: $env:RUSTFLAGS"
 
@@ -627,6 +633,7 @@ elseif (Get-Command "docker" -ErrorAction SilentlyContinue) {
 
     # Set environment variables for the tests
     $env:AZURE_COSMOS_CONNECTION_STRING = "emulator"
+    Set-CosmosSpecEmulatorConfig
     $env:RUSTFLAGS = "$($env:RUSTFLAGS) --cfg=test_category=`"emulator`" --cfg=cosmos_aad_supported"
     Write-Host "RUSTFLAGS set to: $env:RUSTFLAGS"
 
