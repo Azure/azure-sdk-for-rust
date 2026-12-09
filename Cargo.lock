@@ -728,7 +728,7 @@ checksum = "faf54882c19904c70df88db5b346ae80b2cbad49cf37ea76bc43f318cbeacb2e"
 
 [[package]]
 name = "azure_data_cosmos"
-version = "1.2.0-beta.1"
+version = "1.1.1"
 dependencies = [
  "arbitrary",
  "async-lock",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "azure_data_cosmos_driver"
-version = "1.2.0-beta.1"
+version = "1.1.1"
 dependencies = [
  "arc-swap",
  "async-lock",
@@ -783,7 +783,7 @@ dependencies = [
  "azure_core 1.1.0",
  "azure_core_test 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "azure_cosmos_queryplan_sys",
- "azure_data_cosmos_macros",
+ "azure_data_cosmos_macros 1.1.0",
  "azure_data_cosmos_test",
  "azure_identity 1.0.0",
  "backtrace",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "azure_data_cosmos_driver_native"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "azure_core 1.1.0",
@@ -841,6 +841,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "azure_data_cosmos_macros"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25ec32d98a14f628477102081dfe64269374f5aaceba13636a12e754d80d9fab"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

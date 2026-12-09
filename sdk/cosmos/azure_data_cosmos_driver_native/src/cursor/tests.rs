@@ -2528,6 +2528,10 @@ fn populated_queries_page_checkpoint_and_wrapper_prefetch() {
                     if (*checkpoint).common.status != COSMOS_STATUS_SUCCESS {
                         assert_eq!((*checkpoint).common.status.0 & 0xffff, 20124);
                         unsupported = true;
+                    } else {
+                        assert!(copy_utf8((*checkpoint).checkpoint)
+                            .unwrap()
+                            .starts_with("c1."));
                     }
                 }
                 cosmos_cursor_completion_free(checkpoint);

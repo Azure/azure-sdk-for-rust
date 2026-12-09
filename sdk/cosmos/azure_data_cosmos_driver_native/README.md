@@ -86,8 +86,8 @@ Page-hint kind 0 preserves the legacy field, kind 1 selects `ServerDecides`, and
 kind 2 accepts a positive limit through `UINT32_MAX`. Explicit kinds require a
 negative legacy page hint. Unused payloads, unknown kinds, and invalid versions
 are rejected rather than narrowed or silently ignored. Inputs are copied before
-submit returns. These exports require a matching newly built native library and
-header; the published v0.3.0 platform modules do not contain them.
+submit returns. These exports require a matching native 0.5.0 library and
+header; the published 0.4.0 and earlier platform modules do not contain them.
 
 Kind 2 is sent as a decimal `x-ms-max-item-count` header, so limits above
 `INT32_MAX` are forwarded as-is, but transports may treat them as server-decided or
@@ -444,10 +444,11 @@ checkpoint-owned state. Unpolled LatestVersion `Now` is evaluated at request tim
 not at Open or Checkpoint.
 
 A partition key with fewer components than the container's hierarchy selects its
-prefix and fans out across every overlapping physical range. New query and
-change-feed checkpoints use `c2.`; drivers that only support `c1.` reject them.
-Query checkpoint payloads are unchanged, and legacy `c1.` query checkpoints
-remain readable. Legacy change-feed checkpoints remain readable
+prefix and fans out across every overlapping physical range. Query checkpoints
+use `c1.` so drivers that only support `c1.` can resume them. Queries resumed
+from either `c1.` or `c2.` emit `c1.` at the next checkpoint. Change-feed
+checkpoints use `c2.`; drivers that only support `c1.` reject them.
+Legacy change-feed checkpoints remain readable
 with the following limitations. Older unpolled single-request checkpoints require
 the original start because it wasn't recorded; older prefix checkpoints with a
 single saved ETag are rejected rather than guessing missing per-range positions.

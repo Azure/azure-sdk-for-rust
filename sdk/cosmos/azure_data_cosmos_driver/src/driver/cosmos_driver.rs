@@ -26,8 +26,7 @@ use crate::{
         pipeline::{
             hedge_budget::HedgeBudget,
             operation_pipeline::{
-                deadline_signal, operation_allows_automatic_session_token_resolution,
-                read_consistency_strategy_for_operation, ContainerRecreationRecoveryOutcome,
+                deadline_signal, ContainerRecreationRecoveryOutcome,
                 ContainerRecreationRecoveryTracker, OperationOverrides, RegionPin,
             },
         },
@@ -44,11 +43,9 @@ use crate::{
     },
     options::{
         ConnectionPoolOptions, DriverOptions, OperationOptions, OperationOptionsView,
-        PartitionTopologyCacheMode, PlanOptions, ReadConsistencyStrategy,
-        ResolvedThroughputControl, ThrottlingRetryOptions,
+        PartitionTopologyCacheMode, PlanOptions, ResolvedThroughputControl, ThrottlingRetryOptions,
     },
     pipeline::transport::{
-        is_operation_supported_by_gateway_v2,
         recovery::{
             ThrottleRetryPolicy, ThrottleRetryProgress, METADATA_MAX_PER_RETRY_DELAY,
             METADATA_MAX_THROTTLE_ATTEMPTS, METADATA_MAX_THROTTLE_WAIT,
@@ -2658,7 +2655,7 @@ impl CosmosDriver {
             .cloned()
     }
 
-    /// Loads the routing map needed for session-token resolution before planning.
+    /// Loads session topology without masking failed refreshes with a cached map.
     ///
     /// The lookup remains bounded by the operation's absolute deadline.
     pub(crate) async fn load_session_token_routing_map(
@@ -2666,10 +2663,11 @@ impl CosmosDriver {
         container: &ContainerReference,
         operation_options: OperationOptions,
         absolute_deadline: Option<Instant>,
+        force_refresh: bool,
     ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
-        let lookup = self.pk_range_cache.try_lookup_shared(
+        let lookup = self.pk_range_cache.try_lookup_shared_for_session(
             container,
-            false,
+            force_refresh,
             self.pk_range_page_fetcher(operation_options, absolute_deadline),
             absolute_deadline,
         );
@@ -3661,7 +3659,7 @@ impl CosmosDriver {
     async fn uses_cache_only_topology(
         &self,
         operation: &CosmosOperation,
-        options: &OperationOptions,
+        _options: &OperationOptions,
     ) -> bool {
         if self
             .options
@@ -3691,84 +3689,8 @@ impl CosmosDriver {
             return false;
         }
 
-        let explicit_session_token = operation.request_headers().session_token.is_some()
-            || options.custom_headers.as_ref().is_some_and(|headers| {
-                headers.contains_key(&azure_core::http::headers::HeaderName::from_static(
-                    crate::models::request_header_names::SESSION_TOKEN,
-                ))
-            });
-        if explicit_session_token {
-            return true;
-        }
-
-        let effective = self.operation_options_view(options);
-        if effective
-            .session_capturing_disabled()
-            .copied()
-            .unwrap_or(false)
-            || !operation_allows_automatic_session_token_resolution(
-                operation,
-                location.account.multiple_write_locations_enabled,
-            )
-            || self.runtime.connection_pool().gateway_v2_disabled()
-            || self
-                .location_state_store
-                .global_database_account_name()
-                .is_none()
-            || !uses_dataplane_pipeline(operation.resource_type(), operation.operation_type())
-            || !is_operation_supported_by_gateway_v2(
-                operation.resource_type(),
-                operation.operation_type(),
-                operation.request_headers().full_fidelity_feed,
-                operation.resource_reference().is_rid_addressed(),
-            )
-            || !location
-                .account
-                .preferred_endpoints(operation.is_read_only())
-                .iter()
-                .chain(
-                    location
-                        .account
-                        .preferred_write_endpoints
-                        .iter()
-                        .filter(|_| operation.prefers_write_endpoints_for_read()),
-                )
-                .filter(|endpoint| {
-                    !endpoint.region().is_some_and(|region| {
-                        effective
-                            .excluded_regions()
-                            .is_some_and(|excluded| excluded.iter().any(|r| r == region))
-                    })
-                })
-                .any(|endpoint| endpoint.uses_gateway_v2(true))
-        {
-            return true;
-        }
-
-        let Some(properties) = self
-            .runtime
-            .account_metadata_cache()
-            .get(&AccountEndpoint::from(self.account()))
-            .await
-        else {
-            tracing::debug!(
-                "account consistency unavailable; retaining session topology resolution"
-            );
-            return false;
-        };
-        let strategy = read_consistency_strategy_for_operation(
-            operation,
-            effective
-                .read_consistency_strategy()
-                .copied()
-                .unwrap_or(ReadConsistencyStrategy::Default),
-        );
-        let default_consistency = properties.user_consistency_policy.default_consistency_level;
-        // Write-endpoint verification reads can fall back to default consistency.
-        !(strategy.is_session_effective(default_consistency)
-            || (operation.prefers_write_endpoints_for_read()
-                && ReadConsistencyStrategy::Default.is_session_effective(default_consistency)))
-            || !self.session_manager.has_session_token(operation)
+        // Session-only topology loading belongs to the pipeline's shared refresh budget.
+        true
     }
 
     async fn execute_plan_once(
@@ -6854,7 +6776,7 @@ mod tests {
         assert_eq!(overrides.feed_range, Some(range));
         assert_eq!(overrides.pkrange_bounds, Some(pkrange));
         assert_eq!(
-            overrides.effective_partition_key_range_parents("merged"),
+            overrides.resolved_partition_key_range_parents.as_slice(),
             &["parent".to_string()]
         );
         Ok(())
@@ -8514,10 +8436,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            assert_eq!(
-                driver.uses_cache_only_topology(&read, &options).await,
-                !advertised || disabled
-            );
+            assert!(driver.uses_cache_only_topology(&read, &options).await);
 
             for operation_options in [
                 OperationOptions {
@@ -8525,7 +8444,9 @@ mod tests {
                     ..Default::default()
                 },
                 OperationOptions {
-                    read_consistency_strategy: Some(ReadConsistencyStrategy::Eventual),
+                    read_consistency_strategy: Some(
+                        crate::options::ReadConsistencyStrategy::Eventual,
+                    ),
                     ..Default::default()
                 },
             ] {
