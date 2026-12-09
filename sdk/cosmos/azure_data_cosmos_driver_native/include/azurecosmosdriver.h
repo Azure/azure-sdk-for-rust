@@ -1914,7 +1914,7 @@ typedef struct cosmos_cursor_request_t {
 } cosmos_cursor_request_t;
 
 /**
- * Additive retained-feed options.
+ * Optional retained-feed options for `cosmos_cursor_open_submit`.
  *
  * Zero-initialize the record and set the size/version fields below; zero in every
  * other field inherits the driver default. All values are copied before submit returns.
@@ -1937,11 +1937,12 @@ typedef struct cosmos_feed_options_t {
    */
   uint64_t max_buffered_query_window;
   /**
-   * 0 preserves the legacy hint; 1 is ServerDecides; 2 is a positive limit.
+   * 0 keeps the request's `max_item_count`; 1 is ServerDecides; 2 is a positive limit.
    */
   uint32_t max_item_count_kind;
   /**
-   * 1..=u32::MAX for kind 2, otherwise zero. Explicit kinds require a negative legacy hint.
+   * 1..=u32::MAX for kind 2, otherwise zero. Explicit kinds require a negative request
+   * `max_item_count`.
    *
    * Sent as a decimal `x-ms-max-item-count` header. Values above `i32::MAX` are forwarded
    * as-is, but transports may treat them as server-decided or unset: Gateway 2.0 encodes
@@ -2681,25 +2682,16 @@ struct cosmos_completion_queue_t *cosmos_cursor_queue_create(const struct cosmos
                                                              uint32_t max_capacity);
 
 /**
- * Plan without consuming a data page. Input pointers need only survive this call.
+ * Plans a retained cursor without consuming a data page.
+ *
+ * NULL `options` inherits the driver defaults. Input pointers need only survive this call.
  */
 struct cosmos_operation_handle_t *cosmos_cursor_open_submit(const struct cosmos_driver_t *driver,
                                                             const struct cosmos_cursor_request_t *request,
+                                                            const struct cosmos_feed_options_t *options,
                                                             struct cosmos_completion_queue_t *queue,
                                                             intptr_t user_data,
                                                             cosmos_status_code_t *out_pre_error);
-
-/**
- * Opens a retained cursor with additive query-window and page-hint options.
- *
- * NULL `options` preserves the legacy contract. All borrowed inputs may be freed on return.
- */
-struct cosmos_operation_handle_t *cosmos_cursor_open_submit_v2(const struct cosmos_driver_t *driver,
-                                                               const struct cosmos_cursor_request_t *request,
-                                                               const struct cosmos_feed_options_t *options,
-                                                               struct cosmos_completion_queue_t *queue,
-                                                               intptr_t user_data,
-                                                               cosmos_status_code_t *out_pre_error);
 
 /**
  * Request one page. Busy lasts until transfer, not until the prior page is freed.

@@ -67,14 +67,17 @@ for the full design.
 
 ## Retained-feed options
 
-`cosmos_cursor_open_submit_v2` accepts an optional `cosmos_feed_options_t`. No
-initializer function is needed; zero in every payload field inherits the driver default:
+`cosmos_cursor_open_submit` takes an optional `cosmos_feed_options_t`; pass NULL
+to use the driver defaults. No initializer function is needed; zero in every
+payload field also inherits the driver default:
 
 ```c
 cosmos_feed_options_t options = {
     .struct_size_bytes = sizeof(cosmos_feed_options_t),
     .abi_version = 1,
 };
+cosmos_operation_handle_t *op =
+    cosmos_cursor_open_submit(driver, &request, &options, queue, user_data, &status);
 ```
 
 A set buffered window forwards the full `uint64_t` value, including zero, into
@@ -82,12 +85,17 @@ fresh and resumed planning. Unset retains the native default of 1000. Finite buf
 configured limit. Checkpoint support is independent: an unsupported checkpoint
 does not stop a retained buffered cursor.
 
-Page-hint kind 0 preserves the legacy field, kind 1 selects `ServerDecides`, and
-kind 2 accepts a positive limit through `UINT32_MAX`. Explicit kinds require a
-negative legacy page hint. Unused payloads, unknown kinds, and invalid versions
-are rejected rather than narrowed or silently ignored. Inputs are copied before
-submit returns. These exports require a matching native 0.5.0 library and
-header; the published 0.4.0 and earlier platform modules do not contain them.
+Page-hint kind 0 keeps the request's `max_item_count`, kind 1 selects
+`ServerDecides`, and kind 2 accepts a positive limit through `UINT32_MAX`.
+Explicit kinds require a negative request `max_item_count`. Unused payloads,
+unknown kinds, and invalid versions are rejected rather than narrowed or silently
+ignored. Inputs are copied before submit returns.
+
+In 0.5.0, `cosmos_cursor_open_submit` gained the `options` parameter without
+changing its symbol name. Every call, including calls with NULL options, needs
+the matching 0.5.0 header and library. A mismatch still links and loads, but
+passes arguments to the wrong parameters. Dynamic loaders must check
+`cosmos_version()` before use.
 
 Kind 2 is sent as a decimal `x-ms-max-item-count` header, so limits above
 `INT32_MAX` are forwarded as-is, but transports may treat them as server-decided or

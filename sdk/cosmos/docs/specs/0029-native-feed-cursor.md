@@ -106,8 +106,7 @@ stride. Results use the matching cursor completion-free API.
 | API | Behavior |
 | --- | --- |
 | `cosmos_cursor_queue_create` | Creates a format-isolated queue with a capacity limit. |
-| `cosmos_cursor_open_submit` | Copies/validates inputs and asynchronously creates the plan; returns Opened without consuming a data page. |
-| `cosmos_cursor_open_submit_v2` | Same as Open, plus optional `cosmos_feed_options_t`; NULL options preserve Open behavior. |
+| `cosmos_cursor_open_submit` | Copies/validates inputs and optional `cosmos_feed_options_t` (NULL uses driver defaults), then asynchronously creates the plan; returns Opened without consuming a data page. |
 | `cosmos_cursor_next_submit` | Advances the retained plan; returns Page or End. |
 | `cosmos_cursor_checkpoint_submit` | Returns a token for delivered progress or a driver error. |
 | `cosmos_cursor_queue_wait` | Transfers owned completion pointers; errors are distinct from timeout/empty. |
@@ -188,18 +187,20 @@ consumed pages. There is no exactly-once or application-acknowledgement guarante
 
 ### 4.4 Feed options
 
-`cosmos_feed_options_t` follows the record rules in section 3.1 and is copied
-before submit returns. There is no initializer: hosts zero-initialize the record
-and set `struct_size_bytes` and `abi_version = 1`. Zero in every payload field
-inherits the driver default (unset window, legacy page hint). It applies to fresh and resumed opens alike.
+`cosmos_cursor_open_submit` takes an optional `cosmos_feed_options_t`; NULL uses
+the driver defaults. The record follows the record rules in section 3.1 and is
+copied before submit returns. There is no initializer: hosts zero-initialize the
+record and set `struct_size_bytes` and `abi_version = 1`. Zero in every payload
+field also inherits the driver default (unset window, request `max_item_count`).
+It applies to fresh and resumed opens alike.
 
 | Page-hint kind | Behavior |
 | --- | --- |
-| 0 | Preserves the legacy `max_item_count` field; the limit must be zero. |
+| 0 | Keeps the request's `max_item_count`; the limit must be zero. |
 | 1 | ServerDecides (`x-ms-max-item-count: -1`); the limit must be zero. |
 | 2 | Explicit limit, any nonzero `uint32_t`, sent as a decimal header. |
 
-Kinds 1 and 2 require a negative legacy hint. The full `uint32_t` range is
+Kinds 1 and 2 require a negative request `max_item_count`. The full `uint32_t` range is
 accepted and forwarded unchanged, but values above `INT32_MAX` are not portable:
 Gateway 2.0 encodes `UINT32_MAX` as its `-1` server-decides page-size sentinel,
 and the in-memory emulator parses the header as a signed 32-bit value, paging

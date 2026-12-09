@@ -173,9 +173,7 @@ pub mod cursor {
     #[no_mangle]
     pub extern "C" fn cosmos_cursor_next_submit(cursor: *const CursorHandle, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
     #[no_mangle]
-    pub extern "C" fn cosmos_cursor_open_submit(driver: *const crate::driver::DriverHandle, request: *const crate::cursor_request::CosmosCursorRequest, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
-    #[no_mangle]
-    pub extern "C" fn cosmos_cursor_open_submit_v2(driver: *const crate::driver::DriverHandle, request: *const crate::cursor_request::CosmosCursorRequest, options: *const crate::cursor_request::CosmosFeedOptions, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
+    pub extern "C" fn cosmos_cursor_open_submit(driver: *const crate::driver::DriverHandle, request: *const crate::cursor_request::CosmosCursorRequest, options: *const crate::cursor_request::CosmosFeedOptions, queue: *mut crate::completion::CompletionQueue, user_data: isize, out_pre_error: *mut crate::error::CosmosStatusCode) -> *mut crate::completion::OperationHandle;
     #[no_mangle]
     pub extern "C" fn cosmos_cursor_queue_create(runtime: *const crate::runtime::RuntimeContext, max_capacity: u32) -> *mut crate::completion::CompletionQueue;
     #[no_mangle]

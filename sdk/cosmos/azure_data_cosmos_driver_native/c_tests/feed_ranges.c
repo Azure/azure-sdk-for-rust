@@ -54,7 +54,7 @@ static int test_partition_key_bounds_storage(void) {
             request.change_feed_mode = mode;
             request.start_from = mode == 0 ? 0 : 1;
             cosmos_status_code_t status = 0;
-            ASSERT(!cosmos_cursor_open_submit(driver, &request, cursor_queue, 0, &status) &&
+            ASSERT(!cosmos_cursor_open_submit(driver, &request, NULL, cursor_queue, 0, &status) &&
                 COSMOS_STATUS_SUB(status) == COSMOS_SUB_STATUS_CLIENT_FFI_INVALID_OPTION_VALUE,
                 "equal key and bounds reject before cursor submit");
             if (mode == 0) {
@@ -155,15 +155,15 @@ static int test_discovery_and_scoped_cursor(void) {
         options.query_plan_mode = 2;
         request.operation.options = &options;
         request.abi_version = 1;
-        ASSERT(!cosmos_cursor_open_submit(driver, &request, cursor_queue, 43, &status) && status != 0,
-            "opaque-handle request version rejects before inspecting range");
+        ASSERT(!cosmos_cursor_open_submit(driver, &request, NULL, cursor_queue, 43, &status) &&
+            status != 0, "opaque-handle request version rejects before inspecting range");
         request.abi_version = 2;
         cosmos_feed_range_t invalid = {SV("80"), SV("10")};
         request.operation.feed_range = &invalid;
-        ASSERT(!cosmos_cursor_open_submit(driver, &request, cursor_queue, 43, &status) &&
+        ASSERT(!cosmos_cursor_open_submit(driver, &request, NULL, cursor_queue, 43, &status) &&
             status != 0, "malformed bounds reject synchronously");
         request.operation.feed_range = &range;
-        op = cosmos_cursor_open_submit(driver, &request, cursor_queue, 43, &status);
+        op = cosmos_cursor_open_submit(driver, &request, NULL, cursor_queue, 43, &status);
         REQUIRE(op && !status, "submit scoped query or change feed");
         memset(max, 'X', range.max_exclusive.len);
         size_t count = 0;

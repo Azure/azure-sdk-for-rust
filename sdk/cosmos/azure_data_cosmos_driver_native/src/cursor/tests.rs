@@ -58,8 +58,7 @@ use std::{
 };
 
 #[test]
-fn additive_buffered_window_controls_actual_planning_and_checkpoint_independence() {
-    use crate::cursor::cosmos_cursor_open_submit_v2;
+fn feed_options_buffered_window_controls_actual_planning_and_checkpoint_independence() {
     for (query, window, succeeds) in [
         ("SELECT TOP 6 * FROM c ORDER BY c.rank", None, true),
         ("SELECT TOP 6 * FROM c ORDER BY c.rank", Some(0), false),
@@ -99,7 +98,7 @@ fn additive_buffered_window_controls_actual_planning_and_checkpoint_independence
             options.max_buffered_query_window = window;
         }
         options.max_item_count_kind = 1;
-        let op = cosmos_cursor_open_submit_v2(
+        let op = cosmos_cursor_open_submit(
             fixture.driver,
             &request,
             &options,
@@ -156,14 +155,14 @@ fn additive_buffered_window_controls_actual_planning_and_checkpoint_independence
 }
 
 #[test]
-fn additive_options_validate_discriminants_and_preserve_full_page_limit() {
-    use crate::cursor_request::build_cursor_request_v2;
+fn feed_options_validate_discriminants_and_preserve_full_page_limit() {
+    use crate::cursor_request::build_cursor_request_with_options;
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
     let misaligned = [0_u64; 16];
     // SAFETY: deliberately invalid alignment is rejected before any record read.
     assert!(unsafe {
-        build_cursor_request_v2(&request, misaligned.as_ptr().cast::<u8>().add(1).cast())
+        build_cursor_request_with_options(&request, misaligned.as_ptr().cast::<u8>().add(1).cast())
     }
     .is_err());
     request.operation.kind = 16;
@@ -181,7 +180,7 @@ fn additive_options_validate_discriminants_and_preserve_full_page_limit() {
         options.max_item_count_kind = kind;
         options.max_item_count_limit = limit;
         // SAFETY: records remain live throughout conversion.
-        let built = unsafe { build_cursor_request_v2(&request, &options) };
+        let built = unsafe { build_cursor_request_with_options(&request, &options) };
         assert_eq!(built.is_ok(), valid, "kind={kind}, limit={limit}");
         if kind == 2 && valid {
             assert_eq!(
@@ -196,12 +195,12 @@ fn additive_options_validate_discriminants_and_preserve_full_page_limit() {
     options.max_item_count_limit = 0;
     options.has_max_buffered_query_window = 2;
     // SAFETY: records are readable; invalid fields must be rejected.
-    assert!(unsafe { build_cursor_request_v2(&request, &options) }.is_err());
+    assert!(unsafe { build_cursor_request_with_options(&request, &options) }.is_err());
 }
 
 #[test]
-fn additive_options_validate_record_and_legacy_hint_conflicts() {
-    use crate::cursor_request::{build_cursor_request_v2, CosmosFeedOptions};
+fn feed_options_validate_record_and_request_hint_conflicts() {
+    use crate::cursor_request::{build_cursor_request_with_options, CosmosFeedOptions};
 
     #[repr(C)]
     struct ExtendedOptions {
@@ -219,34 +218,33 @@ fn additive_options_validate_record_and_legacy_hint_conflicts() {
     };
     options.options.struct_size_bytes = std::mem::size_of::<ExtendedOptions>() as u32;
     // SAFETY: the declared size matches the live extended record.
-    assert!(unsafe { build_cursor_request_v2(&request, &options.options) }.is_ok());
+    assert!(unsafe { build_cursor_request_with_options(&request, &options.options) }.is_ok());
     options.extension[0] = 1;
     // SAFETY: the declared size matches the live extended record.
-    assert!(unsafe { build_cursor_request_v2(&request, &options.options) }.is_err());
+    assert!(unsafe { build_cursor_request_with_options(&request, &options.options) }.is_err());
     options.extension[0] = 0;
     options.options.abi_version = 2;
     // SAFETY: the declared size matches the live extended record.
-    assert!(unsafe { build_cursor_request_v2(&request, &options.options) }.is_err());
+    assert!(unsafe { build_cursor_request_with_options(&request, &options.options) }.is_err());
     options.options.abi_version = 1;
     options.options.struct_size_bytes = (std::mem::size_of::<CosmosFeedOptions>() - 1) as u32;
     // SAFETY: the prefix is readable and the short size is rejected.
-    assert!(unsafe { build_cursor_request_v2(&request, &options.options) }.is_err());
+    assert!(unsafe { build_cursor_request_with_options(&request, &options.options) }.is_err());
     options.options.struct_size_bytes = std::mem::size_of::<CosmosFeedOptions>() as u32;
     options.options.max_buffered_query_window = 1;
     // SAFETY: the complete record remains readable.
-    assert!(unsafe { build_cursor_request_v2(&request, &options.options) }.is_err());
+    assert!(unsafe { build_cursor_request_with_options(&request, &options.options) }.is_err());
     options.options.max_buffered_query_window = 0;
     options.options.max_item_count_kind = 1;
     request.operation.max_item_count = 1;
     // SAFETY: both records remain readable.
-    assert!(unsafe { build_cursor_request_v2(&request, &options.options) }.is_err());
-    // SAFETY: null options preserve the legacy request.
-    assert!(unsafe { build_cursor_request_v2(&request, ptr::null()) }.is_ok());
+    assert!(unsafe { build_cursor_request_with_options(&request, &options.options) }.is_err());
+    // SAFETY: null options inherit driver defaults.
+    assert!(unsafe { build_cursor_request_with_options(&request, ptr::null()) }.is_ok());
 }
 
 #[test]
-fn additive_full_width_page_hint_executes_and_streaming_resume_keeps_options() {
-    use crate::cursor::cosmos_cursor_open_submit_v2;
+fn feed_options_full_width_page_hint_executes_and_streaming_resume_keeps_options() {
     for (scripted, limit) in [(true, u32::MAX), (false, 1)] {
         let fixture = if scripted {
             Fixture::scripted()
@@ -272,7 +270,7 @@ fn additive_full_width_page_hint_executes_and_streaming_resume_keeps_options() {
         options.max_buffered_query_window = u64::MAX;
         options.max_item_count_kind = 2;
         options.max_item_count_limit = limit;
-        let opened = fixture.receive(cosmos_cursor_open_submit_v2(
+        let opened = fixture.receive(cosmos_cursor_open_submit(
             fixture.driver,
             &request,
             &options,
@@ -302,7 +300,7 @@ fn additive_full_width_page_hint_executes_and_streaming_resume_keeps_options() {
                 request.operation.continuation_token = completion.checkpoint;
             }
             options.max_buffered_query_window = 0;
-            let op = cosmos_cursor_open_submit_v2(
+            let op = cosmos_cursor_open_submit(
                 fixture.driver,
                 &request,
                 &options,
@@ -373,13 +371,13 @@ fn feed_options(
 }
 
 impl Fixture {
-    /// Opens through the v2 entry point and returns the completion status and cursor.
-    fn open_v2(
+    /// Opens with feed options and returns the completion status and cursor.
+    fn open_with_options(
         &self,
         request: &CosmosCursorRequest,
         options: &crate::cursor_request::CosmosFeedOptions,
     ) -> (crate::error::CosmosStatusCode, *mut CursorHandle) {
-        let opened = self.receive(crate::cursor::cosmos_cursor_open_submit_v2(
+        let opened = self.receive(cosmos_cursor_open_submit(
             self.driver,
             request,
             options,
@@ -418,7 +416,7 @@ fn feed_options_abi_layout_is_stable() {
 }
 
 #[test]
-fn additive_page_hint_reaches_wire_on_fresh_and_resumed_cursors() {
+fn feed_options_page_hint_reaches_wire_on_fresh_and_resumed_cursors() {
     let max = u32::MAX.to_string();
     for (kind, limit, expected) in [
         (0, 0, None),
@@ -435,7 +433,7 @@ fn additive_page_hint_reaches_wire_on_fresh_and_resumed_cursors() {
         request.operation.body_len = body.len();
         let options = feed_options(kind, limit, None);
 
-        let (status, fresh) = fixture.open_v2(&request, &options);
+        let (status, fresh) = fixture.open_with_options(&request, &options);
         assert_eq!(status, COSMOS_STATUS_SUCCESS);
         let page = fixture.receive(cosmos_cursor_next_submit(fresh, 0, ptr::null_mut()));
         // SAFETY: page is a live completion until freed.
@@ -444,7 +442,7 @@ fn additive_page_hint_reaches_wire_on_fresh_and_resumed_cursors() {
         cosmos_cursor_free(fresh);
 
         // Checkpoint before the first page so the resumed cursor must issue a request.
-        let (status, source) = fixture.open_v2(&request, &options);
+        let (status, source) = fixture.open_with_options(&request, &options);
         assert_eq!(status, COSMOS_STATUS_SUCCESS);
         let checkpoint =
             fixture.receive(cosmos_cursor_checkpoint_submit(source, 0, ptr::null_mut()));
@@ -452,7 +450,7 @@ fn additive_page_hint_reaches_wire_on_fresh_and_resumed_cursors() {
         let completion = unsafe { &*checkpoint };
         assert_eq!(completion.common.status, COSMOS_STATUS_SUCCESS);
         request.operation.continuation_token = completion.checkpoint;
-        let (status, resumed) = fixture.open_v2(&request, &options);
+        let (status, resumed) = fixture.open_with_options(&request, &options);
         cosmos_cursor_completion_free(checkpoint);
         cosmos_cursor_free(source);
         assert_eq!(status, COSMOS_STATUS_SUCCESS);
@@ -471,7 +469,7 @@ fn additive_page_hint_reaches_wire_on_fresh_and_resumed_cursors() {
 }
 
 #[test]
-fn additive_buffered_window_applies_to_resumed_planning() {
+fn feed_options_buffered_window_applies_to_resumed_planning() {
     let fixture = Fixture::scripted();
     let mut legacy = cosmos_operation_options_default();
     legacy.query_plan_mode = 2;
@@ -496,16 +494,16 @@ fn additive_buffered_window_applies_to_resumed_planning() {
     request.operation.body = body.as_ptr();
     request.operation.body_len = body.len();
     let small = feed_options(0, 0, Some(5));
-    let (fresh, cursor_a) = fixture.open_v2(&request, &small);
+    let (fresh, cursor_a) = fixture.open_with_options(&request, &small);
     assert_eq!(fresh.0 & 0xffff, 20125);
     assert!(cursor_a.is_null());
 
     request.operation.continuation_token = token.checkpoint;
-    let (resumed, cursor_b) = fixture.open_v2(&request, &small);
+    let (resumed, cursor_b) = fixture.open_with_options(&request, &small);
     assert_eq!(resumed, fresh);
     assert!(cursor_b.is_null());
     // An adequate window passes the gate and reaches the buffered-resume rejection.
-    let (adequate, cursor_c) = fixture.open_v2(&request, &feed_options(0, 0, Some(6)));
+    let (adequate, cursor_c) = fixture.open_with_options(&request, &feed_options(0, 0, Some(6)));
     assert_eq!(adequate.0 & 0xffff, 20124);
     assert!(cursor_c.is_null());
     cosmos_cursor_completion_free(checkpoint);
@@ -679,6 +677,7 @@ fn epk_scopes_keep_exact_bounds_and_rejections_never_widen_including_points() {
             let opened = fixture.receive(cosmos_cursor_open_submit(
                 fixture.driver,
                 &request,
+                ptr::null(),
                 fixture.queue,
                 0,
                 ptr::null_mut(),
@@ -894,6 +893,7 @@ fn logical_scope_is_carried_by_key_not_bounds_in_queries_and_change_feeds() {
                     assert!(cosmos_cursor_open_submit(
                         fixture.driver,
                         &request,
+                        ptr::null(),
                         fixture.queue,
                         0,
                         &mut status,
@@ -992,6 +992,7 @@ fn invalid_bounds_or_combined_selectors_fail_synchronously_without_execution() {
             assert!(cosmos_cursor_open_submit(
                 fixture.driver,
                 &request,
+                ptr::null(),
                 fixture.queue,
                 0,
                 &mut status
@@ -2256,7 +2257,14 @@ impl Fixture {
 
     fn open(&self, request: &CosmosCursorRequest) -> *mut CursorHandle {
         let mut error = COSMOS_STATUS_SUCCESS;
-        let op = cosmos_cursor_open_submit(self.driver, request, self.queue, 123, &mut error);
+        let op = cosmos_cursor_open_submit(
+            self.driver,
+            request,
+            ptr::null(),
+            self.queue,
+            123,
+            &mut error,
+        );
         assert_eq!(error, COSMOS_STATUS_SUCCESS);
         let completion = self.receive(op);
         // SAFETY: completion is owned and live.
@@ -2574,6 +2582,7 @@ fn cross_partition_read_all_preserves_driver_rejection() {
     let completion = fixture.receive(cosmos_cursor_open_submit(
         fixture.driver,
         &request,
+        ptr::null(),
         fixture.queue,
         0,
         ptr::null_mut(),
@@ -2601,10 +2610,15 @@ fn admission_busy_shutdown_and_abandon_are_observable() {
         status,
         CosmosErrorCode::CosmosErrorCodeCursorBusy.as_status_code()
     );
-    assert!(
-        cosmos_cursor_open_submit(fixture.driver, &request, fixture.queue, 0, &mut status)
-            .is_null()
-    );
+    assert!(cosmos_cursor_open_submit(
+        fixture.driver,
+        &request,
+        ptr::null(),
+        fixture.queue,
+        0,
+        &mut status
+    )
+    .is_null());
     assert_eq!(
         status,
         CosmosErrorCode::CosmosErrorCodeQueueFull.as_status_code()
@@ -2747,7 +2761,15 @@ fn versions_kinds_and_queue_format_fail_before_execution() {
     request.operation.partition_key = fixture.partition_key;
     let legacy = cosmos_completion_queue_create(fixture.runtime, ptr::null());
     let mut status = COSMOS_STATUS_SUCCESS;
-    assert!(cosmos_cursor_open_submit(fixture.driver, &request, legacy, 0, &mut status).is_null());
+    assert!(cosmos_cursor_open_submit(
+        fixture.driver,
+        &request,
+        ptr::null(),
+        legacy,
+        0,
+        &mut status
+    )
+    .is_null());
     assert_eq!(
         status,
         CosmosErrorCode::CosmosErrorCodeQueueFormat.as_status_code()
@@ -3016,6 +3038,7 @@ fn change_feed_time_and_beginning_execute_and_mode_mismatch_is_rejected() {
         let opened = fixture.receive(cosmos_cursor_open_submit(
             fixture.driver,
             &request,
+            ptr::null(),
             fixture.queue,
             0,
             ptr::null_mut(),

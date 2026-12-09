@@ -57,7 +57,7 @@ static cosmos_cursor_completion_t *receive(fixture *f, cosmos_operation_handle_t
 static cosmos_cursor_t *open_cursor(fixture *f, cosmos_cursor_request_t *request) {
     cosmos_status_code_t status = 0;
     cosmos_cursor_completion_t *completion = receive(f,
-        cosmos_cursor_open_submit(f->driver, request, f->queue, 123, &status));
+        cosmos_cursor_open_submit(f->driver, request, NULL, f->queue, 123, &status));
     if (!completion) return NULL;
     cosmos_cursor_t *cursor = NULL;
     if (!completion->common.status && completion->result_kind == 1 &&
@@ -185,7 +185,7 @@ cleanup:
     return result;
 }
 
-static int test_additive_feed_options(void) {
+static int test_feed_options(void) {
     int result = TEST_PASS;
     fixture f = {0};
     cosmos_cursor_t *cursor = NULL;
@@ -211,15 +211,15 @@ static int test_additive_feed_options(void) {
     options.has_max_buffered_query_window = 1;
     options.max_buffered_query_window = 6;
     options.max_item_count_kind = 1;
-    op = cosmos_cursor_open_submit_v2(f.driver, &request, &options, f.queue, 43, &status);
-    REQUIRE(op && !status, "submit additive retained query");
+    op = cosmos_cursor_open_submit(f.driver, &request, &options, f.queue, 43, &status);
+    REQUIRE(op && !status, "submit retained query with options");
     options.abi_version = 99;
     opened = receive(&f, op); op = NULL;
     REQUIRE(opened && !opened->common.status && opened->result_kind == 1,
         "options copied before submit returns");
     cursor = cosmos_cursor_completion_take_cursor(opened);
     REQUIRE(cursor, "cursor is owned by caller");
-    op = cosmos_cursor_open_submit_v2(f.driver, &request, &options, f.queue, 0, &status);
+    op = cosmos_cursor_open_submit(f.driver, &request, &options, f.queue, 0, &status);
     REQUIRE(!op && status, "unknown options version rejected");
 cleanup:
     cosmos_operation_handle_free(op);
@@ -557,7 +557,7 @@ cleanup:
 }
 
 TEST_SUITE_BEGIN("feed_cursor")
-TEST_REGISTER(additive_feed_options)
+TEST_REGISTER(feed_options)
 TEST_REGISTER(populated_queries)
 TEST_REGISTER(read_feeds)
 TEST_REGISTER(change_feeds)

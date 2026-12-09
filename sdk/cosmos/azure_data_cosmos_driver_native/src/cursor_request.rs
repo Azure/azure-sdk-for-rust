@@ -35,7 +35,7 @@ pub struct CosmosCursorRequest {
     pub reserved: [u32; 4],
 }
 
-/// Additive retained-feed options.
+/// Optional retained-feed options for `cosmos_cursor_open_submit`.
 ///
 /// Zero-initialize the record and set the size/version fields below; zero in every
 /// other field inherits the driver default. All values are copied before submit returns.
@@ -49,9 +49,10 @@ pub struct CosmosFeedOptions {
     pub has_max_buffered_query_window: u8,
     /// Maximum finite buffered query window. Ignored only when unset and zero.
     pub max_buffered_query_window: u64,
-    /// 0 preserves the legacy hint; 1 is ServerDecides; 2 is a positive limit.
+    /// 0 keeps the request's `max_item_count`; 1 is ServerDecides; 2 is a positive limit.
     pub max_item_count_kind: u32,
-    /// 1..=u32::MAX for kind 2, otherwise zero. Explicit kinds require a negative legacy hint.
+    /// 1..=u32::MAX for kind 2, otherwise zero. Explicit kinds require a negative request
+    /// `max_item_count`.
     ///
     /// Sent as a decimal `x-ms-max-item-count` header. Values above `i32::MAX` are forwarded
     /// as-is, but transports may treat them as server-decided or unset: Gateway 2.0 encodes
@@ -59,7 +60,7 @@ pub struct CosmosFeedOptions {
     pub max_item_count_limit: u32,
 }
 
-pub(crate) unsafe fn build_cursor_request_v2(
+pub(crate) unsafe fn build_cursor_request_with_options(
     input: *const CosmosCursorRequest,
     options: *const CosmosFeedOptions,
 ) -> Result<BuiltRequest, CosmosErrorCode> {
@@ -100,7 +101,7 @@ pub(crate) unsafe fn build_cursor_request_v2(
         )),
         _ => return Err(invalid),
     };
-    // SAFETY: all legacy input is copied and validated synchronously.
+    // SAFETY: all request input is copied and validated synchronously.
     let mut built = unsafe { build_cursor_request(input)? };
     if let Some(hint) = hint {
         // SAFETY: build_cursor_request validated the full input allocation.
