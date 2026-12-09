@@ -1092,8 +1092,8 @@ impl ContainerClient {
     /// returning results;
     /// `GROUP BY` can then return those results in multiple pages on the same live iterator.
     /// Distinct-count queries drain their deduplicated input and return one terminal count.
-    /// Group and distinct-count state grows with input cardinality and is not bounded by
-    /// [`QueryOptions::max_buffered_query_window`].
+    /// Cross-partition GROUP BY retains at most the configured number of unique groups;
+    /// distinct-count state is not bounded by this setting.
     ///
     /// # Examples
     ///
@@ -1287,7 +1287,7 @@ impl ContainerClient {
     /// Older prefix checkpoints that contain a single request's ETag cannot
     /// safely reconstruct per-range positions and are rejected. Unpolled prefix
     /// checkpoints can resume with the original `start_from`.
-    /// New query and change-feed checkpoints use `c2.` and are rejected by
+    /// New change-feed checkpoints use `c2.` and are rejected by
     /// older SDKs that only support `c1.`.
     ///
     /// # AllVersionsAndDeletes limitations

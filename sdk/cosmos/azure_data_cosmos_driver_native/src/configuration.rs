@@ -113,6 +113,8 @@ fn operation_options(
 /// Boolean fields use 0 unset, 1 false, 2 true. Duration and numeric bounds are
 /// validated by the native builders. All borrowed strings, arrays, and operation
 /// options are copied during construction. Unset fields retain native defaults.
+/// Any declared bytes beyond this record must be readable, initialized, and zero,
+/// including padding in an extended record.
 #[repr(C)]
 pub struct CosmosRuntimeOptionsV2 {
     pub struct_size_bytes: u32,
@@ -256,6 +258,8 @@ impl CosmosRuntimeOptionsV2 {
 ///
 /// Construction copies all strings, arrays, rules, and operation options. Unset
 /// fields retain native defaults; no runtime or sibling client is mutated.
+/// Any declared bytes beyond this record must be readable, initialized, and zero,
+/// including padding in an extended record.
 #[repr(C)]
 pub struct CosmosDriverOptionsConfigV3 {
     pub struct_size_bytes: u32,

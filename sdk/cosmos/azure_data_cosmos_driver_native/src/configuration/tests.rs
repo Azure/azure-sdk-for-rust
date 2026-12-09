@@ -9,7 +9,9 @@ use super::{
 use crate::{
     account_ref::{cosmos_account_ref_free, cosmos_account_ref_with_master_key, AccountRefHandle},
     driver_options::{cosmos_driver_options_free, DriverOptionsHandle},
-    error::{CosmosError, CosmosErrorCode, CosmosStatusCode, COSMOS_STATUS_SUCCESS},
+    error::{
+        cosmos_error_free, CosmosError, CosmosErrorCode, CosmosStatusCode, COSMOS_STATUS_SUCCESS,
+    },
     fault_injection::{
         cosmos_fault_injection_condition_default, cosmos_fault_injection_result_default,
         cosmos_fault_injection_rule_default,
@@ -19,7 +21,7 @@ use crate::{
     string::view,
 };
 use async_trait::async_trait;
-use azure_core::http::headers::Headers;
+use azure_core::http::headers::{Headers, USER_AGENT};
 use azure_data_cosmos_driver::{
     models::{CosmosOperation, ItemReference, PartitionKey},
     options::{
@@ -57,6 +59,53 @@ fn duration(seconds: u64, nanoseconds: u32) -> CosmosDuration {
 
 fn integer(value: u64) -> CosmosOptionalU64 {
     CosmosOptionalU64 { is_set: 1, value }
+}
+
+#[test]
+fn runtime_build_inside_tokio_returns_error() {
+    const CHILD: &str = "COSMOS_NATIVE_NESTED_RUNTIME_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "configuration::tests::runtime_build_inside_tokio_returns_error",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let options: CosmosRuntimeOptionsV2 = initialized(cosmos_runtime_options_v2_init);
+        for build in 0..2 {
+            let mut out = ptr::null_mut();
+            let mut error = ptr::null_mut();
+            let status = if build == 0 {
+                crate::runtime_builder::cosmos_runtime_build(ptr::null(), &mut out, &mut error)
+            } else {
+                cosmos_runtime_build_v2(&options, &mut out, &mut error)
+            };
+            assert_eq!(
+                status,
+                CosmosErrorCode::CosmosErrorCodeRuntimeBuildFailed.as_status_code()
+            );
+            assert!(out.is_null());
+            assert!(!error.is_null());
+            // SAFETY: the error is a live owned output from the failed build.
+            assert_eq!(unsafe { (*error).status }, status);
+            cosmos_error_free(error);
+        }
+    });
 }
 
 #[test]
@@ -406,6 +455,7 @@ fn unset_client_topology_preserves_native_environment_fallback() {
 #[derive(Debug, Default)]
 struct ConsumerTransport {
     bootstrap_hosts: Mutex<Vec<String>>,
+    bootstrap_agents: Mutex<Vec<String>>,
     pool_builds: AtomicUsize,
     routing_reads: AtomicUsize,
     item_reads: AtomicUsize,
@@ -436,6 +486,13 @@ impl TransportClient for ConsumerTransport {
             "/" => {
                 let host = request.url.host_str().unwrap();
                 self.bootstrap_hosts.lock().unwrap().push(host.to_owned());
+                self.bootstrap_agents.lock().unwrap().push(
+                    request
+                        .headers
+                        .get_optional_str(&USER_AGENT)
+                        .unwrap()
+                        .to_owned(),
+                );
                 if host != "backup-two.invalid" {
                     status = 400;
                     serde_json::json!({"code":"BadRequest","message":"bootstrap unavailable"})
@@ -480,6 +537,152 @@ impl TransportClient for ConsumerTransport {
     }
 }
 
+#[derive(Debug, Default)]
+struct BootstrapTransport {
+    user_agents: Mutex<Vec<String>>,
+}
+
+#[derive(Debug)]
+struct BootstrapFactory(Arc<BootstrapTransport>);
+
+impl HttpClientFactory for BootstrapFactory {
+    fn build(
+        &self,
+        _: &ConnectionPoolOptions,
+        _: HttpClientConfig,
+    ) -> azure_data_cosmos_driver::error::Result<Arc<dyn TransportClient>> {
+        Ok(self.0.clone())
+    }
+}
+
+#[async_trait]
+impl TransportClient for BootstrapTransport {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let mut agents = self.user_agents.lock().unwrap();
+        agents.push(
+            request
+                .headers
+                .get_optional_str(&USER_AGENT)
+                .unwrap()
+                .to_owned(),
+        );
+        if agents.len() == 1 {
+            let mut headers = Headers::new();
+            headers.insert("x-ms-retry-after-ms", "1");
+            return Ok(HttpResponse {
+                status: 429,
+                headers,
+                body: b"{}".to_vec(),
+            });
+        }
+        Ok(HttpResponse {
+            status: 200,
+            headers: Headers::new(),
+            body: serde_json::to_vec(&serde_json::json!({
+                "id":"bootstrap-fixture","_rid":"fixture","_self":"",
+                "enableMultipleWriteLocations":false,
+                "writableLocations":[{"name":"East US","databaseAccountEndpoint":"https://primary.invalid/"}],
+                "readableLocations":[{"name":"East US","databaseAccountEndpoint":"https://primary.invalid/"}],
+                "userConsistencyPolicy":{"defaultConsistencyLevel":"Session"}
+            }))
+            .unwrap(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn client_identity_and_retry_wait_apply_to_bootstrap() {
+    for (http2, suffix, wait, succeeds, expected_suffix) in [
+        (1, None, None, true, Some("runtime-tag")),
+        (
+            1,
+            Some(&b"client-tag"[..]),
+            Some(duration(0, 0)),
+            false,
+            Some("client-tag"),
+        ),
+        (
+            1,
+            Some(&b"client-tag"[..]),
+            Some(duration(0, 20_000_000)),
+            true,
+            Some("client-tag"),
+        ),
+        (1, Some(&b""[..]), Some(duration(0, 20_000_000)), true, None),
+        (
+            2,
+            Some(&b"client-tag"[..]),
+            Some(duration(0, 0)),
+            false,
+            Some("client-tag"),
+        ),
+        (
+            2,
+            Some(&b"client-tag"[..]),
+            Some(duration(0, 20_000_000)),
+            true,
+            Some("client-tag"),
+        ),
+    ] {
+        let transport = Arc::new(BootstrapTransport::default());
+        let mut runtime_options: CosmosRuntimeOptionsV2 =
+            initialized(cosmos_runtime_options_v2_init);
+        runtime_options.user_agent_suffix = view(b"runtime-tag");
+        runtime_options.is_http2_allowed = http2;
+        runtime_options.max_throttle_retry_wait_time = duration(1, 0);
+        // SAFETY: the runtime options and their borrowed string remain live during decoding.
+        let runtime = unsafe { runtime_builder(&runtime_options) }
+            .unwrap()
+            .with_mock_http_client_factory(Arc::new(BootstrapFactory(transport.clone())))
+            .build()
+            .await
+            .unwrap();
+        let mut account = ptr::null_mut();
+        assert_eq!(
+            cosmos_account_ref_with_master_key(
+                view(b"https://primary.invalid"),
+                view(b"ZW11bGF0b3Ita2V5"),
+                &mut account,
+                ptr::null_mut(),
+            ),
+            COSMOS_STATUS_SUCCESS
+        );
+        let mut input: CosmosDriverOptionsConfigV3 =
+            initialized(cosmos_driver_options_config_v3_init);
+        if let Some(suffix) = suffix {
+            input.user_agent_suffix = view(suffix);
+        }
+        if let Some(wait) = wait {
+            input.max_throttle_retry_wait_time = wait;
+        }
+        let mut client = ptr::null_mut();
+        assert_eq!(
+            cosmos_driver_options_build_v3(account, &input, &mut client),
+            COSMOS_STATUS_SUCCESS
+        );
+        let options = DriverOptionsHandle::inner_arc(client).unwrap();
+        cosmos_driver_options_free(client);
+        cosmos_account_ref_free(account);
+
+        assert_eq!(
+            runtime.create_driver(options.inner.clone()).await.is_ok(),
+            succeeds
+        );
+        let agents = transport.user_agents.lock().unwrap();
+        assert_eq!(agents.len(), if succeeds { 2 } else { 1 });
+        for agent in agents.iter() {
+            assert_eq!(
+                agent.contains("runtime-tag"),
+                expected_suffix == Some("runtime-tag")
+            );
+            assert_eq!(
+                agent.contains("client-tag"),
+                expected_suffix == Some("client-tag")
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn configured_consumers_bootstrap_in_order_load_lazy_and_retain_diagnostics() {
     let mut legacy_operation = cosmos_operation_options_default();
@@ -518,6 +721,7 @@ async fn configured_consumers_bootstrap_in_order_load_lazy_and_retain_diagnostic
     let mut input: CosmosDriverOptionsConfigV3 = initialized(cosmos_driver_options_config_v3_init);
     input.backup_endpoints = endpoints.as_ptr();
     input.backup_endpoints_len = endpoints.len();
+    input.user_agent_suffix = view(b"backup-client");
     input.topology_cache_mode = 2;
     let mut client = ptr::null_mut();
     assert_eq!(
@@ -545,6 +749,13 @@ async fn configured_consumers_bootstrap_in_order_load_lazy_and_retain_diagnostic
             "backup-two.invalid"
         ]
     );
+    assert!(transport
+        .bootstrap_agents
+        .lock()
+        .unwrap()
+        .iter()
+        .take(3)
+        .all(|agent| agent.contains("backup-client")));
     assert!(transport.pool_builds.load(Ordering::SeqCst) > 0);
     let defaults = OperationOptions::default();
     let effective = driver.operation_options_view(&defaults);

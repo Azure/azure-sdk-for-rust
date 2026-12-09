@@ -61,6 +61,7 @@ pub(crate) struct GroupBy {
     child: Box<dyn PipelineNode>,
     info: QueryInfo,
     groups: HashMap<GroupKey, usize>,
+    max_group_count: u64,
     values: VecDeque<SingleGroupAggregator>,
     pages: Option<PageAggregator>,
     session_token: Option<SessionToken>,
@@ -72,11 +73,12 @@ pub(crate) struct GroupBy {
 }
 
 impl GroupBy {
-    pub(crate) fn new(
+    pub(crate) fn new_with_max_group_count(
         child: Box<dyn PipelineNode>,
         info: &QueryInfo,
         max_item_count: Option<MaxItemCountHint>,
         emit_binary: bool,
+        max_group_count: u64,
     ) -> Result<Self> {
         // Validate even when no input rows will create an actual group.
         SingleGroupAggregator::validate(info)?;
@@ -88,6 +90,7 @@ impl GroupBy {
             child,
             info: info.clone(),
             groups: HashMap::new(),
+            max_group_count,
             values: VecDeque::new(),
             pages: Some(PageAggregator::new(emit_binary)),
             session_token: None,
@@ -135,9 +138,21 @@ impl GroupBy {
                 hash: hash_value(&raw_keys)?,
                 value: OrderByItem::from_json(&raw_keys),
             };
+            let existing_group_count = self.groups.len();
             let index = match self.groups.entry(key) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
+                    if existing_group_count as u64 >= self.max_group_count {
+                        return Err(CosmosError::builder()
+                            .with_status(
+                                status_codes::CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED,
+                            )
+                            .with_message(format!(
+                                "cross-partition GROUP BY exceeded max_buffered_query_window ({} groups); increase the configured maximum or reduce the number of groups",
+                                self.max_group_count
+                            ))
+                            .build());
+                    }
                     let aggregator = SingleGroupAggregator::new(&self.info)?;
                     let index = self.values.len();
                     self.values.push_back(aggregator);
@@ -330,6 +345,8 @@ mod tests {
     use serde_json::{json, Value};
     use std::collections::HashMap;
 
+    const DEFAULT_MAX_GROUP_COUNT: u64 = crate::options::DEFAULT_MAX_BUFFERED_QUERY_WINDOW;
+
     fn info(operator: Option<&str>, select_value: bool) -> QueryInfo {
         if select_value {
             QueryInfo {
@@ -398,8 +415,14 @@ mod tests {
                 true,
             )])),
         ]);
-        let mut node =
-            GroupBy::new(Box::new(child), &info(Some("Count"), true), None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         let output = unwrap_page(pull(&mut node).await);
         assert_eq!(items(&output), vec![json!(7), json!(3)]);
         assert_eq!(output.diagnostics().request_count(), 3);
@@ -423,8 +446,14 @@ mod tests {
                 page(json!([row(json!("a"), payload.clone())]), false),
                 page(json!([row(json!("a"), payload.clone())]), true),
             ]);
-            let mut node =
-                GroupBy::new(Box::new(child), &info(None, select_value), None, false).unwrap();
+            let mut node = GroupBy::new_with_max_group_count(
+                Box::new(child),
+                &info(None, select_value),
+                None,
+                false,
+                DEFAULT_MAX_GROUP_COUNT,
+            )
+            .unwrap();
             let output = unwrap_page(pull(&mut node).await);
             assert_eq!(items(&output), vec![payload]);
         }
@@ -442,8 +471,14 @@ mod tests {
                 true,
             ),
         ]);
-        let mut node =
-            GroupBy::new(Box::new(child), &info(Some("Average"), true), None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Average"), true),
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         assert_eq!(items(&unwrap_page(pull(&mut node).await)), vec![json!(20)]);
     }
 
@@ -490,7 +525,14 @@ mod tests {
                 true,
             ),
         ]);
-        let mut node = GroupBy::new(Box::new(child), &info, None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info,
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         assert_eq!(
             items(&unwrap_page(pull(&mut node).await)),
             vec![json!({"key": "a", "count": 3, "average": 20, "null": null})]
@@ -507,7 +549,14 @@ mod tests {
             ]),
             true,
         )]);
-        let mut node = GroupBy::new(Box::new(child), &info(None, true), None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(None, true),
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         assert_eq!(
             items(&unwrap_page(pull(&mut node).await)),
             vec![Value::Null]
@@ -536,8 +585,14 @@ mod tests {
             ]),
             true,
         )]);
-        let mut node =
-            GroupBy::new(Box::new(child), &info(Some("Count"), true), None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         assert_eq!(
             items(&unwrap_page(pull(&mut node).await)),
             vec![
@@ -569,7 +624,14 @@ mod tests {
             ]),
             true,
         )]);
-        let mut node = GroupBy::new(Box::new(child), &info, None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info,
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         assert_eq!(
             items(&unwrap_page(pull(&mut node).await)),
             vec![json!(7), json!(3), json!(4)]
@@ -619,9 +681,15 @@ mod tests {
         ] {
             let info = serde_json::from_value(plan).unwrap();
             let child = MockLeaf::with_pages(vec![Ok(PageResult::Drained)]);
-            let error = GroupBy::new(Box::new(child), &info, None, false)
-                .err()
-                .unwrap();
+            let error = GroupBy::new_with_max_group_count(
+                Box::new(child),
+                &info,
+                None,
+                false,
+                DEFAULT_MAX_GROUP_COUNT,
+            )
+            .err()
+            .unwrap();
             assert_eq!(error.status(), expected_status);
         }
     }
@@ -634,8 +702,14 @@ mod tests {
             } else {
                 vec![Ok(PageResult::Drained)]
             });
-            let mut node =
-                GroupBy::new(Box::new(child), &info(Some("Count"), true), None, false).unwrap();
+            let mut node = GroupBy::new_with_max_group_count(
+                Box::new(child),
+                &info(Some("Count"), true),
+                None,
+                false,
+                DEFAULT_MAX_GROUP_COUNT,
+            )
+            .unwrap();
             let result = pull(&mut node).await.unwrap();
             assert!(matches!(
                 result,
@@ -671,11 +745,12 @@ mod tests {
                 }),
                 page(json!(rows), true),
             ]);
-            let mut node = GroupBy::new(
+            let mut node = GroupBy::new_with_max_group_count(
                 Box::new(child),
                 &info(Some("Count"), true),
                 max_item_count,
                 false,
+                DEFAULT_MAX_GROUP_COUNT,
             )
             .unwrap();
             for (index, expected_count) in [100, 100, 5].into_iter().enumerate() {
@@ -688,6 +763,104 @@ mod tests {
             }
             assert_drained(pull(&mut node).await);
         }
+    }
+
+    #[tokio::test]
+    async fn group_limit_counts_unique_keys_across_partitions_and_pages() {
+        let child = SequentialDrain::new(vec![
+            Box::new(MockLeaf::with_pages(vec![page(
+                json!([row(json!("a"), json!({"item": 1}))]),
+                true,
+            )])),
+            Box::new(MockLeaf::with_pages(vec![page(
+                json!([
+                    row(json!("a"), json!({"item": 1})),
+                    row(json!("b"), json!({"item": 1}))
+                ]),
+                true,
+            )])),
+        ]);
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(
+            items(&unwrap_page(pull(&mut node).await)),
+            vec![json!(2), json!(1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn group_limit_rejects_the_first_excess_unique_key() {
+        let child = MockLeaf::with_pages(vec![
+            page(
+                json!([
+                    row(json!("a"), json!({"item": 1})),
+                    row(json!("b"), json!({"item": 1}))
+                ]),
+                false,
+            ),
+            page(
+                json!([
+                    row(json!("a"), json!({"item": 1})),
+                    row(json!("c"), json!({"item": 1}))
+                ]),
+                true,
+            ),
+        ]);
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            2,
+        )
+        .unwrap();
+
+        let error = pull(&mut node).await.unwrap_err();
+        assert_eq!(
+            error.status(),
+            status_codes::CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED
+        );
+        assert!(error.to_string().contains("max_buffered_query_window"));
+    }
+
+    #[tokio::test]
+    async fn zero_group_limit_allows_empty_input() {
+        let child = MockLeaf::with_pages(vec![Ok(PageResult::Drained)]);
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+
+        assert!(items(&unwrap_page(pull(&mut node).await)).is_empty());
+
+        let child = MockLeaf::with_pages(vec![page(
+            json!([row(json!("a"), json!({"item": 1}))]),
+            true,
+        )]);
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        let error = pull(&mut node).await.unwrap_err();
+        assert_eq!(
+            error.status(),
+            status_codes::CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED
+        );
     }
 
     #[tokio::test]
@@ -715,11 +888,12 @@ mod tests {
                 is_terminal: true,
             }),
         ]);
-        let mut node = GroupBy::new(
+        let mut node = GroupBy::new_with_max_group_count(
             Box::new(child),
             &info(Some("Count"), true),
             Some(MaxItemCountHint::Limit(1.try_into().unwrap())),
             false,
+            DEFAULT_MAX_GROUP_COUNT,
         )
         .unwrap();
         let expected_session = SessionToken::new("0:-1#1")
@@ -799,11 +973,12 @@ mod tests {
                     is_terminal: true,
                 }),
             ]);
-            let mut node = GroupBy::new(
+            let mut node = GroupBy::new_with_max_group_count(
                 Box::new(child),
                 &info(Some("Count"), true),
                 None,
                 emit_binary,
+                DEFAULT_MAX_GROUP_COUNT,
             )
             .unwrap();
             let output = unwrap_page(pull(&mut node).await);
@@ -834,8 +1009,14 @@ mod tests {
                 }),
             ])
             .with_pending_error(gone_error_with_diagnostics());
-            let mut node =
-                GroupBy::new(Box::new(child), &info(Some("Count"), true), None, false).unwrap();
+            let mut node = GroupBy::new_with_max_group_count(
+                Box::new(child),
+                &info(Some("Count"), true),
+                None,
+                false,
+                DEFAULT_MAX_GROUP_COUNT,
+            )
+            .unwrap();
             let error = pull(&mut node).await.unwrap_err();
             assert_eq!(
                 error.status(),
@@ -858,7 +1039,14 @@ mod tests {
             let mut info = info(Some("Count"), false);
             info.group_by_expressions = vec!["c.key".to_owned()];
             let child = MockLeaf::with_pages(vec![page(json!([malformed]), true)]);
-            let mut node = GroupBy::new(Box::new(child), &info, None, false).unwrap();
+            let mut node = GroupBy::new_with_max_group_count(
+                Box::new(child),
+                &info,
+                None,
+                false,
+                DEFAULT_MAX_GROUP_COUNT,
+            )
+            .unwrap();
             assert!(pull(&mut node).await.is_err());
         }
     }
@@ -878,8 +1066,14 @@ mod tests {
             if terminal {
                 child = child.with_pending_error(gone_error_with_diagnostics());
             }
-            let mut node =
-                GroupBy::new(Box::new(child), &info(Some("Count"), true), None, false).unwrap();
+            let mut node = GroupBy::new_with_max_group_count(
+                Box::new(child),
+                &info(Some("Count"), true),
+                None,
+                false,
+                DEFAULT_MAX_GROUP_COUNT,
+            )
+            .unwrap();
             let error = pull(&mut node).await.unwrap_err();
             assert_eq!(error.status(), gone_error_with_diagnostics().status());
             assert_eq!(error.diagnostics().unwrap().request_count(), 2);
@@ -910,8 +1104,14 @@ mod tests {
             }),
         ])
         .with_pending_error(gone_error_with_diagnostics());
-        let mut node =
-            GroupBy::new(Box::new(child), &info(Some("Count"), true), None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         let error = pull(&mut node).await.unwrap_err();
         assert_eq!(error.diagnostics().unwrap().request_count(), 4);
         assert!(node.snapshot_state().is_err());
@@ -921,7 +1121,14 @@ mod tests {
     #[tokio::test]
     async fn encoding_failure_keeps_diagnostics_and_does_not_remove_group() {
         let child = MockLeaf::with_pages(vec![page(json!([]), false), page(json!([]), true)]);
-        let mut node = GroupBy::new(Box::new(child), &info(None, true), None, true).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(None, true),
+            None,
+            true,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         let mut deep = json!(1);
         for _ in 0..(crate::binary_json::reader::MAX_DEPTH + 8) {
             deep = Value::Array(vec![deep]);
@@ -963,11 +1170,12 @@ mod tests {
                 .with_diagnostics(Some(response_with_request_diagnostics(2).diagnostics())),
             }),
         ]))]);
-        let mut node = GroupBy::new(
+        let mut node = GroupBy::new_with_max_group_count(
             Box::new(child),
             &info(Some("Count"), true),
             Some(MaxItemCountHint::Limit(1.try_into().unwrap())),
             false,
+            DEFAULT_MAX_GROUP_COUNT,
         )
         .unwrap();
         let first = unwrap_page(pull(&mut node).await);
@@ -989,8 +1197,14 @@ mod tests {
             }),
         ])
         .with_pending_error(gone_error_with_diagnostics());
-        let mut node =
-            GroupBy::new(Box::new(child), &info(Some("Count"), true), None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         let error = pull(&mut node).await.unwrap_err();
         assert_eq!(
             error.status(),
@@ -1003,8 +1217,14 @@ mod tests {
     #[tokio::test]
     async fn pending_error_handoff_poisoning_and_drained_child_errors() {
         let child = MockLeaf::with_pages(vec![]).with_pending_error(gone_error_with_diagnostics());
-        let mut node =
-            GroupBy::new(Box::new(child), &info(Some("Count"), true), None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         assert_eq!(
             node.take_pending_error()
                 .unwrap()
@@ -1017,8 +1237,14 @@ mod tests {
 
         let child = MockLeaf::with_pages(vec![page(json!([]), false), Ok(PageResult::Drained)])
             .with_pending_error(gone_error_with_diagnostics());
-        let mut node =
-            GroupBy::new(Box::new(child), &info(Some("Count"), true), None, false).unwrap();
+        let mut node = GroupBy::new_with_max_group_count(
+            Box::new(child),
+            &info(Some("Count"), true),
+            None,
+            false,
+            DEFAULT_MAX_GROUP_COUNT,
+        )
+        .unwrap();
         assert_eq!(
             pull(&mut node)
                 .await

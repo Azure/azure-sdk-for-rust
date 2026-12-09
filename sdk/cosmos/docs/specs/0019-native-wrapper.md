@@ -6,19 +6,14 @@
 > **Wraps:** [`azure_data_cosmos_driver`](https://github.com/Azure/azure-sdk-for-rust/tree/main/sdk/cosmos/azure_data_cosmos_driver) (Layer 1 — driver crate)
 > **Supersedes:** `azure_data_cosmos_native` (removed in PR [#4103](https://github.com/Azure/azure-sdk-for-rust/pull/4103), commit `ccf43caae`), which wrapped the high-level `azure_data_cosmos` SDK.
 >
-> **Implemented native 0.1 ABI:** The declaration sketches below predate the
-> flat request and counted-text migration. The generated
-> `sdk/cosmos/azure_data_cosmos_driver_native/include/azurecosmosdriver.h` is
-> authoritative. All caller-provided text now uses `cosmos_string_view_t`
-> (`data`, pointer-sized UTF-8 byte `len`), including region-array entries and
-> custom-header names/values. NULL/0 is optional-unset; non-NULL/0 is explicit
-> empty; required text rejects NULL except partition-key strings. NULL/nonzero
-> is invalid. Embedded NUL is preserved for partition keys and explicitly
-> rejected for all other text before parsing or normalization. Retained inputs
-> are copied before returning, including asynchronous submits. Output C strings
-> and the credential bridge's existing counted buffers are unchanged.
-> Binding examples and full allocation/array contracts are maintained in
-> `sdk/cosmos/azure_data_cosmos_driver_native/README.md`.
+> **Current native ABI: 0.4.0.** This document retains historical design
+> material; the generated
+> `sdk/cosmos/azure_data_cosmos_driver_native/include/azurecosmosdriver.h` and
+> `sdk/cosmos/azure_data_cosmos_driver_native/README.md` are authoritative for
+> the shipped ABI. Caller-provided text uses `cosmos_string_view_t`; inputs
+> retained by the wrapper are copied before the call returns, including
+> asynchronous submits. The feed-range sections below describe the current
+> counted-bound value API, not the earlier opaque-handle proposal.
 >
 > **Retained cursor:** `sdk/cosmos/docs/specs/0029-native-feed-cursor.md`
 > consolidates the unfinished pager design in Phase 8 and open questions 3, 4,
@@ -497,7 +492,7 @@ cosmos_status_code_t cosmos_<noun>_<verb>(
 );
 ```
 
-Used by: account / database / container / partition-key / feed-range / operation **builders** (no network), response and diagnostics **accessors** (in-memory only), `_free` functions, `_clone` functions. Same contract as the old wrapper: return value is a coarse status code, outputs go through `out_*` pointers, `options == NULL` means "use defaults". There is no `cosmos_call_context_t` argument — pre-flight rejections (NULL handle, bad UTF-8, etc.) are returned directly via the status code, and any rich error is written into an optional `cosmos_error_t **out_error` slot the function lists explicitly.
+Used by: account / database / container / partition-key / operation **builders** (no network), feed-range bound computation, response and diagnostics **accessors** (in-memory only), `_free` functions, and `_clone` functions for opaque handles. Same contract as the old wrapper: return value is a coarse status code, outputs go through `out_*` pointers, `options == NULL` means "use defaults". There is no `cosmos_call_context_t` argument — pre-flight rejections (NULL handle, bad UTF-8, etc.) are returned directly via the status code, and any rich error is written into an optional `cosmos_error_t **out_error` slot the function lists explicitly.
 
 **Pattern B — asynchronous submit (network-touching APIs):**
 
@@ -574,7 +569,7 @@ Rationale:
 | `cosmos_account_ref_t*`                              | `cosmos_account_ref_with_*`                                                                              | `cosmos_account_ref_free`                                                                             | Yes, via `cosmos_account_ref_clone` (cheap; new strong handle to the same `Arc`)               |
 | `cosmos_database_ref_t*` / `cosmos_container_ref_t*` | `cosmos_*_ref_create` from parent                                                                        | matching `_free`                                                                                      | Yes, via `cosmos_*_ref_clone` (cheap)                                                          |
 | `cosmos_partition_key_t*`                            | `cosmos_partition_key_builder_build` / `cosmos_partition_key_from_string`                                | `cosmos_partition_key_free`                                                                           | Yes, via `cosmos_partition_key_clone` (cheap)                                                  |
-| `cosmos_feed_range_t*`                               | `cosmos_feed_range_full` / `cosmos_feed_range_for_partition_key`                                         | `cosmos_feed_range_free`                                                                              | Yes, via `cosmos_feed_range_clone` (cheap; small `enum FeedRange` copy)                        |
+| `cosmos_feed_range_t` (by-value struct)              | Caller-constructed bounds, `cosmos_feed_range_for_partition_key`, or completion discovery                | No range destructor; caller manages its buffers, or frees the owning `storage` / completion (§4.6.4)  | Struct copies are shallow; backing bound bytes remain owned by their original owner            |
 | `cosmos_operation_t*`                                | `cosmos_operation_*` factory                                                                             | `cosmos_operation_free` (always safe — see §4.6 "Execute consumption" subsection)                     | No (move semantics on `execute`)                                                               |
 | `cosmos_response_t*`                                 | `cosmos_completion_take_response`                                                                        | `cosmos_response_free`                                                                                | No                                                                                             |
 | `cosmos_bytes_t*`                                    | `cosmos_response_into_body` / `cosmos_diagnostics_to_json`                                               | `cosmos_bytes_free(bytes)` (single-owner heap allocation; see §3.3)                                   | No (the underlying `bytes::Bytes` is internally refcounted but the FFI handle is single-owner) |
@@ -583,9 +578,9 @@ Rationale:
 
 `cosmos_driver_t` is **the** unit of cardinality. Each call to `cosmos_driver_get_or_create` for the same account endpoint returns the same underlying driver instance (the runtime caches them — see the cache-key discussion in §4.4). The FFI handle, however, is a distinct `Box<Arc<CosmosDriver>>` — freeing it only drops one `Arc` strong count.
 
-**Cloning is a refcount bump, not a deep copy.** The `_clone` functions on reference / partition-key / feed-range handles allocate a fresh FFI handle that aliases the same underlying `Arc<…>` (where one exists) or copies a small `Vec<PartitionKeyValue>` / `enum FeedRange` (for partition keys and feed ranges). Cloning never touches the network. Every successful `_clone` must be paired with a matching `_free`.
+**Cloning is a refcount bump, not a deep copy.** The `_clone` functions on reference and partition-key handles allocate a fresh FFI handle that aliases the same underlying `Arc<…>` (where one exists) or copies a small `Vec<PartitionKeyValue>`. Cloning never touches the network. Every successful `_clone` must be paired with a matching `_free`. `cosmos_feed_range_t` is not a handle and has no clone or free function; copying its struct does not copy or extend the lifetime of its bound buffers.
 
-**Immutability and thread-safety of value handles.** `cosmos_account_ref_t`, `cosmos_database_ref_t`, `cosmos_container_ref_t`, `cosmos_partition_key_t`, and `cosmos_feed_range_t` are **immutable post-build**. The wrapper exposes no mutator on these handles after the corresponding builder produced them. As a result, `_clone`, accessor reads, and `_free` of *distinct* FFI handles are race-free across threads without external locking — even when the clones alias the same underlying `Arc`. Two threads must still not concurrently `_free` the **same** FFI handle (that's a double-free, not a race).
+**Immutability and thread-safety of handles.** `cosmos_account_ref_t`, `cosmos_database_ref_t`, `cosmos_container_ref_t`, and `cosmos_partition_key_t` are immutable after construction. The wrapper exposes no mutator on these handles after the corresponding builder produced them. As a result, `_clone`, accessor reads, and `_free` of *distinct* FFI handles are race-free across threads without external locking — even when the clones alias the same underlying `Arc`. Two threads must still not concurrently `_free` the **same** FFI handle (that's a double-free, not a race). A feed-range value is caller-owned memory: keep its struct and both bound buffers readable and unchanged through submit; its struct copy alone provides no ownership or synchronization.
 
 ### 3.5 Error model
 
@@ -1236,7 +1231,7 @@ These behaviors are **not** new in this wrapper — they are the contract of the
 
 `PartitionKey` is a `Vec<PartitionKeyValue>` (`models/partition_key.rs:303`). The driver supports six logical value kinds — `String`, `Number`, `Bool`, `Null`, `Undefined`, and `Infinity` — but only the first five are reachable through the driver's **public** API. `Infinity` is documented as "used only internally for EPK boundary calculations" (`models/partition_key.rs:44`) and is `pub(crate)`; its predicate `is_infinity()` is also `pub(crate)`. The wrapper therefore exposes the five public variants and **does not** ship a `cosmos_partition_key_builder_append_infinity` in v1.
 
-If a host SDK needs to construct EPK upper-bound sentinels for cross-partition range queries — the only scenario where `Infinity` matters externally — that should arrive through `cosmos_feed_range_t` (§4.6.4) rather than through a partition-key builder, because EPK boundary construction is a feed-range concern, not a partition-key one. See §9 Q10 for the open question on whether to promote `Infinity` to `pub` in the driver vs. routing EPK boundaries entirely through the feed-range surface.
+If a host SDK needs to construct EPK upper-bound sentinels for cross-partition range queries — the only scenario where `Infinity` matters externally — it can provide bounds through `cosmos_feed_range_t` (§4.6.4) rather than through a partition-key builder, because EPK boundary construction is a feed-range concern, not a partition-key one. This resolves the earlier visibility question recorded in §9 Q10.
 
 ```c
 typedef struct cosmos_partition_key_builder cosmos_partition_key_builder_t;
@@ -1297,10 +1292,11 @@ pointer to `cosmos_operation_options_t` all ride on the one request struct.
 The wrapper validates the request, builds the driver's `CosmosOperation` +
 `OperationOptions` internally, and dispatches to the requested driver method.
 
-Reference *handles* (`cosmos_account_ref_t`, `cosmos_container_ref_t`, the
-partition-key and feed-range handles) remain opaque handles, not flat data:
-they wrap `Arc`-shared Rust state that cannot be safely round-tripped as plain
-`#[repr(C)]` bytes.
+Reference and partition-key *handles* (`cosmos_account_ref_t`,
+`cosmos_container_ref_t`, `cosmos_partition_key_t`) remain opaque handles, not
+flat data: they wrap Rust state that cannot be safely round-tripped as plain
+`#[repr(C)]` bytes. In contrast, `cosmos_feed_range_t` is a caller-constructible
+`#[repr(C)]` value whose two counted bound views are borrowed through submit.
 
 PATCH tracking controls are fields on the canonical 168-byte request. The
 native crate is still internal and pre-release, so no versioned request variant
@@ -1315,7 +1311,9 @@ and range-checked before dispatch — never transmuted) selects which driver
 inputs. Fields irrelevant to the chosen kind must be left NULL / sentinel —
 strict validation rejects mismatches with a `400 + COSMOS_SUB_STATUS_CLIENT_FFI_NULL_ARGUMENT` packed status.
 All pointer fields are borrowed for the duration of the submit call only; the
-wrapper copies what it needs before returning.
+wrapper copies what it needs before returning. `feed_range` points to a
+caller-owned `cosmos_feed_range_t` value, not an opaque handle; its two
+counted-bound buffers must also remain readable until submit returns.
 
 ```c
 typedef struct cosmos_operation_request_t {
@@ -1332,7 +1330,7 @@ typedef struct cosmos_operation_request_t {
     const cosmos_partition_key_t *partition_key;  /* item / read_all_items / batch */
     const cosmos_partition_key_component_t *partition_key_components;
     size_t partition_key_len;            /* inline components take precedence */
-    const cosmos_feed_range_t *feed_range; /* optional for query_items */
+    const cosmos_feed_range_t *feed_range; /* optional bounds value for feeds */
 
     const uint8_t *body;                /* NULL iff body_len == 0 */
     size_t body_len;
@@ -1407,9 +1405,11 @@ as they do for item bodies. A NULL `feed_range` on `QueryItems` targets the
 entire container (cross-partition).
 
 Partition keys are baked into the operation's underlying `ItemReference` at
-construction; there is no settable-partition-key mutator. The partition key /
-feed range / references in the request are **cloned** into the operation, so
-the caller retains ownership of its handles and must free each independently.
+construction; there is no settable-partition-key mutator. The partition key
+and references in the request are cloned into the operation, so the caller
+retains ownership of its handles and must free each independently. A supplied
+feed range is copied and validated into the driver's range value during
+submit; its caller-owned buffers may be released after submit returns.
 
 #### 4.6.2 `cosmos_operation_options_t`
 
@@ -1512,40 +1512,46 @@ The contract (shared by both entry points; full response / accessor surface in �
 5. **Retrying is just re-submitting** the same (or an adjusted) request; there
    is no per-operation builder state to rebuild.
 
-#### 4.6.4 FeedRange handle
+#### 4.6.4 Feed-range values and ownership
 
-A `QueryItems` request's `feed_range` field accepts a `cosmos_feed_range_t *` (NULL targets the entire container). The handle mirrors the driver's `FeedRange` type (`src/models/feed_range.rs`) and is exposed through a minimal builder. The surface matches the driver's **current public constructors** exactly; additional variants will be added as the driver's `FeedRange` grows.
+`cosmos_feed_range_t` is a caller-constructible value containing two counted
+`cosmos_string_view_t` bounds, `min_inclusive` and `max_exclusive`; it is not
+an opaque handle. No standalone native full-range constructor, parser,
+comparison helper, clone, or range destructor is exported. A host may construct
+the full range as `""..FF`. Bounds are even-length hexadecimal text; the empty
+minimum is a non-NULL view with length zero. Equal bounds denote a point; otherwise the
+range is half-open `[min, max)`. Comparisons ignore hexadecimal case and
+trailing zero bytes (for example, `3A00` and `3A0000` denote the same EPK).
 
-```c
-typedef struct cosmos_feed_range cosmos_feed_range_t;
+For partition-key-derived bounds, `cosmos_feed_range_for_partition_key`
+computes the range using the container's partition-key definition and fills a
+`cosmos_feed_range_owned_t { range, storage }`. The output must be writable and
+must not already own a buffer. The key must match the container's path count
+or be a nonempty MultiHash prefix; failure clears the output. `range` borrows
+from the single `cosmos_bytes_t` buffer in `storage`, laid out as `min\0max\0`;
+lengths exclude the terminators. Keep `storage` alive while using `range`, or copy the
+bound bytes first, then free `storage` exactly once with `cosmos_bytes_free`.
+Copying `cosmos_feed_range_owned_t` does not duplicate ownership.
 
-/* Entire EPK key space ("" .. FF) — mirrors FeedRange::full() at
- * src/models/feed_range.rs:89. Equivalent to passing NULL to
- * cosmos_operation_query_items. */
-cosmos_status_code_t cosmos_feed_range_full(cosmos_feed_range_t **out_fr);
+Feed-range discovery returns a borrowed `cosmos_feed_range_list_t` from
+`cosmos_completion_feed_ranges`. Its array and bound bytes are owned by the
+completion and remain valid until that completion is freed by
+`cosmos_completion_queue_free_completions`; copy any needed bounds first.
+Never free the list, entries, or bound strings separately.
 
-/* FeedRange for a single logical partition key — mirrors
- * FeedRange::for_partition(pk, &PartitionKeyDefinition) at
- * src/models/feed_range.rs:108. The driver requires the container's
- * partition-key definition to compute the effective-partition-key bounds;
- * the wrapper obtains it from `container.partition_key_definition()` so
- * callers do not have to plumb it manually. */
-cosmos_status_code_t cosmos_feed_range_for_partition_key(
-    const cosmos_container_ref_t *container,
-    const cosmos_partition_key_t *pk,
-    cosmos_feed_range_t **out_fr);
-
-cosmos_status_code_t cosmos_feed_range_clone(
-    const cosmos_feed_range_t *fr, cosmos_feed_range_t **out_clone);
-void                cosmos_feed_range_free(cosmos_feed_range_t *fr);
-```
-
-**Deferred to a future revision** (no driver-side public constructor today — tracked in §9 Q11):
-
-- A `FeedRange::new(min: EffectivePartitionKey, max: EffectivePartitionKey)` constructor exists on the driver (`feed_range.rs:71`) but takes a strongly-typed `EffectivePartitionKey`, not strings. The wrapper would need either a `cosmos_effective_partition_key_t` opaque type with `_from_hex` / `_min` / `_max` constructors, or a string-parsing helper on the driver side. Neither exists today, so `cosmos_feed_range_for_epk_range(min_hex, max_hex, ...)` is **not** part of v1.
-- The driver's internal `FeedRangeRepr` does **not** have a `PartitionKeyRangeId` variant — physical-partition routing happens at a different layer (PPAF/PPCB routing maps), not through `FeedRange`. The earlier draft's `cosmos_feed_range_for_partition_key_range(pkrange_id, ...)` is therefore **dropped** from v1.
-
-If a host SDK needs to resume a query from a continuation token (the typical EPK-range use case), the feed submit (`cosmos_submit_operation`) already covers that via the `continuation_token` round-trip on `cosmos_operation_request_t` — no `FeedRange` construction from the C side is required.
+For queries or change feeds, set `operation.feed_range` to a pointer to a
+`cosmos_feed_range_t` value. Keep the struct and both bound buffers readable
+through the synchronous submit call. Submit copies the bounds into the driver
+range, validates their counted UTF-8/hex form and ordering, and returns a
+preflight error for malformed or inverted bounds. Required bound views must
+be non-NULL; an empty minimum is represented by a non-NULL, zero-length view.
+The caller may release its buffers after submit returns. A range carries no
+logical partition-key identity: supply `operation.partition_key` or inline
+`partition_key_components` to target a logical key or prefix. Bounds and a
+partition key are mutually exclusive, even when they describe the same scope.
+With neither input, the operation targets the full range. Explicit
+equal-bound EPK ranges are rejected by query and change-feed planning;
+complete logical keys remain supported. Do not widen a rejected range.
 
 ### 4.7 Submission + response (`src/handles/response.rs`)
 
@@ -1984,8 +1990,8 @@ Each phase is independently shippable, has explicit acceptance criteria, and end
     with `cosmos_operation_options_default()`.
 - `cosmos_operation_request_t` includes PATCH tracking controls in its canonical
     168-byte layout.
-- `cosmos_feed_range_*` and partition-key helpers provide the opaque handles
-    referenced by a request.
+- `cosmos_feed_range_t` is a counted-bounds value in the request; partition-key
+    helpers provide the opaque handles referenced by it.
 
 **Done when:** Native Rust and C construction tests pin request sizes, field
 offsets, sentinel decoding, strict operation-kind validation, and conversion to
@@ -2060,10 +2066,8 @@ Each item below is independent; ship as feature-gated when ready.
 7. **ConnectionString parser ownership.** The driver's `ConnectionString` parser currently lives in `azure_data_cosmos`. If the wrapper wants to expose `cosmos_account_ref_from_connection_string(const char *cs, ...)`, do we mirror the parser in the wrapper (extra surface to maintain) or depend on the driver re-exporting the parser publicly?
 8. **Symbol stripping on release builds.** The old crate used `Box::into_raw` and friends. We may want `-Cstrip=symbols` on release builds; verify that doesn't trip up corrosion's debug-symbol discovery on Windows, or interact badly with backtrace capture (§6.4).
 9. **`cosmos_pager_t` continuation-token re-entry contract.** When a pager is freed mid-iteration, the caller may want to recreate it from a continuation token. Decide whether `cosmos_driver_submit_pager` takes an optional starting continuation token, or whether resumption is always operation-level via `cosmos_operation_with_continuation_token`. Resolve before Phase 8.
-10. **`PartitionKeyValue::Infinity` visibility.** The driver's `Infinity` variant is `pub(crate)` (`models/partition_key.rs:44`) and documented as "used only internally for EPK boundary calculations." §4.5 of this spec therefore does **not** ship `cosmos_partition_key_builder_append_infinity` in v1; EPK upper-bound construction is deferred to the feed-range surface (§4.6.4). Decide whether to (a) promote `Infinity` to `pub` in the driver with appropriate use-case documentation, or (b) keep it private and route every EPK-boundary use case through `cosmos_feed_range_*` constructors going forward. The choice affects whether language SDKs ever need a direct partition-key sentinel for boundary semantics; if (b), §4.5 stays as-is permanently.
-11. **`FeedRange` v1 constructor gaps.** §4.6.4 ships only the two driver-public constructors today (`FeedRange::full()` and `FeedRange::for_partition(...)`). Two construction shapes that callers may want are deferred because the driver does not expose them in a string-parseable form:
-    - **EPK-range construction.** `FeedRange::new(min: EffectivePartitionKey, max: EffectivePartitionKey)` exists on the driver (`feed_range.rs:71`) but takes strongly-typed EPK values, not strings. Decide whether to (a) wait for a driver-side `FeedRange::from_hex_range(min_hex, max_hex)` parser, or (b) add a `cosmos_effective_partition_key_t` opaque type to the wrapper with its own `_from_hex` / `_min` / `_max` constructors. Phase 8 (pager) is the natural forcing function — if continuation-token resumption is operation-level (Q9 option B), this gap may never bite.
-    - **Physical-partition-range targeting.** The driver's `FeedRangeRepr` has no `PartitionKeyRangeId` variant; PKRangeId-keyed routing happens elsewhere (PPAF/PPCB). Decide whether host SDKs that want explicit physical-partition pinning should drive that through some other surface, or whether the driver should grow a `FeedRange::for_partition_key_range_id(pkrange_id)` constructor that the wrapper can mirror.
+10. **`PartitionKeyValue::Infinity` visibility (historical question; EPK bounds are now caller-constructible).** The driver's `Infinity` variant remains `pub(crate)` and is used internally for EPK boundary calculations. The earlier opaque-handle proposal deferred EPK upper-bound construction to feed-range constructors. The shipped ABI instead accepts counted EPK bounds in `cosmos_feed_range_t`, so host SDKs do not need an `Infinity` partition-key value.
+11. **Physical-partition-range targeting.** The current feed-range value represents effective partition-key bounds; it does not select a physical partition by `PartitionKeyRangeId`. The driver routes physical partitions elsewhere. Decide whether host SDKs need a separate explicit physical-partition targeting surface, or whether existing routing is sufficient.
 12. **Multi-consumer (MPMC) `cosmos_cq_t`.** §3.1.2 / §3.1.3 ship the queue as multi-producer / single-consumer in v1, with the explicit workaround of "one queue per consumer" for work-stealing. Decide whether a future revision promotes the queue to MPMC (internal lock around the consumer side; lets host SDKs spin N receive-loop threads against one queue) or keeps the v1 contract permanently. The decision affects whether `cosmos_cq_wait` ever needs a fairness / batching mode and whether per-completion ordering across consumers needs to be specified.
 13. **On-demand cancellation in the driver.** §3.6.3 records that the wrapper does not support on-demand cancellation: `CosmosDriver::execute_operation` / `execute_singleton_operation` / `execute_plan` accept no cancel signal, and the wrapper's only way to stop a request (dropping the future) would discard the partial `DiagnosticsContext`. The driver already stops a request and keeps its diagnostics when its deadline elapses; extending that path to accept an external cancel signal would let the wrapper offer on-demand cancellation that still carries diagnostics, reusing the reserved values (`COSMOS_COMPLETION_OUTCOME_CANCELLED = 2`, `_STATE_CANCELLED = 3`, sub-status `20360`). Decide whether/when to make this driver change. Until then, callers bound how long an operation runs with the deadline-based `end_to_end_timeout_ms`, which resolves as an ordinary diagnostics-carrying `Err`.
 14. **Pager ownership: wrapper-side vs. driver-side.** §4.7 documents that `cosmos_pager_t` is a wrapper-owned opaque type built on top of `(OperationPlan, execute_plan)`, because the driver crate has no `Pager` / `PageStream` type. Two consequences: (a) the wrapper has to keep the originating `CosmosDriver` Arc-cloned for the pager's lifetime so `execute_plan` can re-enter the driver per page, and (b) any host SDK that wants prefetched/pipelined pages has to issue multiple pagers because a single `cosmos_pager_t` is strictly sequential. Decide whether to (i) keep the wrapper-side pager as the long-term contract, (ii) push for a driver-side `Pager` type that owns the `OperationPlan` and exposes `async fn next_page()` (cleaner ownership, opens the door to driver-side prefetch), or (iii) wait for the streaming-feed redesign tracked elsewhere. Resolve before Phase 8 ships.
@@ -2208,7 +2212,7 @@ Each item below is independent; ship as feature-gated when ready.
 
     Open sub-questions: (a) flag-bit layout — bitmask (proposed) or `Option<>`-style sentinel (e.g. `UINT32_MAX` means "unset")? Bitmask is more compact and avoids "is this a real value or a sentinel?" ambiguity for fields whose valid range includes the sentinel. (b) ABI evolution — `struct_size_bytes` + appended-field rule (proposed) or v2/v3 versioned structs? The size-prefix rule is forward-compatible without requiring host-SDK recompiles, but requires every wrapper-side reader to bounds-check. (c) string lifetime — caller-owned for the duration of the synchronous `cosmos_driver_submit` call (and the wrapper copies into the operation's `OperationOptions`), matching the §3.3 rule for `cosmos_bytes_view_t`. (d) preserve the builder API as a convenience for non-hot-path startup options (driver init) — yes; `cosmos_driver_options_builder_*` stays as-is because it fires once per process. (e) timing — Phase 5 currently freezes the builder API; if the flat struct is the desired contract, Phase 5 should ship the flat struct **instead of** the builder, not in addition (decide before Phase 5 starts to avoid ABI churn).
 
-20. **Handle table for value-type references.** §3.4 documents that `cosmos_account_ref_t*` / `cosmos_database_ref_t*` / `cosmos_container_ref_t*` / `cosmos_partition_key_t*` / `cosmos_feed_range_t*` are heap-allocated handles, and §3.4 (post-#14 revision) notes they're immutable post-build so concurrent reads / clones / frees of **distinct** FFI handles are race-free. Ashley (review comments #5 and #6) flagged a remaining ergonomic / safety concern: nothing in the C ABI prevents a caller from copying a `cosmos_account_ref_t*` value (a raw pointer) around their codebase, leading to (a) double-free if two copies are both `_free`'d, (b) use-after-free if one copy is `_free`'d while another is in use, and (c) (for any future stack-allocated value handles) dangling pointers from value moves. The proposed mitigation is a **handle table**: the wrapper stores `Arc<…>`s in a process-global slab, and the C ABI hands out **integer indices** (`uint64_t handle_id` plus a generation counter to detect use-after-free) instead of raw pointers:
+20. **Handle table for opaque reference handles.** §3.4 documents that `cosmos_account_ref_t*` / `cosmos_database_ref_t*` / `cosmos_container_ref_t*` / `cosmos_partition_key_t*` are opaque handles. Ashley (review comments #5 and #6) flagged a remaining ergonomic / safety concern: nothing in the C ABI prevents a caller from copying a `cosmos_account_ref_t*` value (a raw pointer) around their codebase, leading to (a) double-free if two copies are both `_free`'d and (b) use-after-free if one copy is `_free`'d while another is in use. The proposed mitigation is a **handle table**: the wrapper stores `Arc<…>`s in a process-global slab, and the C ABI hands out **integer indices** (`uint64_t handle_id` plus a generation counter to detect use-after-free) instead of raw pointers:
 
     ```c
     typedef uint64_t cosmos_handle_id_t;   /* low 48 bits: slab slot; high 16 bits: generation */
@@ -2226,7 +2230,7 @@ Each item below is independent; ship as feature-gated when ready.
 
     Trade-offs: (+) catches double-free / use-after-free / accidental pointer-copy aliasing without UB. (+) opens the door to stack-allocated value types in the future (the C side never sees the heap address). (−) every wrapper API call pays a slab lookup (one branch + one indirection — small but not zero, and harder to inline across the FFI boundary than a direct pointer deref). (−) doubles the number of APIs the wrapper has to expose during the transition (`_h` variants alongside the existing pointer variants), or breaks ABI by switching the whole surface over. (−) the slab is a process-global mutable shared structure — needs sharded RwLock or lock-free design to avoid becoming the FFI bottleneck.
 
-    Decide whether to (a) ship the v1 pointer-based surface (current spec) and add `_h` variants in a future revision if real-world use shows pointer-aliasing bugs in host SDKs, (b) switch the entire reference / partition-key / feed-range surface to handle-IDs in v1 (one-time ABI churn but cleaner long-term), or (c) hybrid — pointer-based for handles whose lifetime is single-owner-and-short (operations, completions, errors), handle-table for value types that callers might naturally want to copy around (`cosmos_account_ref_t`, `cosmos_partition_key_t`). Resolve before Phase 3 freezes the reference API.
+    Decide whether to (a) keep the current pointer-based opaque-handle surface and add `_h` variants in a future revision if real-world use shows pointer-aliasing bugs in host SDKs, (b) switch all opaque reference / partition-key handles to handle IDs in a future ABI revision, or (c) use a hybrid. `cosmos_feed_range_t` is already a caller-owned value, not part of this handle-table question.
 
 ---
 

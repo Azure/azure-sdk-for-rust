@@ -10,6 +10,7 @@
 use crate::{
     clock::Clock,
     diagnostics::{DiagnosticsContextBuilder, PipelineKind, RequestSentStatus, TransportSecurity},
+    driver::routing::partition_key_range_id::PartitionKeyRangeId,
     models::Credential,
     pipeline::{
         transport::{
@@ -21,6 +22,7 @@ use crate::{
     },
 };
 use azure_core::http::headers::HeaderValue;
+use std::sync::OnceLock;
 
 pub(crate) mod adaptive_transport;
 mod authorization;
@@ -35,6 +37,8 @@ mod dispatch;
 mod fault_injection;
 mod gateway_v2;
 pub(crate) mod http_client_factory;
+#[cfg(feature = "__internal_transport_observer")]
+pub mod observer;
 pub(crate) mod recovery;
 mod request;
 pub(crate) mod request_signing;
@@ -79,6 +83,7 @@ pub(crate) async fn execute(
     config: &TransportPipelineConfig<'_>,
     services: &TransportPipelineServices<'_>,
     diagnostics: &mut DiagnosticsContextBuilder,
+    response_range: Option<&OnceLock<PartitionKeyRangeId>>,
 ) -> TransportResult {
     let mut progress = TransportRetryProgress::default();
     loop {
@@ -105,6 +110,13 @@ pub(crate) async fn execute(
         };
         diagnostics::start_transport(&mut request_diagnostics);
 
+        #[cfg(feature = "__internal_transport_observer")]
+        let prepared = observer::attach_context(
+            prepared,
+            &request,
+            progress.execution_context(request.execution_context),
+        );
+
         #[cfg(feature = "fault_injection")]
         let (prepared, collector) = fault_injection::attach_collector(
             prepared,
@@ -129,6 +141,14 @@ pub(crate) async fn execute(
             Err(error) => error.result(),
         };
         tracing::debug!(outcome = ?result.outcome, "transport request complete");
+        if let (Some(response_range), Some(id)) = (
+            response_range,
+            result
+                .cosmos_headers()
+                .and_then(|headers| headers.partition_key_range_id.as_ref()),
+        ) {
+            response_range.get_or_init(|| id.clone().into());
+        }
 
         match outcome {
             Ok(result) => return result,

@@ -30,9 +30,8 @@
 //! method.
 //!
 //! Reference *handles* (`cosmos_account_ref_t`, `cosmos_container_ref_t`, …)
-//! and the partition-key / feed-range handles are still handles, not flat
-//! data: they wrap `Arc`-shared Rust state that cannot be safely round-
-//! tripped as plain `#[repr(C)]` bytes.
+//! and partition-key handles retain Rust state. Feed ranges are caller-owned
+//! bounds values, copied and validated synchronously before submit returns.
 
 use crate::string::{optional_text, required_text, validate_array, CosmosStringView};
 use std::collections::HashMap;
@@ -48,9 +47,9 @@ use azure_data_cosmos_driver::options::{
 };
 use azure_data_cosmos_driver::{
     models::{
-        ActivityId, ContainerReference, ContinuationToken, CosmosOperation, ItemReference,
-        MaxItemCountHint, OperationType, PartitionKey, PatchInstructions, PatchTrackingId,
-        Precondition, SessionToken,
+        ActivityId, ContainerReference, ContinuationToken, CosmosOperation, FeedRange,
+        ItemReference, MaxItemCountHint, OperationType, PartitionKey, PatchInstructions,
+        PatchTrackingId, Precondition, SessionToken,
     },
     options::PlanOptions,
 };
@@ -59,7 +58,7 @@ use crate::account_ref::AccountRefHandle;
 use crate::container_ref::ContainerRefHandle;
 use crate::database_ref::DatabaseRefHandle;
 use crate::error::CosmosErrorCode;
-use crate::feed_range::FeedRangeHandle;
+use crate::feed_range::CosmosFeedRange;
 use crate::options_snapshot::OperationOptionsSnapshot;
 use crate::partition_key::{CosmosPartitionKeyComponent, PartitionKeyHandle};
 
@@ -831,6 +830,8 @@ impl CosmosPreconditionKind {
 /// `400` / `CLIENT_FFI_NULL_ARGUMENT`).
 ///
 /// All pointers are borrowed for the duration of the submit call only.
+/// This unversioned record requires matching native 0.4.0 bindings. Hosts must
+/// verify the exact library version and artifact hash before passing range values.
 #[repr(C)]
 pub struct CosmosOperationRequest {
     /// Which operation to build, encoded as a [`CosmosOperationKind`]
@@ -852,9 +853,9 @@ pub struct CosmosOperationRequest {
     /// kinds; otherwise NULL.
     pub resource_link: CosmosStringView,
 
-    /// Partition key handle. Required for item-scope, `read_all_items`, `batch`,
-    /// and `delete_by_partition_key` (unless the inline `partition_key_components`
-    /// array is supplied instead); otherwise NULL.
+    /// Partition key handle. Required for item operations, `read_all_items`, `batch`, and
+    /// `delete_by_partition_key` unless `partition_key_components` is supplied instead.
+    /// Optional for queries and change feeds to retain logical scope.
     pub partition_key: *const PartitionKeyHandle,
     /// Inline partition-key components, assembled by the host in one array so
     /// no separate partition-key construction call is needed. When
@@ -865,8 +866,10 @@ pub struct CosmosOperationRequest {
     /// Number of elements in `partition_key_components`. `0` = use the
     /// `partition_key` handle instead.
     pub partition_key_len: usize,
-    /// Feed range handle. Optional for `query_items`; otherwise NULL.
-    pub feed_range: *const FeedRangeHandle,
+    /// Borrowed bounds for queries and change feeds, copied and validated before submit returns.
+    /// NULL with no partition key targets the full range. Bounds and a partition key
+    /// are mutually exclusive, even when they describe the same scope.
+    pub feed_range: *const CosmosFeedRange,
 
     /// Pointer to the first byte of the request body, borrowed for the
     /// duration of the submit call. NULL iff `body_len == 0` ("no body"). The
@@ -1144,18 +1147,9 @@ unsafe fn build_operation(
         }
         K::CosmosOperationKindQueryItems => {
             let container = require_container(req)?;
-            // The driver requires an explicit target for partitioned operations.
-            let feed_range = if req.feed_range.is_null() {
-                Some(azure_data_cosmos_driver::models::FeedRange::full())
-            } else {
-                Some(
-                    FeedRangeHandle::from_ptr(req.feed_range)
-                        .ok_or(CosmosErrorCode::CosmosErrorCodeInvalidArgument)?
-                        .inner
-                        .clone(),
-                )
-            };
-            CosmosOperation::query_items(container, feed_range)
+            // SAFETY: all borrowed request fields remain live during conversion.
+            let range = unsafe { request_feed_range(req, &container)? };
+            CosmosOperation::query_items(container, Some(range))
         }
         K::CosmosOperationKindBatch => {
             let container = require_container(req)?;
@@ -1403,6 +1397,34 @@ fn require_partition_key(req: &CosmosOperationRequest) -> Result<PartitionKey, C
     let inner = PartitionKeyHandle::from_ptr(req.partition_key)
         .ok_or(CosmosErrorCode::CosmosErrorCodeInvalidArgument)?;
     Ok(inner.inner.clone())
+}
+
+/// Resolves mutually exclusive explicit bounds or a logical key.
+///
+/// # Safety
+/// The request's range and partition-key inputs must remain readable for this call.
+pub(crate) unsafe fn request_feed_range(
+    req: &CosmosOperationRequest,
+    container: &ContainerReference,
+) -> Result<FeedRange, CosmosErrorCode> {
+    let has_key = !req.partition_key.is_null() || req.partition_key_len > 0;
+    if !req.feed_range.is_null() && has_key {
+        return Err(CosmosErrorCode::CosmosErrorCodeInvalidOptionValue);
+    }
+    validate_array(req.partition_key_components, req.partition_key_len)?;
+    // SAFETY: a non-NULL range points to a readable caller-owned value.
+    let bounds = unsafe { req.feed_range.as_ref() }
+        // SAFETY: the caller keeps the range's counted views readable.
+        .map(|range| unsafe { range.to_driver() })
+        .transpose()?;
+    if has_key {
+        Ok(FeedRange::for_partition(
+            require_partition_key(req)?,
+            container.partition_key_definition(),
+        ))
+    } else {
+        Ok(bounds.unwrap_or_else(FeedRange::full))
+    }
 }
 
 /// Builds an [`ItemReference`] from `container` + `partition_key` + `item_id`,

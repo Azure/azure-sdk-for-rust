@@ -263,8 +263,14 @@ pub(crate) fn parse_request(request: &Request) -> ParsedRequest {
     let binary_response = headers
         .get_optional_str(&SUPPORTED_SERIALIZATION_FORMATS)
         .map(|v| {
-            v.split(',')
-                .any(|fmt| fmt.trim().eq_ignore_ascii_case("CosmosBinary"))
+            // A token may carry `+feature` suffixes (e.g. the .NET SDK sends
+            // `CosmosBinary+Base64Strings+NumberArrays+UInt64`); only the base
+            // format name before the first `+` selects the encoding.
+            v.split(',').any(|fmt| {
+                fmt.split('+')
+                    .next()
+                    .is_some_and(|base| base.trim().eq_ignore_ascii_case("CosmosBinary"))
+            })
         })
         .unwrap_or(false);
 
@@ -888,6 +894,41 @@ mod tests {
             assert!(
                 parse_request(&req).binary_response,
                 "value {value:?} should negotiate a binary response",
+            );
+        }
+    }
+
+    #[test]
+    fn binary_response_detects_feature_qualified_cosmosbinary() {
+        // The .NET SDK appends `+feature` flags to the format token; the base
+        // format must still negotiate a binary response.
+        for value in [
+            "CosmosBinary+Base64Strings+NumberArrays+UInt64",
+            "JsonText, cosmosbinary+UInt64",
+            " CosmosBinary +NumberArrays",
+        ] {
+            let mut req = make_request("GET", "/dbs/mydb/colls/mycoll/docs/doc1");
+            insert_header(&mut req, SUPPORTED_SERIALIZATION_FORMATS.clone(), value);
+            assert!(
+                parse_request(&req).binary_response,
+                "value {value:?} should negotiate a binary response",
+            );
+        }
+    }
+
+    #[test]
+    fn binary_response_rejects_non_binary_base_formats() {
+        for value in [
+            "JsonText+UInt64",
+            "CosmosBinaryX+UInt64",
+            "NotCosmosBinary",
+            "JsonText,UInt64+CosmosBinary",
+        ] {
+            let mut req = make_request("GET", "/dbs/mydb/colls/mycoll/docs/doc1");
+            insert_header(&mut req, SUPPORTED_SERIALIZATION_FORMATS.clone(), value);
+            assert!(
+                !parse_request(&req).binary_response,
+                "value {value:?} must not negotiate a binary response",
             );
         }
     }

@@ -93,7 +93,7 @@ impl RuntimeContext {
         // perform network I/O (per-account network probes happen lazily
         // inside `get_or_create_driver`) so blocking the FFI
         // thread here is bounded by local TLS + machine-ID work.
-        let driver = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tokio.block_on(async move { builder.build().await })
         }))
         .map_err(|_| {
@@ -108,8 +108,15 @@ impl RuntimeContext {
                     .with_message("driver runtime construction panicked")
                     .build(),
             )
-        })?
-        .map_err(RuntimeBuildError::Driver)?;
+        })
+        .and_then(|result| result.map_err(RuntimeBuildError::Driver));
+        let driver = match result {
+            Ok(driver) => driver,
+            Err(error) => {
+                tokio.shutdown_background();
+                return Err(error);
+            }
+        };
 
         Ok(Arc::into_raw(Arc::new(RuntimeContext {
             tokio: ManuallyDrop::new(tokio),

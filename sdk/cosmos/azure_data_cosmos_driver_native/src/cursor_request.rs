@@ -6,8 +6,9 @@
 use crate::{
     container_ref::ContainerRefHandle,
     error::CosmosErrorCode,
-    feed_range::FeedRangeHandle,
-    op_request::{build_request_with_operation, BuiltRequest, CosmosOperationRequest},
+    op_request::{
+        build_request_with_operation, request_feed_range, BuiltRequest, CosmosOperationRequest,
+    },
     string::{optional_text, CosmosStringView},
 };
 use azure_data_cosmos_driver::models::{ChangeFeedStartFrom, CosmosOperation};
@@ -18,9 +19,9 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 pub struct CosmosCursorRequest {
     /// Readable input size, including any zero-filled extension bytes.
     pub struct_size_bytes: u32,
-    /// Must be 1.
+    /// Must be 2. Version 1 used opaque feed-range handles and is rejected.
     pub abi_version: u32,
-    /// Frozen legacy common fields; `kind` must be zero for change feeds.
+    /// Common fields with value-based feed ranges; `kind` must be zero for change feeds.
     pub operation: CosmosOperationRequest,
     /// 0: common query/read kind; 1: LatestVersion; 2: AllVersionsAndDeletes.
     pub change_feed_mode: u32,
@@ -42,7 +43,7 @@ pub extern "C" fn cosmos_cursor_request_init(out: *mut CosmosCursorRequest) {
     unsafe {
         out.write(CosmosCursorRequest {
             struct_size_bytes: std::mem::size_of::<CosmosCursorRequest>() as u32,
-            abi_version: 1,
+            abi_version: 2,
             operation: std::mem::zeroed(),
             change_feed_mode: 0,
             start_from: 0,
@@ -72,7 +73,7 @@ pub(crate) unsafe fn build_cursor_request(
     // SAFETY: the prefix is readable, as checked above.
     let version = unsafe { std::ptr::addr_of!((*input).abi_version).read() };
     let known_size = std::mem::size_of::<CosmosCursorRequest>();
-    if version != 1 || size < known_size || size > isize::MAX as usize {
+    if version != 2 || size < known_size || size > isize::MAX as usize {
         return Err(invalid);
     }
     // SAFETY: caller guarantees the declared size is readable.
@@ -106,16 +107,8 @@ pub(crate) unsafe fn build_cursor_request(
                 .ok_or(CosmosErrorCode::CosmosErrorCodeInvalidArgument)?
                 .inner
                 .clone();
-            let range = if common.feed_range.is_null() {
-                Some(azure_data_cosmos_driver::models::FeedRange::full())
-            } else {
-                Some(
-                    FeedRangeHandle::from_ptr(common.feed_range)
-                        .ok_or(CosmosErrorCode::CosmosErrorCodeInvalidArgument)?
-                        .inner
-                        .clone(),
-                )
-            };
+            // SAFETY: input bounds and key fields remain live for this conversion.
+            let range = Some(unsafe { request_feed_range(common, &container)? });
             let operation = if request.change_feed_mode == 1 {
                 CosmosOperation::change_feed(container, range)
             } else {

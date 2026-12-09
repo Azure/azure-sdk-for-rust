@@ -242,7 +242,8 @@ asks for it, so the expensive JSON step is never paid on a metrics-only or span-
 
 ### 6.1 UTC timestamps
 
-The string representation emits RFC 3339 UTC timestamps with fixed millisecond precision:
+The string representation emits RFC 3339 UTC timestamps using `azure_core::time::rfc3339`,
+which writes only the significant fractional-second digits (up to nanoseconds):
 
 | Record | Timestamp fields |
 | --- | --- |
@@ -252,8 +253,10 @@ The string representation emits RFC 3339 UTC timestamps with fixed millisecond p
 | Compacted retry-run rollup | `first_start_time_utc`, `last_start_time_utc` |
 
 `DiagnosticsContext::start_time()`, `RequestDiagnostics::start_time()`, and
-`RequestEvent::timestamp_utc()` return the captured `SystemTime` without the JSON precision
-reduction. Existing `Instant` getters and monotonic duration measurements remain unchanged.
+`RequestEvent::timestamp_utc()` return the captured UTC time as
+`azure_core::time::OffsetDateTime`, as do the public
+`CompactedRun::first_start_time_utc` and `last_start_time_utc` fields. Existing `Instant`
+getters and monotonic duration measurements remain unchanged.
 
 The driver captures one `(Instant, SystemTime)` anchor per operation and derives attempt
 and event times from their monotonic offsets. Hedge legs share the parent's anchor.

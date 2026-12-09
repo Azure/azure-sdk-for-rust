@@ -26,8 +26,7 @@ use crate::{
         pipeline::{
             hedge_budget::HedgeBudget,
             operation_pipeline::{
-                deadline_signal, operation_allows_automatic_session_token_resolution,
-                read_consistency_strategy_for_operation, ContainerRecreationRecoveryOutcome,
+                deadline_signal, ContainerRecreationRecoveryOutcome,
                 ContainerRecreationRecoveryTracker, OperationOverrides, RegionPin,
             },
         },
@@ -44,11 +43,9 @@ use crate::{
     },
     options::{
         ConnectionPoolOptions, DriverOptions, OperationOptions, OperationOptionsView,
-        PartitionTopologyCacheMode, PlanOptions, ReadConsistencyStrategy,
-        ResolvedThroughputControl, ThrottlingRetryOptions,
+        PartitionTopologyCacheMode, PlanOptions, ResolvedThroughputControl, ThrottlingRetryOptions,
     },
     pipeline::transport::{
-        is_operation_supported_by_gateway_v2,
         recovery::{
             ThrottleRetryPolicy, ThrottleRetryProgress, METADATA_MAX_PER_RETRY_DELAY,
             METADATA_MAX_THROTTLE_ATTEMPTS, METADATA_MAX_THROTTLE_WAIT,
@@ -594,6 +591,10 @@ impl CosmosDriver {
         config
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "metadata probes need transport, client identity and retry policy"
+    )]
     async fn fetch_account_properties_with_version(
         runtime: &CosmosDriverRuntime,
         http_client_factory: &Arc<
@@ -601,6 +602,7 @@ impl CosmosDriver {
         >,
         account: &AccountReference,
         version: TransportHttpVersion,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
         throttling: Option<&ThrottlingRetryOptions>,
@@ -612,7 +614,7 @@ impl CosmosDriver {
             version,
             &endpoint,
         )?;
-        let user_agent = Self::user_agent_header(runtime.user_agent());
+        let user_agent = Self::user_agent_header(user_agent);
         let props = Self::fetch_account_properties_with_transport(
             runtime,
             &metadata_transport,
@@ -641,12 +643,13 @@ impl CosmosDriver {
         override_http_client_factory: Option<
             &Arc<dyn crate::pipeline::transport::http_client_factory::HttpClientFactory>,
         >,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
         throttling: Option<&ThrottlingRetryOptions>,
     ) -> crate::error::Result<super::cache::AccountProperties> {
         let endpoint = AccountEndpoint::from(account);
-        let user_agent = Self::user_agent_header(runtime.user_agent());
+        let user_agent = Self::user_agent_header(user_agent);
 
         let metadata_transport = if let Some(factory) = override_http_client_factory {
             // Bootstrap with driver-specific fault-injecting factory:
@@ -694,15 +697,19 @@ impl CosmosDriver {
             dyn crate::pipeline::transport::http_client_factory::HttpClientFactory,
         >,
         account: &AccountReference,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
+        throttling: &ThrottlingRetryOptions,
     ) -> crate::error::Result<(TransportHttpVersion, super::cache::AccountProperties)> {
         match Self::fetch_initial_account_properties_for_endpoint(
             runtime,
             http_client_factory,
             account,
+            user_agent,
             client_id,
             fault_injection_enabled,
+            throttling,
         )
         .await
         {
@@ -720,8 +727,10 @@ impl CosmosDriver {
                         runtime,
                         http_client_factory,
                         &backup_account,
+                        user_agent,
                         client_id,
                         fault_injection_enabled,
+                        throttling,
                     )
                     .await
                     {
@@ -760,8 +769,10 @@ impl CosmosDriver {
             dyn crate::pipeline::transport::http_client_factory::HttpClientFactory,
         >,
         account: &AccountReference,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
+        throttling: &ThrottlingRetryOptions,
     ) -> crate::error::Result<(TransportHttpVersion, super::cache::AccountProperties)> {
         if !runtime.connection_pool().is_http2_allowed() {
             // User explicitly disabled HTTP/2 — skip the probe.
@@ -770,9 +781,10 @@ impl CosmosDriver {
                 http_client_factory,
                 account,
                 TransportHttpVersion::Http11,
+                user_agent,
                 client_id,
                 fault_injection_enabled,
-                None,
+                Some(throttling),
             )
             .await?;
             return Ok((TransportHttpVersion::Http11, props));
@@ -788,9 +800,10 @@ impl CosmosDriver {
             } else {
                 None
             },
+            user_agent,
             client_id,
             fault_injection_enabled,
-            None,
+            Some(throttling),
         )
         .await
         {
@@ -819,9 +832,10 @@ impl CosmosDriver {
                     http_client_factory,
                     account,
                     TransportHttpVersion::Http11,
+                    user_agent,
                     client_id,
                     fault_injection_enabled,
-                    None,
+                    Some(throttling),
                 )
                 .await?;
                 Ok((TransportHttpVersion::Http11, props))
@@ -1199,6 +1213,8 @@ impl CosmosDriver {
             timeout: None,
             #[cfg(feature = "fault_injection")]
             evaluation_collector: None,
+            #[cfg(feature = "__internal_transport_observer")]
+            observer_context: None,
         };
         cosmos_headers::apply_cosmos_headers(&mut request, user_agent, client_id);
         request.headers.insert(
@@ -1326,6 +1342,7 @@ impl CosmosDriver {
                     transport_holder,
                     current_version,
                     &endpoint,
+                    user_agent,
                     client_id,
                     fault_injection_enabled,
                     throttling,
@@ -1342,6 +1359,7 @@ impl CosmosDriver {
                     current_version,
                     &endpoint,
                     error,
+                    user_agent,
                     client_id,
                     fault_injection_enabled,
                     throttling,
@@ -1477,6 +1495,7 @@ impl CosmosDriver {
         transport_holder: &Arc<ArcSwap<CosmosTransport>>,
         current_version: TransportHttpVersion,
         endpoint: &AccountEndpoint,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
         throttling: Option<&ThrottlingRetryOptions>,
@@ -1496,6 +1515,7 @@ impl CosmosDriver {
             } else {
                 None
             },
+            user_agent,
             client_id,
             fault_injection_enabled,
             throttling,
@@ -1548,6 +1568,7 @@ impl CosmosDriver {
         current_version: TransportHttpVersion,
         endpoint: &AccountEndpoint,
         error: crate::error::CosmosError,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
         throttling: Option<&ThrottlingRetryOptions>,
@@ -1572,6 +1593,7 @@ impl CosmosDriver {
                 http_client_factory,
                 account,
                 fallback_version,
+                user_agent,
                 client_id,
                 fault_injection_enabled,
                 throttling,
@@ -1815,6 +1837,18 @@ impl CosmosDriver {
             {
                 Arc::clone(runtime.http_client_factory())
             }
+        };
+        #[cfg(feature = "__internal_transport_observer")]
+        let http_client_factory: Arc<
+            dyn crate::pipeline::transport::http_client_factory::HttpClientFactory,
+        > = match options.transport_observer() {
+            Some(observer) => Arc::new(
+                crate::pipeline::transport::observer::ObservingHttpClientFactory::new(
+                    http_client_factory,
+                    Arc::clone(observer),
+                ),
+            ),
+            None => http_client_factory,
         };
 
         // Shared transport holder — used by both the driver and the refresh callback.
@@ -2115,6 +2149,15 @@ impl CosmosDriver {
         ))
     }
 
+    /// Returns the continuous backup flag from cached account discovery, without fetching it again.
+    #[cfg(feature = "__internal_in_memory_emulator")]
+    #[doc(hidden)]
+    pub async fn cached_continuous_backup_enabled_for_testing(&self) -> Option<bool> {
+        let endpoint = AccountEndpoint::from(self.options.account());
+        let props = self.runtime.account_metadata_cache().get(&endpoint).await?;
+        Some(props.continuous_backup_enabled)
+    }
+
     /// Returns the runtime.
     pub fn runtime(&self) -> &CosmosDriverRuntime {
         &self.runtime
@@ -2313,12 +2356,21 @@ impl CosmosDriver {
                 false
             }
         };
+        let defaults = OperationOptions::default();
+        let view = self.operation_options_view(&defaults);
+        let throttling = view.throttling_retry_options();
+        let throttling = ThrottlingRetryOptions {
+            max_retry_count: throttling.max_retry_count().copied(),
+            max_retry_wait_time: throttling.max_retry_wait_time().copied(),
+        };
         let (negotiated_version, properties) = Self::fetch_initial_account_properties(
             &self.runtime,
             &self.http_client_factory,
             account,
+            &self.user_agent,
             &self.client_id,
             fault_injection_enabled,
+            &throttling,
         )
         .await?;
 
@@ -2635,7 +2687,7 @@ impl CosmosDriver {
             .cloned()
     }
 
-    /// Loads the routing map needed for session-token resolution before planning.
+    /// Loads session topology without masking failed refreshes with a cached map.
     ///
     /// The lookup remains bounded by the operation's absolute deadline.
     pub(crate) async fn load_session_token_routing_map(
@@ -2643,10 +2695,11 @@ impl CosmosDriver {
         container: &ContainerReference,
         operation_options: OperationOptions,
         absolute_deadline: Option<Instant>,
+        force_refresh: bool,
     ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
-        let lookup = self.pk_range_cache.try_lookup_shared(
+        let lookup = self.pk_range_cache.try_lookup_shared_for_session(
             container,
-            false,
+            force_refresh,
             self.pk_range_page_fetcher(operation_options, absolute_deadline),
             absolute_deadline,
         );
@@ -3638,7 +3691,7 @@ impl CosmosDriver {
     async fn uses_cache_only_topology(
         &self,
         operation: &CosmosOperation,
-        options: &OperationOptions,
+        _options: &OperationOptions,
     ) -> bool {
         if self
             .options
@@ -3668,84 +3721,8 @@ impl CosmosDriver {
             return false;
         }
 
-        let explicit_session_token = operation.request_headers().session_token.is_some()
-            || options.custom_headers.as_ref().is_some_and(|headers| {
-                headers.contains_key(&azure_core::http::headers::HeaderName::from_static(
-                    crate::models::request_header_names::SESSION_TOKEN,
-                ))
-            });
-        if explicit_session_token {
-            return true;
-        }
-
-        let effective = self.operation_options_view(options);
-        if effective
-            .session_capturing_disabled()
-            .copied()
-            .unwrap_or(false)
-            || !operation_allows_automatic_session_token_resolution(
-                operation,
-                location.account.multiple_write_locations_enabled,
-            )
-            || self.runtime.connection_pool().gateway_v2_disabled()
-            || self
-                .location_state_store
-                .global_database_account_name()
-                .is_none()
-            || !uses_dataplane_pipeline(operation.resource_type(), operation.operation_type())
-            || !is_operation_supported_by_gateway_v2(
-                operation.resource_type(),
-                operation.operation_type(),
-                operation.request_headers().full_fidelity_feed,
-                operation.resource_reference().is_rid_addressed(),
-            )
-            || !location
-                .account
-                .preferred_endpoints(operation.is_read_only())
-                .iter()
-                .chain(
-                    location
-                        .account
-                        .preferred_write_endpoints
-                        .iter()
-                        .filter(|_| operation.prefers_write_endpoints_for_read()),
-                )
-                .filter(|endpoint| {
-                    !endpoint.region().is_some_and(|region| {
-                        effective
-                            .excluded_regions()
-                            .is_some_and(|excluded| excluded.iter().any(|r| r == region))
-                    })
-                })
-                .any(|endpoint| endpoint.uses_gateway_v2(true))
-        {
-            return true;
-        }
-
-        let Some(properties) = self
-            .runtime
-            .account_metadata_cache()
-            .get(&AccountEndpoint::from(self.account()))
-            .await
-        else {
-            tracing::debug!(
-                "account consistency unavailable; retaining session topology resolution"
-            );
-            return false;
-        };
-        let strategy = read_consistency_strategy_for_operation(
-            operation,
-            effective
-                .read_consistency_strategy()
-                .copied()
-                .unwrap_or(ReadConsistencyStrategy::Default),
-        );
-        let default_consistency = properties.user_consistency_policy.default_consistency_level;
-        // Write-endpoint verification reads can fall back to default consistency.
-        !(strategy.is_session_effective(default_consistency)
-            || (operation.prefers_write_endpoints_for_read()
-                && ReadConsistencyStrategy::Default.is_session_effective(default_consistency)))
-            || !self.session_manager.has_session_token(operation)
+        // Session-only topology loading belongs to the pipeline's shared refresh budget.
+        true
     }
 
     async fn execute_plan_once(
@@ -4873,11 +4850,12 @@ impl CosmosDriver {
         if query_plan.query_info.as_ref().is_some_and(|info| {
             info.has_aggregates() || info.has_group_by() || info.d_count_info.is_some()
         }) {
-            let pipeline = planner::build_advanced_query_pipeline(
+            let pipeline = planner::build_advanced_query_pipeline_with_max_buffered_query_window(
                 &query_plan,
                 &mut topology,
                 &operation,
                 resume_state,
+                plan_options.max_buffered_query_window,
             )
             .await?;
             return planner::finalize_plan(pipeline, operation, is_fresh, plan_options);
@@ -5097,6 +5075,8 @@ async fn probe_endpoint_connectivity(
         timeout: None,
         #[cfg(feature = "fault_injection")]
         evaluation_collector: None,
+        #[cfg(feature = "__internal_transport_observer")]
+        observer_context: None,
     };
     cosmos_headers::apply_cosmos_headers(&mut request, user_agent, client_id);
 
@@ -6561,8 +6541,10 @@ mod tests {
             &runtime,
             runtime.http_client_factory(),
             &account,
+            runtime.user_agent(),
             &TEST_CLIENT_ID,
             false,
+            &ThrottlingRetryOptions::default(),
         )
         .await
         .unwrap();
@@ -6573,6 +6555,96 @@ mod tests {
             matches!(config.version_policy, HttpVersionPolicy::Http11Only)
                 && config.allow_invalid_cert
         }));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_http11_fallback_uses_client_identity_and_retry_budget() {
+        #[derive(Debug)]
+        struct ProbeClient {
+            policy: HttpVersionPolicy,
+            requests: Arc<Mutex<Vec<(HttpVersionPolicy, String)>>>,
+        }
+
+        #[async_trait]
+        impl TransportClient for ProbeClient {
+            async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                self.requests.lock().unwrap().push((
+                    self.policy,
+                    request
+                        .headers
+                        .get_optional_str(&azure_core::http::headers::USER_AGENT)
+                        .unwrap()
+                        .to_owned(),
+                ));
+                if self.policy == HttpVersionPolicy::Http2Only {
+                    return Err(TransportError::new(
+                        crate::error::CosmosError::builder()
+                            .with_status(crate::error::status_codes::TRANSPORT_HTTP2_INCOMPATIBLE)
+                            .with_source(h2::Error::from(h2::Reason::HTTP_1_1_REQUIRED))
+                            .build(),
+                        crate::diagnostics::RequestSentStatus::NotSent,
+                    ));
+                }
+                let mut headers = Headers::new();
+                headers.insert("x-ms-retry-after-ms", "1");
+                Ok(HttpResponse {
+                    status: 429,
+                    headers,
+                    body: b"{}".to_vec(),
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct ProbeFactory(Arc<Mutex<Vec<(HttpVersionPolicy, String)>>>);
+        impl HttpClientFactory for ProbeFactory {
+            fn build(
+                &self,
+                _: &ConnectionPoolOptions,
+                config: HttpClientConfig,
+            ) -> crate::error::Result<Arc<dyn TransportClient>> {
+                Ok(Arc::new(ProbeClient {
+                    policy: config.version_policy,
+                    requests: Arc::clone(&self.0),
+                }))
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = CosmosDriverRuntimeBuilder::new()
+            .with_user_agent_suffix(UserAgentSuffix::try_new("runtime-tag").unwrap())
+            .with_http_client_factory(Arc::new(ProbeFactory(Arc::clone(&requests))))
+            .build()
+            .await
+            .unwrap();
+        let options =
+            DriverOptions::builder(signed_test_account("https://test.documents.azure.com:443/"))
+                .with_user_agent_suffix(UserAgentSuffix::try_new("client-tag").unwrap())
+                .with_operation_options(
+                    OperationOptionsBuilder::new()
+                        .with_throttling_retry_options(
+                            ThrottlingRetryOptionsBuilder::new()
+                                .with_max_retry_wait_time(Duration::ZERO)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build();
+        assert!(runtime.create_driver(options).await.is_err());
+        let requests = requests.lock().unwrap();
+        assert!(requests
+            .iter()
+            .any(|(policy, _)| *policy == HttpVersionPolicy::Http2Only));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(policy, _)| *policy == HttpVersionPolicy::Http11Only)
+                .count(),
+            1
+        );
+        assert!(requests
+            .iter()
+            .all(|(_, agent)| { agent.contains("client-tag") && !agent.contains("runtime-tag") }));
     }
 
     #[tokio::test]
@@ -6828,7 +6900,7 @@ mod tests {
         assert_eq!(overrides.feed_range, Some(range));
         assert_eq!(overrides.pkrange_bounds, Some(pkrange));
         assert_eq!(
-            overrides.effective_partition_key_range_parents("merged"),
+            overrides.resolved_partition_key_range_parents.as_slice(),
             &["parent".to_string()]
         );
         Ok(())
@@ -8488,10 +8560,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            assert_eq!(
-                driver.uses_cache_only_topology(&read, &options).await,
-                !advertised || disabled
-            );
+            assert!(driver.uses_cache_only_topology(&read, &options).await);
 
             for operation_options in [
                 OperationOptions {
@@ -8499,7 +8568,9 @@ mod tests {
                     ..Default::default()
                 },
                 OperationOptions {
-                    read_consistency_strategy: Some(ReadConsistencyStrategy::Eventual),
+                    read_consistency_strategy: Some(
+                        crate::options::ReadConsistencyStrategy::Eventual,
+                    ),
                     ..Default::default()
                 },
             ] {

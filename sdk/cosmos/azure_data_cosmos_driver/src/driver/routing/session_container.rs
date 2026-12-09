@@ -15,6 +15,11 @@ use std::sync::RwLock;
 
 use azure_core::fmt::SafeDebug;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ScopingError {
+    UnsafeScoping,
+}
+
 /// An in-memory cache of session tokens for Cosmos DB containers.
 ///
 /// Tokens are stored **per partition-key-range within each collection**, keyed
@@ -30,6 +35,8 @@ pub(crate) struct SessionContainer {
 
 #[derive(Debug, Default)]
 struct SessionContainerInner {
+    #[cfg(test)]
+    composite_token_builds: std::sync::atomic::AtomicU64,
     /// `collection_rid → (pk_range_id → SessionTokenValue)`
     tokens: HashMap<ResourceId, HashMap<String, SessionTokenValue>>,
     /// `collection_name_path → collection_rid` (name path = `dbs/{db}/colls/{coll}`)
@@ -56,90 +63,86 @@ impl SessionContainer {
     }
 
     /// Scopes caller-owned progress without consulting or updating the session cache.
-    pub(crate) fn scope_explicit_token(
+    ///
+    /// Returns `Ok(None)` when the target lineage has no progress, or an error when scoping is unsafe.
+    pub(crate) fn try_scope_explicit_token(
         token: &SessionToken,
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
-    ) -> Option<SessionToken> {
-        let map = topology?;
-        let range = map.range(partition_key_range_id?)?;
+    ) -> Result<Option<SessionToken>, ScopingError> {
+        let map = topology.ok_or(ScopingError::UnsafeScoping)?;
+        let range = partition_key_range_id
+            .and_then(|id| map.range(id))
+            .ok_or(ScopingError::UnsafeScoping)?;
         if range.status != PartitionKeyRangeStatus::Online {
-            return None;
+            return Err(ScopingError::UnsafeScoping);
         }
         let parents = range.parents.as_deref().unwrap_or(&[]);
+        let mut sources = parents.to_vec();
+        sources.push(range.id.clone());
         let mut tokens = HashMap::new();
         for segment in token.as_str().split(',') {
-            let (id, value) = segment.trim().split_once(':')?;
-            if id.is_empty() {
-                return None;
+            let segment = segment.trim();
+            if !sources
+                .iter()
+                .any(|source| source == segment.split(':').next().unwrap_or_default().trim())
+            {
+                continue;
             }
-            let recognized = match map.range(id) {
-                Some(active) => active.status == PartitionKeyRangeStatus::Online,
-                // A gone ID without a known relationship to this target may be an older ancestor.
-                None => parents.iter().any(|parent| parent == id),
-            };
-            if !recognized {
-                return None;
-            }
+            let (id, value) = segment.split_once(':').ok_or(ScopingError::UnsafeScoping)?;
+            let id = id.trim();
+            let value = value.trim();
             // The general parser tolerates repeated region fields; do not discard caller progress.
             let mut regions = HashSet::new();
             for progress in value.split('#').skip(2) {
-                let (region, _) = progress.split_once('=')?;
-                if !regions.insert(region.parse::<u64>().ok()?) {
-                    return None;
+                let (region, _) = progress
+                    .split_once('=')
+                    .ok_or(ScopingError::UnsafeScoping)?;
+                if !regions.insert(
+                    region
+                        .parse::<u64>()
+                        .map_err(|_| ScopingError::UnsafeScoping)?,
+                ) {
+                    return Err(ScopingError::UnsafeScoping);
                 }
             }
-            let value = SessionTokenValue::parse(value).ok()?;
+            let value = SessionTokenValue::parse(value).map_err(|_| ScopingError::UnsafeScoping)?;
             if tokens.insert(id.to_owned(), value).is_some() {
-                return None;
+                return Err(ScopingError::UnsafeScoping);
             }
         }
 
-        let mut sources = parents.to_vec();
-        sources.push(range.id.clone());
+        Self::build_scoped_token(&tokens, &range.id, &sources)
+    }
+
+    fn build_scoped_token(
+        tokens: &HashMap<String, SessionTokenValue>,
+        target: &str,
+        sources: &[String],
+    ) -> Result<Option<SessionToken>, ScopingError> {
         let mut kind = None;
         for value in sources.iter().filter_map(|id| tokens.get(id)) {
             let current = std::mem::discriminant(value);
             if kind.is_some_and(|previous| previous != current) {
-                return None;
+                return Err(ScopingError::UnsafeScoping);
             }
             kind = Some(current);
         }
-        Self::build_parent_token(&tokens, &range.id, &sources)
-    }
-
-    pub(crate) fn is_valid_explicit_token(token: &SessionToken) -> bool {
-        let mut ids = HashSet::new();
-        token.as_str().split(',').all(|segment| {
-            let Some((id, value)) = segment.trim().split_once(':') else {
-                return false;
-            };
-            if id.is_empty() || !ids.insert(id) {
-                return false;
-            }
-            if value
-                .split('#')
-                .skip(2)
-                .try_fold(HashSet::new(), |mut regions, progress| {
-                    let (region, _) = progress.split_once('=')?;
-                    let region = region.parse::<u64>().ok()?;
-                    regions.insert(region).then_some(regions)
-                })
-                .is_none()
-            {
-                return false;
-            }
-            SessionTokenValue::parse(value).is_ok()
-        })
+        Ok(Self::build_parent_token(tokens, target, sources))
     }
 
     /// Builds a composite session token string from the cached inner state.
     ///
     /// Segments are sorted by partition-key-range ID for deterministic output.
+    #[cfg(any(test, feature = "unstable_dtx"))]
     fn build_composite_token(
         inner: &SessionContainerInner,
         collection_rid: &str,
     ) -> Option<SessionToken> {
+        #[cfg(test)]
+        inner
+            .composite_token_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pk_map = inner.tokens.get(collection_rid)?;
         if pk_map.is_empty() {
             return None;
@@ -156,6 +159,7 @@ impl SessionContainer {
 
     /// Resolves a session token for the given container, trying first by RID
     /// then falling back to name-based resolution.
+    #[cfg(any(test, feature = "unstable_dtx"))]
     pub(crate) fn resolve_session_token(
         &self,
         container: &ContainerReference,
@@ -201,6 +205,7 @@ impl SessionContainer {
     /// (`"Session token specified is invalid."`), so a partition-scoped request
     /// must carry only its own range's token. Returns `None` when no token has
     /// been cached for that range yet (the request is then sent without one).
+    #[cfg(any(test, feature = "unstable_dtx"))]
     pub(crate) fn resolve_session_token_for_range(
         &self,
         container: &ContainerReference,
@@ -227,6 +232,7 @@ impl SessionContainer {
     /// If the target range has no token, parent ranges are merged and emitted
     /// using the target range ID. This mirrors the gateway's parent walk for
     /// freshly split children.
+    #[cfg(any(test, feature = "unstable_dtx"))]
     pub(crate) fn resolve_session_token_for_partition_key_range(
         &self,
         container: &ContainerReference,
@@ -271,13 +277,19 @@ impl SessionContainer {
         merged.map(|token| SessionToken::new(format!("{partition_key_range_id}:{token}")))
     }
 
-    /// Validates topology and selects the classic Gateway token under the same session-cache lock.
-    pub(crate) fn resolve_session_token_for_gateway(
+    /// Scopes cached progress to the target lineage using the shared merge rules.
+    pub(crate) fn try_resolve_session_token_for_gateway(
         &self,
         container: &ContainerReference,
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
-    ) -> Option<SessionToken> {
+    ) -> Result<Option<SessionToken>, ScopingError> {
+        let range = topology
+            .and_then(|map| partition_key_range_id.and_then(|id| map.range(id)))
+            .ok_or(ScopingError::UnsafeScoping)?;
+        if range.status != PartitionKeyRangeStatus::Online {
+            return Err(ScopingError::UnsafeScoping);
+        }
         let guard = self.inner.read().unwrap_or_else(|error| error.into_inner());
         let rid = if guard
             .tokens
@@ -286,31 +298,26 @@ impl SessionContainer {
         {
             container.rid()
         } else {
-            guard.name_to_rid.get(index_path(container))?.as_str()
+            let Some(rid) = guard.name_to_rid.get(index_path(container)) else {
+                return Ok(None);
+            };
+            rid.as_str()
         };
-        let tokens = guard.tokens.get(rid)?;
-        let composite = || Self::build_composite_token(&guard, rid);
-        let Some((map, range)) = topology.and_then(|map| {
-            partition_key_range_id
-                .and_then(|id| map.range(id))
-                .map(|range| (map, range))
-        }) else {
-            return composite();
+        let Some(tokens) = guard.tokens.get(rid) else {
+            return Ok(None);
         };
-        // A newly observed child can contradict a cached parent even when refresh falls back to an old map.
-        if tokens
-            .keys()
-            .any(|id| map.range(id).is_none() && !map.is_gone(id))
-        {
-            return composite();
-        }
-        tokens
-            .get(&range.id)
-            .map(|token| SessionToken::new(format!("{}:{token}", range.id)))
-            .or_else(|| {
-                Self::build_parent_token(tokens, &range.id, range.parents.as_deref().unwrap_or(&[]))
-            })
-            .or_else(composite)
+        let mut sources = range.parents.clone().unwrap_or_default();
+        sources.push(range.id.clone());
+        Self::build_scoped_token(tokens, &range.id, &sources)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composite_token_build_count(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap()
+            .composite_token_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Stores (or merges) a session token for a given container.
@@ -472,20 +479,62 @@ mod tests {
     fn explicit_compound_scoping_preserves_complete_vectors_and_original() {
         let map = topology(serde_json::json!([
             {"id":"0","minInclusive":"","maxExclusive":"80"},
-            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+            {"id":"1","minInclusive":"80","maxExclusive":"C0"},
+            {"id":"2","minInclusive":"C0","maxExclusive":"FF"}
         ]));
         let original = "0:1#100#1=90#2=-1,1:2#20#3=18";
         let token = SessionToken::new(original);
         for (target, expected) in [("0", "0:1#100#1=90#2=-1"), ("1", "1:2#20#3=18")] {
-            let scoped =
-                SessionContainer::scope_explicit_token(&token, Some(target), Some(&map)).unwrap();
-            assert_eq!(scoped.as_str(), expected);
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(&token, Some(target), Some(&map)),
+                Ok(Some(SessionToken::new(expected)))
+            );
             assert_eq!(token.as_str(), original);
         }
+        assert_eq!(
+            SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
+            Ok(None)
+        );
     }
 
     #[test]
-    fn explicit_compound_scoping_merges_all_required_parent_and_child_progress() {
+    fn explicit_compound_scoping_trims_ids_and_values() {
+        let map = topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"FF"}
+        ]));
+        for original in ["2:1#7,0 :1#99", "2:1#7,0: 1#99", " 2 : 1#7 , 0 : 1#99 "] {
+            let token = SessionToken::new(original);
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(&token, Some("0"), Some(&map)),
+                Ok(Some(SessionToken::new("0:1#99")))
+            );
+            assert_eq!(token.as_str(), original);
+        }
+        for original in ["0:1#99, 0 : 1#100", "2:1#7,0 : 1#99#1=90#1=80"] {
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(
+                    &SessionToken::new(original),
+                    Some("0"),
+                    Some(&map),
+                ),
+                Err(ScopingError::UnsafeScoping),
+            );
+        }
+        let map = topology(serde_json::json!([
+            {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0"]}
+        ]));
+        assert_eq!(
+            SessionContainer::try_scope_explicit_token(
+                &SessionToken::new("0 : 100,2 : 1#99"),
+                Some("2"),
+                Some(&map),
+            ),
+            Err(ScopingError::UnsafeScoping),
+        );
+    }
+
+    #[test]
+    fn automatic_and_explicit_scoping_merge_all_parent_and_child_progress() {
         let map = topology(serde_json::json!([
             {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0","1"]}
         ]));
@@ -498,13 +547,33 @@ mod tests {
             ("0:100,1:200", "2:200"),
         ] {
             let token = SessionToken::new(original);
-            let scoped =
-                SessionContainer::scope_explicit_token(&token, Some("2"), Some(&map)).unwrap();
-            assert_eq!(scoped.as_str(), expected);
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
+                Ok(Some(SessionToken::new(expected)))
+            );
             assert_eq!(token.as_str(), original);
+            let cache = SessionContainer::new();
+            let container = test_container("db", "coll", "rid");
+            cache.set_session_token(&container, original);
+            assert_eq!(
+                cache
+                    .try_resolve_session_token_for_gateway(&container, Some("2"), Some(&map))
+                    .unwrap(),
+                Some(SessionToken::new(expected)),
+            );
         }
         let mixed = SessionToken::new("0:100,1:1#10#2=9");
-        assert!(SessionContainer::scope_explicit_token(&mixed, Some("2"), Some(&map)).is_none());
+        assert_eq!(
+            SessionContainer::try_scope_explicit_token(&mixed, Some("2"), Some(&map)),
+            Err(ScopingError::UnsafeScoping)
+        );
+        let cache = SessionContainer::new();
+        let container = test_container("db", "coll", "rid");
+        cache.set_session_token(&container, mixed.as_str());
+        assert_eq!(
+            cache.try_resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
+            Err(ScopingError::UnsafeScoping),
+        );
     }
 
     #[test]
@@ -517,10 +586,8 @@ mod tests {
         let token = SessionToken::new("0:1#100#1=90,1:1#200#2=150");
         for target in ["2", "3"] {
             assert_eq!(
-                SessionContainer::scope_explicit_token(&token, Some(target), Some(&map))
-                    .unwrap()
-                    .as_str(),
-                format!("{target}:1#100#1=90")
+                SessionContainer::try_scope_explicit_token(&token, Some(target), Some(&map)),
+                Ok(Some(SessionToken::new(format!("{target}:1#100#1=90"))))
             );
         }
     }
@@ -532,21 +599,27 @@ mod tests {
             {"id":"1","minInclusive":"80","maxExclusive":"FF"}
         ]));
         let token = SessionToken::new("0:1#100,1:1#200");
-        assert!(SessionContainer::scope_explicit_token(&token, None, Some(&map)).is_none());
-        assert!(SessionContainer::scope_explicit_token(&token, Some("0"), None).is_none());
-        assert!(SessionContainer::scope_explicit_token(&token, Some("old"), Some(&map)).is_none());
+        for (target, topology) in [
+            (None, Some(&map)),
+            (Some("0"), None),
+            (Some("old"), Some(&map)),
+        ] {
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(&token, target, topology),
+                Err(ScopingError::UnsafeScoping)
+            );
+        }
         for original in [
-            "0:1#100,child:1#300",
-            "1:1#100,1:1#200",
+            "0:1#100,0:1#200",
             "0:1#100#1=90#1=1,1:1#200",
             "0:1#100##1=90,1:1#200",
-            "0:1#100,1:future-format",
-            "0:1#100,",
-            ":1#100,1:1#200",
+            "0:future-format,1:1#200",
+            "0:1#100,0",
         ] {
             let token = SessionToken::new(original);
-            assert!(
-                SessionContainer::scope_explicit_token(&token, Some("0"), Some(&map)).is_none()
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(&token, Some("0"), Some(&map)),
+                Err(ScopingError::UnsafeScoping)
             );
             assert_eq!(token.as_str(), original);
         }
@@ -555,18 +628,77 @@ mod tests {
             {"id":"3","minInclusive":"80","maxExclusive":"FF","parents":["0"]}
         ]));
         let token = SessionToken::new("0:1#300,2:1#100");
-        assert!(
-            SessionContainer::scope_explicit_token(&token, Some("2"), Some(&unknown_lineage))
-                .is_none()
+        assert_eq!(
+            SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&unknown_lineage),),
+            Ok(Some(SessionToken::new("2:1#100")))
         );
         let offline = topology(serde_json::json!([
             {"id":"0","minInclusive":"","maxExclusive":"80","status":"offline"},
             {"id":"1","minInclusive":"80","maxExclusive":"FF"}
         ]));
         let token = SessionToken::new("0:1#100,1:1#200");
-        assert!(
-            SessionContainer::scope_explicit_token(&token, Some("0"), Some(&offline)).is_none()
+        assert_eq!(
+            SessionContainer::try_scope_explicit_token(&token, Some("0"), Some(&offline)),
+            Err(ScopingError::UnsafeScoping)
         );
+    }
+
+    #[test]
+    fn gateway_explicit_scoping_ignores_invalid_unrelated_progress() {
+        let map = topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"20"},
+            {"id":"1","minInclusive":"20","maxExclusive":"FF"}
+        ]));
+        for unrelated in [
+            "2:1#7",
+            "1:future-format",
+            "1:1#10#1=9#1=8",
+            "1:1#10,1:1#20",
+            "garbage",
+            ":1#7",
+            "",
+        ] {
+            for original in [format!("{unrelated},0:1#99"), format!("0:1#99,{unrelated}")] {
+                let token = SessionToken::new(original.clone());
+                assert_eq!(
+                    SessionContainer::try_scope_explicit_token(&token, Some("0"), Some(&map)),
+                    Ok(Some(SessionToken::new("0:1#99"))),
+                    "{original}"
+                );
+                assert_eq!(token.as_str(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_explicit_scoping_validates_and_merges_target_lineage_only() {
+        let map = topology(serde_json::json!([
+            {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0","1"]}
+        ]));
+        let token = SessionToken::new("unknown:bad,0:1#100#1=90,1:1#110#2=100,2:1#105#1=95");
+        assert_eq!(
+            SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
+            Ok(Some(SessionToken::new("2:1#110#1=95#2=100")))
+        );
+        for original in [
+            "unknown:bad,2:1#99,2:1#100",
+            "unknown:bad,2:1#99#1=90#1=1",
+            "unknown:bad,2:1#99,0:future-format",
+            "unknown:bad,2:1#99,0:100",
+            "unknown:bad,2:1#99,0:1#10,0:1#20",
+            "unknown:bad,2:1#99,0",
+            "unknown:bad,2:future-format,0:1#99",
+        ] {
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(
+                    &SessionToken::new(original),
+                    Some("2"),
+                    Some(&map),
+                ),
+                Err(ScopingError::UnsafeScoping),
+                "{original}"
+            );
+        }
     }
 
     #[test]
