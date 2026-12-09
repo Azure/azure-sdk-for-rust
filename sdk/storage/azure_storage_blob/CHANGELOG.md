@@ -6,6 +6,10 @@
 
 ### Breaking Changes
 
+- Renamed `SessionProvider` to `SessionCache`.
+- Renamed `ContainerSessionProvider` to `TokenCredentialSessionCache`.
+- Renamed `SessionOptions::session_provider` to `SessionOptions::session_cache`.
+
 ### Bugs Fixed
 
 ### Other Changes

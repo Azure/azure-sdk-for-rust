@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Session providers: mint and cache session tokens for eligible requests.
+//! Session caches: mint and cache per-container session tokens.
 //!
-//! [`ContainerSessionProvider`] owns a per-container [`AutoRefreshingCache`] of
+//! [`TokenCredentialSessionCache`] owns a per-container [`AutoRefreshingCache`] of
 //! sessions and mints new ones by calling the container-level Create Session API
 //! on a session-free [`BlobServiceClient`]. Fallback-eligible failures (`5xx`,
 //! `403`, or `400 FeatureNotEnabled`) are converted into a fallback-to-bearer
@@ -42,7 +42,7 @@ const FALLBACK_COOLDOWN: Duration = Duration::minutes(5);
 /// bearer authentication for the duration of the cooldown.
 ///
 /// This type is opaque: it is returned and consumed by the sealed
-/// [`SessionProvider`] trait and cannot be constructed or inspected by callers.
+/// [`SessionCache`] trait and cannot be constructed or inspected by callers.
 #[derive(Clone, SafeDebug)]
 pub struct SessionTokenInfo {
     session_token: Option<String>,
@@ -135,7 +135,7 @@ impl PartialEq for SessionTokenInfo {
     }
 }
 
-/// Seals [`SessionProvider`]; only types defined in this module can implement it.
+/// Seals [`SessionCache`]; only types defined in this module can implement it.
 mod sealed {
     pub trait Sealed {}
 }
@@ -161,14 +161,17 @@ impl SessionContext {
 /// Provides and caches session tokens used to authenticate eligible blob download requests.
 ///
 /// This trait is sealed and cannot be implemented outside this crate. Construct a
-/// provider with [`ContainerSessionProvider::new()`], wrap it in an [`Arc`], and assign it to
-/// [`SessionOptions::session_provider`](crate::SessionOptions) to share one
+/// cache with [`TokenCredentialSessionCache::new()`], wrap it in an [`Arc`], and assign it to
+/// [`SessionOptions::session_cache`](crate::SessionOptions::session_cache) to share one
 /// session cache across multiple clients.
 #[async_trait]
-pub trait SessionProvider: sealed::Sealed + fmt::Debug + Send + Sync {
+pub trait SessionCache: sealed::Sealed + fmt::Debug + Send + Sync {
     /// Returns a cached session for `context`, acquiring one on first access.
     ///
-    /// Returns `None` when the URL does not identify a blob download or session
+    /// Selects the session by the container in the context URL, without checking
+    /// whether a request is eligible for session authentication.
+    ///
+    /// Returns `None` when the URL does not identify a container or session
     /// acquisition has entered a fallback cooldown. The caller should use bearer
     /// authentication in either case.
     ///
@@ -183,33 +186,33 @@ pub trait SessionProvider: sealed::Sealed + fmt::Debug + Send + Sync {
     async fn invalidate_session(&self, context: &SessionContext, current: &SessionTokenInfo);
 }
 
-/// A [`SessionProvider`] that mints sessions with a [`TokenCredential`] and
+/// A [`SessionCache`] that mints sessions with a [`TokenCredential`] and
 /// caches them per container.
-pub struct ContainerSessionProvider {
+pub struct TokenCredentialSessionCache {
     sessions: AutoRefreshingCache<String, SessionTokenInfo>,
 }
 
-impl fmt::Debug for ContainerSessionProvider {
+impl fmt::Debug for TokenCredentialSessionCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ContainerSessionProvider")
+        f.debug_struct("TokenCredentialSessionCache")
             .finish_non_exhaustive()
     }
 }
 
-impl ContainerSessionProvider {
-    /// Creates a provider that mints and caches per-container session tokens.
+impl TokenCredentialSessionCache {
+    /// Creates a cache that mints and caches per-container session tokens.
     ///
     /// Sessions are minted against the blob service endpoint derived from
     /// `service_url` (container, blob, and query stripped). Wrap the returned
-    /// provider in an [`Arc`] and assign it to
-    /// [`SessionOptions::session_provider`](crate::SessionOptions) to share one
+    /// cache in an [`Arc`] and assign it to
+    /// [`SessionOptions::session_cache`](crate::SessionOptions::session_cache) to share one
     /// session cache across multiple clients.
     ///
     /// # Arguments
     ///
     /// * `service_url` - A URL for the target account, for example `https://myaccount.blob.core.windows.net/`.
     /// * `credential` - A [`TokenCredential`] used to mint sessions.
-    /// * `options` - Optional configuration applied to the provider's own service client.
+    /// * `options` - Optional configuration applied to the cache's own service client.
     pub fn new(
         service_url: &Url,
         credential: Arc<dyn TokenCredential>,
@@ -230,18 +233,13 @@ impl ContainerSessionProvider {
 }
 
 #[async_trait]
-impl SessionProvider for ContainerSessionProvider {
+impl SessionCache for TokenCredentialSessionCache {
     async fn get_session(&self, context: &SessionContext) -> Result<Option<SessionTokenInfo>> {
-        let url = context.url();
-        let mut segments = resource_segments(url);
-        let Some(container) = segments.next() else {
+        let Some(container) = container_name(context.url()) else {
             return Ok(None);
         };
-        if segments.next().is_none() || has_operation_query(url) {
-            return Ok(None);
-        }
 
-        let session = self.sessions.get(&container.to_string()).await?;
+        let session = self.sessions.get(&container).await?;
         Ok((!session.is_fallback_to_bearer()).then_some(session))
     }
 
@@ -254,7 +252,7 @@ impl SessionProvider for ContainerSessionProvider {
     }
 }
 
-impl sealed::Sealed for ContainerSessionProvider {}
+impl sealed::Sealed for TokenCredentialSessionCache {}
 
 /// Mints a new session by calling Create Session, converting fallback-eligible
 /// failures into a fallback-to-bearer sentinel.
@@ -323,7 +321,7 @@ fn service_endpoint(url: &Url) -> Url {
 
 /// The non-empty path segments that address a resource within the account,
 /// skipping the account segment that leads path-style URLs.
-fn resource_segments(url: &Url) -> impl Iterator<Item = &str> {
+pub(super) fn resource_segments(url: &Url) -> impl Iterator<Item = &str> {
     url.path_segments()
         .into_iter()
         .flatten()
@@ -334,13 +332,6 @@ fn resource_segments(url: &Url) -> impl Iterator<Item = &str> {
 /// Extracts the container name from `url`.
 fn container_name(url: &Url) -> Option<String> {
     resource_segments(url).next().map(str::to_string)
-}
-
-/// Whether `url` carries a `comp` or `restype` query parameter, which denote a
-/// sub-resource operation rather than a blob download.
-fn has_operation_query(url: &Url) -> bool {
-    url.query_pairs()
-        .any(|(name, _)| name.eq_ignore_ascii_case("comp") || name.eq_ignore_ascii_case("restype"))
 }
 
 #[cfg(test)]
@@ -357,18 +348,18 @@ impl SessionTokenInfo {
     }
 }
 
-/// A configurable [`SessionProvider`] test double, shared by the policy and
+/// A configurable [`SessionCache`] test double, shared by the policy and
 /// client-wiring tests. Has an internal counting mechanism to be used for test assertions.
 #[cfg(test)]
 #[derive(Debug)]
-pub(crate) struct StubSessionProvider {
+pub(crate) struct StubSessionCache {
     session: Option<SessionTokenInfo>,
     get_calls: AtomicUsize,
     invalidate_calls: AtomicUsize,
 }
 
 #[cfg(test)]
-impl StubSessionProvider {
+impl StubSessionCache {
     pub(crate) fn new(session: Option<SessionTokenInfo>) -> Self {
         Self {
             session,
@@ -388,7 +379,7 @@ impl StubSessionProvider {
 
 #[cfg(test)]
 #[async_trait]
-impl SessionProvider for StubSessionProvider {
+impl SessionCache for StubSessionCache {
     async fn get_session(&self, _context: &SessionContext) -> Result<Option<SessionTokenInfo>> {
         self.get_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.session.clone())
@@ -399,7 +390,7 @@ impl SessionProvider for StubSessionProvider {
 }
 
 #[cfg(test)]
-impl sealed::Sealed for StubSessionProvider {}
+impl sealed::Sealed for StubSessionCache {}
 
 #[cfg(test)]
 mod tests {
@@ -427,13 +418,13 @@ mod tests {
         SessionContext::new(Url::parse(url).unwrap())
     }
 
-    /// A provider for `service_url` that answers every request with `status` and `body`,
+    /// A cache for `service_url` that answers every request with `status` and `body`,
     /// recording each request URL.
-    fn recording_provider(
+    fn recording_cache(
         service_url: &str,
         status: StatusCode,
         body: &'static [u8],
-    ) -> (Arc<ContainerSessionProvider>, Arc<Mutex<Vec<Url>>>) {
+    ) -> (Arc<TokenCredentialSessionCache>, Arc<Mutex<Vec<Url>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let capture = requests.clone();
         let mock = Arc::new(MockHttpClient::new(move |req| {
@@ -455,13 +446,13 @@ mod tests {
             ..Default::default()
         };
         let credential: Arc<dyn TokenCredential> = MockCredential::new().unwrap();
-        let provider = ContainerSessionProvider::new(
+        let cache = TokenCredentialSessionCache::new(
             &Url::parse(service_url).unwrap(),
             credential,
             Some(options),
         )
         .unwrap();
-        (Arc::new(provider), requests)
+        (Arc::new(cache), requests)
     }
 
     fn http_error(status: StatusCode, error_code: Option<&str>) -> Error {
@@ -472,10 +463,10 @@ mod tests {
         })
     }
 
-    fn provider_returning(
+    fn cache_returning(
         status: StatusCode,
         body: &'static [u8],
-    ) -> Arc<ContainerSessionProvider> {
+    ) -> Arc<TokenCredentialSessionCache> {
         let mock = Arc::new(MockHttpClient::new(move |_req| {
             async move {
                 Ok(AsyncRawResponse::from_bytes(
@@ -495,7 +486,7 @@ mod tests {
         };
         let credential: Arc<dyn TokenCredential> = MockCredential::new().unwrap();
         Arc::new(
-            ContainerSessionProvider::new(
+            TokenCredentialSessionCache::new(
                 &Url::parse("https://myaccount.blob.core.windows.net/").unwrap(),
                 credential,
                 Some(options),
@@ -524,22 +515,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ineligible_urls_do_not_acquire_sessions() {
-        let (provider, requests) = recording_provider(
+    async fn urls_without_a_container_do_not_acquire_sessions() {
+        let (cache, requests) = recording_cache(
             "https://a.blob.core.windows.net/",
             StatusCode::Created,
             SESSION_XML.as_bytes(),
         );
         for url in [
             "https://a.blob.core.windows.net/",
-            "https://a.blob.core.windows.net/c",
-            "https://a.blob.core.windows.net/c/b?comp=blocklist",
-            "https://a.blob.core.windows.net/c/b?restype=container",
-            "https://a.blob.core.windows.net/c/b?COMP=metadata",
-            "https://a.blob.core.windows.net/c/b?RESTYPE=container",
+            "https://localhost:10000/devstoreaccount1",
         ] {
             assert!(
-                provider
+                cache
                     .get_session(&session_context(url))
                     .await
                     .unwrap()
@@ -551,19 +538,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blob_urls_share_the_container_session() {
-        let (provider, requests) = recording_provider(
+    async fn resource_urls_share_the_container_session() {
+        let (cache, requests) = recording_cache(
             "https://a.blob.core.windows.net/",
             StatusCode::Created,
             SESSION_XML.as_bytes(),
         );
         for url in [
+            "https://a.blob.core.windows.net/c",
             "https://a.blob.core.windows.net/c/b",
             "https://a.blob.core.windows.net/c/d/e/b",
             "https://a.blob.core.windows.net/c/b?snapshot=2026-01-01",
+            "https://a.blob.core.windows.net/c/b?comp=blocklist",
+            "https://a.blob.core.windows.net/c/b?restype=container",
         ] {
             assert!(
-                provider
+                cache
                     .get_session(&session_context(url))
                     .await
                     .unwrap()
@@ -623,17 +613,17 @@ mod tests {
 
     #[tokio::test]
     async fn get_session_returns_credentials_on_success() {
-        let provider = provider_returning(StatusCode::Created, SESSION_XML.as_bytes());
+        let cache = cache_returning(StatusCode::Created, SESSION_XML.as_bytes());
         let context = session_context("https://myaccount.blob.core.windows.net/mycontainer/myblob");
 
-        let info = provider.get_session(&context).await.unwrap().unwrap();
+        let info = cache.get_session(&context).await.unwrap().unwrap();
         assert_eq!(info.credentials(), Some(("token-abc", "c2Vzc2lvbi1rZXk=")));
         assert!(!info.is_fallback_to_bearer());
     }
 
     #[tokio::test]
     async fn get_session_falls_back_to_bearer_on_forbidden() {
-        let (provider, requests) = recording_provider(
+        let (cache, requests) = recording_cache(
             "https://myaccount.blob.core.windows.net/",
             StatusCode::Forbidden,
             b"<Error><Code>AuthorizationFailure</Code></Error>",
@@ -641,56 +631,56 @@ mod tests {
         let context = session_context("https://myaccount.blob.core.windows.net/mycontainer/myblob");
 
         for _ in 0..2 {
-            assert!(provider.get_session(&context).await.unwrap().is_none());
+            assert!(cache.get_session(&context).await.unwrap().is_none());
         }
         assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn get_session_propagates_non_fallback_errors() {
-        let provider = provider_returning(
+        let cache = cache_returning(
             StatusCode::BadRequest,
             b"<Error><Code>InvalidQueryParameterValue</Code></Error>",
         );
         let context = session_context("https://myaccount.blob.core.windows.net/mycontainer/myblob");
 
-        let error = provider.get_session(&context).await.unwrap_err();
+        let error = cache.get_session(&context).await.unwrap_err();
         assert_eq!(error.http_status(), Some(StatusCode::BadRequest));
     }
 
     #[tokio::test]
     async fn invalidation_reacquires_only_the_current_session() {
-        let (provider, requests) = recording_provider(
+        let (cache, requests) = recording_cache(
             "https://a.blob.core.windows.net/",
             StatusCode::Created,
             SESSION_XML.as_bytes(),
         );
         let context = session_context("https://a.blob.core.windows.net/c/b");
-        let current = provider.get_session(&context).await.unwrap().unwrap();
+        let current = cache.get_session(&context).await.unwrap().unwrap();
         let other = SessionTokenInfo::for_test(
             "other-token",
             "c2Vzc2lvbi1rZXk=",
             OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap(),
         );
 
-        provider.invalidate_session(&context, &other).await;
-        assert!(provider.get_session(&context).await.unwrap().is_some());
+        cache.invalidate_session(&context, &other).await;
+        assert!(cache.get_session(&context).await.unwrap().is_some());
         assert_eq!(requests.lock().unwrap().len(), 1);
 
-        provider.invalidate_session(&context, &current).await;
-        assert!(provider.get_session(&context).await.unwrap().is_some());
+        cache.invalidate_session(&context, &current).await;
+        assert!(cache.get_session(&context).await.unwrap().is_some());
         assert_eq!(requests.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
     async fn path_style_endpoint_creates_session_for_the_blob_container() {
-        let (provider, requests) = recording_provider(
+        let (cache, requests) = recording_cache(
             "https://10.0.0.1/devstoreaccount1",
             StatusCode::Created,
             SESSION_XML.as_bytes(),
         );
         let context = session_context("https://10.0.0.1/devstoreaccount1/mycontainer/myblob");
-        assert!(provider.get_session(&context).await.unwrap().is_some());
+        assert!(cache.get_session(&context).await.unwrap().is_some());
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -711,21 +701,20 @@ mod tests {
         );
         assert_eq!(container_name(&url).as_deref(), Some("mycontainer"));
 
-        let provider = provider_returning(StatusCode::Created, SESSION_XML.as_bytes());
-        assert!(provider
+        let cache = cache_returning(StatusCode::Created, SESSION_XML.as_bytes());
+        assert!(cache
             .get_session(&session_context(
                 "https://localhost:10000/devstoreaccount1/mycontainer/myblob"
             ))
             .await
             .unwrap()
             .is_some());
-        // A container-level request is not a blob download.
-        assert!(provider
+        assert!(cache
             .get_session(&session_context(
                 "https://localhost:10000/devstoreaccount1/mycontainer"
             ))
             .await
             .unwrap()
-            .is_none());
+            .is_some());
     }
 }

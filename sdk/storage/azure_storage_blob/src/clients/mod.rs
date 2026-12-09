@@ -21,9 +21,9 @@ use crate::{
     blob_layout::LayoutRoutingPolicy,
     logging::apply_storage_logging_defaults,
     session::{
+        cache::{SessionCache, TokenCredentialSessionCache},
         options::SessionOptions,
         policy::SessionAuthenticationPolicy,
-        provider::{ContainerSessionProvider, SessionProvider},
     },
 };
 
@@ -61,7 +61,7 @@ fn apply_client_defaults(options: &mut ClientOptions) {
 pub(crate) const STORAGE_SCOPE: &str = "https://storage.azure.com/.default";
 
 /// Builds a client pipeline, sharing the configured transport with the session
-/// provider so session creation and authenticated requests use the same network context.
+/// cache so session creation and authenticated requests use the same network context.
 fn build_pipeline(
     endpoint: &Url,
     credential: Option<Arc<dyn TokenCredential>>,
@@ -70,7 +70,7 @@ fn build_pipeline(
     version: &str,
 ) -> Result<Pipeline> {
     apply_client_defaults(client_options);
-    // The session provider clones these, so it must get the defaulted copy rather than the raw options, or it ends up on a different transport than this pipeline.
+    // The session cache clones these, so it must get the defaulted copy rather than the raw options, or it ends up on a different transport than this pipeline.
     let per_retry_policies = build_auth_policies(
         endpoint,
         credential,
@@ -100,7 +100,7 @@ fn build_pipeline(
 ///   bearer policy so eligible downloads use session credentials and other
 ///   requests can continue using bearer authentication.
 ///
-/// When session authentication is enabled without an explicit provider,
+/// When session authentication is enabled without an explicit cache,
 /// `client_options` and `version` are used to construct a session-free service
 /// client that acquires and refreshes session credentials.
 fn build_auth_policies(
@@ -148,25 +148,25 @@ fn build_auth_policies(
         ));
     };
 
-    // Reuse an injected provider, or create a session-free client to acquire sessions.
-    let provider: Arc<dyn SessionProvider> = match &session_options.session_provider {
-        Some(provider) => provider.clone(),
+    // Reuse an injected cache, or create a session-free client to acquire sessions.
+    let cache: Arc<dyn SessionCache> = match &session_options.session_cache {
+        Some(cache) => cache.clone(),
         None => {
             let service_options = BlobServiceClientOptions {
                 client_options: client_options.clone(),
                 session_options: None,
                 version: version.to_string(),
             };
-            let provider: Arc<dyn SessionProvider> = Arc::new(ContainerSessionProvider::new(
+            let cache: Arc<dyn SessionCache> = Arc::new(TokenCredentialSessionCache::new(
                 endpoint,
                 credential,
                 Some(service_options),
             )?);
-            provider
+            cache
         }
     };
     per_retry_policies.push(Arc::new(SessionAuthenticationPolicy::new(
-        provider, bearer, account,
+        cache, bearer, account,
     )));
 
     Ok(per_retry_policies)
@@ -230,8 +230,8 @@ fn endpoint_for_logging(endpoint: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::cache::{SessionTokenInfo, StubSessionCache};
     use crate::session::options::SessionMode;
-    use crate::session::provider::{SessionTokenInfo, StubSessionProvider};
     use async_trait::async_trait;
     use azure_core::{
         credentials::TokenCredential,
@@ -618,8 +618,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn injected_provider_is_used() {
-        let provider = Arc::new(StubSessionProvider::new(Some(SessionTokenInfo::for_test(
+    async fn injected_cache_is_used() {
+        let cache = Arc::new(StubSessionCache::new(Some(SessionTokenInfo::for_test(
             "injected-token",
             "c2Vzc2lvbi1rZXk=",
             OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap(),
@@ -628,7 +628,7 @@ mod tests {
         let session_options = SessionOptions {
             mode: SessionMode::Enabled,
             account_name: Some("myaccount".into()),
-            session_provider: Some(provider.clone()),
+            session_cache: Some(cache.clone()),
         };
 
         let policies = build_auth_policies(
@@ -643,8 +643,8 @@ mod tests {
         assert_eq!(policies.len(), 1);
         let auth = auth_scheme_used(&policies[0]).await.unwrap();
         assert!(
-            provider.get_calls() >= 1,
-            "the injected provider was not consulted"
+            cache.get_calls() >= 1,
+            "the injected cache was not consulted"
         );
         assert!(auth.starts_with("Session injected-token:"), "got: {auth}");
     }

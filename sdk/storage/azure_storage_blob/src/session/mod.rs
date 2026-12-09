@@ -9,9 +9,9 @@
 //! session cannot be used. Most types are internal; the customer supplies a
 //! [`TokenCredential`](azure_core::credentials::TokenCredential) and, optionally,
 //! [`SessionOptions`](crate::SessionOptions) and a
-//! [`ContainerSessionProvider`](crate::ContainerSessionProvider).
+//! [`TokenCredentialSessionCache`](crate::TokenCredentialSessionCache).
 
+pub(crate) mod cache;
 pub(crate) mod options;
 pub(crate) mod policy;
-pub(crate) mod provider;
 pub(crate) mod signer;
