@@ -47,11 +47,6 @@ const AUTH_MODE_ENV_VAR: &str = "AZURE_COSMOS_AUTH_MODE";
 /// Environment variable controlling test mode.
 const TEST_MODE_ENV_VAR: &str = "AZURE_COSMOS_TEST_MODE";
 
-/// Environment variable exposing the real account's configured default
-/// consistency level (emitted by the test-resources deployment).
-/// This describes the default, not how a backend handles an explicit session token.
-const DEFAULT_CONSISTENCY_ENV_VAR: &str = "AZURE_COSMOS_DEFAULT_CONSISTENCY";
-
 /// Gateway URL used by the in-memory emulator.
 const EMULATOR_GATEWAY_URL: &str = "https://eastus.emulator.local";
 
@@ -151,19 +146,6 @@ impl DualBackend {
     /// Returns `true` when a real Cosmos DB account is available for comparison.
     pub fn has_real_backend(&self) -> bool {
         self.real_driver.is_some()
-    }
-
-    /// Whether the configured real account uses Session default consistency.
-    ///
-    /// A non-Session default does not guarantee that explicit session tokens
-    /// are ignored. Reads
-    /// [`DEFAULT_CONSISTENCY_ENV_VAR`], defaulting to `true` when unset (local
-    /// dev accounts and the Session CI legs are Session; the Eventual/Strong
-    /// legs set it explicitly).
-    pub fn real_account_uses_session_consistency() -> bool {
-        std::env::var(DEFAULT_CONSISTENCY_ENV_VAR)
-            .map(|v| v.eq_ignore_ascii_case("Session"))
-            .unwrap_or(true)
     }
 
     /// Generates a unique database name scoped to this run.

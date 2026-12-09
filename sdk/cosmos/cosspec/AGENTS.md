@@ -11,8 +11,9 @@ doc comment and demonstrates it in a short body. Specs request what they need
 (injectables such as `SharedContainer`, `ExclusiveContainer`, and `HttpTap`,
 plus profiles, datasets, and capabilities), and the framework provides it on
 any backend: the in-memory emulator, the Azure Cosmos DB Emulator, or live
-accounts. Specs never depend on SDK internals, so they stay stable when the
-implementation is refactored and change only when the behavior does.
+accounts. Specs assert observable behavior rather than SDK internals, so they
+stay stable when the implementation is refactored and change only when the
+behavior does.
 
 Humans must be able to review every spec and the framework behind it. As
 agents merge more code, these specs are how people check what the SDK does.
@@ -31,6 +32,10 @@ These rules are strict. When a change can't follow them, stop and ask.
   missing cases instead of stretching an existing one.
 - Assert observable behavior: responses, items, status codes, feed ranges,
   and `HttpTap` evidence. Never assert on SDK internals.
+- Internal testing hooks may deterministically trigger normal background work,
+  such as metadata refreshes. They must use production processing paths and
+  propagate failures, not fabricate routing or cache state or bypass the
+  behavior under test. State the precondition in the spec's doc comment.
 - Never rely on SDK diagnostics to prove behavior; use real evidence from
   types like `HttpTap`. Diagnostics assertions may be added alongside that
   evidence, not instead of it.
