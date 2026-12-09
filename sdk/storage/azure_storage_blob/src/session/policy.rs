@@ -13,7 +13,7 @@ use azure_core::{
     http::{
         headers::{AUTHORIZATION, MS_DATE},
         policies::{Policy, PolicyResult},
-        Context, Method, Request, StatusCode, Url,
+        Context, Method, Request, StatusCode,
     },
     time::{to_rfc7231, OffsetDateTime},
     Error, Result,
@@ -113,11 +113,7 @@ fn is_request_eligible(request: &Request) -> bool {
         return false;
     }
 
-    !has_operation_query(url)
-}
-
-fn has_operation_query(url: &Url) -> bool {
-    url.query_pairs()
+    !url.query_pairs()
         .any(|(name, _)| name.eq_ignore_ascii_case("comp") || name.eq_ignore_ascii_case("restype"))
 }
 
