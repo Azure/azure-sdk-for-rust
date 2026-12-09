@@ -152,12 +152,12 @@ async fn test_blob_client_request_priority(ctx: TestContext) -> Result<(), Box<d
             (None, 3),
             (Some(0), 0),
             (Some(7), 7),
-            (Some(-1), 3),
+            (Some(u32::MAX), 3),
             (Some(8), 3),
         ] {
             let response = blob_client
                 .get_properties(requested.map(|priority| BlobClientGetPropertiesOptions {
-                    request_priority: Some(priority),
+                    default_request_priority: Some(priority),
                     ..Default::default()
                 }))
                 .await?;

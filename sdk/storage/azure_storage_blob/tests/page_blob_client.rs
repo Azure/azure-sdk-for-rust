@@ -35,7 +35,7 @@ async fn test_page_blob_client_request_priority(ctx: TestContext) -> Result<(), 
                 512,
                 HttpRange::new(0, 512),
                 Some(PageBlobClientUploadPagesOptions {
-                    request_priority: Some(1),
+                    default_request_priority: Some(1),
                     ..Default::default()
                 }),
             )

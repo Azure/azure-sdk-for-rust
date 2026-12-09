@@ -95,8 +95,11 @@ impl BlobServiceClient {
                 }
                 let mut request = Request::new(url, Method::Get);
                 request.insert_header("accept", "application/xml");
-                if let Some(request_priority) = options.request_priority {
-                    request.insert_header("x-ms-request-priority", request_priority.to_string());
+                if let Some(default_request_priority) = options.default_request_priority {
+                    request.insert_header(
+                        "x-ms-request-priority",
+                        default_request_priority.to_string(),
+                    );
                 }
                 request.insert_header("x-ms-version", &version);
                 let pipeline = pipeline.clone();
@@ -182,8 +185,11 @@ impl BlobServiceClient {
         }
         query_builder.build();
         let mut request = Request::new(url, Method::Get);
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         request.insert_header("x-ms-version", &self.version);
         let rsp = self
@@ -226,8 +232,11 @@ impl BlobServiceClient {
         query_builder.build();
         let mut request = Request::new(url, Method::Get);
         request.insert_header("accept", "application/xml");
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         request.insert_header("x-ms-version", &self.version);
         let rsp = self
@@ -270,8 +279,11 @@ impl BlobServiceClient {
         query_builder.build();
         let mut request = Request::new(url, Method::Get);
         request.insert_header("accept", "application/xml");
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         request.insert_header("x-ms-version", &self.version);
         let rsp = self
@@ -316,8 +328,11 @@ impl BlobServiceClient {
         let mut request = Request::new(url, Method::Post);
         request.insert_header("accept", "application/xml");
         request.insert_header("content-type", "application/xml");
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         request.insert_header("x-ms-version", &self.version);
         request.set_body(key_info);
@@ -392,8 +407,11 @@ impl BlobServiceClient {
                 }
                 let mut request = Request::new(url, Method::Get);
                 request.insert_header("accept", "application/xml");
-                if let Some(request_priority) = options.request_priority {
-                    request.insert_header("x-ms-request-priority", request_priority.to_string());
+                if let Some(default_request_priority) = options.default_request_priority {
+                    request.insert_header(
+                        "x-ms-request-priority",
+                        default_request_priority.to_string(),
+                    );
                 }
                 request.insert_header("x-ms-version", &version);
                 let pipeline = pipeline.clone();
@@ -452,8 +470,11 @@ impl BlobServiceClient {
         query_builder.build();
         let mut request = Request::new(url, Method::Put);
         request.insert_header("content-type", "application/xml");
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         request.insert_header("x-ms-version", &self.version);
         request.set_body(storage_service_properties);

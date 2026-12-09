@@ -31,7 +31,7 @@ async fn test_append_blob_client_request_priority(ctx: TestContext) -> Result<()
                 RequestContent::from(b"hello".to_vec()),
                 5,
                 Some(AppendBlobClientAppendBlockOptions {
-                    request_priority: Some(1),
+                    default_request_priority: Some(1),
                     ..Default::default()
                 }),
             )

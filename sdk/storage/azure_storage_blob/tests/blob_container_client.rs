@@ -36,7 +36,7 @@ async fn test_blob_container_client_request_priority(
     let result = async {
         let response = container_client
             .get_properties(Some(BlobContainerClientGetPropertiesOptions {
-                request_priority: Some(1),
+                default_request_priority: Some(1),
                 ..Default::default()
             }))
             .await?;

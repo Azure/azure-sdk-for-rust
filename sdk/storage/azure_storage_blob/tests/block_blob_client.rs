@@ -53,7 +53,7 @@ async fn test_block_blob_client_request_priority(ctx: TestContext) -> Result<(),
                 5,
                 RequestContent::from(b"hello".to_vec()),
                 Some(BlockBlobClientStageBlockOptions {
-                    request_priority: Some(1),
+                    default_request_priority: Some(1),
                     ..Default::default()
                 }),
             )

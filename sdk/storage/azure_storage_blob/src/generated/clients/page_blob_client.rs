@@ -156,8 +156,11 @@ impl PageBlobClient {
             request.insert_header("x-ms-lease-id", lease_id);
         }
         request.insert_header("x-ms-page-write", "clear");
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         request.insert_header("x-ms-version", &self.version);
         let rsp = self
@@ -315,8 +318,11 @@ impl PageBlobClient {
                 request.insert_header(format!("x-ms-meta-{k}"), v);
             }
         }
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         if let Some(blob_tags_string) = options.blob_tags_string.as_ref() {
             request.insert_header("x-ms-tags", blob_tags_string);
@@ -435,8 +441,11 @@ impl PageBlobClient {
                 if let Some(lease_id) = options.lease_id.as_ref() {
                     request.insert_header("x-ms-lease-id", lease_id);
                 }
-                if let Some(request_priority) = options.request_priority {
-                    request.insert_header("x-ms-request-priority", request_priority.to_string());
+                if let Some(default_request_priority) = options.default_request_priority {
+                    request.insert_header(
+                        "x-ms-request-priority",
+                        default_request_priority.to_string(),
+                    );
                 }
                 request.insert_header("x-ms-version", &version);
                 let pipeline = pipeline.clone();
@@ -556,8 +565,11 @@ impl PageBlobClient {
         if let Some(lease_id) = options.lease_id.as_ref() {
             request.insert_header("x-ms-lease-id", lease_id);
         }
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         request.insert_header("x-ms-version", &self.version);
         let rsp = self
@@ -655,8 +667,11 @@ impl PageBlobClient {
         if let Some(lease_id) = options.lease_id.as_ref() {
             request.insert_header("x-ms-lease-id", lease_id);
         }
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         request.insert_header(
             "x-ms-sequence-number-action",
@@ -807,8 +822,11 @@ impl PageBlobClient {
             request.insert_header("x-ms-lease-id", lease_id);
         }
         request.insert_header("x-ms-page-write", "update");
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         request.insert_header("x-ms-version", &self.version);
         request.set_body(body);
@@ -955,8 +973,11 @@ impl PageBlobClient {
             request.insert_header("x-ms-lease-id", lease_id);
         }
         request.insert_header("x-ms-page-write", "update");
-        if let Some(request_priority) = options.request_priority {
-            request.insert_header("x-ms-request-priority", request_priority.to_string());
+        if let Some(default_request_priority) = options.default_request_priority {
+            request.insert_header(
+                "x-ms-request-priority",
+                default_request_priority.to_string(),
+            );
         }
         if let Some(source_content_crc64) = options.source_content_crc64 {
             request.insert_header(
