@@ -11,7 +11,10 @@ use crate::{
     Capability, RegionAlias, RegionMap, ServiceProfile, SpecResult,
 };
 use async_trait::async_trait;
-use azure_core::{credentials::Secret, http::Url};
+use azure_core::{
+    credentials::{Secret, TokenCredential},
+    http::Url,
+};
 use azure_data_cosmos::{
     feed::FeedRange, options::Region, AccountEndpoint, AccountReference, CosmosClient,
     CosmosClientBuilder, CosmosRuntimeBuilder, RoutingStrategy,
@@ -79,6 +82,7 @@ impl Backend for InMemoryBackend {
             Capability::SimpleSplitMerge,
             Capability::RegionControl,
             Capability::AccountIsolation,
+            Capability::CredentialIsolation,
         ];
         capabilities.extend_from_slice(profile.capabilities());
         capabilities
@@ -183,6 +187,41 @@ impl BackendAccount for InMemoryAccount {
         );
         let routing = RoutingStrategy::PreferredRegions(self.regions.preferred());
         Ok(Box::pin(builder.build(account, routing)).await?)
+    }
+
+    async fn credential_clients(
+        &self,
+        options: [ClientOptions; 2],
+        credentials: [Arc<dyn TokenCredential>; 2],
+    ) -> SpecResult<[CosmosClient; 2]> {
+        let runtime = CosmosRuntimeBuilder::from(self.emulator.runtime_builder())
+            .build()
+            .await?;
+        let mut clients = Vec::with_capacity(2);
+        for (options, credential) in options.into_iter().zip(credentials) {
+            let mut builder = CosmosClientBuilder::new().with_runtime(runtime.clone());
+            if let Some(observer) = options.observer {
+                builder = builder.with_transport_observer(observer);
+            }
+            if !options.faults.is_empty() {
+                builder = builder.with_fault_injection_rules(options.faults)?;
+            }
+            let account = AccountReference::with_credential(
+                self.endpoint.parse::<AccountEndpoint>()?,
+                credential,
+            );
+            clients.push(
+                Box::pin(builder.build(
+                    account,
+                    RoutingStrategy::PreferredRegions(self.regions.preferred()),
+                ))
+                .await?,
+            );
+        }
+        let [first, second]: [CosmosClient; 2] = clients
+            .try_into()
+            .map_err(|_| "credential isolation requires exactly two clients")?;
+        Ok([first, second])
     }
 
     fn provisioner(&self) -> &dyn Provisioner {

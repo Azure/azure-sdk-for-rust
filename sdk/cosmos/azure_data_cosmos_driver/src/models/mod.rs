@@ -45,7 +45,9 @@ pub mod partition_key_range;
 #[allow(dead_code)]
 pub(crate) mod range;
 
-pub use account_reference::{AccountReference, AccountReferenceBuilder, Credential};
+pub use account_reference::{
+    AccountEndpoint, AccountReference, AccountReferenceBuilder, Credential,
+};
 pub use activity_id::ActivityId;
 pub use connection_string::ConnectionString;
 pub(crate) use consistency_level::DefaultConsistencyLevel;
@@ -97,8 +99,6 @@ pub use user_agent::UserAgent;
 pub(crate) use user_agent::{
     normalize_wrapping_sdk_identifier, UserAgentFeatureFlags, DRIVER_VERSION_KEY, FEATURE_FLAGS_KEY,
 };
-
-pub(crate) use account_reference::AccountEndpoint;
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;

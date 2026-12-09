@@ -48,6 +48,8 @@ mod sent_status;
 mod sharded_transport;
 pub(crate) mod types;
 
+#[cfg(test)]
+pub(crate) use authorization::generate_authorization;
 pub(crate) use authorization::AuthorizationContext;
 pub(crate) use cosmos_transport::{uses_dataplane_pipeline, CosmosTransport};
 pub(crate) use gateway_v2::eligibility::is_operation_supported_by_gateway_v2;

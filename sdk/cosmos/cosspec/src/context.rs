@@ -178,6 +178,20 @@ impl SpecContext {
             .await
     }
 
+    pub(crate) fn labeled_client_options(
+        &self,
+        label: &'static str,
+        faults: Vec<Arc<FaultInjectionRule>>,
+    ) -> ClientOptions {
+        ClientOptions {
+            observer: Some(http_tap::fan_out(vec![
+                self.tap.labeled_observer(label),
+                self.recording.labeled_observer(SPEC_LABEL),
+            ])),
+            faults,
+        }
+    }
+
     /// Builds a new framework client for `account`. Its requests are recorded
     /// but hidden from the spec's `HttpTap`.
     pub(crate) async fn harness_client(

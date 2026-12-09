@@ -63,7 +63,7 @@ async fn try_plan_query_using_native_planner(
     operation: &CosmosOperation,
     mode: QueryPlanMode,
 ) -> Option<QueryPlan> {
-    let account_endpoint = AccountEndpoint::from(operation.resource_reference().account());
+    let account_endpoint = AccountEndpoint::from(driver.account());
     let query_engine_config = driver
         .runtime
         .account_metadata_cache()
@@ -265,7 +265,11 @@ mod tests {
             .unwrap();
         let driver = CosmosDriver::new(
             runtime,
-            crate::options::DriverOptions::builder(container.account().clone()).build(),
+            crate::options::DriverOptions::builder(AccountReference::with_account_key(
+                container.account_endpoint().url().clone(),
+                "dGVzdA==",
+            ))
+            .build(),
         )
         .unwrap();
         let mut driver = Arc::try_unwrap(driver).expect("test driver has a single owner");

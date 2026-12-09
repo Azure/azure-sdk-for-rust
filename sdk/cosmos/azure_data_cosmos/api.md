@@ -1445,6 +1445,7 @@ pub mod models {
     #[doc(inline)]
     impl ContainerReference {
         pub fn account(&self) -> &AccountReference;
+        pub fn account_endpoint(&self) -> &AccountEndpoint;
         pub fn base_path(&self) -> &str;
         pub fn database_name(&self) -> Option<&str>;
         pub fn database_rid(&self) -> &str;

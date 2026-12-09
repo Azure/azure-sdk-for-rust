@@ -9,7 +9,7 @@
 
 use crate::models::{
     resource_id::{ResourceId, ResourceIdentifier, ResourceName},
-    AccountReference, PartitionKey, PartitionKeyDefinition, VectorEmbeddingPolicy,
+    AccountEndpoint, AccountReference, PartitionKey, PartitionKeyDefinition, VectorEmbeddingPolicy,
 };
 
 use std::borrow::Cow;
@@ -258,9 +258,28 @@ impl ContainerReference {
         }))
     }
 
-    /// Returns a reference to the parent account.
+    /// Returns the stored parent account.
+    ///
+    /// Shared container metadata may retain another client's account. Operations
+    /// use the executing driver's credentials, not this account's credentials.
+    /// Use [`account_endpoint()`](Self::account_endpoint) for account identity or
+    /// [`CosmosDriver::account()`](crate::driver::CosmosDriver::account) for
+    /// execution credentials.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use account_endpoint() for account identity or CosmosDriver::account() for execution credentials. The stored account may belong to another client."
+    )]
     pub fn account(&self) -> &AccountReference {
+        self.legacy_account()
+    }
+
+    pub(crate) fn legacy_account(&self) -> &AccountReference {
         &self.0.account
+    }
+
+    /// Returns the container's account identity without its credentials.
+    pub fn account_endpoint(&self) -> &AccountEndpoint {
+        self.0.account.account_endpoint()
     }
 
     /// Returns the container name.
@@ -418,8 +437,14 @@ impl ItemReference {
     }
 
     /// Returns a reference to the parent account.
+    ///
+    /// The stored account does not determine the executing driver's credentials.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use container().account_endpoint() for account identity or CosmosDriver::account() for execution credentials."
+    )]
     pub fn account(&self) -> &AccountReference {
-        self.0.container.account()
+        self.0.container.legacy_account()
     }
 
     /// Returns a reference to the partition key.
@@ -513,8 +538,14 @@ impl StoredProcedureReference {
     }
 
     /// Returns a reference to the parent account.
+    ///
+    /// The stored account does not determine the executing driver's credentials.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use container().account_endpoint() for account identity or CosmosDriver::account() for execution credentials."
+    )]
     pub fn account(&self) -> &AccountReference {
-        self.container.account()
+        self.container.legacy_account()
     }
 
     /// Returns the stored procedure name, if this is a name-based reference.
@@ -600,8 +631,14 @@ impl TriggerReference {
     }
 
     /// Returns a reference to the parent account.
+    ///
+    /// The stored account does not determine the executing driver's credentials.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use container().account_endpoint() for account identity or CosmosDriver::account() for execution credentials."
+    )]
     pub fn account(&self) -> &AccountReference {
-        self.container.account()
+        self.container.legacy_account()
     }
 
     /// Returns the trigger name, if this is a name-based reference.
@@ -680,8 +717,14 @@ impl UdfReference {
     }
 
     /// Returns a reference to the parent account.
+    ///
+    /// The stored account does not determine the executing driver's credentials.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use container().account_endpoint() for account identity or CosmosDriver::account() for execution credentials."
+    )]
     pub fn account(&self) -> &AccountReference {
-        self.container.account()
+        self.container.legacy_account()
     }
 
     /// Returns the UDF name, if this is a name-based reference.
@@ -743,8 +786,14 @@ impl PartitionKeyRangeReference {
     }
 
     /// Returns a reference to the parent account.
+    ///
+    /// The stored account does not determine the executing driver's credentials.
+    #[deprecated(
+        since = "1.2.0",
+        note = "Use container().account_endpoint() for account identity or CosmosDriver::account() for execution credentials."
+    )]
     pub fn account(&self) -> &AccountReference {
-        self.container.account()
+        self.container.legacy_account()
     }
 
     /// Returns the partition key range ID.

@@ -4,6 +4,8 @@
 //! Cosmos DB driver instance.
 
 #[cfg(test)]
+mod container_credentials_tests;
+#[cfg(test)]
 mod lazy_topology_tests;
 #[cfg(test)]
 mod pk_range_throttling_tests;
@@ -426,6 +428,11 @@ impl Drop for PkRangeFillOwner {
 ///
 /// The driver handles executing operations against Cosmos DB, merging options
 /// from operation, driver, and runtime levels.
+///
+/// Operations authenticate with this driver's [`account()`](Self::account),
+/// including when a resource reference was resolved by another driver for the
+/// same account endpoint. References for a different account endpoint are
+/// rejected before credential acquisition or operation-related network requests.
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct CosmosDriver {
@@ -2055,9 +2062,21 @@ impl CosmosDriver {
         }
     }
 
-    /// Returns the account reference.
+    /// Returns the account and credentials used to execute this driver's operations.
     pub fn account(&self) -> &AccountReference {
         self.options.account()
+    }
+
+    fn validate_account_endpoint(&self, endpoint: &AccountEndpoint) -> crate::error::Result<()> {
+        if endpoint != self.account().account_endpoint() {
+            return Err(crate::error::CosmosError::builder()
+                .with_status(crate::error::status_codes::CLIENT_BAD_REQUEST)
+                .with_message(
+                    "resource reference must target the executing driver's Cosmos account",
+                )
+                .build());
+        }
+        Ok(())
     }
 
     /// **Internal test hook -- not part of the public API.**
@@ -2842,6 +2861,7 @@ impl CosmosDriver {
     ///
     /// Returns an error if:
     /// - The driver has not been initialized
+    /// - The resource reference targets a different account endpoint
     /// - Planning fails (e.g. invalid operation target, backend query plan error)
     /// - The HTTP request fails
     ///
@@ -3255,6 +3275,9 @@ impl CosmosDriver {
     ///
     /// This is a convenience method around [`execute_operation`](CosmosDriver::execute_operation) that asserts at debug-time that the operation
     /// does not return an empty page.
+    ///
+    /// Uses this driver's credentials and rejects references for a different
+    /// account endpoint, as described in [`CosmosDriver`].
     pub async fn execute_singleton_operation(
         &self,
         operation: CosmosOperation,
@@ -3294,6 +3317,13 @@ impl CosmosDriver {
     }
 
     /// Executes an unstable distributed transaction through the Gateway coordinator.
+    ///
+    /// Uses this driver's credentials for every target container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error before credential acquisition or network requests if
+    /// any target container belongs to a different account endpoint.
     #[cfg(feature = "unstable_dtx")]
     pub async fn execute_distributed_transaction(
         &self,
@@ -3318,6 +3348,9 @@ impl CosmosDriver {
                 ))
                 .with_message("cannot execute a distributed transaction with zero operations")
                 .build());
+        }
+        for operation in &request.operations {
+            self.validate_account_endpoint(operation.target.container.account_endpoint())?;
         }
         request.validate_resource_names(self.options.resource_name_validation_enabled())?;
 
@@ -3512,6 +3545,9 @@ impl CosmosDriver {
     ///
     /// # Errors
     ///
+    /// Returns an error before advancing the plan if its resource reference or
+    /// effective container targets a different account endpoint.
+    ///
     /// Once a page has advanced the plan without reaching the caller — a
     /// response body that failed standalone materialization or text conversion —
     /// the plan is spent, and every later call fails with
@@ -3535,6 +3571,10 @@ impl CosmosDriver {
         container: Option<ContainerReference>,
         options: OperationOptions,
     ) -> crate::error::Result<Option<crate::models::CosmosResponse>> {
+        self.validate_account_endpoint(plan.operation.resource_reference().account_endpoint())?;
+        if let Some(container) = plan.operation.container().or(container.as_ref()) {
+            self.validate_account_endpoint(container.account_endpoint())?;
+        }
         Box::pin(async move {
             if !self.initialized.load(Ordering::Acquire) {
                 let endpoint = AccountEndpoint::from(self.options.account());
@@ -3787,6 +3827,7 @@ impl CosmosDriver {
         options: &OperationOptions,
         canonicalize_container: bool,
     ) -> crate::error::Result<CosmosResponse> {
+        self.validate_account_endpoint(operation.resource_reference().account_endpoint())?;
         let mut operation = operation.clone();
         let retargeted = if canonicalize_container {
             self.canonicalize_operation_container(&mut operation)
@@ -3874,8 +3915,8 @@ impl CosmosDriver {
             .clone()
             .unwrap_or_else(ActivityId::new_uuid);
 
-        // Get authentication, guaranteed to be present by AccountReference.
-        let account = operation.resource_reference().account().clone();
+        // References identify resources; only the executing driver selects credentials.
+        let account = self.account().clone();
         let auth = account.auth().clone();
 
         // Resolve account metadata and select the write-region endpoint.
@@ -4139,6 +4180,8 @@ impl CosmosDriver {
     /// its RID changed.
     ///
     /// This is an SDK-internal cross-crate seam used by throughput offer lookup.
+    /// Uses this driver's credentials and rejects `previous` if it belongs to a
+    /// different account endpoint.
     #[doc(hidden)]
     pub async fn refresh_container_if_recreated(
         &self,
@@ -4156,6 +4199,7 @@ impl CosmosDriver {
         options: OperationOptions,
         absolute_deadline: Option<Instant>,
     ) -> crate::error::Result<Option<ContainerReference>> {
+        self.validate_account_endpoint(previous.account_endpoint())?;
         let Some(database_name) = previous.database_name().map(str::to_owned) else {
             return Ok(None);
         };
@@ -4207,10 +4251,11 @@ impl CosmosDriver {
         let Some(current) = operation.container().cloned() else {
             return Ok(false);
         };
+        self.validate_account_endpoint(current.account_endpoint())?;
         let Some(database_name) = current.database_name() else {
             return Ok(false);
         };
-        let endpoint = current.account().endpoint().as_str();
+        let endpoint = current.account_endpoint().url().as_str();
         let Some(cached) = self
             .runtime
             .container_cache()
@@ -4425,6 +4470,7 @@ impl CosmosDriver {
         force_refresh: bool,
         options: OperationOptions,
     ) -> crate::error::Result<Option<Arc<crate::driver::cache::ContainerRoutingMap>>> {
+        self.validate_account_endpoint(container.account_endpoint())?;
         let deadline = self
             .operation_options_view(&options)
             .end_to_end_latency_policy()
@@ -4471,6 +4517,14 @@ impl CosmosDriver {
     /// [`crate::error::status_codes::CLIENT_CROSS_PARTITION_FAN_OUT_EXCEEDED`](crate::error::status_codes::CLIENT_CROSS_PARTITION_FAN_OUT_EXCEEDED).
     /// Resuming from a `continuation` skips the check — the caller already
     /// opted in when the operation was first planned.
+    ///
+    /// Planning and execution use this driver's credentials, not credentials
+    /// retained by the operation's resource reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error before credential acquisition or network requests if
+    /// the resource reference targets a different account endpoint.
     pub async fn plan_operation(
         &self,
         operation: CosmosOperation,
@@ -4514,6 +4568,7 @@ impl CosmosDriver {
         plan_options: &PlanOptions,
         resolved_binary: Option<crate::options::BinaryEncodingOptions>,
     ) -> crate::error::Result<OperationPlan> {
+        self.validate_account_endpoint(operation.resource_reference().account_endpoint())?;
         // Start the end-to-end deadline before dataflow planning for both the
         // one-shot execute path and direct plan_operation callers. Query-plan
         // and partition-topology requests are part of the caller-visible
@@ -4531,8 +4586,7 @@ impl CosmosDriver {
         let planning_timeout = effective_deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_default();
-        let planning_account =
-            effective_deadline.map(|_| operation.resource_reference().account().clone());
+        let planning_account = effective_deadline.map(|_| self.account().clone());
         let planning_operation_name = operation.db_operation_name();
         let operation = operation.with_absolute_deadline(effective_deadline);
 
@@ -4892,6 +4946,7 @@ impl CosmosDriver {
     /// # Errors
     ///
     /// Returns `408/CLIENT_OPERATION_TIMEOUT` if a configured deadline expires during topology resolution.
+    /// Returns an error before topology lookup if `container` targets a different account endpoint.
     ///
     pub async fn resolve_all_partition_key_ranges(
         &self,
@@ -4928,6 +4983,7 @@ impl CosmosDriver {
     /// # Errors
     ///
     /// Returns `408/CLIENT_OPERATION_TIMEOUT` if a configured deadline expires during topology resolution.
+    /// Returns an error before topology lookup if `container` targets a different account endpoint.
     ///
     pub async fn resolve_partition_key_ranges_for_key(
         &self,
@@ -4936,6 +4992,7 @@ impl CosmosDriver {
         force_refresh: bool,
     ) -> crate::error::Result<Option<Vec<crate::models::partition_key_range::PartitionKeyRange>>>
     {
+        self.validate_account_endpoint(container.account_endpoint())?;
         if partition_key.is_empty() {
             return Ok(None);
         }
@@ -5111,7 +5168,7 @@ mod tests {
     static TEST_CLIENT_ID: azure_core::http::headers::HeaderValue =
         azure_core::http::headers::HeaderValue::from_static("00000000-0000-4000-8000-000000000000");
 
-    const ACCOUNT_PROPERTIES_PAYLOAD: &str = r#"{
+    pub(super) const ACCOUNT_PROPERTIES_PAYLOAD: &str = r#"{
         "_self": "",
         "id": "test",
         "_rid": "test.documents.azure.com",

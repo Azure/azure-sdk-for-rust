@@ -1,5 +1,15 @@
 # Release History
 
+## 1.2.0 (Unreleased)
+
+### Features Added
+
+- The re-exported `ContainerReference` now exposes `account_endpoint()` for credential-independent account identity.
+
+### Bugs Fixed
+
+- Keep credentials isolated between clients sharing container metadata, including throughput offer operations. ([#5745](https://github.com/Azure/azure-sdk-for-rust/issues/5745))
+
 ## 1.1.1 (2026-12-07)
 
 ### Bugs Fixed

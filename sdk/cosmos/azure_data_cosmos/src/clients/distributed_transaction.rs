@@ -400,9 +400,10 @@ fn validate_transaction_account(
     context: &ClientContext,
     operations: &[driver_models::DistributedTransactionOperation],
 ) -> crate::Result<()> {
+    let endpoint = driver_models::AccountEndpoint::from(context.driver.account());
     if operations
         .iter()
-        .all(|operation| operation.target.container.account() == context.driver.account())
+        .all(|operation| operation.target.container.account_endpoint() == &endpoint)
     {
         Ok(())
     } else {

@@ -23,6 +23,7 @@ use crate::{
     provision::Provisioner, Capability, InvalidConfiguration, RegionMap, ServiceProfile, SpecResult,
 };
 use async_trait::async_trait;
+use azure_core::credentials::TokenCredential;
 use azure_data_cosmos::{
     fault_injection::FaultInjectionRule, feed::FeedRange, options::Region, CosmosClient,
 };
@@ -78,6 +79,17 @@ pub trait BackendAccount: Send + Sync + Debug {
 
     /// Builds a new client for this account.
     async fn client(&self, options: ClientOptions) -> SpecResult<CosmosClient>;
+
+    /// Builds two clients sharing one runtime with the supplied credentials.
+    ///
+    /// Requires backend support for [`Capability::CredentialIsolation`].
+    async fn credential_clients(
+        &self,
+        _options: [ClientOptions; 2],
+        _credentials: [Arc<dyn TokenCredential>; 2],
+    ) -> SpecResult<[CosmosClient; 2]> {
+        Err(InvalidConfiguration("the backend has no credential isolation support".into()).into())
+    }
 
     /// The account's provisioner.
     fn provisioner(&self) -> &dyn Provisioner;

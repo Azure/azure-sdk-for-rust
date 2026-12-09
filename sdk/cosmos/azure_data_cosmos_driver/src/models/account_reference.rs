@@ -7,13 +7,12 @@ use azure_core::credentials::{Secret, TokenCredential};
 use std::{hash::Hash, sync::Arc};
 use url::Url;
 
-/// An account endpoint URL used as a cache key.
+/// The identity of a Cosmos DB account, independent of its credentials.
 ///
-/// This is a newtype wrapper around `Url` that implements `Hash` and `Eq`
-/// based on the URL only (ignoring authentication). Used as a key in
-/// account-scoped caches.
+/// Equality and hashing use the parsed [`Url`] only. Use this type to compare
+/// resource account identity without retaining or inspecting credentials.
 #[derive(Clone, Debug)]
-pub(crate) struct AccountEndpoint(Url);
+pub struct AccountEndpoint(Url);
 
 impl AccountEndpoint {
     /// Creates a new account endpoint from a URL.
@@ -22,7 +21,7 @@ impl AccountEndpoint {
     }
 
     /// Returns the endpoint URL.
-    pub(crate) fn url(&self) -> &Url {
+    pub fn url(&self) -> &Url {
         &self.0
     }
 
@@ -224,6 +223,10 @@ impl std::hash::Hash for AccountReference {
 }
 
 impl AccountReference {
+    pub(crate) fn account_endpoint(&self) -> &AccountEndpoint {
+        &self.0.endpoint
+    }
+
     /// Creates a new builder for an account reference.
     ///
     /// Use this to construct an `AccountReference` with the required authentication.
