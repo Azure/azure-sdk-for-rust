@@ -215,6 +215,8 @@ impl<M: StatusMonitor> Copy for FinalStateVia<M> {}
 /// POST and DELETE returning HTTP 202 fail because no polling URL is available.
 /// `Completed` also indicates success. An unknown nonempty state continues polling.
 /// A terminal initial state skips monitor GETs, except for POST with `azure-asyncoperation`.
+/// Polling URLs are validated only when another poll is required. Final-result URLs are
+/// validated only when selected for retrieval.
 /// Operation-monitor responses after the initial response require a nonempty `status`,
 /// including when the HTTP status code is 204.
 ///
@@ -347,7 +349,7 @@ where
                         Some(info) => info.clone(),
                         None => {
                             let initial =
-                                PollingInfo::new(&headers, request.url(), original_method)?;
+                                PollingInfo::new(&headers, request.url(), original_method);
                             *info = Some(initial.clone());
                             initial
                         }
@@ -459,19 +461,20 @@ enum PollingMethod {
 #[derive(Clone)]
 struct PollingInfo {
     method: PollingMethod,
-    location: Option<Url>,
-    operation_url: Option<Url>,
+    location: Option<String>,
+    operation_url: Option<String>,
+    request_url: Url,
 }
 
 impl PollingInfo {
-    fn new(headers: &Headers, request_url: &Url, method: Method) -> crate::Result<Self> {
-        let async_url = get_header_url(headers, &AZURE_ASYNC_OPERATION, request_url)?;
+    fn new(headers: &Headers, request_url: &Url, method: Method) -> Self {
+        let async_url = get_header_value(headers, &AZURE_ASYNC_OPERATION);
         let operation_url = if async_url.is_none() {
-            get_header_url(headers, &OPERATION_LOCATION, request_url)?
+            get_header_value(headers, &OPERATION_LOCATION)
         } else {
             None
         };
-        let location = get_location(headers, request_url)?;
+        let location = get_header_value(headers, &LOCATION);
         let method = if async_url.is_some() {
             PollingMethod::AzureAsyncOperation
         } else if operation_url.is_some() {
@@ -483,11 +486,12 @@ impl PollingInfo {
         } else {
             PollingMethod::Nop
         };
-        Ok(Self {
+        Self {
             method,
-            location,
-            operation_url: async_url.or(operation_url),
-        })
+            location: location.map(str::to_owned),
+            operation_url: async_url.or(operation_url).map(str::to_owned),
+            request_url: request_url.clone(),
+        }
     }
 
     fn status<M>(
@@ -606,17 +610,35 @@ impl PollingInfo {
         previous_next_link: Option<&Url>,
     ) -> crate::Result<Url> {
         if let Some(url) = &self.operation_url {
-            return Ok(url.clone());
+            if let Some(url) = previous_next_link {
+                return Ok(url.clone());
+            }
+            let header = if self.method == PollingMethod::AzureAsyncOperation {
+                &AZURE_ASYNC_OPERATION
+            } else {
+                &OPERATION_LOCATION
+            };
+            return resolve_header_url(url, header, &self.request_url);
         }
         if self.method == PollingMethod::Location {
             if let Some(url) = get_location(headers, request_url)? {
                 return Ok(url);
             }
-            if let Some(url) = previous_next_link.or(self.location.as_ref()) {
+            if let Some(url) = previous_next_link {
                 return Ok(url.clone());
             }
+            return self
+                .location_url()
+                .map(|url| url.unwrap_or_else(|| resource_url.clone()));
         }
         Ok(resource_url.clone())
+    }
+
+    fn location_url(&self) -> crate::Result<Option<Url>> {
+        self.location
+            .as_deref()
+            .map(|value| resolve_header_url(value, &LOCATION, &self.request_url))
+            .transpose()
     }
 
     fn final_link<M: StatusMonitor>(
@@ -643,14 +665,14 @@ impl PollingInfo {
                 Method::Post => match final_state_via {
                     Some(FinalStateVia::AzureAsyncOperation) => None,
                     Some(FinalStateVia::OriginalUrl) => Some(resource_url.clone()),
-                    _ => self.location.clone(),
+                    _ => self.location_url()?,
                 },
                 _ => None,
             });
         }
 
         if matches!(final_state_via, Some(FinalStateVia::Location)) && self.location.is_some() {
-            return Ok(self.location.clone());
+            return self.location_url();
         }
         if !response.body().is_empty() {
             #[derive(serde::Deserialize)]
@@ -674,7 +696,7 @@ impl PollingInfo {
         }
         Ok(match original_method {
             Method::Put | Method::Patch => Some(resource_url.clone()),
-            Method::Post => self.location.clone(),
+            Method::Post => self.location_url()?,
             _ => None,
         })
     }
@@ -700,18 +722,27 @@ fn get_header_url(
     header_name: &HeaderName,
     request_url: &Url,
 ) -> crate::Result<Option<Url>> {
-    let Some(value) = headers
+    get_header_value(headers, header_name)
+        .map(|value| resolve_header_url(value, header_name, request_url))
+        .transpose()
+}
+
+fn get_header_value<'a>(headers: &'a Headers, header_name: &HeaderName) -> Option<&'a str> {
+    headers
         .get_optional_str(header_name)
         .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
-    };
+}
 
+fn resolve_header_url(
+    value: &str,
+    header_name: &HeaderName,
+    request_url: &Url,
+) -> crate::Result<Url> {
     if let Ok(url) = Url::parse(value) {
-        return Ok(Some(url));
+        return Ok(url);
     }
 
-    request_url.join(value).map(Some).map_err(|error| {
+    request_url.join(value).map_err(|error| {
         crate::Error::with_error(
             ErrorKind::DataConversion,
             error,
