@@ -4,7 +4,7 @@
 //! Injectable resources: what a spec receives through its parameters.
 
 use crate::{
-    backend::{BackendAccount, SimpleSplitMerge},
+    backend::{BackendAccount, ClientOptions, SimpleSplitMerge},
     context::{Inject, ParamKind, SpecContext, WRITE_OPERATIONS},
     faults::Fault,
     pool::{self, resource_name},
@@ -13,11 +13,7 @@ use crate::{
     testdata::Dataset,
     Capability, InvalidConfiguration, RegionAlias, SpecResult,
 };
-use async_trait::async_trait;
-use azure_core::{
-    credentials::{AccessToken, TokenCredential, TokenRequestOptions},
-    http::StatusCode,
-};
+use azure_core::http::StatusCode;
 use azure_data_cosmos::{
     fault_injection::{
         CustomResponseBuilder, FaultInjectionConditionBuilder, FaultInjectionResultBuilder,
@@ -27,10 +23,7 @@ use azure_data_cosmos::{
 };
 use futures::TryStreamExt;
 use serde::de::DeserializeOwned;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 async fn drain_query<T: DeserializeOwned + Send + 'static>(
     client: &ContainerClient,
@@ -89,56 +82,29 @@ impl SharedContainer {
         &self,
         faults: impl IntoIterator<Item = Fault>,
     ) -> SpecResult<ContainerClient> {
-        let mut rules = write_guard(&self.name);
-        rules.extend(build_faults(&self.ctx, faults)?);
-        let client = self
-            .ctx
-            .client(self.ctx.cell.account.as_ref(), rules)
-            .await?;
-        pool::container_client(&client, &self.ctx.cell.database, &self.name).await
+        self.client_with_options(ClientOptions {
+            faults: build_faults(&self.ctx, faults)?,
+            ..Default::default()
+        })
+        .await
     }
 
-    /// Builds two clients sharing a runtime with independently failing credentials.
+    /// Builds a tapped, write-guarded client with the specified options.
     ///
-    /// Requires `#[requires(CredentialIsolation)]`. Both clients start with
-    /// healthy credentials and resolved container metadata. Their tap labels are
-    /// `first` and `second`.
-    pub async fn authentication_clients(&self) -> SpecResult<[AuthenticationClient; 2]> {
-        self.ctx.demand(Capability::CredentialIsolation)?;
-        let credentials = [
-            Arc::new(ControlledCredential::new("first")),
-            Arc::new(ControlledCredential::new("second")),
-        ];
-        let providers: [Arc<dyn TokenCredential>; 2] =
-            [credentials[0].clone(), credentials[1].clone()];
-        let clients = self
+    /// Clients for this account share this spec's runtime, but not other specs'
+    /// runtime state.
+    pub async fn client_with_options(
+        &self,
+        mut options: ClientOptions,
+    ) -> SpecResult<ContainerClient> {
+        let mut faults = write_guard(&self.name);
+        faults.append(&mut options.faults);
+        options.faults = faults;
+        let client = self
             .ctx
-            .cell
-            .account
-            .credential_clients(
-                [
-                    self.ctx
-                        .labeled_client_options("first", write_guard(&self.name)),
-                    self.ctx
-                        .labeled_client_options("second", write_guard(&self.name)),
-                ],
-                providers,
-            )
+            .client_with_options(&self.ctx.cell.account, options)
             .await?;
-        let [first, second] = clients;
-        let [first_credential, second_credential] = credentials;
-        let first = pool::container_client(&first, &self.ctx.cell.database, &self.name).await?;
-        let second = pool::container_client(&second, &self.ctx.cell.database, &self.name).await?;
-        Ok([
-            AuthenticationClient {
-                client: first,
-                credential: first_credential,
-            },
-            AuthenticationClient {
-                client: second,
-                credential: second_credential,
-            },
-        ])
+        pool::container_client(&client, &self.ctx.cell.database, &self.name).await
     }
 
     /// Runs `query` across the whole container and returns every result.
@@ -147,71 +113,6 @@ impl SharedContainer {
         query: &str,
     ) -> SpecResult<Vec<T>> {
         drain_query(&self.client, query).await
-    }
-}
-
-/// A container client whose credential provider can be made to fail.
-pub struct AuthenticationClient {
-    client: ContainerClient,
-    credential: Arc<ControlledCredential>,
-}
-
-impl AuthenticationClient {
-    /// The SDK client with this fixture's credential provider.
-    pub fn client(&self) -> &ContainerClient {
-        &self.client
-    }
-
-    /// Makes subsequent token acquisition fail with [`CredentialFailure`].
-    pub fn fail_credential(&self) {
-        self.credential.failed.store(true, Ordering::SeqCst);
-    }
-}
-
-/// A deliberate failure from a spec's credential provider.
-#[derive(Debug)]
-pub struct CredentialFailure;
-
-impl std::fmt::Display for CredentialFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("spec credential is disabled")
-    }
-}
-
-impl std::error::Error for CredentialFailure {}
-
-#[derive(Debug)]
-struct ControlledCredential {
-    token: &'static str,
-    failed: AtomicBool,
-}
-
-impl ControlledCredential {
-    fn new(token: &'static str) -> Self {
-        Self {
-            token,
-            failed: AtomicBool::new(false),
-        }
-    }
-}
-
-#[async_trait]
-impl TokenCredential for ControlledCredential {
-    async fn get_token(
-        &self,
-        _scopes: &[&str],
-        _options: Option<TokenRequestOptions<'_>>,
-    ) -> azure_core::Result<AccessToken> {
-        if self.failed.load(Ordering::SeqCst) {
-            return Err(azure_core::Error::new(
-                azure_core::error::ErrorKind::Credential,
-                CredentialFailure,
-            ));
-        }
-        Ok(AccessToken::new(
-            self.token,
-            azure_core::time::OffsetDateTime::now_utc() + azure_core::time::Duration::hours(1),
-        ))
     }
 }
 
@@ -279,9 +180,7 @@ impl Inject for SharedContainer {
             profile: Some(profile.name),
             parameter: Some(ctx.descriptor.params[index].name),
         });
-        let client = ctx
-            .client(ctx.cell.account.as_ref(), write_guard(&name))
-            .await?;
+        let client = ctx.client(&ctx.cell.account, write_guard(&name)).await?;
         let client = pool::container_client(&client, &ctx.cell.database, &name).await?;
         ctx.guard_shared(&name);
         Ok(Self {
@@ -334,7 +233,7 @@ impl ExclusiveContainer {
             ctx.on_teardown_delete_container(account.clone(), harness.clone(), database, &name);
         }
         pool::seed(harness, database, &name, &(profile.dataset)()).await?;
-        let client = ctx.client(account.as_ref(), Vec::new()).await?;
+        let client = ctx.client(&account, Vec::new()).await?;
         let client = pool::container_client(&client, database, &name).await?;
         Ok(Self {
             ctx: ctx.clone(),
@@ -373,7 +272,7 @@ impl ExclusiveContainer {
         faults: impl IntoIterator<Item = Fault>,
     ) -> SpecResult<ContainerClient> {
         let faults = build_faults(&self.ctx, faults)?;
-        let client = self.ctx.client(self.account.as_ref(), faults).await?;
+        let client = self.ctx.client(&self.account, faults).await?;
         pool::container_client(&client, &self.database, &self.name).await
     }
 
@@ -514,7 +413,7 @@ impl Inject for ExclusiveDatabase {
             parameter: Some(ctx.descriptor.params[index].name),
         });
         ctx.on_teardown_delete_database(account.clone(), harness, &name);
-        let client = ctx.client(account.as_ref(), Vec::new()).await?;
+        let client = ctx.client(&account, Vec::new()).await?;
         Ok(Self {
             ctx: ctx.clone(),
             client: client.database_client(&name),
@@ -611,7 +510,7 @@ impl Inject for ExclusiveAccount {
             parameter: Some(ctx.descriptor.params[index].name),
         });
         ctx.on_teardown_delete_database(account.clone(), admin.clone(), &database);
-        let client = ctx.client(account.as_ref(), Vec::new()).await?;
+        let client = ctx.client(&account, Vec::new()).await?;
         Ok(Self {
             ctx: ctx.clone(),
             account,
@@ -619,22 +518,5 @@ impl Inject for ExclusiveAccount {
             database,
             client,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ControlledCredential, CredentialFailure, Ordering, TokenCredential};
-    use std::error::Error;
-
-    #[tokio::test]
-    async fn credential_failure_is_typed_and_independent() {
-        let first = ControlledCredential::new("first");
-        let second = ControlledCredential::new("second");
-        first.failed.store(true, Ordering::SeqCst);
-        let error = first.get_token(&[], None).await.unwrap_err();
-        assert!(error.source().unwrap().is::<CredentialFailure>());
-        let token = second.get_token(&[], None).await.unwrap();
-        assert_eq!(token.token.secret(), "second");
     }
 }

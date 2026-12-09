@@ -4503,14 +4503,6 @@ impl CosmosDriver {
     /// [`crate::error::status_codes::CLIENT_CROSS_PARTITION_FAN_OUT_EXCEEDED`](crate::error::status_codes::CLIENT_CROSS_PARTITION_FAN_OUT_EXCEEDED).
     /// Resuming from a `continuation` skips the check — the caller already
     /// opted in when the operation was first planned.
-    ///
-    /// Planning and execution use this driver's credentials, not credentials
-    /// retained by the operation's resource reference.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error before credential acquisition or network requests if
-    /// the resource reference targets a different account endpoint.
     pub async fn plan_operation(
         &self,
         operation: CosmosOperation,

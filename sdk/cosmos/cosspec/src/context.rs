@@ -13,7 +13,7 @@ use crate::{
     runner::SpecDescriptor,
     Capability, HttpTap, InvalidConfiguration, RegionAlias, RegionMap, ServiceProfile, SpecResult,
 };
-use azure_data_cosmos::{fault_injection::FaultInjectionRule, CosmosClient};
+use azure_data_cosmos::{fault_injection::FaultInjectionRule, CosmosClient, CosmosRuntime};
 use azure_data_cosmos_driver::models::{OperationType, ResourceType};
 use std::{
     future::Future,
@@ -77,6 +77,12 @@ enum Cleanup {
     },
 }
 
+#[derive(Debug)]
+struct AccountRuntime {
+    account: Arc<dyn BackendAccount>,
+    runtime: OnceCell<CosmosRuntime>,
+}
+
 /// The running spec's state.
 #[derive(Debug)]
 pub struct SpecContext {
@@ -86,6 +92,7 @@ pub struct SpecContext {
     tap: HttpTap,
     recording: HttpTap,
     harness: OnceCell<CosmosClient>,
+    runtimes: Mutex<Vec<Arc<AccountRuntime>>>,
     resources: Mutex<Vec<ResourceRecord>>,
     cleanups: Mutex<Vec<Cleanup>>,
     shared: Mutex<Vec<String>>,
@@ -111,6 +118,7 @@ impl SpecContext {
             descriptor,
             service_profile,
             harness: OnceCell::new(),
+            runtimes: Mutex::default(),
             resources: Mutex::default(),
             cleanups: Mutex::default(),
             shared: Mutex::default(),
@@ -161,33 +169,57 @@ impl SpecContext {
     /// Builds a spec-facing client: tapped, recorded, with optional faults.
     pub(crate) async fn client(
         &self,
-        account: &dyn BackendAccount,
+        account: &Arc<dyn BackendAccount>,
         faults: Vec<Arc<FaultInjectionRule>>,
     ) -> SpecResult<CosmosClient> {
-        let observer = http_tap::fan_out(vec![
-            self.tap.observer(),
-            self.recording.labeled_observer(SPEC_LABEL),
-        ]);
-        account
-            .client(ClientOptions {
-                observer: Some(observer),
+        self.client_with_options(
+            account,
+            ClientOptions {
                 faults,
-            })
-            .await
+                ..Default::default()
+            },
+        )
+        .await
     }
 
-    pub(crate) fn labeled_client_options(
+    pub(crate) async fn client_with_options(
         &self,
-        label: &'static str,
-        faults: Vec<Arc<FaultInjectionRule>>,
-    ) -> ClientOptions {
-        ClientOptions {
-            observer: Some(http_tap::fan_out(vec![
-                self.tap.labeled_observer(label),
-                self.recording.labeled_observer(SPEC_LABEL),
-            ])),
-            faults,
+        account: &Arc<dyn BackendAccount>,
+        mut options: ClientOptions,
+    ) -> SpecResult<CosmosClient> {
+        let slot = {
+            let mut runtimes = self.runtimes.lock().unwrap();
+            if let Some(slot) = runtimes
+                .iter()
+                .find(|slot| Arc::ptr_eq(&slot.account, account))
+            {
+                slot.clone()
+            } else {
+                let slot = Arc::new(AccountRuntime {
+                    account: account.clone(),
+                    runtime: OnceCell::new(),
+                });
+                runtimes.push(slot.clone());
+                slot
+            }
+        };
+        let runtime = slot
+            .runtime
+            .get_or_try_init(|| account.runtime())
+            .await?
+            .clone();
+        let mut observers = vec![
+            match options.label {
+                Some(label) => self.tap.labeled_observer(label),
+                None => self.tap.observer(),
+            },
+            self.recording.labeled_observer(SPEC_LABEL),
+        ];
+        if let Some(observer) = options.observer.take() {
+            observers.push(observer);
         }
+        options.observer = Some(http_tap::fan_out(observers));
+        account.client(runtime, options).await
     }
 
     /// Builds a new framework client for `account`. Its requests are recorded
@@ -197,10 +229,13 @@ impl SpecContext {
         account: &dyn BackendAccount,
     ) -> SpecResult<CosmosClient> {
         account
-            .client(ClientOptions {
-                observer: Some(self.recording.labeled_observer(HARNESS_LABEL)),
-                faults: Vec::new(),
-            })
+            .client(
+                account.runtime().await?,
+                ClientOptions {
+                    observer: Some(self.recording.labeled_observer(HARNESS_LABEL)),
+                    ..Default::default()
+                },
+            )
             .await
     }
 
@@ -370,8 +405,154 @@ impl Inject for HttpTap {
 
 #[cfg(test)]
 mod tests {
-    use super::{modifies_shared, HttpRecord, OperationType, ResourceType};
-    use std::time::Instant;
+    use super::{
+        modifies_shared, ClientOptions, HttpRecord, Inject, OperationType, ParamKind, ResourceType,
+        SpecContext, SPEC_LABEL,
+    };
+    use crate::{
+        backend::{Backend, InMemoryBackend},
+        pool, profiles,
+        runner::{ParamDescriptor, SpecDescriptor},
+        HttpTap, ServiceProfile, SharedContainer, SpecResult,
+    };
+    use azure_core::http::StatusCode;
+    use azure_data_cosmos::fault_injection::{
+        CustomResponseBuilder, FaultInjectionConditionBuilder, FaultInjectionResultBuilder,
+        FaultInjectionRuleBuilder, FaultOperationType,
+    };
+    use std::{sync::Arc, time::Instant};
+
+    static SPEC: SpecDescriptor = SpecDescriptor {
+        function: "runtime_isolation",
+        module: "context::tests",
+        id: None,
+        summary: "",
+        file: file!(),
+        line: line!(),
+        service_profiles: &[ServiceProfile::SingleRegion],
+        requires: &[],
+        known_issue: None,
+        params: &[ParamDescriptor {
+            name: "container",
+            kind: ParamKind::SharedContainer,
+            profile: Some(profiles::basic_items),
+        }],
+        run: |_| Box::pin(async { Ok(()) }),
+    };
+
+    async fn context() -> SpecResult<Arc<SpecContext>> {
+        let backend: Arc<dyn Backend> = Arc::new(InMemoryBackend::default());
+        let profile = ServiceProfile::SingleRegion;
+        Ok(Arc::new(SpecContext::new(
+            pool::cell(&backend, profile).await?,
+            &SPEC,
+            profile,
+        )))
+    }
+
+    fn container_reads(ctx: &SpecContext) -> usize {
+        ctx.tap()
+            .records()
+            .iter()
+            .filter(|record| {
+                record.resource_type == Some(ResourceType::DocumentCollection)
+                    && record.operation_type == Some(OperationType::Read)
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn clients_share_metadata_only_within_their_spec() -> SpecResult {
+        let first = context().await?;
+        let container = SharedContainer::inject(&first, 0).await?;
+        container
+            .client_with_options(ClientOptions::default())
+            .await?;
+        assert_eq!(container_reads(&first), 1);
+
+        let second = context().await?;
+        SharedContainer::inject(&second, 0).await?;
+        assert_eq!(container_reads(&second), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn distinct_accounts_with_the_same_endpoint_keep_separate_transports() -> SpecResult {
+        let ctx = context().await?;
+        let first = ctx
+            .cell
+            .backend
+            .open_account(ServiceProfile::SingleRegion)
+            .await?;
+        let second = ctx
+            .cell
+            .backend
+            .open_account(ServiceProfile::SingleRegion)
+            .await?;
+        assert_eq!(first.endpoint(), second.endpoint());
+        let client = ctx.client(&first, Vec::new()).await?;
+        first
+            .provisioner()
+            .create_database(&client, "spec-runtime-isolation")
+            .await?;
+
+        let client = ctx.client(&second, Vec::new()).await?;
+        assert_eq!(
+            second.provisioner().list_databases(&client).await?,
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn custom_clients_remain_write_guarded_and_recorded() -> SpecResult {
+        let ctx = context().await?;
+        let container = SharedContainer::inject(&ctx, 0).await?;
+        let extra = HttpTap::default();
+        let rule = FaultInjectionRuleBuilder::new(
+            "override-delete",
+            FaultInjectionResultBuilder::new()
+                .with_custom_response(CustomResponseBuilder::new(StatusCode::Ok).build())
+                .build(),
+        )
+        .with_condition(
+            FaultInjectionConditionBuilder::new()
+                .with_operation_type(FaultOperationType::DeleteItem)
+                .build(),
+        )
+        .build();
+        let client = container
+            .client_with_options(ClientOptions {
+                observer: Some(extra.observer()),
+                faults: vec![Arc::new(rule)],
+                label: Some("custom"),
+                ..Default::default()
+            })
+            .await?;
+        let item = container.dataset().get("item-07");
+        let error = client
+            .delete_item(item.partition_key(), &item.id, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.status().status_code(), StatusCode::Forbidden);
+        assert_eq!(ctx.tap().operation("DeleteItem").len(), 1);
+        assert_eq!(
+            ctx.tap().operation("DeleteItem")[0].label.as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            ctx.recording.operation("DeleteItem")[0].label.as_deref(),
+            Some(SPEC_LABEL)
+        );
+        assert_eq!(extra.operation("DeleteItem").len(), 1);
+        let response = container
+            .client()
+            .read_item(item.partition_key(), &item.id, None)
+            .await?;
+        assert_eq!(response.into_model::<crate::testdata::Item>()?, item);
+        Ok(())
+    }
 
     fn record(
         url: &str,

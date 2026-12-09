@@ -132,7 +132,9 @@ async fn detached<T: Send + 'static>(
 
 async fn open_cell(backend: Arc<dyn Backend>, profile: ServiceProfile) -> SpecResult<Arc<Cell>> {
     let account = backend.open_account(profile).await?;
-    let admin = account.client(ClientOptions::default()).await?;
+    let admin = account
+        .client(account.runtime().await?, ClientOptions::default())
+        .await?;
     if cleanup() {
         sweep(account.as_ref(), &admin).await?;
     }

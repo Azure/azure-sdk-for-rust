@@ -30,8 +30,6 @@ pub enum Capability {
     MultiWrite,
     /// A dedicated account can be created for one spec.
     AccountIsolation,
-    /// Two clients sharing a runtime with independently controllable credentials.
-    CredentialIsolation,
 }
 
 impl Capability {
@@ -43,7 +41,6 @@ impl Capability {
         Capability::MultiRegion,
         Capability::MultiWrite,
         Capability::AccountIsolation,
-        Capability::CredentialIsolation,
     ];
 
     /// The variant name, as written in `#[requires(...)]`.
@@ -55,7 +52,6 @@ impl Capability {
             Capability::MultiRegion => "MultiRegion",
             Capability::MultiWrite => "MultiWrite",
             Capability::AccountIsolation => "AccountIsolation",
-            Capability::CredentialIsolation => "CredentialIsolation",
         }
     }
 }

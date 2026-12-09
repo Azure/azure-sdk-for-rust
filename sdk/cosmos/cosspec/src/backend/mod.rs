@@ -23,9 +23,9 @@ use crate::{
     provision::Provisioner, Capability, InvalidConfiguration, RegionMap, ServiceProfile, SpecResult,
 };
 use async_trait::async_trait;
-use azure_core::credentials::TokenCredential;
 use azure_data_cosmos::{
     fault_injection::FaultInjectionRule, feed::FeedRange, options::Region, CosmosClient,
+    CosmosCredential, CosmosRuntime,
 };
 use azure_data_cosmos_driver::{
     models::EffectivePartitionKey, transport_observer::TransportObserver,
@@ -39,6 +39,10 @@ pub struct ClientOptions {
     pub observer: Option<Arc<dyn TransportObserver>>,
     /// Client-side fault injection rules.
     pub faults: Vec<Arc<FaultInjectionRule>>,
+    /// Overrides the account's default credential.
+    pub credential: Option<CosmosCredential>,
+    /// Identifies this client's exchanges in the spec's HTTP tap.
+    pub label: Option<&'static str>,
 }
 
 /// A place specs can run: the in-memory emulator, the Azure Cosmos DB Emulator, or live accounts.
@@ -78,18 +82,14 @@ pub trait BackendAccount: Send + Sync + Debug {
     fn endpoint(&self) -> String;
 
     /// Builds a new client for this account.
-    async fn client(&self, options: ClientOptions) -> SpecResult<CosmosClient>;
-
-    /// Builds two clients sharing one runtime with the supplied credentials.
-    ///
-    /// Requires backend support for [`Capability::CredentialIsolation`].
-    async fn credential_clients(
+    async fn client(
         &self,
-        _options: [ClientOptions; 2],
-        _credentials: [Arc<dyn TokenCredential>; 2],
-    ) -> SpecResult<[CosmosClient; 2]> {
-        Err(InvalidConfiguration("the backend has no credential isolation support".into()).into())
-    }
+        runtime: CosmosRuntime,
+        options: ClientOptions,
+    ) -> SpecResult<CosmosClient>;
+
+    /// Builds an isolated runtime configured for this account's backend.
+    async fn runtime(&self) -> SpecResult<CosmosRuntime>;
 
     /// The account's provisioner.
     fn provisioner(&self) -> &dyn Provisioner;

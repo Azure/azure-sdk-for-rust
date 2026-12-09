@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use azure_core::credentials::{Secret, TokenCredential};
 use azure_data_cosmos::{
     options::{BinaryEncodingOptions, ConnectionPoolOptions, ServerCertificateValidation},
-    AccountEndpoint, AccountReference, CosmosClient, CosmosClientBuilder, CosmosRuntime,
-    RoutingStrategy,
+    AccountEndpoint, AccountReference, CosmosClient, CosmosClientBuilder, CosmosCredential,
+    CosmosRuntime, RoutingStrategy,
 };
 use std::{fmt, sync::Arc};
 
@@ -102,16 +102,13 @@ impl BackendAccount for EndpointAccount {
         &self.regions
     }
 
-    async fn client(&self, options: ClientOptions) -> SpecResult<CosmosClient> {
-        let mut builder = CosmosClientBuilder::new();
-        let (pool, encoding) = self.client_options()?;
-        if let Some(pool) = pool {
-            let runtime = CosmosRuntime::builder()
-                .with_connection_pool(pool)
-                .build()
-                .await?;
-            builder = builder.with_runtime(runtime);
-        }
+    async fn client(
+        &self,
+        runtime: CosmosRuntime,
+        options: ClientOptions,
+    ) -> SpecResult<CosmosClient> {
+        let mut builder = CosmosClientBuilder::new().with_runtime(runtime);
+        let (_, encoding) = self.client_options()?;
         if let Some(encoding) = encoding {
             builder = builder.with_binary_encoding_options(encoding);
         }
@@ -122,15 +119,33 @@ impl BackendAccount for EndpointAccount {
             builder = builder.with_fault_injection_rules(options.faults)?;
         }
         let endpoint = self.endpoint.parse::<AccountEndpoint>()?;
-        let account = match &self.credential {
-            Credential::Key(key) => {
-                AccountReference::with_authentication_key(endpoint, key.clone())
+        let credential = options
+            .credential
+            .unwrap_or_else(|| match &self.credential {
+                Credential::Key(key) => CosmosCredential::AccountKey(key.clone()),
+                Credential::Entra(credential) => {
+                    CosmosCredential::TokenCredential(credential.clone())
+                }
+            });
+        let account = match credential {
+            CosmosCredential::AccountKey(key) => {
+                AccountReference::with_authentication_key(endpoint, key)
             }
-            Credential::Entra(credential) => {
-                AccountReference::with_credential(endpoint, credential.clone())
+            CosmosCredential::TokenCredential(credential) => {
+                AccountReference::with_credential(endpoint, credential)
             }
+            _ => return Err("unsupported credential type".into()),
         };
         Ok(Box::pin(builder.build(account, self.routing.clone())).await?)
+    }
+
+    async fn runtime(&self) -> SpecResult<CosmosRuntime> {
+        let (pool, _) = self.client_options()?;
+        let mut builder = CosmosRuntime::builder();
+        if let Some(pool) = pool {
+            builder = builder.with_connection_pool(pool);
+        }
+        Ok(builder.build().await?)
     }
 
     fn provisioner(&self) -> &dyn Provisioner {

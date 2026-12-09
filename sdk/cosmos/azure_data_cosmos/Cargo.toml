@@ -18,7 +18,7 @@ exclude.workspace = true
 async-lock.workspace = true
 async-trait.workspace = true
 azure_core = { workspace = true, default-features = false }
-azure_data_cosmos_driver = { version = "1.1.1", path = "../azure_data_cosmos_driver", default-features = false }
+azure_data_cosmos_driver = { version = "1.2.0", path = "../azure_data_cosmos_driver", default-features = false }
 base64.workspace = true
 futures.workspace = true
 opentelemetry = { workspace = true, optional = true, features = ["metrics"] }
