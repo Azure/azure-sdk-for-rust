@@ -60,7 +60,6 @@ use std::{
 #[test]
 fn additive_buffered_window_controls_actual_planning_and_checkpoint_independence() {
     use crate::cursor::cosmos_cursor_open_submit_v2;
-    use crate::cursor_request::{cosmos_feed_options_init, CosmosFeedOptions};
     for (query, window, succeeds) in [
         ("SELECT TOP 6 * FROM c ORDER BY c.rank", None, true),
         ("SELECT TOP 6 * FROM c ORDER BY c.rank", Some(0), false),
@@ -94,10 +93,7 @@ fn additive_buffered_window_controls_actual_planning_and_checkpoint_independence
         let body = serde_json::to_vec(&serde_json::json!({"query":query})).unwrap();
         request.operation.body = body.as_ptr();
         request.operation.body_len = body.len();
-        let mut options = MaybeUninit::<CosmosFeedOptions>::uninit();
-        cosmos_feed_options_init(options.as_mut_ptr());
-        // SAFETY: initializer wrote every field.
-        let mut options = unsafe { options.assume_init() };
+        let mut options = unset_feed_options();
         if let Some(window) = window {
             options.has_max_buffered_query_window = 1;
             options.max_buffered_query_window = window;
@@ -161,9 +157,7 @@ fn additive_buffered_window_controls_actual_planning_and_checkpoint_independence
 
 #[test]
 fn additive_options_validate_discriminants_and_preserve_full_page_limit() {
-    use crate::cursor_request::{
-        build_cursor_request_v2, cosmos_feed_options_init, CosmosFeedOptions,
-    };
+    use crate::cursor_request::build_cursor_request_v2;
     let fixture = Fixture::new(1);
     let mut request = fixture.request();
     let misaligned = [0_u64; 16];
@@ -174,10 +168,7 @@ fn additive_options_validate_discriminants_and_preserve_full_page_limit() {
     .is_err());
     request.operation.kind = 16;
     request.operation.max_item_count = -1;
-    let mut options = MaybeUninit::<CosmosFeedOptions>::uninit();
-    cosmos_feed_options_init(options.as_mut_ptr());
-    // SAFETY: initializer wrote the complete record.
-    let mut options = unsafe { options.assume_init() };
+    let mut options = unset_feed_options();
     for (kind, limit, valid) in [
         (0, 0, true),
         (0, 1, false),
@@ -210,9 +201,7 @@ fn additive_options_validate_discriminants_and_preserve_full_page_limit() {
 
 #[test]
 fn additive_options_validate_record_and_legacy_hint_conflicts() {
-    use crate::cursor_request::{
-        build_cursor_request_v2, cosmos_feed_options_init, CosmosFeedOptions,
-    };
+    use crate::cursor_request::{build_cursor_request_v2, CosmosFeedOptions};
 
     #[repr(C)]
     struct ExtendedOptions {
@@ -224,10 +213,10 @@ fn additive_options_validate_record_and_legacy_hint_conflicts() {
     let mut request = fixture.request();
     request.operation.kind = 16;
     request.operation.max_item_count = -1;
-    let mut options = MaybeUninit::<ExtendedOptions>::zeroed();
-    cosmos_feed_options_init(options.as_mut_ptr().cast());
-    // SAFETY: the initializer and zeroed storage initialized the full record.
-    let mut options = unsafe { options.assume_init() };
+    let mut options = ExtendedOptions {
+        options: unset_feed_options(),
+        extension: [0; 8],
+    };
     options.options.struct_size_bytes = std::mem::size_of::<ExtendedOptions>() as u32;
     // SAFETY: the declared size matches the live extended record.
     assert!(unsafe { build_cursor_request_v2(&request, &options.options) }.is_ok());
@@ -258,7 +247,6 @@ fn additive_options_validate_record_and_legacy_hint_conflicts() {
 #[test]
 fn additive_full_width_page_hint_executes_and_streaming_resume_keeps_options() {
     use crate::cursor::cosmos_cursor_open_submit_v2;
-    use crate::cursor_request::{cosmos_feed_options_init, CosmosFeedOptions};
     for (scripted, limit) in [(true, u32::MAX), (false, 1)] {
         let fixture = if scripted {
             Fixture::scripted()
@@ -279,10 +267,7 @@ fn additive_full_width_page_hint_executes_and_streaming_resume_keeps_options() {
         legacy.query_plan_mode = 2;
         legacy.binary_encoding_enabled = 1;
         request.operation.options = &legacy;
-        let mut options = MaybeUninit::<CosmosFeedOptions>::uninit();
-        cosmos_feed_options_init(options.as_mut_ptr());
-        // SAFETY: initializer populated the complete record.
-        let mut options = unsafe { options.assume_init() };
+        let mut options = unset_feed_options();
         options.has_max_buffered_query_window = 1;
         options.max_buffered_query_window = u64::MAX;
         options.max_item_count_kind = 2;
@@ -360,15 +345,24 @@ fn additive_full_width_page_hint_executes_and_streaming_resume_keeps_options() {
     }
 }
 
+/// Zero-initialized record with only size/version set, as hosts build it.
+fn unset_feed_options() -> crate::cursor_request::CosmosFeedOptions {
+    crate::cursor_request::CosmosFeedOptions {
+        struct_size_bytes: std::mem::size_of::<crate::cursor_request::CosmosFeedOptions>() as u32,
+        abi_version: 1,
+        has_max_buffered_query_window: 0,
+        max_buffered_query_window: 0,
+        max_item_count_kind: 0,
+        max_item_count_limit: 0,
+    }
+}
+
 fn feed_options(
     kind: u32,
     limit: u32,
     window: Option<u64>,
 ) -> crate::cursor_request::CosmosFeedOptions {
-    let mut options = MaybeUninit::uninit();
-    crate::cursor_request::cosmos_feed_options_init(options.as_mut_ptr());
-    // SAFETY: initializer wrote every field.
-    let mut options = unsafe { options.assume_init() };
+    let mut options = unset_feed_options();
     options.max_item_count_kind = kind;
     options.max_item_count_limit = limit;
     if let Some(window) = window {

@@ -208,8 +208,6 @@ pub mod cursor {
 pub mod cursor_request {
     #[no_mangle]
     pub extern "C" fn cosmos_cursor_request_init(out: *mut CosmosCursorRequest);
-    #[no_mangle]
-    pub extern "C" fn cosmos_feed_options_init(out: *mut CosmosFeedOptions);
     #[repr(C)]
     pub struct CosmosCursorRequest {
         pub struct_size_bytes: u32,

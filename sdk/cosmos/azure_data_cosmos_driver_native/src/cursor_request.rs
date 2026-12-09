@@ -35,9 +35,10 @@ pub struct CosmosCursorRequest {
     pub reserved: [u32; 4],
 }
 
-/// Additive retained-feed options. Initialize with [`cosmos_feed_options_init()`].
+/// Additive retained-feed options.
 ///
-/// Unused payloads must be zero. All values are copied before submit returns.
+/// Zero-initialize the record and set the size/version fields below; zero in every
+/// other field inherits the driver default. All values are copied before submit returns.
 #[repr(C)]
 pub struct CosmosFeedOptions {
     /// Readable record size, including zero-filled future extension bytes.
@@ -56,24 +57,6 @@ pub struct CosmosFeedOptions {
     /// as-is, but transports may treat them as server-decided or unset: Gateway 2.0 encodes
     /// `u32::MAX` as its -1 sentinel, and the in-memory emulator pages them as unset.
     pub max_item_count_limit: u32,
-}
-
-/// Initializes additive feed options to inherited defaults.
-#[no_mangle]
-pub extern "C" fn cosmos_feed_options_init(out: *mut CosmosFeedOptions) {
-    if !out.is_null() {
-        // SAFETY: caller supplies writable storage for the complete record.
-        unsafe {
-            out.write(CosmosFeedOptions {
-                struct_size_bytes: std::mem::size_of::<CosmosFeedOptions>() as u32,
-                abi_version: 1,
-                has_max_buffered_query_window: 0,
-                max_buffered_query_window: 0,
-                max_item_count_kind: 0,
-                max_item_count_limit: 0,
-            });
-        }
-    }
 }
 
 pub(crate) unsafe fn build_cursor_request_v2(

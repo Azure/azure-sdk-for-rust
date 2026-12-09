@@ -4,7 +4,7 @@
 
 ### Features Added
 
-- Added retained-feed options for exact buffered-window limits and distinct unset, server-decided, and full-width positive page hints without changing legacy layouts. ([#5661](https://github.com/Azure/azure-sdk-for-rust/pull/5661))
+- Added retained-feed options for exact buffered-window limits and distinct unset, server-decided, and full-width positive page hints without changing legacy layouts. Hosts zero-initialize `cosmos_feed_options_t` and set its size and version; there is no initializer function. ([#5661](https://github.com/Azure/azure-sdk-for-rust/pull/5661))
 - Added completion-borrowed native feed-range discovery, caller-constructed EPK bounds, and partition-key-derived bounds backed by `cosmos_bytes_t`. Key conversion accepts complete keys and MultiHash prefixes; invalid arity returns an error and clears the output. ([#5662](https://github.com/Azure/azure-sdk-for-rust/pull/5662))
 - Added `CosmosOperationKindDeleteByPartitionKey` through the existing operation submission and completion APIs. ([#5620](https://github.com/Azure/azure-sdk-for-rust/pull/5620))
 - Added `cosmos_submit_singleton_operation_with_throughput_submit` and size/version-stamped `cosmos_throughput_options_t` for typed manual/autoscale database and container creation throughput with complete auto-upgrade policies, preserving inherited custom headers and native header precedence. ([#5663](https://github.com/Azure/azure-sdk-for-rust/pull/5663))

@@ -1914,9 +1914,10 @@ typedef struct cosmos_cursor_request_t {
 } cosmos_cursor_request_t;
 
 /**
- * Additive retained-feed options. Initialize with [`cosmos_feed_options_init()`].
+ * Additive retained-feed options.
  *
- * Unused payloads must be zero. All values are copied before submit returns.
+ * Zero-initialize the record and set the size/version fields below; zero in every
+ * other field inherits the driver default. All values are copied before submit returns.
  */
 typedef struct cosmos_feed_options_t {
   /**
@@ -2743,11 +2744,6 @@ struct cosmos_cursor_t *cosmos_cursor_completion_take_cursor(struct cosmos_curso
  * Free one V2 completion and all its borrowed views, plus any undetached cursor.
  */
 void cosmos_cursor_completion_free(struct cosmos_cursor_completion_t *completion);
-
-/**
- * Initializes additive feed options to inherited defaults.
- */
-void cosmos_feed_options_init(struct cosmos_feed_options_t *out);
 
 /**
  * Initialize a caller-owned full-size cursor request.

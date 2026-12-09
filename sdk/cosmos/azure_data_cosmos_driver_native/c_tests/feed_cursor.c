@@ -204,8 +204,10 @@ static int test_additive_feed_options(void) {
     cosmos_operation_options_t legacy = cosmos_operation_options_default();
     legacy.query_plan_mode = 2;
     request.operation.options = &legacy;
-    cosmos_feed_options_t options;
-    cosmos_feed_options_init(&options);
+    cosmos_feed_options_t options = {
+        .struct_size_bytes = sizeof(cosmos_feed_options_t),
+        .abi_version = 1,
+    };
     options.has_max_buffered_query_window = 1;
     options.max_buffered_query_window = 6;
     options.max_item_count_kind = 1;

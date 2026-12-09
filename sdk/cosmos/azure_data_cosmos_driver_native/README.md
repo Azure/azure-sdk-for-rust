@@ -67,10 +67,18 @@ for the full design.
 
 ## Retained-feed options
 
-`cosmos_cursor_open_submit_v2` accepts an optional `cosmos_feed_options_t` initialized
-with `cosmos_feed_options_init`. A set buffered window forwards the full `uint64_t`
-value, including zero, into fresh and resumed planning. Unset retains the native
-default of 1000. Finite buffered TOP and OFFSET-plus-take windows must fit the
+`cosmos_cursor_open_submit_v2` accepts an optional `cosmos_feed_options_t`. No
+initializer function is needed; zero in every payload field inherits the driver default:
+
+```c
+cosmos_feed_options_t options = {
+    .struct_size_bytes = sizeof(cosmos_feed_options_t),
+    .abi_version = 1,
+};
+```
+
+A set buffered window forwards the full `uint64_t` value, including zero, into
+fresh and resumed planning. Unset retains the native default of 1000. Finite buffered TOP and OFFSET-plus-take windows must fit the
 configured limit. Checkpoint support is independent: an unsupported checkpoint
 does not stop a retained buffered cursor.
 

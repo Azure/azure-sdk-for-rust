@@ -108,7 +108,6 @@ stride. Results use the matching cursor completion-free API.
 | `cosmos_cursor_queue_create` | Creates a format-isolated queue with a capacity limit. |
 | `cosmos_cursor_open_submit` | Copies/validates inputs and asynchronously creates the plan; returns Opened without consuming a data page. |
 | `cosmos_cursor_open_submit_v2` | Same as Open, plus optional `cosmos_feed_options_t`; NULL options preserve Open behavior. |
-| `cosmos_feed_options_init` | Initializes `cosmos_feed_options_t` (version 1) to inherited defaults. |
 | `cosmos_cursor_next_submit` | Advances the retained plan; returns Page or End. |
 | `cosmos_cursor_checkpoint_submit` | Returns a token for delivered progress or a driver error. |
 | `cosmos_cursor_queue_wait` | Transfers owned completion pointers; errors are distinct from timeout/empty. |
@@ -190,7 +189,9 @@ consumed pages. There is no exactly-once or application-acknowledgement guarante
 ### 4.4 Feed options
 
 `cosmos_feed_options_t` follows the record rules in section 3.1 and is copied
-before submit returns. It applies to fresh and resumed opens alike.
+before submit returns. There is no initializer: hosts zero-initialize the record
+and set `struct_size_bytes` and `abi_version = 1`. Zero in every payload field
+inherits the driver default (unset window, legacy page hint). It applies to fresh and resumed opens alike.
 
 | Page-hint kind | Behavior |
 | --- | --- |
