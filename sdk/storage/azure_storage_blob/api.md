@@ -268,6 +268,7 @@ pub mod models {
     pub struct AppendBlobClientAppendBlockFromUrlOptions<'a> {
         pub append_position: Option<i64>,
         pub copy_source_authorization: Option<String>,
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -281,7 +282,6 @@ pub mod models {
         pub lease_id: Option<String>,
         pub max_size: Option<i64>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub source_content_crc64: Option<Vec<u8>>,
         pub source_content_md5: Option<Vec<u8>>,
         pub source_encryption_algorithm: Option<super::EncryptionAlgorithmType>,
@@ -300,6 +300,7 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct AppendBlobClientAppendBlockOptions<'a> {
         pub append_position: Option<i64>,
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -312,7 +313,6 @@ pub mod models {
         pub lease_id: Option<String>,
         pub max_size: Option<i64>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
         pub transactional_content_crc64: Option<Vec<u8>>,
         pub transactional_content_md5: Option<Vec<u8>>,
@@ -328,6 +328,7 @@ pub mod models {
         pub blob_content_md5: Option<Vec<u8>>,
         pub blob_content_type: Option<String>,
         pub blob_tags_string: Option<String>,
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -343,7 +344,6 @@ pub mod models {
         pub legal_hold: Option<bool>,
         pub metadata: Option<std::collections::HashMap<String, String>>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     impl crate::models::AppendBlobClientCreateOptions<'_> {
@@ -357,13 +357,13 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct AppendBlobClientSealOptions<'a> {
         pub append_position: Option<i64>,
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -383,13 +383,14 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientAbortCopyOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientAcquireLeaseOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
@@ -397,7 +398,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub proposed_lease_id: Option<String>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -405,32 +405,33 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientBreakLeaseOptions<'a> {
         pub break_period: Option<i32>,
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_tags: Option<String>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobClientBreakLeaseResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientChangeLeaseOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_tags: Option<String>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobClientChangeLeaseResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientCreateSnapshotOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -443,15 +444,14 @@ pub mod models {
         pub lease_id: Option<String>,
         pub metadata: Option<std::collections::HashMap<String, String>>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobClientCreateSnapshotResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientDeleteImmutabilityPolicyOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
         pub version_id: Option<String>,
@@ -461,6 +461,7 @@ pub mod models {
         pub access_tier_if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub access_tier_if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub blob_delete_type: Option<super::BlobDeleteType>,
+        pub default_request_priority: Option<u32>,
         pub delete_snapshots: Option<super::DeleteSnapshotsOptionType>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
@@ -469,7 +470,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
         pub version_id: Option<String>,
@@ -498,7 +498,7 @@ pub mod models {
         pub range: Option<crate::models::HttpRange>,
         pub range_get_content_crc64: Option<bool>,
         pub range_get_content_md5: Option<bool>,
-        pub request_priority: Option<i32>,
+        pub default_request_priority: Option<u32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
         pub version_id: Option<String>,
@@ -511,14 +511,15 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientGetAccountInfoOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobClientGetAccountInfoResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientGetPropertiesOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -529,7 +530,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
         pub version_id: Option<String>,
@@ -538,6 +538,7 @@ pub mod models {
     pub struct BlobClientGetPropertiesResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientGetTagsOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
@@ -545,57 +546,57 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
         pub version_id: Option<String>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientReleaseLeaseOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_tags: Option<String>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobClientReleaseLeaseResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientRenewLeaseOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
         pub if_tags: Option<String>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobClientRenewLeaseResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientSetImmutabilityPolicyOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub immutability_policy_mode: Option<super::ImmutabilityPolicyMode>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
         pub version_id: Option<String>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientSetLegalHoldOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
         pub version_id: Option<String>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientSetMetadataOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -607,7 +608,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
@@ -618,6 +618,7 @@ pub mod models {
         pub blob_content_language: Option<String>,
         pub blob_content_md5: Option<Vec<u8>>,
         pub blob_content_type: Option<String>,
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
@@ -625,11 +626,11 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientSetTagsOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
@@ -637,7 +638,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
         pub transactional_content_crc64: Option<Vec<u8>>,
         pub transactional_content_md5: Option<Vec<u8>>,
@@ -645,11 +645,11 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientSetTierOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_tags: Option<String>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub rehydrate_priority: Option<super::RehydratePriority>,
-        pub request_priority: Option<i32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
         pub version_id: Option<String>,
@@ -657,6 +657,7 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientStartCopyFromUrlOptions<'a> {
         pub blob_tags_string: Option<String>,
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
@@ -669,7 +670,6 @@ pub mod models {
         pub metadata: Option<std::collections::HashMap<String, String>>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub rehydrate_priority: Option<super::RehydratePriority>,
-        pub request_priority: Option<i32>,
         pub seal_blob: Option<bool>,
         pub source_if_match: Option<azure_core::http::Etag>,
         pub source_if_modified_since: Option<azure_core::time::OffsetDateTime>,
@@ -683,17 +683,17 @@ pub mod models {
     pub struct BlobClientStartCopyFromUrlResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientUndeleteOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientAcquireLeaseOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub proposed_lease_id: Option<String>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -701,20 +701,20 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientBreakLeaseOptions<'a> {
         pub break_period: Option<i32>,
+        pub default_request_priority: Option<u32>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobContainerClientBreakLeaseResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientChangeLeaseOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -723,28 +723,28 @@ pub mod models {
     pub struct BlobContainerClientCreateOptions<'a> {
         pub access: Option<super::PublicAccessType>,
         pub default_encryption_scope: Option<String>,
+        pub default_request_priority: Option<u32>,
         pub metadata: Option<std::collections::HashMap<String, String>>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub prevent_encryption_scope_override: Option<bool>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientDeleteOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientFindBlobsByTagsOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub include: Option<Vec<super::FilterBlobsIncludeItem>>,
         pub marker: Option<String>,
         pub maxresults: Option<i32>,
         pub method_options: azure_core::http::pager::PagerOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     impl BlobContainerClientFindBlobsByTagsOptions<'_> {
@@ -752,24 +752,24 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientGetAccessPolicyOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientGetAccountInfoOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobContainerClientGetAccountInfoResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientGetPropertiesOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -783,7 +783,7 @@ pub mod models {
         pub maxresults: Option<i32>,
         pub method_options: azure_core::http::pager::PagerOptions<'a>,
         pub prefix: Option<String>,
-        pub request_priority: Option<i32>,
+        pub default_request_priority: Option<u32>,
         pub start_from: Option<String>,
         pub timeout: Option<i32>,
     }
@@ -799,7 +799,7 @@ pub mod models {
         pub maxresults: Option<i32>,
         pub method_options: azure_core::http::pager::PagerOptions<'a>,
         pub prefix: Option<String>,
-        pub request_priority: Option<i32>,
+        pub default_request_priority: Option<u32>,
         pub start_from: Option<String>,
         pub timeout: Option<i32>,
     }
@@ -808,20 +808,20 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientReleaseLeaseOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobContainerClientReleaseLeaseResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientRenewLeaseOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -829,19 +829,19 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientSetAccessPolicyOptions<'a> {
         pub access: Option<super::PublicAccessType>,
+        pub default_request_priority: Option<u32>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobContainerClientSetMetadataOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -1034,11 +1034,11 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobServiceClientFindBlobsByTagsOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub include: Option<Vec<super::FilterBlobsIncludeItem>>,
         pub marker: Option<String>,
         pub maxresults: Option<i32>,
         pub method_options: azure_core::http::pager::PagerOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     impl BlobServiceClientFindBlobsByTagsOptions<'_> {
@@ -1046,38 +1046,38 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobServiceClientGetAccountInfoOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
     pub struct BlobServiceClientGetAccountInfoResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlobServiceClientGetPropertiesOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobServiceClientGetStatisticsOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobServiceClientGetUserDelegationKeyOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobServiceClientListContainersOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub include: Option<Vec<super::ListContainersIncludeType>>,
         pub marker: Option<String>,
         pub maxresults: Option<i32>,
         pub method_options: azure_core::http::pager::PagerOptions<'a>,
         pub prefix: Option<String>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     impl BlobServiceClientListContainersOptions<'_> {
@@ -1085,8 +1085,8 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobServiceClientSetPropertiesOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
@@ -1152,6 +1152,7 @@ pub mod models {
         pub blob_content_md5: Option<Vec<u8>>,
         pub blob_content_type: Option<String>,
         pub blob_tags_string: Option<String>,
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -1167,7 +1168,6 @@ pub mod models {
         pub legal_hold: Option<bool>,
         pub metadata: Option<std::collections::HashMap<String, String>>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub tier: Option<super::AccessTier>,
         pub timeout: Option<i32>,
         pub transactional_content_crc64: Option<Vec<u8>>,
@@ -1180,16 +1180,17 @@ pub mod models {
     pub struct BlockBlobClientCommitBlockListResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlockBlobClientGetBlockListOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_tags: Option<String>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlockBlobClientStageBlockFromUrlOptions<'a> {
         pub copy_source_authorization: Option<String>,
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -1197,7 +1198,6 @@ pub mod models {
         pub file_request_intent: Option<super::FileShareTokenIntent>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub source_content_crc64: Option<Vec<u8>>,
         pub source_content_md5: Option<Vec<u8>>,
         pub source_encryption_algorithm: Option<super::EncryptionAlgorithmType>,
@@ -1214,13 +1214,13 @@ pub mod models {
     pub struct BlockBlobClientStageBlockFromUrlResult;
     #[derive(Clone, Debug, Default)]
     pub struct BlockBlobClientStageBlockOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
         pub encryption_scope: Option<String>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
         pub transactional_content_crc64: Option<Vec<u8>>,
         pub transactional_content_md5: Option<Vec<u8>>,
@@ -1239,6 +1239,7 @@ pub mod models {
         pub copy_source_authorization: Option<String>,
         pub copy_source_blob_properties: Option<bool>,
         pub copy_source_tags: Option<super::BlobCopySourceTags>,
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -1252,7 +1253,6 @@ pub mod models {
         pub lease_id: Option<String>,
         pub metadata: Option<std::collections::HashMap<String, String>>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub source_content_md5: Option<Vec<u8>>,
         pub source_encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub source_encryption_key: Option<String>,
@@ -1301,7 +1301,7 @@ pub mod models {
         pub parallel: Option<std::num::NonZero<usize>>,
         pub partition_size: Option<std::num::NonZero<u64>>,
         pub per_request_timeout: Option<i32>,
-        pub request_priority: Option<i32>,
+        pub default_request_priority: Option<u32>,
         pub tier: Option<crate::models::AccessTier>,
     }
     impl crate::models::BlockBlobClientUploadOptions<'_> {
@@ -1640,6 +1640,7 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct PageBlobClientClearPagesOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -1654,7 +1655,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -1669,6 +1669,7 @@ pub mod models {
         pub blob_content_type: Option<String>,
         pub blob_sequence_number: Option<i64>,
         pub blob_tags_string: Option<String>,
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -1684,7 +1685,6 @@ pub mod models {
         pub legal_hold: Option<bool>,
         pub metadata: Option<std::collections::HashMap<String, String>>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub tier: Option<super::PremiumPageBlobAccessTier>,
         pub timeout: Option<i32>,
     }
@@ -1698,6 +1698,7 @@ pub mod models {
     pub struct PageBlobClientCreateResult;
     #[derive(Clone, Debug, Default)]
     pub struct PageBlobClientListPageRangesOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
@@ -1708,7 +1709,6 @@ pub mod models {
         pub maxresults: Option<i32>,
         pub method_options: azure_core::http::pager::PagerOptions<'a>,
         pub range: Option<crate::models::HttpRange>,
-        pub request_priority: Option<i32>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
     }
@@ -1717,6 +1717,7 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct PageBlobClientResizeOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -1728,7 +1729,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -1736,6 +1736,7 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct PageBlobClientSetSequenceNumberOptions<'a> {
         pub blob_sequence_number: Option<i64>,
+        pub default_request_priority: Option<u32>,
         pub if_match: Option<azure_core::http::Etag>,
         pub if_modified_since: Option<azure_core::time::OffsetDateTime>,
         pub if_none_match: Option<azure_core::http::Etag>,
@@ -1743,7 +1744,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
     }
     #[derive(Debug)]
@@ -1751,6 +1751,7 @@ pub mod models {
     #[derive(Clone, Debug, Default)]
     pub struct PageBlobClientUploadPagesFromUrlOptions<'a> {
         pub copy_source_authorization: Option<String>,
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -1766,7 +1767,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub source_content_crc64: Option<Vec<u8>>,
         pub source_content_md5: Option<Vec<u8>>,
         pub source_encryption_algorithm: Option<super::EncryptionAlgorithmType>,
@@ -1782,6 +1782,7 @@ pub mod models {
     pub struct PageBlobClientUploadPagesFromUrlResult;
     #[derive(Clone, Debug, Default)]
     pub struct PageBlobClientUploadPagesOptions<'a> {
+        pub default_request_priority: Option<u32>,
         pub encryption_algorithm: Option<super::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -1796,7 +1797,6 @@ pub mod models {
         pub if_unmodified_since: Option<azure_core::time::OffsetDateTime>,
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
-        pub request_priority: Option<i32>,
         pub timeout: Option<i32>,
         pub transactional_content_crc64: Option<Vec<u8>>,
         pub transactional_content_md5: Option<Vec<u8>>,
