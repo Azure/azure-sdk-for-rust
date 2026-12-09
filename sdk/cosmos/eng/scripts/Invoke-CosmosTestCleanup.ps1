@@ -4,6 +4,7 @@
 
 # Load common ES scripts
 . "$PSScriptRoot\..\..\..\..\eng\common\scripts\common.ps1"
+. ([System.IO.Path]::Combine($PSScriptRoot, 'CosmosSpecConfig.ps1'))
 
 $ShutdownTimeout = 30
 
@@ -129,7 +130,8 @@ $env:AZURE_COSMOS_INMEMORY_MANAGEMENT_ENDPOINT = $null
 $env:AZURE_COSMOS_INMEMORY_ACCOUNT_ENDPOINT = $null
 $env:AZURE_COSMOS_INMEMORY_RUN_DIRECTORY = $null
 $env:AZURE_COSMOS_INMEMORY_RUN_ID = $null
-$env:AZURE_COSMOS_LEGACY_EMULATOR_READY = $null
+$env:AZURE_COSMOS_VNEXT_READY_FLAGS = $null
+Clear-CosmosSpecEmulatorConfig
 # Remove any --cfg=test_category="..." flag added by Test-Setup.ps1 or COSMOS_RUSTFLAGS.
 # The next package's setup will re-add the correct flag from COSMOS_RUSTFLAGS
 # (or from AZURE_COSMOS_EMULATOR_FLAVOR=vnext when running the vnext stage).

@@ -105,7 +105,11 @@ function Initialize-BaselineRevision($baselineRevision) {
 }
 
 $packages = Get-CargoPackages
-$outputPackages = Get-OutputPackages $packages
+$outputPackages = @(Get-OutputPackages $packages | Where-Object { Test-CargoPackagePublishable $_ })
+if (!$outputPackages) {
+  Write-Host 'No publishable packages selected for SemVer comparison.'
+  return
+}
 
 $versionParams = @()
 if (!$IgnoreCgManifestVersion) {

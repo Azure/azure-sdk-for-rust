@@ -4,7 +4,7 @@
 //! A running Azure Cosmos DB Emulator.
 
 use super::{
-    remote::{Credential, EndpointAccount},
+    remote::{Credential, EndpointAccount, VNextOptions},
     Backend, BackendAccount,
 };
 use crate::{config::EmulatorConfig, Capability, RegionMap, ServiceProfile, SpecResult};
@@ -27,16 +27,36 @@ const EMULATOR_REGION: Region = Region::SOUTH_CENTRAL_US;
 /// `PrimaryReadWrite` is the region the emulator reports, South Central US.
 #[derive(Debug)]
 pub struct EmulatorBackend {
+    kind: &'static str,
     endpoint: String,
     profiles: Vec<ServiceProfile>,
+    vnext_options: Option<VNextOptions>,
 }
 
 impl EmulatorBackend {
     /// Creates a backend from its configuration.
     pub fn new(config: &EmulatorConfig) -> Self {
         Self {
+            kind: "emulator",
             endpoint: config.endpoint().to_owned(),
             profiles: config.profiles(),
+            vnext_options: None,
+        }
+    }
+
+    /// Creates a vNext emulator backend from its configuration.
+    ///
+    /// Uses the gateway and encoding selected by the vNext `test_category`
+    /// build flags. Without a vNext test category, retains the SDK defaults.
+    pub fn new_vnext(config: &EmulatorConfig) -> Self {
+        Self {
+            kind: "emulator-vnext",
+            vnext_options: VNextOptions::from_test_categories(
+                cfg!(test_category = "emulator_vnext"),
+                cfg!(test_category = "emulator_vnext_gateway_v2"),
+                cfg!(test_category = "emulator_vnext_binary"),
+            ),
+            ..Self::new(config)
         }
     }
 }
@@ -44,7 +64,7 @@ impl EmulatorBackend {
 #[async_trait]
 impl Backend for EmulatorBackend {
     fn kind(&self) -> &'static str {
-        "emulator"
+        self.kind
     }
 
     fn profiles(&self) -> Vec<ServiceProfile> {
@@ -67,6 +87,7 @@ impl Backend for EmulatorBackend {
             credential: Credential::Key(Secret::new(EMULATOR_KEY)),
             routing: RoutingStrategy::ProximityTo(EMULATOR_REGION),
             emulator_certificates: true,
+            vnext_options: self.vnext_options,
         }))
     }
 }

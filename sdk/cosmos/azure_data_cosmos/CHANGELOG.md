@@ -1,26 +1,11 @@
 # Release History
 
-## 1.2.0-beta.1 (Unreleased)
-
-### Features Added
-
-### Breaking Changes
+## 1.1.1 (2026-12-07)
 
 ### Bugs Fixed
 
-### Other Changes
-
-## 1.1.1 (Unreleased)
-
-### Features Added
-
-### Breaking Changes
-
-### Bugs Fixed
-
+- Fixed automatic and explicit session-token scoping with stale partition topology on both gateways. ([#5742](https://github.com/Azure/azure-sdk-for-rust/pull/5742))
 - Restore `c1.` query checkpoints so queries can resume across SDK 1.0 and 1.1.1, including after resuming a `c2.` query checkpoint from 1.1.0. Change-feed checkpoints remain `c2.`. ([#5715](https://github.com/Azure/azure-sdk-for-rust/pull/5715))
-
-### Other Changes
 
 ## 1.1.0 (2026-12-03)
 

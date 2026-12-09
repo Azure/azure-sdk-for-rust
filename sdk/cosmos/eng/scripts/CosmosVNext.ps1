@@ -48,7 +48,9 @@ function Start-CosmosVNext {
     if ($env:AZURE_COSMOS_CONNECTION_STRING -and $env:AZURE_COSMOS_CONNECTION_STRING -cne $connectionString) {
         throw 'vNext jobs must use their owned local emulator; remove the conflicting connection string.'
     }
-    if ($env:RUSTFLAGS -match 'test_category') {
+    $reuseFlags = $env:AZURE_COSMOS_VNEXT_READY_FLAGS -ceq $flags -and
+        $env:RUSTFLAGS -and $env:RUSTFLAGS.EndsWith($flags, [System.StringComparison]::Ordinal)
+    if ($env:RUSTFLAGS -match 'test_category' -and -not $reuseFlags) {
         throw 'vNext setup requires clean test-category flags; do not combine live and emulator categories.'
     }
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
@@ -112,7 +114,10 @@ function Start-CosmosVNext {
     $env:AZURE_COSMOS_CONNECTION_STRING = $connectionString
     $env:AZURE_COSMOS_EMULATOR_SERVER_CERT_VALIDATION_DISABLED = 'true'
     $env:AZURE_COSMOS_TEST_MODE = 'required'
-    $env:RUSTFLAGS = "$($env:RUSTFLAGS) $flags".Trim()
+    if (-not $reuseFlags) {
+        $env:RUSTFLAGS = "$($env:RUSTFLAGS) $flags".Trim()
+    }
+    $env:AZURE_COSMOS_VNEXT_READY_FLAGS = $flags
     $env:RUST_TEST_THREADS = '1'
 }
 
