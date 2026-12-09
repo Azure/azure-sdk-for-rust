@@ -279,12 +279,12 @@ passthrough and do not load topology.
   region fields, and mixed token kinds cannot be scoped and do not themselves
   trigger a refresh. Whitespace around IDs and values is ignored.
 - **Fallback:** both paths omit unsafe progress, and explicit scoping also omits
-  missing progress, recording `compound_session_token_fallback`; effective Session
-  attempts use Eventual. The diagnostic records
-  `session_downgraded_to_eventual` or `consistency_unchanged`, never token contents.
+  missing progress, recording `compound_session_token_fallback` with
+  `consistency_unchanged`, never token contents. The requested consistency and
+  read strategy remain unchanged, but omitted prior progress is not enforced:
+  the request cannot guarantee read-your-writes against that progress.
   Pipeline attempts re-evaluate the original token; transport retries within an
   attempt keep the same token, consistency, and fallback decision.
-  Classic Session reads without a token were already effectively Eventual.
 - **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
   or updates the automatic session cache. That option still controls response capture.
 - **Stale parents:** usable old-parent progress avoids refresh even when the token

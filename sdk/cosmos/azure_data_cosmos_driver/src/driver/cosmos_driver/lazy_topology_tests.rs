@@ -92,6 +92,7 @@ struct Observation {
     read_consistency_strategy: Option<u8>,
     consistency_level: Option<u8>,
     gateway_read_consistency_strategy: Option<String>,
+    gateway_consistency_level: Option<String>,
     range_requests_at_send: usize,
 }
 
@@ -300,6 +301,10 @@ impl TransportClient for ScenarioClient {
             gateway_read_consistency_strategy: request
                 .headers
                 .get_optional_str(&"x-ms-cosmos-read-consistency-strategy".into())
+                .map(str::to_owned),
+            gateway_consistency_level: request
+                .headers
+                .get_optional_str(&"x-ms-consistency-level".into())
                 .map(str::to_owned),
             range_requests_at_send: self.range_requests.load(Ordering::SeqCst),
         });
@@ -846,10 +851,10 @@ async fn unchanged_topology_refresh_scopes_or_omits_progress_on_both_gateways() 
                         .execute_singleton_operation(read.clone(), request_options.clone())
                         .await
                         .unwrap();
-                    let downgrade = !target_progress;
+                    let fallback = !target_progress;
                     assert_session_token_fallback(
                         &response.diagnostics_ref().requests()[0],
-                        downgrade.then_some("session_downgraded_to_eventual"),
+                        fallback.then_some("consistency_unchanged"),
                     );
                     let expected_fetches = fetches + if target_progress { 0 } else { call };
                     assert_eq!(
@@ -865,11 +870,11 @@ async fn unchanged_topology_refresh_scopes_or_omits_progress_on_both_gateways() 
                     );
                     assert_eq!(request.range_requests_at_send, expected_fetches);
                     if v2 {
-                        assert_eq!(request.read_consistency_strategy == Some(0x01), downgrade);
+                        assert_eq!(request.read_consistency_strategy, Some(0x02));
                     } else {
                         assert_eq!(
                             request.gateway_read_consistency_strategy.as_deref(),
-                            Some(if downgrade { "Eventual" } else { "Session" })
+                            Some("Session")
                         );
                     }
                 }
@@ -984,7 +989,7 @@ async fn failed_warm_session_refresh_uses_structured_fallback_for_all_callers() 
                 for response in [automatic.unwrap(), explicit.unwrap()] {
                     assert_session_token_fallback(
                         &response.diagnostics_ref().requests()[0],
-                        Some("session_downgraded_to_eventual"),
+                        Some("consistency_unchanged"),
                     );
                 }
                 fetches += refresh_requests;
@@ -1003,11 +1008,11 @@ async fn failed_warm_session_refresh_uses_structured_fallback_for_all_callers() 
                     assert_eq!(request.thin, v2);
                     assert_eq!(request.session, None);
                     if v2 {
-                        assert_eq!(request.read_consistency_strategy, Some(0x01));
+                        assert_eq!(request.read_consistency_strategy, Some(0x02));
                     } else {
                         assert_eq!(
                             request.gateway_read_consistency_strategy.as_deref(),
-                            Some("Eventual")
+                            Some("Session")
                         );
                     }
                 }
@@ -1027,21 +1032,83 @@ async fn automatic_topology_failures_use_structured_fallback() {
                 .unwrap();
             assert_session_token_fallback(
                 &response.diagnostics_ref().requests()[0],
-                Some("session_downgraded_to_eventual"),
+                Some("consistency_unchanged"),
             );
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].thin, v2);
             assert_eq!(requests[0].session, None);
             if v2 {
-                assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
+                assert_eq!(requests[0].read_consistency_strategy, None);
+                assert_eq!(requests[0].consistency_level, Some(0x02));
             } else {
                 assert_eq!(
                     requests[0].gateway_read_consistency_strategy.as_deref(),
-                    Some("Eventual")
+                    None
                 );
+                assert_eq!(requests[0].gateway_consistency_level, None);
             }
             assert!(client.range_requests.load(Ordering::SeqCst) > 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch_and_multi_write_topology_failure_keep_session_on_both_gateways() {
+    for v2 in [false, true] {
+        for automatic in [false, true] {
+            for batch in [false, true] {
+                let mut properties = account_properties(1, v2, false);
+                properties["enableMultipleWriteLocations"] = true.into();
+                properties["thinClientWritableLocations"] =
+                    properties["thinClientReadableLocations"].clone();
+                let token = "unknown:1#20,2:1#30";
+                let (driver, client, read) = setup_with_session_token(
+                    properties,
+                    Scenario::TopologyUnavailable,
+                    PartitionTopologyCacheMode::Lazy,
+                    Some(token),
+                )
+                .await;
+                let container = read.container().unwrap().clone();
+                let operation = if batch {
+                    CosmosOperation::batch(container, PartitionKey::from("key"))
+                        .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec())
+                } else {
+                    CosmosOperation::create_item(ItemReference::from_name(
+                        &container,
+                        PartitionKey::from("key"),
+                        "one",
+                    ))
+                    .with_body(br#"{"id":"one","pk":"key"}"#.to_vec())
+                };
+                let operation = if automatic {
+                    operation
+                } else {
+                    operation.with_session_token(token)
+                };
+                let response = driver
+                    .execute_singleton_operation(operation, options(false))
+                    .await
+                    .unwrap();
+                assert_session_token_fallback(
+                    &response.diagnostics_ref().requests()[0],
+                    Some("consistency_unchanged"),
+                );
+                assert!(client.range_requests.load(Ordering::SeqCst) > 0);
+                let requests = client.requests.lock().unwrap();
+                assert_eq!(requests.len(), 1);
+                let request = &requests[0];
+                assert_eq!(request.thin, v2);
+                assert_eq!(request.session, None);
+                if v2 {
+                    assert_eq!(request.read_consistency_strategy, None);
+                    assert_eq!(request.consistency_level, Some(0x02));
+                } else {
+                    assert_eq!(request.gateway_read_consistency_strategy, None);
+                    assert_eq!(request.gateway_consistency_level, None);
+                }
+            }
         }
     }
 }
@@ -1078,7 +1145,7 @@ async fn automatic_preparation_formats_only_target_lineage_progress() {
             );
             assert_session_token_fallback(
                 &response.diagnostics_ref().requests()[0],
-                (!target_progress).then_some("session_downgraded_to_eventual"),
+                (!target_progress).then_some("consistency_unchanged"),
             );
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -1121,7 +1188,7 @@ async fn selected_mixed_token_kinds_fall_back_without_refreshing() {
             assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
             assert_session_token_fallback(
                 &response.diagnostics_ref().requests()[0],
-                Some("session_downgraded_to_eventual"),
+                Some("consistency_unchanged"),
             );
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -1303,8 +1370,7 @@ async fn both_gateways_refresh_once_before_sending_or_omitting_missing_target_pr
                     for attempt in response.diagnostics_ref().requests().iter() {
                         assert_session_token_fallback(
                             attempt,
-                            (session && !useful_refresh)
-                                .then_some("session_downgraded_to_eventual"),
+                            (session && !useful_refresh).then_some("consistency_unchanged"),
                         );
                     }
                     let requests = client.requests.lock().unwrap();
@@ -1319,10 +1385,12 @@ async fn both_gateways_refresh_once_before_sending_or_omitting_missing_target_pr
                             request.range_requests_at_send,
                             client.range_requests.load(Ordering::SeqCst)
                         );
-                        let eventual =
-                            !useful_refresh || strategy == ReadConsistencyStrategy::Eventual;
+                        let eventual = strategy == ReadConsistencyStrategy::Eventual;
                         if v2 {
-                            assert_eq!(request.read_consistency_strategy == Some(0x01), eventual);
+                            assert_eq!(
+                                request.read_consistency_strategy,
+                                strategy.rntbd_wire_byte()
+                            );
                         } else {
                             assert_eq!(
                                 request.gateway_read_consistency_strategy.as_deref(),
@@ -1635,7 +1703,7 @@ async fn eventual_explicit_tokens_skip_session_processing_across_retries_and_hed
 }
 
 #[tokio::test]
-async fn unscoped_query_transport_retries_keep_eventual_and_fallback_without_a_token() {
+async fn unscoped_query_transport_retries_keep_session_and_fallback_without_a_token() {
     let (driver, client, read) = setup(
         account_properties(1, false, false),
         Scenario::GatewaySessionThrottle {
@@ -1670,11 +1738,11 @@ async fn unscoped_query_transport_retries_keep_eventual_and_fallback_without_a_t
     let requests = client.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     for (attempt, request) in attempts.iter().zip(requests.iter()) {
-        assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
+        assert_session_token_fallback(attempt, Some("consistency_unchanged"));
         assert_eq!(request.session, None);
         assert_eq!(
             request.gateway_read_consistency_strategy.as_deref(),
-            Some("Eventual")
+            Some("Session")
         );
         assert_eq!(request.range_requests_at_send, fetches + 1);
     }
@@ -1799,7 +1867,7 @@ async fn assert_early_hedge_uses_response_range(primary_v2: bool) {
     if primary_v2 {
         assert_eq!(requests[0].host, "test-east-thin.documents.azure.com");
         assert_eq!(requests[0].session, None);
-        assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
+        assert_eq!(requests[0].read_consistency_strategy, Some(0x02));
         assert!(requests[0].range_requests_at_send > 0);
     } else {
         assert_eq!(requests[0].host, "test-east.documents.azure.com");
@@ -1820,7 +1888,7 @@ async fn assert_early_hedge_uses_response_range(primary_v2: bool) {
         assert!(!request.thin);
         assert_eq!(
             request.gateway_read_consistency_strategy.as_deref(),
-            Some(if primary_v2 { "Eventual" } else { "Session" })
+            Some("Session")
         );
         assert_eq!(
             request.range_requests_at_send,
@@ -1883,7 +1951,7 @@ async fn explicit_compound_retry_uses_original_when_transport_changes() {
 }
 
 #[tokio::test]
-async fn explicit_compound_token_that_cannot_be_scoped_uses_eventual_without_a_token() {
+async fn explicit_compound_token_that_cannot_be_scoped_keeps_session_without_a_token() {
     for hedging in [false, true] {
         for capturing_disabled in [false, true] {
             for custom_header in [false, true] {
@@ -1918,7 +1986,7 @@ async fn explicit_compound_token_that_cannot_be_scoped_uses_eventual_without_a_t
                 let attempts = response.diagnostics_ref().requests();
                 assert!(!attempts.is_empty());
                 for attempt in attempts.iter() {
-                    assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
+                    assert_session_token_fallback(attempt, Some("consistency_unchanged"));
                 }
                 assert!(client.range_requests.load(Ordering::SeqCst) > 0);
                 let requests = client.requests.lock().unwrap();
@@ -1926,8 +1994,8 @@ async fn explicit_compound_token_that_cannot_be_scoped_uses_eventual_without_a_t
                 for request in requests.iter() {
                     assert!(request.thin);
                     assert_eq!(request.session, None);
-                    assert_eq!(request.read_consistency_strategy, Some(0x01));
-                    assert_eq!(request.consistency_level, None);
+                    assert_eq!(request.read_consistency_strategy, None);
+                    assert_eq!(request.consistency_level, Some(0x02));
                 }
                 if !custom_header {
                     assert_eq!(
@@ -1979,18 +2047,18 @@ async fn no_caller_progress_for_target_uses_the_same_fallback_on_both_gateways()
                 assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
                 let attempts = response.diagnostics_ref().requests();
                 assert_eq!(attempts.len(), 1);
-                assert_session_token_fallback(&attempts[0], Some("session_downgraded_to_eventual"));
+                assert_session_token_fallback(&attempts[0], Some("consistency_unchanged"));
                 let requests = client.requests.lock().unwrap();
                 assert_eq!(requests.len(), 1);
                 assert_eq!(requests[0].thin, v2);
                 assert_eq!(requests[0].session, None);
                 assert_eq!(requests[0].range_requests_at_send, fetches + 1);
                 if v2 {
-                    assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
+                    assert_eq!(requests[0].read_consistency_strategy, Some(0x02));
                 } else {
                     assert_eq!(
                         requests[0].gateway_read_consistency_strategy.as_deref(),
-                        Some("Eventual")
+                        Some("Session")
                     );
                 }
             }
@@ -2021,18 +2089,18 @@ async fn unknown_caller_range_without_target_progress_refreshes_once_on_both_gat
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
         let attempts = response.diagnostics_ref().requests();
         assert_eq!(attempts.len(), 1);
-        assert_session_token_fallback(&attempts[0], Some("session_downgraded_to_eventual"));
+        assert_session_token_fallback(&attempts[0], Some("consistency_unchanged"));
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].thin, v2);
         assert_eq!(requests[0].session, None);
         assert_eq!(requests[0].range_requests_at_send, fetches + 1);
         if v2 {
-            assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
+            assert_eq!(requests[0].read_consistency_strategy, Some(0x02));
         } else {
             assert_eq!(
                 requests[0].gateway_read_consistency_strategy.as_deref(),
-                Some("Eventual")
+                Some("Session")
             );
         }
     }
@@ -2100,6 +2168,9 @@ async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
         assert_eq!(requests[1].session, None);
         if v2 {
             assert_eq!(requests[1].consistency_level, Some(0x02));
+        } else {
+            assert_eq!(requests[1].gateway_consistency_level, None);
+            assert_eq!(requests[1].gateway_read_consistency_strategy, None);
         }
     }
 }
@@ -2322,7 +2393,7 @@ async fn session_topology_refresh_budget_is_shared_across_service_unavailable_re
             let attempts = response.diagnostics_ref().requests();
             assert_eq!(attempts.len(), 2);
             for attempt in attempts.iter() {
-                assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
+                assert_session_token_fallback(attempt, Some("consistency_unchanged"));
             }
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
@@ -2352,7 +2423,7 @@ async fn malformed_target_progress_uses_the_same_fallback_on_both_gateways() {
             .unwrap();
         assert_session_token_fallback(
             &response.diagnostics_ref().requests()[0],
-            Some("session_downgraded_to_eventual"),
+            Some("consistency_unchanged"),
         );
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
         let requests = client.requests.lock().unwrap();
@@ -2377,7 +2448,7 @@ async fn explicit_topology_fetch_failures_use_structured_fallback_on_both_gatewa
                 .unwrap();
             assert_session_token_fallback(
                 &response.diagnostics_ref().requests()[0],
-                Some("session_downgraded_to_eventual"),
+                Some("consistency_unchanged"),
             );
             assert_eq!(client.range_requests.load(Ordering::SeqCst), 1);
             let requests = client.requests.lock().unwrap();
@@ -2385,19 +2456,21 @@ async fn explicit_topology_fetch_failures_use_structured_fallback_on_both_gatewa
             assert_eq!(requests[0].thin, v2);
             assert_eq!(requests[0].session, None);
             if v2 {
-                assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
+                assert_eq!(requests[0].read_consistency_strategy, None);
+                assert_eq!(requests[0].consistency_level, Some(0x02));
             } else {
                 assert_eq!(
                     requests[0].gateway_read_consistency_strategy.as_deref(),
-                    Some("Eventual")
+                    None
                 );
+                assert_eq!(requests[0].gateway_consistency_level, None);
             }
         }
     }
 }
 
 #[tokio::test]
-async fn successful_empty_topology_uses_eventual_without_a_token() {
+async fn successful_empty_topology_keeps_session_without_a_token() {
     let (driver, client, read) =
         setup(account_properties(2, true, true), Scenario::EmptyTopology).await;
     let read = read.with_session_token("0:1#10#1=9,1:1#20#1=19");
@@ -2410,8 +2483,8 @@ async fn successful_empty_topology_uses_eventual_without_a_token() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].thin);
     assert_eq!(requests[0].session, None);
-    assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
-    assert_eq!(requests[0].consistency_level, None);
+    assert_eq!(requests[0].read_consistency_strategy, None);
+    assert_eq!(requests[0].consistency_level, Some(0x02));
 }
 
 #[tokio::test]
@@ -2446,7 +2519,7 @@ async fn explicit_token_that_cannot_be_scoped_preserves_non_session_read_strateg
 }
 
 #[tokio::test]
-async fn eventual_fallback_is_per_attempt_and_preserves_caller_and_cached_progress() {
+async fn token_fallback_is_per_attempt_and_preserves_caller_and_cached_progress() {
     let (driver, client, read) = setup(
         account_properties(2, true, true),
         Scenario::ExplicitSessionRetry,
@@ -2466,8 +2539,8 @@ async fn eventual_fallback_is_per_attempt_and_preserves_caller_and_cached_progre
         for request in requests.iter() {
             assert!(request.thin);
             assert_eq!(request.session, None);
-            assert_eq!(request.read_consistency_strategy, Some(0x01));
-            assert_eq!(request.consistency_level, None);
+            assert_eq!(request.read_consistency_strategy, None);
+            assert_eq!(request.consistency_level, Some(0x02));
         }
     }
     assert_eq!(
@@ -2497,6 +2570,8 @@ async fn eventual_fallback_is_per_attempt_and_preserves_caller_and_cached_progre
     assert!(!requests[2].thin);
     // Gateway scopes against the cached topology; the unknown segment makes scoping unsafe.
     assert_eq!(requests[2].session, None);
+    assert_eq!(requests[2].gateway_consistency_level, None);
+    assert_eq!(requests[2].gateway_read_consistency_strategy, None);
 }
 
 #[tokio::test]

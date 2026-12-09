@@ -859,7 +859,8 @@ impl AsRef<str> for OperationType {
 /// Unrelated or unknown range IDs do not block usable progress. One lookup or refresh is allowed per page and
 /// fan-out partition request, shared by retries and hedges.
 /// Unresolved or ambiguous progress, including after a topology-loading failure,
-/// is omitted with a structured fallback diagnostic. Session reads then use Eventual.
+/// is omitted with a structured fallback diagnostic, without changing requested consistency.
+/// Omitted progress is not enforced, so read-your-writes is not guaranteed for that request.
 /// Transport retries preserve that attempt's token and consistency decision.
 /// Cancellation and exhausted end-to-end deadlines still fail the operation.
 /// Single range-local values without a range ID are passed through without loading topology.

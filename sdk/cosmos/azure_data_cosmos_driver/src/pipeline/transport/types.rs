@@ -38,18 +38,16 @@ impl TransportMode {
     }
 }
 
-/// Consistency outcome when a gateway falls back to sending without the caller's compound token.
+/// Consistency outcome when a gateway omits session progress that cannot be scoped.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SessionTokenFallback {
     ConsistencyUnchanged,
-    SessionDowngradedToEventual,
 }
 
 impl SessionTokenFallback {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::ConsistencyUnchanged => "consistency_unchanged",
-            Self::SessionDowngradedToEventual => "session_downgraded_to_eventual",
         }
     }
 }

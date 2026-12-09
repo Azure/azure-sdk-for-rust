@@ -1038,8 +1038,8 @@ pub enum RequestEventType {
     /// Use error analysis to determine if the request was likely sent.
     TransportFailed,
 
-    /// The request omitted the caller's compound session token under a gateway fallback policy.
-    /// The event details indicate whether consistency was unchanged or downgraded to Eventual.
+    /// The request omitted session progress that cannot be scoped; the requested consistency is unchanged.
+    /// The omitted progress is not enforced for that request.
     CompoundSessionTokenFallback,
 }
 

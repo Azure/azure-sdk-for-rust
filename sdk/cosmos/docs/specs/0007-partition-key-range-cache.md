@@ -80,7 +80,8 @@ shared by retries and hedges; usable progress avoids refresh despite unrelated I
 After refresh, automatic resolution keeps Session without a token when the target is online
 and cached progress belongs only to other known ranges.
 Unsafe or unavailable progress, including topology-loading failures, uses structured fallback:
-omit the token and use Eventual for Session attempts without discarding usable cached topology.
+omit the token without changing requested consistency or discarding usable cached topology.
+The omitted progress is not enforced, so read-your-writes is not guaranteed for that request.
 Cancellation and exhausted end-to-end deadlines still fail.
 Inapplicable tokens and single range-local values without a range ID cause no session-only lookup.
 
