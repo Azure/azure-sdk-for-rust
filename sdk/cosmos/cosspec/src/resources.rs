@@ -453,6 +453,7 @@ impl ExclusiveAccount {
     /// Takes the region behind `region` offline. Requires `#[requires(RegionControl)]`.
     pub async fn take_region_offline(&self, region: RegionAlias) -> SpecResult {
         let control = self.region_control()?;
+        self.ctx.on_teardown_restore_regions(self.account.clone());
         control
             .set_offline(&self.account.regions().region(region)?)
             .await

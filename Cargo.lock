@@ -728,7 +728,7 @@ checksum = "faf54882c19904c70df88db5b346ae80b2cbad49cf37ea76bc43f318cbeacb2e"
 
 [[package]]
 name = "azure_data_cosmos"
-version = "1.1.1"
+version = "1.2.0-beta.1"
 dependencies = [
  "arbitrary",
  "async-lock",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "azure_data_cosmos_driver"
-version = "1.1.1"
+version = "1.2.0-beta.1"
 dependencies = [
  "arc-swap",
  "async-lock",
@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "azure_data_cosmos_macros"
-version = "1.2.0-beta.1"
+version = "1.2.0-beta.2"
 dependencies = [
  "proc-macro2",
  "quote",
