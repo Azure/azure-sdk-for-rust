@@ -854,7 +854,7 @@ async fn unchanged_topology_refresh_scopes_or_omits_progress_on_both_gateways() 
                     let fallback = !target_progress;
                     assert_session_token_fallback(
                         &response.diagnostics_ref().requests()[0],
-                        fallback.then_some("consistency_unchanged"),
+                        fallback.then_some("session_downgraded_to_eventual"),
                     );
                     let expected_fetches = fetches + if target_progress { 0 } else { call };
                     assert_eq!(
@@ -989,7 +989,7 @@ async fn failed_warm_session_refresh_uses_structured_fallback_for_all_callers() 
                 for response in [automatic.unwrap(), explicit.unwrap()] {
                     assert_session_token_fallback(
                         &response.diagnostics_ref().requests()[0],
-                        Some("consistency_unchanged"),
+                        Some("session_downgraded_to_eventual"),
                     );
                 }
                 fetches += refresh_requests;
@@ -1032,7 +1032,7 @@ async fn automatic_topology_failures_use_structured_fallback() {
                 .unwrap();
             assert_session_token_fallback(
                 &response.diagnostics_ref().requests()[0],
-                Some("consistency_unchanged"),
+                Some("session_downgraded_to_eventual"),
             );
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -1145,7 +1145,7 @@ async fn automatic_preparation_formats_only_target_lineage_progress() {
             );
             assert_session_token_fallback(
                 &response.diagnostics_ref().requests()[0],
-                (!target_progress).then_some("consistency_unchanged"),
+                (!target_progress).then_some("session_downgraded_to_eventual"),
             );
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -1188,7 +1188,7 @@ async fn selected_mixed_token_kinds_fall_back_without_refreshing() {
             assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
             assert_session_token_fallback(
                 &response.diagnostics_ref().requests()[0],
-                Some("consistency_unchanged"),
+                Some("session_downgraded_to_eventual"),
             );
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -1370,7 +1370,8 @@ async fn both_gateways_refresh_once_before_sending_or_omitting_missing_target_pr
                     for attempt in response.diagnostics_ref().requests().iter() {
                         assert_session_token_fallback(
                             attempt,
-                            (session && !useful_refresh).then_some("consistency_unchanged"),
+                            (session && !useful_refresh)
+                                .then_some("session_downgraded_to_eventual"),
                         );
                     }
                     let requests = client.requests.lock().unwrap();
@@ -1738,7 +1739,7 @@ async fn unscoped_query_transport_retries_keep_session_and_fallback_without_a_to
     let requests = client.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     for (attempt, request) in attempts.iter().zip(requests.iter()) {
-        assert_session_token_fallback(attempt, Some("consistency_unchanged"));
+        assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
         assert_eq!(request.session, None);
         assert_eq!(
             request.gateway_read_consistency_strategy.as_deref(),
@@ -1986,7 +1987,7 @@ async fn explicit_compound_token_that_cannot_be_scoped_keeps_session_without_a_t
                 let attempts = response.diagnostics_ref().requests();
                 assert!(!attempts.is_empty());
                 for attempt in attempts.iter() {
-                    assert_session_token_fallback(attempt, Some("consistency_unchanged"));
+                    assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
                 }
                 assert!(client.range_requests.load(Ordering::SeqCst) > 0);
                 let requests = client.requests.lock().unwrap();
@@ -2047,7 +2048,7 @@ async fn no_caller_progress_for_target_uses_the_same_fallback_on_both_gateways()
                 assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
                 let attempts = response.diagnostics_ref().requests();
                 assert_eq!(attempts.len(), 1);
-                assert_session_token_fallback(&attempts[0], Some("consistency_unchanged"));
+                assert_session_token_fallback(&attempts[0], Some("session_downgraded_to_eventual"));
                 let requests = client.requests.lock().unwrap();
                 assert_eq!(requests.len(), 1);
                 assert_eq!(requests[0].thin, v2);
@@ -2089,7 +2090,7 @@ async fn unknown_caller_range_without_target_progress_refreshes_once_on_both_gat
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
         let attempts = response.diagnostics_ref().requests();
         assert_eq!(attempts.len(), 1);
-        assert_session_token_fallback(&attempts[0], Some("consistency_unchanged"));
+        assert_session_token_fallback(&attempts[0], Some("session_downgraded_to_eventual"));
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].thin, v2);
@@ -2393,7 +2394,7 @@ async fn session_topology_refresh_budget_is_shared_across_service_unavailable_re
             let attempts = response.diagnostics_ref().requests();
             assert_eq!(attempts.len(), 2);
             for attempt in attempts.iter() {
-                assert_session_token_fallback(attempt, Some("consistency_unchanged"));
+                assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
             }
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
@@ -2423,7 +2424,7 @@ async fn malformed_target_progress_uses_the_same_fallback_on_both_gateways() {
             .unwrap();
         assert_session_token_fallback(
             &response.diagnostics_ref().requests()[0],
-            Some("consistency_unchanged"),
+            Some("session_downgraded_to_eventual"),
         );
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
         let requests = client.requests.lock().unwrap();
@@ -2448,7 +2449,7 @@ async fn explicit_topology_fetch_failures_use_structured_fallback_on_both_gatewa
                 .unwrap();
             assert_session_token_fallback(
                 &response.diagnostics_ref().requests()[0],
-                Some("consistency_unchanged"),
+                Some("session_downgraded_to_eventual"),
             );
             assert_eq!(client.range_requests.load(Ordering::SeqCst), 1);
             let requests = client.requests.lock().unwrap();
