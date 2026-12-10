@@ -25,6 +25,7 @@ use crate::{
             partition_endpoint_state::{HealthStatus, PartitionStateUpdate},
             partition_key_range_id::PartitionKeyRangeId,
             remove_probe_succeeded_entry,
+            session_container::ScopingError,
             session_manager::SessionManager,
             AccountEndpointState, CosmosEndpoint, LocationEffect, LocationSnapshot,
             LocationStateStore,
@@ -156,6 +157,7 @@ fn partition_key_range_id_from_overrides(
         .map(|id| PartitionKeyRangeId::from(id.to_owned()))
 }
 
+#[cfg(test)]
 fn resolve_session_token_for_attempt(
     session_manager: &SessionManager,
     operation: &CosmosOperation,
@@ -184,39 +186,30 @@ enum AttemptSessionToken {
 impl AttemptSessionToken {
     fn apply(
         self,
+        operation: &CosmosOperation,
         ctx: &mut TransportRequestContext<'_>,
-        is_read_only: bool,
     ) -> Option<SessionTokenFallback> {
         let (token, fallback) = self.resolve(
-            &mut ctx.effective_consistency,
-            &mut ctx.read_consistency_strategy,
-            is_read_only,
+            operation.is_read_only()
+                && ctx
+                    .read_consistency_strategy
+                    .is_session_effective(ctx.effective_consistency),
         );
         ctx.resolved_session_token = token;
         fallback
     }
 
-    fn resolve(
-        self,
-        consistency: &mut DefaultConsistencyLevel,
-        strategy: &mut ReadConsistencyStrategy,
-        is_read_only: bool,
-    ) -> (Option<SessionToken>, Option<SessionTokenFallback>) {
+    fn resolve(self, session_read: bool) -> (Option<SessionToken>, Option<SessionTokenFallback>) {
         match self {
             Self::Resolved(token) => (token, None),
-            Self::CannotScope if strategy.is_session_effective(*consistency) => {
-                *consistency = DefaultConsistencyLevel::Eventual;
-                *strategy = if is_read_only {
-                    ReadConsistencyStrategy::Eventual
+            Self::CannotScope => (
+                None,
+                Some(if session_read {
+                    SessionTokenFallback::SessionDowngradedToEventual
                 } else {
-                    ReadConsistencyStrategy::Default
-                };
-                (
-                    None,
-                    Some(SessionTokenFallback::SessionDowngradedToEventual),
-                )
-            }
-            Self::CannotScope => (None, Some(SessionTokenFallback::ConsistencyUnchanged)),
+                    SessionTokenFallback::ConsistencyUnchanged
+                }),
+            ),
         }
     }
 }
@@ -236,7 +229,7 @@ struct SessionTopologyRefresh {
 }
 
 fn explicit_session_token_needs_scoping(token: &SessionToken) -> bool {
-    token.as_str().contains([':', ','])
+    token.as_str().contains(',')
 }
 
 async fn load_session_topology(
@@ -293,7 +286,7 @@ async fn load_session_topology(
         } else {
             return Ok(());
         };
-        if !matches!(scoped, Ok(None)) {
+        if !matches!(scoped, Ok(None) | Err(ScopingError::UnknownProgress)) {
             return Ok(());
         }
     }
@@ -368,7 +361,7 @@ fn explicit_session_target_id(
     routing_map.range(id).map(|range| range.id.clone())
 }
 
-/// Scopes caller range-prefixed progress to an attempt's physical range for either gateway.
+/// Scopes caller compound progress to an attempt's physical range for either gateway.
 fn scope_explicit_session_token(
     operation: &CosmosOperation,
     token: &SessionToken,
@@ -390,7 +383,7 @@ fn scope_explicit_session_token(
 fn prepare_session_token_for_attempt(
     session_manager: &SessionManager,
     operation: &CosmosOperation,
-    transport_mode: TransportMode,
+    _transport_mode: TransportMode,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
     automatic_resolution_active: bool,
@@ -410,23 +403,18 @@ fn prepare_session_token_for_attempt(
         }
         return AttemptSessionToken::Resolved(Some(token.clone()));
     }
-    let resolved = automatic_resolution_active
-        .then(|| {
-            resolve_session_token_for_attempt(
-                session_manager,
-                operation,
-                transport_mode,
-                partition_key_range_id,
-                overrides,
-            )
-        })
-        .flatten();
-    match resolved {
-        Some(token) => AttemptSessionToken::Resolved(Some(token)),
-        None if automatic_resolution_active && session_manager.has_session_token(operation) => {
-            AttemptSessionToken::CannotScope
-        }
-        None => AttemptSessionToken::Resolved(None),
+    if !automatic_resolution_active {
+        return AttemptSessionToken::Resolved(None);
+    }
+    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
+    match session_manager.try_resolve_gateway_session_token(
+        operation,
+        None,
+        target.as_deref(),
+        overrides.session_token_routing_map.as_deref(),
+    ) {
+        Ok(token) => AttemptSessionToken::Resolved(token),
+        Err(_) => AttemptSessionToken::CannotScope,
     }
 }
 
@@ -1198,8 +1186,7 @@ pub(crate) async fn execute_operation_pipeline(
                 resolved_session_token: None,
                 throughput_control,
             };
-            let session_token_fallback =
-                attempt_session_token.apply(&mut ctx, operation.is_read_only());
+            let session_token_fallback = attempt_session_token.apply(operation, &mut ctx);
             build_transport_request_with_fault_injection(
                 operation,
                 &overrides,
@@ -3858,8 +3845,7 @@ async fn perform_single_attempt(
             effective_consistency: ctx.effective_consistency,
             read_consistency_strategy: ctx.read_consistency_strategy,
         };
-        let session_token_fallback =
-            attempt_session_token.apply(&mut request_ctx, ctx.operation.is_read_only());
+        let session_token_fallback = attempt_session_token.apply(ctx.operation, &mut request_ctx);
         build_transport_request_with_fault_injection(
             ctx.operation,
             ctx.overrides,
@@ -6069,7 +6055,7 @@ mod tests {
             automatic,
             true,
         )
-        .apply(&mut ctx, operation.is_read_only());
+        .apply(operation, &mut ctx);
         assert_eq!(ctx.effective_consistency, expected_consistency);
         assert_eq!(ctx.read_consistency_strategy, expected_strategy);
         build_transport_request(operation, overrides, None, &ctx)
@@ -6089,6 +6075,154 @@ mod tests {
             partition_key_range_id: Some(id.to_owned()),
             session_token_routing_map: routing_map,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn automatic_session_on_untouched_range_preserves_consistency() {
+        let map = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80"},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        let offline = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80","status":"offline"},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        let nested_split = test_session_topology(serde_json::json!([
+            {"id":"3","minInclusive":"","maxExclusive":"40","parents":["1"]},
+            {"id":"4","minInclusive":"40","maxExclusive":"80","parents":["1"]},
+            {"id":"2","minInclusive":"80","maxExclusive":"FF","parents":["0"]}
+        ]));
+        let batch = CosmosOperation::batch(test_container(), PartitionKey::from("pk"));
+        let read = CosmosOperation::read_item(ItemReference::from_name(
+            &test_container(),
+            PartitionKey::from("pk"),
+            "item",
+        ));
+        for operation in [&batch, &read] {
+            for mode in [TransportMode::Gateway, TransportMode::GatewayV2] {
+                for (token, topology, target, expected_fallback) in [
+                    ("1:1#20", Some(Arc::clone(&map)), "0", false),
+                    ("0:1#20", Some(Arc::clone(&nested_split)), "3", true),
+                    ("unknown:1#20", Some(Arc::clone(&map)), "0", true),
+                    ("1:1#20", None, "0", true),
+                    ("1:1#20", Some(Arc::clone(&map)), "unknown", true),
+                    ("1:1#20", Some(Arc::clone(&offline)), "0", true),
+                ] {
+                    let manager = SessionManager::new();
+                    capture_session_token(&manager, operation, token);
+                    let overrides = gateway_range_overrides(target, topology);
+                    let range = partition_key_range_id_from_overrides(&overrides);
+                    let routing = test_routing();
+                    let activity_id = ActivityId::from_string("automatic-session".to_owned());
+                    let mut ctx = TransportRequestContext {
+                        routing: &routing,
+                        activity_id: &activity_id,
+                        execution_context: ExecutionContext::Initial,
+                        deadline: None,
+                        effective_consistency: DefaultConsistencyLevel::Session,
+                        read_consistency_strategy: ReadConsistencyStrategy::Default,
+                        resolved_session_token: None,
+                        throughput_control: None,
+                    };
+                    let fallback = prepare_session_token_for_attempt(
+                        &manager,
+                        operation,
+                        mode,
+                        range.as_ref(),
+                        &overrides,
+                        true,
+                        true,
+                    )
+                    .apply(operation, &mut ctx);
+                    assert!(ctx.resolved_session_token.is_none());
+                    assert_eq!(ctx.effective_consistency, DefaultConsistencyLevel::Session);
+                    assert_eq!(
+                        ctx.read_consistency_strategy,
+                        ReadConsistencyStrategy::Default
+                    );
+                    assert_eq!(
+                        fallback.map(|fallback| fallback.as_str()),
+                        expected_fallback.then_some(if operation.is_read_only() {
+                            "session_downgraded_to_eventual"
+                        } else {
+                            "consistency_unchanged"
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn token_fallback_never_changes_consistency_or_read_strategy() {
+        let routing = test_routing();
+        let activity_id = ActivityId::from_string("token-fallback".to_owned());
+        let read = CosmosOperation::read_item(ItemReference::from_name(
+            &test_container(),
+            PartitionKey::from("pk"),
+            "item",
+        ));
+        let batch = CosmosOperation::batch(test_container(), PartitionKey::from("pk"));
+        for (consistency, strategy, session_read) in [
+            (
+                DefaultConsistencyLevel::Session,
+                ReadConsistencyStrategy::Default,
+                true,
+            ),
+            (
+                DefaultConsistencyLevel::Session,
+                ReadConsistencyStrategy::Session,
+                true,
+            ),
+            (
+                DefaultConsistencyLevel::Eventual,
+                ReadConsistencyStrategy::Default,
+                false,
+            ),
+            (
+                DefaultConsistencyLevel::Eventual,
+                ReadConsistencyStrategy::Session,
+                true,
+            ),
+            (
+                DefaultConsistencyLevel::Session,
+                ReadConsistencyStrategy::Eventual,
+                false,
+            ),
+            (
+                DefaultConsistencyLevel::Strong,
+                ReadConsistencyStrategy::LatestCommitted,
+                false,
+            ),
+            (
+                DefaultConsistencyLevel::Strong,
+                ReadConsistencyStrategy::Default,
+                false,
+            ),
+        ] {
+            for operation in [&read, &batch] {
+                let mut ctx = TransportRequestContext {
+                    routing: &routing,
+                    activity_id: &activity_id,
+                    execution_context: ExecutionContext::Initial,
+                    deadline: None,
+                    effective_consistency: consistency,
+                    read_consistency_strategy: strategy,
+                    resolved_session_token: Some(SessionToken::new("old".to_owned())),
+                    throughput_control: None,
+                };
+                let fallback = AttemptSessionToken::CannotScope.apply(operation, &mut ctx);
+                assert!(ctx.resolved_session_token.is_none());
+                assert_eq!(ctx.effective_consistency, consistency);
+                assert_eq!(ctx.read_consistency_strategy, strategy);
+                let expected = if operation.is_read_only() && session_read {
+                    "session_downgraded_to_eventual"
+                } else {
+                    "consistency_unchanged"
+                };
+                assert_eq!(fallback.map(|fallback| fallback.as_str()), Some(expected));
+            }
         }
     }
 
@@ -6173,16 +6307,8 @@ mod tests {
                     &operation,
                     &sibling,
                     false,
-                    if expected.is_some() {
-                        DefaultConsistencyLevel::Session
-                    } else {
-                        DefaultConsistencyLevel::Eventual
-                    },
-                    if expected.is_some() {
-                        ReadConsistencyStrategy::Default
-                    } else {
-                        ReadConsistencyStrategy::Eventual
-                    },
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
                 )
                 .as_deref(),
                 expected,
@@ -6282,8 +6408,8 @@ mod tests {
                         operation,
                         overrides,
                         automatic,
-                        DefaultConsistencyLevel::Eventual,
-                        ReadConsistencyStrategy::Eventual,
+                        DefaultConsistencyLevel::Session,
+                        ReadConsistencyStrategy::Default,
                     ),
                     None
                 );
@@ -6360,8 +6486,8 @@ mod tests {
                 &operation,
                 &overrides,
                 false,
-                DefaultConsistencyLevel::Eventual,
-                ReadConsistencyStrategy::Eventual,
+                DefaultConsistencyLevel::Session,
+                ReadConsistencyStrategy::Default,
             ),
             None
         );
@@ -6379,8 +6505,8 @@ mod tests {
                     &operation,
                     &overrides,
                     false,
-                    DefaultConsistencyLevel::Eventual,
-                    ReadConsistencyStrategy::Eventual,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
                 )
                 .as_deref(),
                 None
