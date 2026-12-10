@@ -22,7 +22,7 @@ use std::sync::Arc;
 async fn test_storage_headers_present(ctx: TestContext) -> Result<(), Box<dyn Error>> {
     // Arrange: capture outgoing request headers via a per-call policy
     let check_policy = Arc::new(TestPolicy::new(
-        Some(Arc::new(|request: &azure_core::http::Request| {
+        Some(Arc::new(|request| {
             let headers = request.headers();
             assert!(
                 headers.get_optional_str(&VERSION).is_some(),
@@ -68,7 +68,7 @@ async fn test_version_header_matches_options(ctx: TestContext) -> Result<(), Box
 
     // Capture what x-ms-version is sent
     let check_policy = Arc::new(TestPolicy::new(
-        Some(Arc::new(move |request: &azure_core::http::Request| {
+        Some(Arc::new(move |request| {
             let sent_version = request
                 .headers()
                 .get_optional_str(&VERSION)

@@ -18,6 +18,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use azure_core::{
+    base64,
     credentials::TokenCredential,
     error::ErrorKind,
     http::{
@@ -25,6 +26,7 @@ use azure_core::{
         AsyncRawResponse, ClientMethodOptions, Etag, NoFormat, Pipeline, RequestContent,
         StatusCode, Url, UrlExt,
     },
+    stream::BytesStream,
     tracing, Bytes, Error, Result,
 };
 use futures::TryStreamExt;
@@ -375,6 +377,34 @@ impl PartitionedDownloadBehavior for BlobClientDownloadBehavior<'_> {
                 headers,
                 Box::pin(decode_body),
             ))
+        } else if let Some(crc64) = response
+            .headers()
+            .get_optional_str(&"x-ms-content-crc64".into())
+            .map(|s| s.to_string())
+        {
+            let (status, headers, body) = response.deconstruct();
+            let content = body.collect().await?;
+            let expected_crc = base64::decode(crc64)?;
+            let mut digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme);
+            digest.update(&content);
+            let actual_crc = digest.finalize().to_le_bytes();
+            if expected_crc != actual_crc {
+                return Err(Error::with_message(
+                    ErrorKind::Other,
+                    "CRC64 validation failed for the downloaded content.",
+                ));
+            }
+            Ok(AsyncRawResponse::new(
+                status,
+                headers,
+                Box::pin(BytesStream::new(content)),
+            ))
+        } else if let Some(md5) = response
+            .headers()
+            .get_optional_str(&"content-md5".into())
+            .map(|s| s.to_string())
+        {
+            todo!("shouldn't be auto-validating unless `content_validation` is what's in use")
         } else {
             Ok(response.into())
         }

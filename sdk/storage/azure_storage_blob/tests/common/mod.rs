@@ -287,7 +287,7 @@ impl Drop for AssertionScope {
     }
 }
 
-type Check<T> = Arc<dyn Fn(&T) -> Result<()> + Send + Sync>;
+type Check<T> = Arc<dyn Fn(&mut T) -> Result<()> + Send + Sync>;
 type Predicate<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
 
 pub mod predicates {
@@ -415,9 +415,9 @@ impl Policy for TestPolicy {
         if self.on_request_enabled.load(Ordering::Relaxed) > 0 {
             (self.on_request)(request)?;
         }
-        let response = next[0].send(ctx, request, &next[1..]).await?;
+        let mut response = next[0].send(ctx, request, &next[1..]).await?;
         if self.on_response_enabled.load(Ordering::Relaxed) > 0 {
-            (self.on_response)(&response)?;
+            (self.on_response)(&mut response)?;
         }
         Ok(response)
     }
