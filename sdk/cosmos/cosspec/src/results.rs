@@ -491,6 +491,7 @@ pub(crate) struct TrialRecord {
     pub profile: ServiceProfile,
     pub backend: String,
     pub backend_kind: &'static str,
+    cleanup: bool,
     pub started_at: OffsetDateTime,
     pub started: Instant,
     pub error: Option<SpecError>,
@@ -508,12 +509,14 @@ impl TrialRecord {
         spec: &'static SpecDescriptor,
         profile: ServiceProfile,
         backend: &dyn Backend,
+        cleanup: bool,
     ) -> Self {
         Self {
             spec,
             profile,
             backend: backend.name().to_owned(),
             backend_kind: backend.kind(),
+            cleanup,
             started_at: OffsetDateTime::now_utc(),
             started: Instant::now(),
             error: None,
@@ -559,7 +562,7 @@ impl TrialRecord {
             service_profile: self.profile.name(),
             backend_kind: self.backend_kind,
             backend: self.backend,
-            cleanup: crate::pool::cleanup(),
+            cleanup: self.cleanup,
             requires: spec.requires.iter().map(|c| c.name()).collect(),
             known_issue: spec
                 .known_issue

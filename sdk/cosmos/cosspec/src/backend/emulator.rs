@@ -4,7 +4,7 @@
 //! A running Azure Cosmos DB Emulator.
 
 use super::{
-    remote::{Credential, EndpointAccount, VNextOptions},
+    remote::{Credential, EndpointAccount, RemoteSettings, VNextOptions},
     Backend, BackendAccount,
 };
 use crate::{config::EmulatorConfig, Capability, RegionMap, ServiceProfile, SpecResult};
@@ -87,7 +87,10 @@ impl Backend for EmulatorBackend {
             credential: Credential::Key(Secret::new(EMULATOR_KEY)),
             routing: RoutingStrategy::ProximityTo(EMULATOR_REGION),
             emulator_certificates: true,
-            vnext_options: self.vnext_options,
+            settings: self
+                .vnext_options
+                .map(RemoteSettings::from)
+                .unwrap_or_default(),
         }))
     }
 }

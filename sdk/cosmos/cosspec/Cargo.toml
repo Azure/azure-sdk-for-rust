@@ -16,6 +16,8 @@ test-only = true
 async-trait.workspace = true
 azure_core = { workspace = true, default-features = false }
 azure_identity.workspace = true
+azure_security_keyvault_secrets = "1.0.1"
+azure_data_cosmos_test = { path = "../azure_data_cosmos_test" }
 azure_data_cosmos = { path = "../azure_data_cosmos", features = [
   "__internal_in_memory_emulator",
   "__internal_testing",
@@ -37,6 +39,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "registry"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 uuid = { workspace = true, features = ["v4", "v7", "fast-rng"] }
+url.workspace = true
 
 [[test]]
 name = "spec"

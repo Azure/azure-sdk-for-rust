@@ -121,12 +121,6 @@ extends:
         Path: sdk/cosmos/vnext-emulator-matrix.json
         Selection: all
         GenerateVMJobs: true
-      - Name: Cosmos_inmemory_emulator
-        # Both blocking jobs use port-zero host configs. Test setup parses the
-        # ready record and exports the OS-assigned account and management URLs.
-        Path: sdk/cosmos/inmemory-emulator-matrix.json
-        Selection: all
-        GenerateVMJobs: true
       # Public Rust SDK core-operation contracts run independently from the
       # PR smoke profile so broader state and continuation assertions do not
       # increase every existing emulator shard.
@@ -177,6 +171,10 @@ extends:
     # periodically to sweep them - not wired up here because it needs Contributor
     # access to the sdk-ci subscription, which has no ADO service connection yet.
     FixedAccountMatrixConfigs:
+      - Name: Cosmos_cosspec_live_basic_operations
+        Path: sdk/cosmos/cosspec/pipelines/live-basic-operations-matrix.json
+        Selection: all
+        GenerateVMJobs: true
       - Name: Cosmos_live_test
         Path: sdk/cosmos/live-platform-matrix.json
         Selection: sparse

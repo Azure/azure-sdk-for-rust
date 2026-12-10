@@ -203,6 +203,9 @@ impl ExclusiveContainer {
         delete_on_teardown: bool,
     ) -> SpecResult<Self> {
         let name = resource_name();
+        if delete_on_teardown {
+            ctx.on_teardown_delete_container(account.clone(), harness.clone(), database, &name);
+        }
         account
             .provisioner()
             .create_container(harness, database, &name, &profile)
@@ -215,10 +218,15 @@ impl ExclusiveContainer {
             profile: Some(profile.name),
             parameter,
         });
-        if delete_on_teardown {
-            ctx.on_teardown_delete_container(account.clone(), harness.clone(), database, &name);
-        }
-        pool::seed(harness, database, &name, &(profile.dataset)()).await?;
+        pool::seed(
+            account.as_ref(),
+            harness,
+            database,
+            &name,
+            &(profile.dataset)(),
+            ctx.harness_options(),
+        )
+        .await?;
         let client = ctx.client(account.as_ref(), Vec::new()).await?;
         let client = pool::container_client(&client, database, &name).await?;
         Ok(Self {
@@ -386,6 +394,7 @@ impl Inject for ExclusiveDatabase {
         ctx.record_account(account.as_ref(), Origin::Pooled);
         let harness = ctx.cell_harness_client().await?;
         let name = resource_name();
+        ctx.on_teardown_delete_database(account.clone(), harness.clone(), &name);
         account
             .provisioner()
             .create_database(&harness, &name)
@@ -398,7 +407,6 @@ impl Inject for ExclusiveDatabase {
             profile: None,
             parameter: Some(ctx.descriptor.params[index].name),
         });
-        ctx.on_teardown_delete_database(account.clone(), harness, &name);
         let client = ctx.client(account.as_ref(), Vec::new()).await?;
         Ok(Self {
             ctx: ctx.clone(),
@@ -484,6 +492,7 @@ impl Inject for ExclusiveAccount {
         ctx.record_account(account.as_ref(), Origin::Created);
         let admin = ctx.harness_client(account.as_ref()).await?;
         let database = resource_name();
+        ctx.on_teardown_delete_database(account.clone(), admin.clone(), &database);
         account
             .provisioner()
             .create_database(&admin, &database)
@@ -496,7 +505,6 @@ impl Inject for ExclusiveAccount {
             profile: None,
             parameter: Some(ctx.descriptor.params[index].name),
         });
-        ctx.on_teardown_delete_database(account.clone(), admin.clone(), &database);
         let client = ctx.client(account.as_ref(), Vec::new()).await?;
         Ok(Self {
             ctx: ctx.clone(),

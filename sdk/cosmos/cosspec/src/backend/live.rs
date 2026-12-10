@@ -1,60 +1,196 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-//! Existing live Azure Cosmos DB accounts.
+//! Existing live accounts, resolved and validated once per account cell.
 
 use super::{
-    remote::{Credential, EndpointAccount},
-    Backend, BackendAccount,
+    live_resources::{LiveAccount, LiveProvisioner},
+    live_source::{required_env, validate_regions, AccountSource},
+    remote::{self, EndpointAccount},
+    Backend, BackendAccount, ClientOptions,
 };
-use crate::{
-    config::{LiveAccountConfig, LiveAuth, LiveConfig},
-    Capability, RegionMap, ServiceProfile, SpecResult,
-};
+use crate::{config::LiveConfig, Capability, RegionMap, ServiceProfile, SpecResult};
 use async_trait::async_trait;
-use azure_core::credentials::{Secret, TokenCredential};
 use azure_data_cosmos::RoutingStrategy;
-use azure_identity::DeveloperToolsCredential;
+use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
+use tokio::sync::OnceCell;
+use url::Url;
 
-/// Runs specs against existing live accounts, one per configured service profile.
+/// Runs specs against explicitly selected existing accounts.
 ///
-/// Each account must already be shaped like its profile: one region per region
-/// alias, in the same order, with the same write regions. The account's
-/// `regions` table maps each alias to the real region it was deployed to.
-/// `infra/main.bicep` deploys them. The
-/// backend can't change topology, take regions offline, or create accounts, so it
-/// provides only the capabilities of each profile itself.
+/// Account identity and credentials are resolved at runtime. Shared accounts
+/// never provide account isolation, arbitrary topology, or region-outage control.
 #[derive(Debug)]
 pub struct LiveBackend {
-    accounts: BTreeMap<ServiceProfile, LiveAccountConfig>,
+    config: LiveConfig,
+    source: AccountSource,
+    accounts: BTreeMap<ServiceProfile, OnceCell<Arc<LiveAccount>>>,
 }
 
 impl LiveBackend {
-    /// Creates a backend from its configuration.
-    pub fn new(config: &LiveConfig) -> Self {
-        Self {
-            accounts: config.accounts(),
-        }
+    /// Validates local references without retrieving any account secrets.
+    pub fn new(config: &LiveConfig) -> SpecResult<Self> {
+        let profiles = if config.current_job {
+            let name = required_env("COSSPEC_LIVE_PROFILE")?;
+            vec![ServiceProfile::from_name(&name).ok_or("invalid COSSPEC_LIVE_PROFILE")?]
+        } else {
+            config.accounts().into_keys().collect()
+        };
+        Ok(Self {
+            config: config.clone(),
+            source: AccountSource::new(config.catalog.clone()),
+            accounts: profiles
+                .into_iter()
+                .map(|profile| (profile, OnceCell::new()))
+                .collect(),
+        })
     }
 
-    fn credential(auth: &LiveAuth) -> SpecResult<Credential> {
-        Ok(match auth {
-            LiveAuth::Key { key: Some(key), .. } => Credential::Key(key.clone()),
-            LiveAuth::Key {
-                key_env: Some(name),
-                ..
-            } => {
-                let key = std::env::var(name)
-                    .map_err(|_| format!("environment variable {name} is not set"))?;
-                Credential::Key(Secret::new(key))
+    async fn account(&self, profile: ServiceProfile) -> SpecResult<Arc<LiveAccount>> {
+        self.accounts
+            .get(&profile)
+            .ok_or("live profile is not configured")?
+            .get_or_try_init(|| self.open(profile))
+            .await
+            .cloned()
+    }
+
+    async fn open(&self, profile: ServiceProfile) -> SpecResult<Arc<LiveAccount>> {
+        let source = self
+            .source
+            .resolve(
+                profile,
+                self.config.profiles.get(&profile),
+                self.config.current_job,
+            )
+            .await?;
+        let endpoint = Url::parse(&source.endpoint).map_err(|_| "invalid live endpoint")?;
+        if endpoint.scheme() != "https"
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+            || endpoint.path() != "/"
+            || endpoint.host_str().is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+        {
+            return Err(
+                "live endpoint must be an HTTPS account endpoint, not a local emulator".into(),
+            );
+        }
+        if source.merge && profile != ServiceProfile::SingleRegion {
+            return Err("live split/merge currently requires a SingleRegion account".into());
+        }
+        let admin = remote::client(
+            &source.endpoint,
+            &source.credential,
+            RoutingStrategy::PreferredRegions(source.regions.clone()),
+            false,
+            &source.settings,
+            ClientOptions::default(),
+        )
+        .await?;
+        let (consistency, multi_write, writable, readable) = admin
+            .cached_account_configuration_for_testing()
+            .await
+            .ok_or("live account discovery omitted account configuration")?;
+        validate_regions(&readable)?;
+        validate_regions(&writable)?;
+        if source
+            .consistency
+            .as_ref()
+            .is_some_and(|expected| expected != &consistency)
+            || source
+                .multi_write
+                .is_some_and(|expected| expected != multi_write)
+            || (!source.regions.is_empty() && source.regions != readable)
+            || readable.len() != profile.regions().len()
+            || multi_write != (profile == ServiceProfile::MultiWrite)
+            || writable.len() != if multi_write { readable.len() } else { 1 }
+            || writable.first() != readable.first()
+            || writable.iter().any(|region| !readable.contains(region))
+        {
+            return Err(format!("observed account topology or consistency does not match {profile} and its source metadata").into());
+        }
+        let regions = RegionMap::new(profile, |alias| {
+            profile
+                .regions()
+                .iter()
+                .position(|candidate| *candidate == alias)
+                .map(|index| readable[index].clone())
+        })?;
+        if let Some(manager) = &source.manager {
+            let properties = manager.account_properties().await?;
+            let managed_endpoint = properties
+                .pointer("/properties/documentEndpoint")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("Resource Manager account omitted its document endpoint")?;
+            if Url::parse(managed_endpoint)
+                .map_err(|_| "invalid managed document endpoint")?
+                .host_str()
+                != endpoint.host_str()
+            {
+                return Err(
+                    "Resource Manager identity does not match the data-plane account".into(),
+                );
             }
-            LiveAuth::Key { .. } => return Err("key auth needs `key` or `key_env`".into()),
-            LiveAuth::Entra => {
-                let credential: Arc<dyn TokenCredential> = DeveloperToolsCredential::new(None)?;
-                Credential::Entra(credential)
+            if source.merge
+                && properties
+                    .pointer("/properties/enablePartitionMerge")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+            {
+                return Err("selected live cell requires enablePartitionMerge=true".into());
             }
-        })
+            if source.local_auth_disabled.is_some_and(|expected| {
+                properties
+                    .pointer("/properties/disableLocalAuth")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(expected)
+            }) {
+                return Err("local authentication does not match the selected live cell".into());
+            }
+        } else if source.merge {
+            return Err("live split/merge requires Resource Manager authorization".into());
+        }
+        let auth = match &source.credential {
+            remote::Credential::Key(_) => "key",
+            remote::Credential::Entra(_) => "entra",
+        };
+        let metadata = json!({
+            "profile": profile.name(), "source": source.source, "selector": source.selector,
+            "auth": auth, "consistency": consistency, "regions": readable.iter().map(|region| region.as_str()).collect::<Vec<_>>(),
+            "multi_write": multi_write, "simple_split_merge": source.merge,
+            "full_fidelity_change_feed": source.full_fidelity,
+            "secondary_key_available": source.secondary_key.is_some(),
+            "gateway_v2_required": source.settings.gateway_v2,
+            "binary": source.settings.binary,
+            "local_auth_disabled": source.local_auth_disabled,
+        });
+        Ok(Arc::new(LiveAccount {
+            remote: EndpointAccount {
+                profile,
+                routing: RoutingStrategy::PreferredRegions(regions.preferred()),
+                regions,
+                endpoint: source.endpoint,
+                credential: source.credential,
+                emulator_certificates: false,
+                settings: source.settings,
+            },
+            admin,
+            provisioner: LiveProvisioner {
+                manager: source.manager,
+                dedicated: source.merge,
+            },
+            merge: source.merge,
+            metadata,
+        }))
     }
 }
 
@@ -69,24 +205,35 @@ impl Backend for LiveBackend {
     }
 
     fn capabilities(&self, profile: ServiceProfile) -> Vec<Capability> {
-        profile.capabilities().to_vec()
+        let mut capabilities = profile.capabilities().to_vec();
+        if self
+            .accounts
+            .get(&profile)
+            .and_then(OnceCell::get)
+            .is_some_and(|account| account.merge)
+        {
+            capabilities.push(Capability::SimpleSplitMerge);
+        }
+        capabilities
+    }
+
+    async fn prepare(&self, profiles: &[ServiceProfile]) -> SpecResult {
+        for &profile in profiles {
+            self.account(profile).await?;
+        }
+        Ok(())
+    }
+
+    fn metadata(&self) -> serde_json::Value {
+        json!(self
+            .accounts
+            .values()
+            .filter_map(OnceCell::get)
+            .map(|account| &account.metadata)
+            .collect::<Vec<_>>())
     }
 
     async fn open_account(&self, profile: ServiceProfile) -> SpecResult<Arc<dyn BackendAccount>> {
-        let account = self
-            .accounts
-            .get(&profile)
-            .ok_or_else(|| format!("no enabled [backends.live.profiles.{profile}] account"))?;
-        let regions = RegionMap::new(profile, |alias| account.regions.get(&alias).cloned())
-            .map_err(|e| format!("[backends.live.profiles.{profile}] regions: {e}"))?;
-        Ok(Arc::new(EndpointAccount {
-            profile,
-            routing: RoutingStrategy::PreferredRegions(regions.preferred()),
-            regions,
-            endpoint: account.endpoint.clone(),
-            credential: Self::credential(&account.auth)?,
-            emulator_certificates: false,
-            vnext_options: None,
-        }))
+        Ok(self.account(profile).await?)
     }
 }

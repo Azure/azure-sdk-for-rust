@@ -1,24 +1,20 @@
-# Runs specs against the in-memory emulator and a live account.
-# Allows comparing in-memory behavior against live accounts, and validating real behavior against live accounts.
-# Each profile's `regions` maps its region aliases to the regions the account is deployed to.
-
+# Resolve the existing account catalog from the environment, or retrieve it
+# through the Key Vault secret URI named below. Never write the catalog to disk.
 [backends.inmemory]
-enabled = true
+enabled = false
 
 [backends.live]
 enabled = true
 
+[backends.live.catalog]
+environment = "COSMOS_TEST_ACCOUNTS_JSON"
+key_vault_secret_uri_env = "COSSPEC_LIVE_ACCOUNTS_SECRET_URI"
+
 [backends.live.profiles.SingleRegion]
-endpoint = "https://your-prefix-single-region.documents.azure.com:443/"
-auth = { kind = "key", key_env = "COSSPEC_SINGLE_REGION_KEY" }
-regions = { PrimaryReadWrite = "East US" }
+selector = "session-singlewrite"
 
 [backends.live.profiles.MultiRead]
-endpoint = "https://your-prefix-multi-read.documents.azure.com:443/"
-auth = { kind = "key", key_env = "COSSPEC_MULTI_READ_KEY" }
-regions = { PrimaryReadWrite = "East US", SecondaryReadOnly = "West US" }
+selector = "session-mr-failover"
 
 [backends.live.profiles.MultiWrite]
-endpoint = "https://your-prefix-multi-write.documents.azure.com:443/"
-auth = { kind = "key", key_env = "COSSPEC_MULTI_WRITE_KEY" }
-regions = { PrimaryReadWrite = "East US", SecondaryReadWrite = "West US" }
+selector = "session-multiwrite"

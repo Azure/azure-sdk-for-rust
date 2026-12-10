@@ -38,6 +38,7 @@ static EXEMPTIONS: &[(&str, &str)] = &[
     ("azure_data_cosmos_driver", "azure_cosmos_queryplan_sys"),
     ("azure_data_cosmos_driver_native", "cbindgen"),
     ("azure_data_cosmos_driver_native", "mimalloc"),
+    ("cosspec", "azure_security_keyvault_secrets"),
     ("cosspec", "libtest-mimic"),
     ("cosspec", "linkme"),
     (

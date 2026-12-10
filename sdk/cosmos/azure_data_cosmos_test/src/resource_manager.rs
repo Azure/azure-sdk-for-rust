@@ -60,6 +60,18 @@ pub enum ResourceThroughput {
 /// Test-only abstraction for Cosmos resource lifecycle operations.
 #[async_trait]
 pub trait CosmosResourceManager: Send + Sync {
+    /// Lists database names for account-scoped fixture maintenance.
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        Err(ResourceManagerError::new(
+            "database listing is not supported",
+        ))
+    }
+    /// Reads the account's Resource Manager properties.
+    async fn account_properties(&self) -> Result<serde_json::Value> {
+        Err(ResourceManagerError::new(
+            "account properties are not supported",
+        ))
+    }
     async fn create_database(&self, database_name: &str) -> Result<()>;
     async fn delete_database(&self, database_name: &str) -> Result<()>;
     async fn create_or_update_container(
@@ -91,6 +103,31 @@ pub trait CosmosResourceManager: Send + Sync {
 /// Creates the configured Azure CLI resource manager.
 pub fn resource_manager_from_env(credential: Arc<dyn TokenCredential>) -> Result<ResourceManager> {
     Ok(Arc::new(AzCliResourceManager::from_env(credential)?))
+}
+
+/// Creates a manager for an explicit account, without changing process environment.
+pub fn resource_manager(
+    config: ResourceManagerConfig,
+    credential: Arc<dyn TokenCredential>,
+) -> Result<ResourceManager> {
+    let mut config = config;
+    config.endpoint = normalize_endpoint(&config.endpoint)?;
+    for value in [
+        &config.subscription_id,
+        &config.resource_group,
+        &config.account_name,
+    ] {
+        if value.is_empty() || value.contains(['/', '\\', '?', '#']) {
+            return Err(ResourceManagerError::new(
+                "invalid Resource Manager account identity",
+            ));
+        }
+    }
+    Ok(Arc::new(AzCliResourceManager::new(
+        config,
+        credential,
+        Arc::new(ProcessAzCommandRunner),
+    )))
 }
 
 /// Error returned by Cosmos test resource management.
@@ -202,13 +239,19 @@ impl From<azure_core::Error> for ResourceManagerError {
 /// Result type for Cosmos test resource management.
 pub type Result<T> = std::result::Result<T, ResourceManagerError>;
 
+/// The runtime identity and endpoint of an account managed through Resource Manager.
 #[derive(Clone)]
-struct ResourceManagerConfig {
-    endpoint: String,
-    subscription_id: String,
-    resource_group: String,
-    account_name: String,
-    location: Option<String>,
+pub struct ResourceManagerConfig {
+    /// Resource Manager endpoint, including a trailing slash.
+    pub endpoint: String,
+    /// Account subscription.
+    pub subscription_id: String,
+    /// Account resource group.
+    pub resource_group: String,
+    /// Account resource name, resolved at runtime.
+    pub account_name: String,
+    /// Optional location for resource creation.
+    pub location: Option<String>,
 }
 
 /// Azure CLI implementation of [`CosmosResourceManager`].
@@ -489,6 +532,67 @@ impl AzCliResourceManager {
 
 #[async_trait]
 impl CosmosResourceManager for AzCliResourceManager {
+    async fn list_databases(&self) -> Result<Vec<String>> {
+        let mut response = self
+            .rest(
+                "get",
+                &format!("{}/sqlDatabases", self.account_path()),
+                RESOURCE_API_VERSION,
+                None,
+            )
+            .await?;
+        let mut names = Vec::new();
+        loop {
+            let values = response
+                .body
+                .get("value")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    ResourceManagerError::new("database listing did not contain an array")
+                })?;
+            for value in values {
+                let name = value
+                    .pointer("/properties/resource/id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        ResourceManagerError::new("database listing omitted resource ID")
+                    })?;
+                names.push(name.to_owned());
+            }
+            let Some(next) = response
+                .body
+                .get("nextLink")
+                .and_then(serde_json::Value::as_str)
+            else {
+                break;
+            };
+            let collection = format!(
+                "{}{}/sqlDatabases",
+                self.config.endpoint,
+                self.account_path()
+            );
+            if next.split('?').next() != Some(collection.as_str()) {
+                return Err(ResourceManagerError::new(
+                    "database listing returned an unrelated nextLink",
+                ));
+            }
+            response = self.rest_url("get", next, None).await?;
+        }
+        Ok(names)
+    }
+
+    async fn account_properties(&self) -> Result<serde_json::Value> {
+        Ok(self
+            .rest(
+                "get",
+                &self.account_path(),
+                PARTITION_MERGE_API_VERSION,
+                None,
+            )
+            .await?
+            .body)
+    }
+
     async fn create_database(&self, database_name: &str) -> Result<()> {
         let path = self.database_path(database_name);
         let body = serde_json::to_value(SqlResourceCreateUpdateParameters {

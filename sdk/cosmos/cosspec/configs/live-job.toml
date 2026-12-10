@@ -1,0 +1,7 @@
+# Uses only the account assigned to this Azure Pipelines worker.
+[backends.inmemory]
+enabled = false
+
+[backends.live]
+enabled = true
+current_job = true

@@ -31,6 +31,23 @@ Standard `libtest` filters and flags apply. For example, `-- split` runs only
 specs whose name contains `split`, and `-- --include-ignored` also runs
 skipped specs and specs with known issues.
 
+Select test groups with a top-level `groups` array in the config:
+
+```toml
+groups = ["items", "query"]
+```
+
+A group is the part of a spec ID before the first `.`, matched exactly.
+An omitted or empty array applies no group filter. Repeat `--group` to
+**replace**, not extend, the config's list; `--all` replaces it with no group
+filter. `--all` and `--group` cannot be combined. Standard libtest filters
+still apply within the selected groups.
+
+```sh
+cargo test -p cosspec --test spec -- --group items --group query
+cargo test -p cosspec --test spec -- --config ./run.toml --all
+```
+
 Results print as a tree: backend, then spec, then service profile, with every
 status in one aligned column. Each spec's
 group prints once all its trials finish, so the order is stable even though
@@ -93,7 +110,7 @@ cargo test -p cosspec --test spec -- --config ./configs/live.toml
 | --- | --- | --- |
 | `inmemory` (default) | All | `TopologyControl`, `SimpleSplitMerge`, `RegionControl`, `AccountIsolation` |
 | `emulator` | `SingleRegion` only | None |
-| `live` | Each profile with a `[backends.live.profiles.<Profile>]` account | None |
+| `live` | Configured profiles, or the current CI account cell | `SimpleSplitMerge` only on a verified merge-enabled account with Resource Manager access |
 
 Specs that need a capability the backend lacks are skipped. Trial names
 include the backend and profile, such as `[emulator.SingleRegion]`, so
@@ -103,32 +120,69 @@ Specs never name real regions. Each service profile names its regions with
 aliases: `SingleRegion` has `PrimaryReadWrite`, `MultiRead` adds
 `SecondaryReadOnly`, and `MultiWrite` adds `SecondaryReadWrite`. The in-memory
 emulator and the Azure Cosmos DB Emulator map them to fixed regions. Live
-accounts can be in any regions, so each live profile maps its aliases in a
-`regions` table:
+accounts can be in any regions. The live backend discovers their ordered
+regions and validates the exact profile, write mode, and expected consistency
+before running specs.
+
+### Reuse existing live accounts
+
+`configs/live.toml` selects the existing Session accounts by logical selector.
+It contains no account names, endpoints, or secrets:
 
 ```toml
+[backends.live.profiles.SingleRegion]
+selector = "session-singlewrite"
+
 [backends.live.profiles.MultiRead]
-endpoint = "https://my-multi-read.documents.azure.com:443/"
-auth = { kind = "entra" }
-regions = { PrimaryReadWrite = "UK South", SecondaryReadOnly = "UK West" }
+selector = "session-mr-failover"
+
+[backends.live.profiles.MultiWrite]
+selector = "session-multiwrite"
 ```
 
-To create live accounts, deploy `infra/main.bicep`. It creates one account
-per service profile, in `primaryLocation` and `secondaryLocation` (East US and
-West US by default), and outputs their endpoints and `regions` tables:
+For local runs, sign in with a supported developer tool, such as `az login`,
+and set `COSSPEC_LIVE_ACCOUNTS_SECRET_URI` to the existing catalog's HTTPS
+Key Vault secret URI (`/secrets/<name>` or `/secrets/<name>/<version>`).
+Your identity needs permission to read that secret. Rust retrieves it with
+the registry-published `azure_security_keyvault_secrets` client; no resolver
+script or local secret file is needed.
 
 ```sh
-az deployment group create --resource-group <group> \
-  --template-file infra/main.bicep \
-  --parameters primaryLocation=uksouth secondaryLocation=ukwest
+export COSSPEC_LIVE_ACCOUNTS_SECRET_URI='https://<vault>.vault.azure.net/secrets/<catalog-secret>'
+cargo test -p cosspec --all-features --test spec -- \
+  --config "$PWD/sdk/cosmos/cosspec/configs/live.toml"
 ```
 
-Put the endpoints and `regions` in a copy of `configs/live.toml`, one
-`[backends.live.profiles.<Profile>]` table per account. Export each account's key
-(`az cosmosdb keys list`) into the environment variable its `key_env` names,
-or use `auth = { kind = "entra" }` to sign in with the Azure CLI. Specs create
-`spec-<UUIDv7>` databases in these accounts and delete them afterward. Leftovers
-older than two hours are deleted by later runs.
+An injected `COSMOS_TEST_ACCOUNTS_JSON` takes precedence over Key Vault.
+A present but invalid catalog fails; it never falls back to another source.
+Override the environment-variable names through `[backends.live.catalog]`
+(`environment` and `key_vault_secret_uri_env`). Never put catalog payloads,
+account keys, or connection strings in TOML. Inline keys are rejected.
+
+For a separate development account, explicit profiles support `endpoint_env`,
+`auth = { kind = "key", key_env = "MY_COSMOS_KEY" }`, and a `regions` map.
+Entra profiles use `auth = { kind = "entra" }` and require runtime
+`COSMOS_SUBSCRIPTION_ID`, `COSMOS_RESOURCE_GROUP`, and `COSMOS_ACCOUNT_NAME`
+for Resource Manager provisioning. `COSMOS_LOCATION` and
+`COSMOS_RESOURCE_MANAGER_URL` are optional. No keys are used as an Entra
+fallback. Azure CLI must be installed for management operations.
+
+The existing deployment tooling remains responsible for creating/rotating
+accounts. cosspec does not maintain a separate account fleet.
+
+The backend creates unique `spec-<UUIDv7>` resources, not the catalog's shared
+database or external Gateway V2 containers. It waits for data-plane visibility
+and seeded data in each promised region, using bounded setup polling and
+harness-labeled transport evidence. Specs are never retried as a whole.
+Shared accounts provide neither real region-outage control, arbitrary
+topology control, nor account isolation.
+
+Only a verified merge-enabled account with Resource Manager access provides
+`SimpleSplitMerge`; the basic-operations CI account does not.
+It verifies account enablement, provisions dedicated throughput, raises it to
+13,000 RU/s for an exact one-to-two split, and lowers it to 4,000 RU/s before
+the preview ARM merge and exact two-to-one convergence. These operations can
+take substantially longer than ordinary specs and incur throughput charges.
 
 To inspect what a run created, pass `--no-cleanup`. The run then deletes
 nothing: not spec resources, not its pooled databases, and not leftovers from
@@ -139,23 +193,66 @@ file lists the spec's resources:
 cargo test -p cosspec --test spec -- --config ./configs/emulator.toml --no-cleanup
 ```
 
-Delete the kept databases yourself, or let a later run sweep them after two
-hours.
+Each run deletes exclusive resources after their spec and pooled databases
+when the run ends, including after spec failures. Runs share accounts, not
+databases or containers; shared containers are shared only within one run.
+Before creating a cell database, every backend also sweeps `spec-<UUIDv7>`
+databases older than 24 hours. This recovers leftovers from interrupted runs
+or failed cleanup without touching younger or unrelated databases.
+`--no-cleanup` skips both the startup sweep and the run's own cleanup.
+Cleanup failures fail the run; pooled cleanup failures also appear
+in `manifest.json` as `cleanup_error`.
+Account-resolution failures also produce a manifest with `setup_error`,
+without recording the secret catalog payload.
 
 ### Run in CI
 
-The Cosmos crates' `Test-Setup.ps1` scripts run the specs once per pipeline
-job, through `sdk/cosmos/eng/scripts/Invoke-CosmosSpecTests.ps1`:
+Only `sdk/cosmos/ci.yml` enables the dedicated live job, using
+`sdk/cosmos/cosspec/pipelines/live-basic-operations-matrix.json` in
+`FixedAccountMatrixConfigs`. No shared pipeline template extensions are needed.
+It appears as a standard `Test` job with `cosspec_live` in the matrix leg name.
+In-memory and emulator CI integration belongs to a separate standard-pass PR;
+this live-test integration does not add dedicated offline jobs.
 
-- Legs that start the legacy Azure Cosmos DB Emulator (Windows) run
-  `configs/emulator.toml`. Other legs run the in-memory default.
-- Fuzz, in-memory emulator, E2E, vNext emulator, and live legs skip the specs.
-- Each leg publishes its results, pass or fail, as a pipeline artifact named
-  `cosspec-results-<job>-<attempt>`. Download it from the build's artifacts
-  and extract it to inspect the result files.
-- A spec failure fails the job, but the crate's own tests still run.
-- Set `AZURE_COSMOS_SPEC=false` to skip the specs, or
-  `AZURE_COSMOS_SPEC=true` to run them from a local `Test-Packages.ps1` run.
+| Job | Agent | Backend and account | When |
+| --- | --- | --- | --- |
+| `cosspec - live - basic operations` | Ubuntu, stable Rust | Existing `session-singlewrite` catalog account, `SingleRegion`, Session, key auth | Internal CI with `RunLiveTests=true`, a scheduled run, or a weekly build |
+
+The launcher runs all cosspec unit tests and documentation tests. The live
+basic-operations matrix lists `framework,items,query,resilience` in
+`COSSPEC_TEST_GROUPS`, which
+the launcher converts to repeated `--group` arguments. This selects every
+current group without a per-test allowlist. Specs run only on the live backend,
+subject to their profile/capability declarations and known issues.
+
+The live job uses `configs/live-job.toml` and receives the secret catalog only
+in its pre-test task. Rust resolves the logical selector without the legacy account
+resolver, an Azure deployment, or a service connection. Current-job mode rejects
+profile/name/skip/ignored filters, and zero runnable specs fails the run.
+Unsupported capabilities remain visible skips; split/merge, multi-region,
+Entra, and Gateway V2 live coverage require additional dedicated scenarios.
+The [live pipeline guide] describes the CI wiring.
+
+The cosspec live job shares the existing live-stage policy: explicit
+`RunLiveTests=true`, scheduled runs, or weekly builds. The standard package-test
+job launches cosspec from fixed-account pre-test setup only when the matrix sets
+`COSSPEC_BACKEND=live`. It also runs the normal SDK package checks, without legacy
+account-backed tests. Existing matrix rows never invoke cosspec.
+Adding a compatible registered spec automatically
+includes it in the dedicated suite if its group is selected, independently
+of legacy test inventory. New groups require updating the live matrix.
+A test failure fails its dedicated job without blocking unrelated legacy jobs.
+CI keeps every run under `target/cosspec-results/<run-id>` without pruning.
+Cosmos test cleanup and the launcher's `finally` block publish each run,
+including failed or partial runs, as
+`cosspec-results-<job>-<attempt>-<run-id>`. Publication is deduplicated across
+package cleanups and pipeline tasks.
+
+To run the same launcher locally, use
+`pwsh sdk/cosmos/eng/scripts/Invoke-CosmosSpecTests.ps1`
+from the repository root with the live account-source environment references
+described above. Local in-memory and emulator runs still use the Cargo commands
+and configurations described earlier.
 
 ## Key concepts
 
@@ -217,8 +314,9 @@ it runs on every selected backend and service profile without further setup.
   with `RUST_LOG`, such as `RUST_LOG=azure_data_cosmos=trace`.
 - If an `emulator` trial fails with `error sending request`, check that the
   emulator is running and reachable at the configured `endpoint`.
-- If a `live` trial fails with `environment variable ... is not set`, export
-  the key named by that profile's `key_env`.
+- If live setup reports a missing reference, supply the named environment
+  variable securely. Catalog-backed local runs need the Key Vault reference
+  and developer sign-in; current-job mode needs its declared matrix inputs.
 
 ## Contributing
 
@@ -237,3 +335,4 @@ This project has adopted the [Microsoft Open Source Code of Conduct]. For more i
 [Azure Cosmos DB Emulator]: https://learn.microsoft.com/azure/cosmos-db/emulator
 [spec 0033]: https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0033-cosmos-spec-tests.md
 [Writing and reviewing spec tests]: https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/SpecTests.md
+[live pipeline guide]: https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/eng/pipelines/README.md#dedicated-cosspec-jobs

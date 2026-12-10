@@ -10,6 +10,12 @@
 # Work around a temporary issue where Invoke-LoggedCommand, which calls us, needs LASTEXITCODE to be set
 $global:LASTEXITCODE = 0
 
+if ($env:COSSPEC_BACKEND -eq 'live') {
+    # Live cosspec ran in pre-test setup; keep the package checks offline.
+    $env:AZURE_COSMOS_TEST_MODE = 'skipped'
+    return
+}
+
 function Test-CosmosE2eScenarioDocuments {
     $e2eTestRoot = ([System.IO.Path]::Combine($PSScriptRoot, '..', '..', 'e2e_tests'))
     $scenarioSchema = ([System.IO.Path]::Combine($e2eTestRoot, 'schema', 'scenario.v1.json'))
