@@ -18,7 +18,6 @@ use azure_core::fmt::SafeDebug;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ScopingError {
     UnsafeScoping,
-    UnknownProgress,
 }
 
 /// An in-memory cache of session tokens for Cosmos DB containers.
@@ -285,6 +284,12 @@ impl SessionContainer {
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
     ) -> Result<Option<SessionToken>, ScopingError> {
+        let range = topology
+            .and_then(|map| partition_key_range_id.and_then(|id| map.range(id)))
+            .ok_or(ScopingError::UnsafeScoping)?;
+        if range.status != PartitionKeyRangeStatus::Online {
+            return Err(ScopingError::UnsafeScoping);
+        }
         let guard = self.inner.read().unwrap_or_else(|error| error.into_inner());
         let rid = if guard
             .tokens
@@ -301,20 +306,9 @@ impl SessionContainer {
         let Some(tokens) = guard.tokens.get(rid) else {
             return Ok(None);
         };
-        let map = topology.ok_or(ScopingError::UnsafeScoping)?;
-        let range = partition_key_range_id
-            .and_then(|id| map.range(id))
-            .ok_or(ScopingError::UnsafeScoping)?;
-        if range.status != PartitionKeyRangeStatus::Online {
-            return Err(ScopingError::UnsafeScoping);
-        }
         let mut sources = range.parents.clone().unwrap_or_default();
         sources.push(range.id.clone());
-        let token = Self::build_scoped_token(tokens, &range.id, &sources)?;
-        if token.is_none() && tokens.keys().any(|id| map.range(id).is_none()) {
-            return Err(ScopingError::UnknownProgress);
-        }
-        Ok(token)
+        Self::build_scoped_token(tokens, &range.id, &sources)
     }
 
     #[cfg(test)]

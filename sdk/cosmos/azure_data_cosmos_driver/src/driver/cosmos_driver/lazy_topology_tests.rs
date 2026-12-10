@@ -2,11 +2,6 @@
 // Licensed under the MIT License.
 
 use super::{CosmosDriver, OperationOverrides};
-#[cfg(feature = "__internal_in_memory_emulator")]
-use crate::in_memory_emulator::{
-    ConsistencyLevel, ContainerConfig, InMemoryEmulatorHttpClient, VirtualAccountConfig,
-    VirtualRegion,
-};
 use crate::{
     diagnostics::{RequestDiagnostics, RequestEventType},
     driver::{cache::AccountProperties, CosmosDriverRuntimeBuilder},
@@ -92,7 +87,6 @@ struct Observation {
     read_consistency_strategy: Option<u8>,
     consistency_level: Option<u8>,
     gateway_read_consistency_strategy: Option<String>,
-    gateway_consistency_level: Option<String>,
     range_requests_at_send: usize,
 }
 
@@ -301,10 +295,6 @@ impl TransportClient for ScenarioClient {
             gateway_read_consistency_strategy: request
                 .headers
                 .get_optional_str(&"x-ms-cosmos-read-consistency-strategy".into())
-                .map(str::to_owned),
-            gateway_consistency_level: request
-                .headers
-                .get_optional_str(&"x-ms-consistency-level".into())
                 .map(str::to_owned),
             range_requests_at_send: self.range_requests.load(Ordering::SeqCst),
         });
@@ -851,10 +841,10 @@ async fn unchanged_topology_refresh_scopes_or_omits_progress_on_both_gateways() 
                         .execute_singleton_operation(read.clone(), request_options.clone())
                         .await
                         .unwrap();
-                    let fallback = !target_progress;
+                    let downgrade = !target_progress;
                     assert_session_token_fallback(
                         &response.diagnostics_ref().requests()[0],
-                        fallback.then_some("session_downgraded_to_eventual"),
+                        downgrade.then_some("session_downgraded_to_eventual"),
                     );
                     let expected_fetches = fetches + if target_progress { 0 } else { call };
                     assert_eq!(
@@ -870,11 +860,11 @@ async fn unchanged_topology_refresh_scopes_or_omits_progress_on_both_gateways() 
                     );
                     assert_eq!(request.range_requests_at_send, expected_fetches);
                     if v2 {
-                        assert_eq!(request.read_consistency_strategy, Some(0x02));
+                        assert_eq!(request.read_consistency_strategy == Some(0x01), downgrade);
                     } else {
                         assert_eq!(
                             request.gateway_read_consistency_strategy.as_deref(),
-                            Some("Session")
+                            Some(if downgrade { "Eventual" } else { "Session" })
                         );
                     }
                 }
@@ -1008,11 +998,11 @@ async fn failed_warm_session_refresh_uses_structured_fallback_for_all_callers() 
                     assert_eq!(request.thin, v2);
                     assert_eq!(request.session, None);
                     if v2 {
-                        assert_eq!(request.read_consistency_strategy, Some(0x02));
+                        assert_eq!(request.read_consistency_strategy, Some(0x01));
                     } else {
                         assert_eq!(
                             request.gateway_read_consistency_strategy.as_deref(),
-                            Some("Session")
+                            Some("Eventual")
                         );
                     }
                 }
@@ -1039,76 +1029,14 @@ async fn automatic_topology_failures_use_structured_fallback() {
             assert_eq!(requests[0].thin, v2);
             assert_eq!(requests[0].session, None);
             if v2 {
-                assert_eq!(requests[0].read_consistency_strategy, None);
-                assert_eq!(requests[0].consistency_level, Some(0x02));
+                assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
             } else {
                 assert_eq!(
                     requests[0].gateway_read_consistency_strategy.as_deref(),
-                    None
+                    Some("Eventual")
                 );
-                assert_eq!(requests[0].gateway_consistency_level, None);
             }
             assert!(client.range_requests.load(Ordering::SeqCst) > 0);
-        }
-    }
-}
-
-#[tokio::test]
-async fn batch_and_multi_write_topology_failure_keep_session_on_both_gateways() {
-    for v2 in [false, true] {
-        for automatic in [false, true] {
-            for batch in [false, true] {
-                let mut properties = account_properties(1, v2, false);
-                properties["enableMultipleWriteLocations"] = true.into();
-                properties["thinClientWritableLocations"] =
-                    properties["thinClientReadableLocations"].clone();
-                let token = "unknown:1#20,2:1#30";
-                let (driver, client, read) = setup_with_session_token(
-                    properties,
-                    Scenario::TopologyUnavailable,
-                    PartitionTopologyCacheMode::Lazy,
-                    Some(token),
-                )
-                .await;
-                let container = read.container().unwrap().clone();
-                let operation = if batch {
-                    CosmosOperation::batch(container, PartitionKey::from("key"))
-                        .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec())
-                } else {
-                    CosmosOperation::create_item(ItemReference::from_name(
-                        &container,
-                        PartitionKey::from("key"),
-                        "one",
-                    ))
-                    .with_body(br#"{"id":"one","pk":"key"}"#.to_vec())
-                };
-                let operation = if automatic {
-                    operation
-                } else {
-                    operation.with_session_token(token)
-                };
-                let response = driver
-                    .execute_singleton_operation(operation, options(false))
-                    .await
-                    .unwrap();
-                assert_session_token_fallback(
-                    &response.diagnostics_ref().requests()[0],
-                    Some("consistency_unchanged"),
-                );
-                assert!(client.range_requests.load(Ordering::SeqCst) > 0);
-                let requests = client.requests.lock().unwrap();
-                assert_eq!(requests.len(), 1);
-                let request = &requests[0];
-                assert_eq!(request.thin, v2);
-                assert_eq!(request.session, None);
-                if v2 {
-                    assert_eq!(request.read_consistency_strategy, None);
-                    assert_eq!(request.consistency_level, Some(0x02));
-                } else {
-                    assert_eq!(request.gateway_read_consistency_strategy, None);
-                    assert_eq!(request.gateway_consistency_level, None);
-                }
-            }
         }
     }
 }
@@ -1386,12 +1314,10 @@ async fn both_gateways_refresh_once_before_sending_or_omitting_missing_target_pr
                             request.range_requests_at_send,
                             client.range_requests.load(Ordering::SeqCst)
                         );
-                        let eventual = strategy == ReadConsistencyStrategy::Eventual;
+                        let eventual =
+                            !useful_refresh || strategy == ReadConsistencyStrategy::Eventual;
                         if v2 {
-                            assert_eq!(
-                                request.read_consistency_strategy,
-                                strategy.rntbd_wire_byte()
-                            );
+                            assert_eq!(request.read_consistency_strategy == Some(0x01), eventual);
                         } else {
                             assert_eq!(
                                 request.gateway_read_consistency_strategy.as_deref(),
@@ -1704,7 +1630,7 @@ async fn eventual_explicit_tokens_skip_session_processing_across_retries_and_hed
 }
 
 #[tokio::test]
-async fn unscoped_query_transport_retries_keep_session_and_fallback_without_a_token() {
+async fn unscoped_query_transport_retries_keep_eventual_and_fallback_without_a_token() {
     let (driver, client, read) = setup(
         account_properties(1, false, false),
         Scenario::GatewaySessionThrottle {
@@ -1743,7 +1669,7 @@ async fn unscoped_query_transport_retries_keep_session_and_fallback_without_a_to
         assert_eq!(request.session, None);
         assert_eq!(
             request.gateway_read_consistency_strategy.as_deref(),
-            Some("Session")
+            Some("Eventual")
         );
         assert_eq!(request.range_requests_at_send, fetches + 1);
     }
@@ -1868,7 +1794,7 @@ async fn assert_early_hedge_uses_response_range(primary_v2: bool) {
     if primary_v2 {
         assert_eq!(requests[0].host, "test-east-thin.documents.azure.com");
         assert_eq!(requests[0].session, None);
-        assert_eq!(requests[0].read_consistency_strategy, Some(0x02));
+        assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
         assert!(requests[0].range_requests_at_send > 0);
     } else {
         assert_eq!(requests[0].host, "test-east.documents.azure.com");
@@ -1889,7 +1815,7 @@ async fn assert_early_hedge_uses_response_range(primary_v2: bool) {
         assert!(!request.thin);
         assert_eq!(
             request.gateway_read_consistency_strategy.as_deref(),
-            Some("Session")
+            Some(if primary_v2 { "Eventual" } else { "Session" })
         );
         assert_eq!(
             request.range_requests_at_send,
@@ -1952,7 +1878,7 @@ async fn explicit_compound_retry_uses_original_when_transport_changes() {
 }
 
 #[tokio::test]
-async fn explicit_compound_token_that_cannot_be_scoped_keeps_session_without_a_token() {
+async fn explicit_compound_token_that_cannot_be_scoped_uses_eventual_without_a_token() {
     for hedging in [false, true] {
         for capturing_disabled in [false, true] {
             for custom_header in [false, true] {
@@ -1995,8 +1921,8 @@ async fn explicit_compound_token_that_cannot_be_scoped_keeps_session_without_a_t
                 for request in requests.iter() {
                     assert!(request.thin);
                     assert_eq!(request.session, None);
-                    assert_eq!(request.read_consistency_strategy, None);
-                    assert_eq!(request.consistency_level, Some(0x02));
+                    assert_eq!(request.read_consistency_strategy, Some(0x01));
+                    assert_eq!(request.consistency_level, None);
                 }
                 if !custom_header {
                     assert_eq!(
@@ -2055,11 +1981,11 @@ async fn no_caller_progress_for_target_uses_the_same_fallback_on_both_gateways()
                 assert_eq!(requests[0].session, None);
                 assert_eq!(requests[0].range_requests_at_send, fetches + 1);
                 if v2 {
-                    assert_eq!(requests[0].read_consistency_strategy, Some(0x02));
+                    assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
                 } else {
                     assert_eq!(
                         requests[0].gateway_read_consistency_strategy.as_deref(),
-                        Some("Session")
+                        Some("Eventual")
                     );
                 }
             }
@@ -2097,267 +2023,14 @@ async fn unknown_caller_range_without_target_progress_refreshes_once_on_both_gat
         assert_eq!(requests[0].session, None);
         assert_eq!(requests[0].range_requests_at_send, fetches + 1);
         if v2 {
-            assert_eq!(requests[0].read_consistency_strategy, Some(0x02));
+            assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
         } else {
             assert_eq!(
                 requests[0].gateway_read_consistency_strategy.as_deref(),
-                Some("Session")
+                Some("Eventual")
             );
         }
     }
-}
-
-#[tokio::test]
-async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
-    for v2 in [false, true] {
-        let mut properties = account_properties(1, v2, false);
-        properties["thinClientWritableLocations"] =
-            properties["thinClientReadableLocations"].clone();
-        let (driver, client, read) = setup_with_session_token(
-            properties,
-            Scenario::UnrelatedRangeSplit,
-            PartitionTopologyCacheMode::Lazy,
-            None,
-        )
-        .await;
-        let container = read.container().unwrap().clone();
-        driver
-            .resolve_all_partition_key_ranges(&container, true)
-            .await
-            .unwrap();
-        let mut keys = [None, None];
-        for candidate in 0..100 {
-            let key = format!("key-{candidate}");
-            let ranges = driver
-                .resolve_partition_key_ranges_for_key(
-                    &container,
-                    &PartitionKey::from(key.clone()),
-                    false,
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let index: usize = ranges[0].id.parse().unwrap();
-            keys[index].get_or_insert(key);
-            if keys.iter().all(Option::is_some) {
-                break;
-            }
-        }
-        let [Some(first), Some(second)] = keys else {
-            panic!("test topology must resolve keys in both ranges");
-        };
-        let first = CosmosOperation::read_item(ItemReference::from_name(
-            &container,
-            PartitionKey::from(first),
-            "one",
-        ));
-        driver
-            .execute_singleton_operation(first, options(false))
-            .await
-            .unwrap();
-        let batch = CosmosOperation::batch(container, PartitionKey::from(second))
-            .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec());
-        let response = driver
-            .execute_singleton_operation(batch, options(false))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::Ok);
-        assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].thin, v2);
-        assert_eq!(requests[1].session, None);
-        if v2 {
-            assert_eq!(requests[1].consistency_level, Some(0x02));
-        } else {
-            assert_eq!(requests[1].gateway_consistency_level, None);
-            assert_eq!(requests[1].gateway_read_consistency_strategy, None);
-        }
-    }
-}
-
-#[cfg(feature = "__internal_in_memory_emulator")]
-#[derive(Debug)]
-struct GatewayEmulatorTransport {
-    emulator: Arc<crate::in_memory_emulator::InMemoryEmulatorHttpClient>,
-    batch_frames: Mutex<Vec<RntbdRequestFrame>>,
-}
-
-#[cfg(feature = "__internal_in_memory_emulator")]
-#[async_trait]
-impl TransportClient for GatewayEmulatorTransport {
-    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
-        if request.url.path()
-            == crate::pipeline::transport::connectivity_probe::CONNECTIVITY_PROBE_PATH
-        {
-            return Ok(HttpResponse {
-                status: 200,
-                headers: Headers::new(),
-                body: Vec::new(),
-            });
-        }
-        let thin = request.url.host_str() == Some("east-thin.emulator.local");
-        if thin {
-            let frame = RntbdRequestFrame::read(request.body.as_ref().unwrap()).unwrap();
-            if frame.operation_type == crate::models::OperationType::Batch {
-                self.batch_frames.lock().unwrap().push(frame);
-            }
-        }
-        let mut core = azure_core::http::Request::new(request.url.clone(), request.method);
-        for (name, value) in request.headers.iter() {
-            core.headers_mut().insert(name.clone(), value.clone());
-        }
-        if let Some(body) = &request.body {
-            core.set_body(body.to_vec());
-        }
-        let response = if thin {
-            self.emulator.execute_gateway_v2_request(&core).await
-        } else {
-            self.emulator.execute_request(&core).await
-        }
-        .map_err(|error| {
-            TransportError::new(error, crate::diagnostics::RequestSentStatus::Unknown)
-        })?;
-        let response = response.try_into_raw_response().await.map_err(|error| {
-            TransportError::new(
-                crate::error::CosmosError::builder()
-                    .with_status(crate::error::status_codes::TRANSPORT_BODY_READ_FAILED)
-                    .with_message(error.to_string())
-                    .build(),
-                crate::diagnostics::RequestSentStatus::Sent,
-            )
-        })?;
-        Ok(HttpResponse {
-            status: u16::from(response.status()),
-            headers: response.headers().clone(),
-            body: response.body().as_ref().to_vec(),
-        })
-    }
-}
-
-#[cfg(feature = "__internal_in_memory_emulator")]
-#[derive(Debug)]
-struct GatewayEmulatorFactory(Arc<GatewayEmulatorTransport>);
-
-#[cfg(feature = "__internal_in_memory_emulator")]
-impl HttpClientFactory for GatewayEmulatorFactory {
-    fn build(
-        &self,
-        _: &ConnectionPoolOptions,
-        _: HttpClientConfig,
-    ) -> crate::error::Result<Arc<dyn TransportClient>> {
-        Ok(self.0.clone())
-    }
-}
-
-#[cfg(feature = "__internal_in_memory_emulator")]
-#[tokio::test]
-async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
-    let gateway = Url::parse("https://east.emulator.local/").unwrap();
-    let thin = Url::parse("https://east-thin.emulator.local/").unwrap();
-    let emulator = Arc::new(InMemoryEmulatorHttpClient::new(
-        VirtualAccountConfig::new(vec![
-            VirtualRegion::new("East US", gateway.clone()).with_gateway_v2_url(thin)
-        ])
-        .unwrap()
-        .with_consistency(ConsistencyLevel::Session),
-    ));
-    emulator.store().create_database("db");
-    emulator.store().create_container_with_config(
-        "db",
-        "items",
-        serde_json::from_value(serde_json::json!({"paths":["/pk"],"kind":"Hash","version":2}))
-            .unwrap(),
-        ContainerConfig::new()
-            .with_partition_count(2)
-            .build()
-            .unwrap(),
-    );
-    let transport = Arc::new(GatewayEmulatorTransport {
-        emulator,
-        batch_frames: Mutex::new(Vec::new()),
-    });
-    let runtime = CosmosDriverRuntimeBuilder::new()
-        .with_http_client_factory(Arc::new(GatewayEmulatorFactory(transport.clone())))
-        .with_connection_pool(
-            ConnectionPoolOptions::builder()
-                .with_is_http2_allowed(true)
-                .build()
-                .unwrap(),
-        )
-        .build()
-        .await
-        .unwrap();
-    let driver = runtime
-        .create_driver(
-            DriverOptions::builder(AccountReference::with_account_key(
-                gateway,
-                "ZW11bGF0b3JrZXk=",
-            ))
-            .build(),
-        )
-        .await
-        .unwrap();
-    let container = driver
-        .resolve_container("db", "items", OperationOptions::default())
-        .await
-        .unwrap();
-    let mut keys = std::collections::BTreeMap::new();
-    for candidate in 0..100 {
-        let key = format!("key-{candidate}");
-        let ranges = driver
-            .resolve_partition_key_ranges_for_key(
-                &container,
-                &PartitionKey::from(key.clone()),
-                false,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        keys.entry(ranges[0].id.clone()).or_insert(key);
-        if keys.len() == 2 {
-            break;
-        }
-    }
-    assert_eq!(keys.len(), 2);
-    let mut keys = keys.into_values();
-    let first = CosmosOperation::read_item(ItemReference::from_name(
-        &container,
-        PartitionKey::from(keys.next().unwrap()),
-        "missing",
-    ));
-    let error = driver
-        .execute_singleton_operation(first.clone(), OperationOptions::default())
-        .await
-        .unwrap_err();
-    assert_eq!(error.status().status_code(), StatusCode::NotFound);
-    assert!(driver.session_manager.has_session_token(&first));
-    let key = keys.next().unwrap();
-    let batch = CosmosOperation::batch(container, PartitionKey::from(key.clone())).with_body(
-        serde_json::to_vec(&serde_json::json!([
-            {"operationType":"Create","resourceBody":{"id":"created","pk":key}},
-            {"operationType":"Read","id":"created"}
-        ]))
-        .unwrap(),
-    );
-    let response = driver
-        .execute_singleton_operation(batch, OperationOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::Ok);
-    assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
-    let frames = transport.batch_frames.lock().unwrap();
-    assert_eq!(frames.len(), 1);
-    assert!(!frames[0]
-        .metadata
-        .iter()
-        .any(|token| token.id == RntbdRequestToken::SessionToken.into()));
-    assert!(frames[0].metadata.iter().any(|token| {
-        token.id == RntbdRequestToken::ConsistencyLevel.into() && token.as_byte() == Some(0x02)
-    }));
-    let results: serde_json::Value = response.into_body().into_single().unwrap();
-    assert_eq!(results[0]["statusCode"], 201);
-    assert_eq!(results[1]["statusCode"], 200);
 }
 
 #[tokio::test]
@@ -2457,21 +2130,19 @@ async fn explicit_topology_fetch_failures_use_structured_fallback_on_both_gatewa
             assert_eq!(requests[0].thin, v2);
             assert_eq!(requests[0].session, None);
             if v2 {
-                assert_eq!(requests[0].read_consistency_strategy, None);
-                assert_eq!(requests[0].consistency_level, Some(0x02));
+                assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
             } else {
                 assert_eq!(
                     requests[0].gateway_read_consistency_strategy.as_deref(),
-                    None
+                    Some("Eventual")
                 );
-                assert_eq!(requests[0].gateway_consistency_level, None);
             }
         }
     }
 }
 
 #[tokio::test]
-async fn successful_empty_topology_keeps_session_without_a_token() {
+async fn successful_empty_topology_uses_eventual_without_a_token() {
     let (driver, client, read) =
         setup(account_properties(2, true, true), Scenario::EmptyTopology).await;
     let read = read.with_session_token("0:1#10#1=9,1:1#20#1=19");
@@ -2484,8 +2155,8 @@ async fn successful_empty_topology_keeps_session_without_a_token() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].thin);
     assert_eq!(requests[0].session, None);
-    assert_eq!(requests[0].read_consistency_strategy, None);
-    assert_eq!(requests[0].consistency_level, Some(0x02));
+    assert_eq!(requests[0].read_consistency_strategy, Some(0x01));
+    assert_eq!(requests[0].consistency_level, None);
 }
 
 #[tokio::test]
@@ -2520,7 +2191,7 @@ async fn explicit_token_that_cannot_be_scoped_preserves_non_session_read_strateg
 }
 
 #[tokio::test]
-async fn token_fallback_is_per_attempt_and_preserves_caller_and_cached_progress() {
+async fn eventual_fallback_is_per_attempt_and_preserves_caller_and_cached_progress() {
     let (driver, client, read) = setup(
         account_properties(2, true, true),
         Scenario::ExplicitSessionRetry,
@@ -2540,8 +2211,8 @@ async fn token_fallback_is_per_attempt_and_preserves_caller_and_cached_progress(
         for request in requests.iter() {
             assert!(request.thin);
             assert_eq!(request.session, None);
-            assert_eq!(request.read_consistency_strategy, None);
-            assert_eq!(request.consistency_level, Some(0x02));
+            assert_eq!(request.read_consistency_strategy, Some(0x01));
+            assert_eq!(request.consistency_level, None);
         }
     }
     assert_eq!(
@@ -2571,8 +2242,6 @@ async fn token_fallback_is_per_attempt_and_preserves_caller_and_cached_progress(
     assert!(!requests[2].thin);
     // Gateway scopes against the cached topology; the unknown segment makes scoping unsafe.
     assert_eq!(requests[2].session, None);
-    assert_eq!(requests[2].gateway_consistency_level, None);
-    assert_eq!(requests[2].gateway_read_consistency_strategy, None);
 }
 
 #[tokio::test]

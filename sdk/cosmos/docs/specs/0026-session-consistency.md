@@ -272,21 +272,15 @@ passthrough and do not load topology.
   Later calls may try again; concurrent callers share the refresh.
 - **Errors:** topology-loading failures use the fallback below, retaining usable
   cached topology. Cancellation and exhausted end-to-end deadlines still fail.
-- **Untouched automatic lineage:** after refresh, an online target with no cached
-  progress stays at Session without a token when all cached range IDs are known.
-  Unknown cached IDs remain unsafe because they may be newer target descendants.
 - **Unsafe values:** malformed target-lineage values, duplicate relevant IDs or
   region fields, and mixed token kinds cannot be scoped and do not themselves
   trigger a refresh. Whitespace around IDs and values is ignored.
-- **Fallback:** both paths omit unsafe progress, and explicit scoping also omits
-  missing progress. The `compound_session_token_fallback` diagnostic records
-  `session_downgraded_to_eventual` for Session-effective reads and
-  `consistency_unchanged` for other fallback cases, never token contents. This
-  classification does not change the configured consistency, read strategy, or
-  consistency headers. Omitted prior progress is not enforced, so the request
-  cannot guarantee read-your-writes against that progress.
+- **Fallback:** both paths omit unsafe or missing progress and record
+  `compound_session_token_fallback`; Session reads use Eventual. The diagnostic records
+  `session_downgraded_to_eventual` or `consistency_unchanged`, never token contents.
   Pipeline attempts re-evaluate the original token; transport retries within an
   attempt keep the same token, consistency, and fallback decision.
+  Classic Session reads without a token were already effectively Eventual.
 - **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
   or updates the automatic session cache. That option still controls response capture.
 - **Stale parents:** usable old-parent progress avoids refresh even when the token
