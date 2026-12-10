@@ -888,10 +888,12 @@ async fn location_polling_bodyless_result_completes() {
     }
 }
 
-const RESOURCE_URL: &str = "https://example.com/resources/1?api-version=original";
-const POLLING_URL: &str = "https://example.com/operations/1?api-version=original";
-const LOCATION_URL: &str = "https://example.com/results/1?api-version=original";
-const RESOURCE_LOCATION_URL: &str = "https://example.com/results/2?api-version=original";
+const RESOURCE_URL: &str = "https://contoso.com/resources/1?api-version=original";
+const POLLING_URL: &str = "https://contoso.com/operations/1?api-version=original";
+const LOCATION_URL: &str = "https://contoso.com/results/1?api-version=original";
+const RESOURCE_LOCATION_URL: &str = "https://contoso.com/results/2?api-version=original";
+// Invalid even when resolved relative to a valid request URL.
+const INVALID_URL: &str = "http://[";
 
 type ExpectedRequest = (Method, &'static str, AsyncRawResponse);
 
@@ -1149,7 +1151,7 @@ async fn initial_operation_location_status_selects_final_response() {
             br#"{"status":"Succeeded","properties":{"provisioningState":"Failed"},"result":{ "id":"inline" }}"#.as_slice()
         };
         let mut headers = Headers::new();
-        headers.insert(OPERATION_LOCATION, "http://[");
+        headers.insert(OPERATION_LOCATION, INVALID_URL);
         headers.insert("x-ms-request-id", "initial-monitor");
         if location {
             headers.insert(
@@ -1157,11 +1159,11 @@ async fn initial_operation_location_status_selects_final_response() {
                 if final_url == Some(LOCATION_URL) {
                     LOCATION_URL
                 } else {
-                    "http://["
+                    INVALID_URL
                 },
             );
         } else if matches!(method, Method::Put | Method::Patch) {
-            headers.insert(LOCATION, "http://[");
+            headers.insert(LOCATION, INVALID_URL);
         }
         let mut responses = vec![(
             method,
@@ -1217,11 +1219,11 @@ async fn initial_operation_location_status_selects_final_response() {
 async fn initial_operation_location_unsuccessful_status_skips_result() {
     for status in ["Failed", "Canceled"] {
         let body = format!(
-            r#"{{"status":"{status}","properties":{{"provisioningState":"Succeeded"}},"resourceLocation":"http://[","error":{{"code":"ActionError","message":"action failed"}}}}"#,
+            r#"{{"status":"{status}","properties":{{"provisioningState":"Succeeded"}},"resourceLocation":"{INVALID_URL}","error":{{"code":"ActionError","message":"action failed"}}}}"#,
         );
         let mut headers = Headers::new();
-        headers.insert(OPERATION_LOCATION, "http://[");
-        headers.insert(LOCATION, "http://[");
+        headers.insert(OPERATION_LOCATION, INVALID_URL);
+        headers.insert(LOCATION, INVALID_URL);
         headers.insert("x-ms-request-id", "initial-failure");
         let (pipeline, pending) = scripted_pipeline(vec![(
             Method::Post,
@@ -1436,8 +1438,8 @@ async fn initial_async_resource_provisioning_state_can_complete_operation() {
     ] {
         for state in ["Succeeded", "Failed", "Canceled"] {
             let mut headers = Headers::new();
-            headers.insert(AZURE_ASYNC_OPERATION, "http://[");
-            headers.insert(LOCATION, "http://[");
+            headers.insert(AZURE_ASYNC_OPERATION, INVALID_URL);
+            headers.insert(LOCATION, INVALID_URL);
             let body = format!(
                 r#"{{"status":{{"value":"unrelated"}},"properties":{{"provisioningState":"{state}"}},"error":{{"code":"ProvisioningError","message":"provisioning failed"}}}}"#,
             );
@@ -1504,7 +1506,7 @@ async fn in_progress_requires_valid_continuation_url() {
         ),
     ] {
         let mut headers = Headers::new();
-        headers.insert(header.clone(), "http://[");
+        headers.insert(header.clone(), INVALID_URL);
         let (pipeline, pending) = scripted_pipeline(vec![(
             method,
             RESOURCE_URL,
@@ -1535,7 +1537,7 @@ async fn final_location_is_resolved_only_when_selected() {
             ] {
                 let mut headers = Headers::new();
                 headers.insert(header.clone(), "/operations/1?api-version=other");
-                headers.insert(LOCATION, "http://[");
+                headers.insert(LOCATION, INVALID_URL);
                 headers.insert(RETRY_AFTER_MS, "0");
                 let body = format!(
                     r#"{{"status":"{state}","id":"inline","error":{{"code":"ActionError","message":"action failed"}}}}"#,
@@ -1750,7 +1752,7 @@ async fn explicit_strategy_keeps_header_priority() {
             (method, RESOURCE_URL, initial),
             (
                 Method::Get,
-                "https://example.com/async?api-version=original",
+                "https://contoso.com/async?api-version=original",
                 monitor_response(br#"{"status":"Succeeded","id":"inline"}"#),
             ),
         ]);
@@ -1825,19 +1827,21 @@ async fn operation_monitor_no_content_requires_status() {
 
 #[tokio::test]
 async fn operation_location_invalid_resource_location() {
+    let invalid_url_body =
+        format!(r#"{{"status":"Succeeded","resourceLocation":"{INVALID_URL}"}}"#);
     for initial in [false, true] {
         for body in [
             br#"{"status":"Succeeded","resourceLocation":42}"#.as_slice(),
             br#"{"status":"Succeeded","resourceLocation":null}"#.as_slice(),
-            br#"{"status":"Succeeded","resourceLocation":"http://["}"#.as_slice(),
+            invalid_url_body.as_bytes(),
         ] {
             let responses = if initial {
                 let mut headers = Headers::new();
-                headers.insert(OPERATION_LOCATION, "http://[");
+                headers.insert(OPERATION_LOCATION, INVALID_URL);
                 vec![(
                     Method::Post,
                     RESOURCE_URL,
-                    AsyncRawResponse::from_bytes(StatusCode::Ok, headers, body),
+                    AsyncRawResponse::from_bytes(StatusCode::Ok, headers, body.to_vec()),
                 )]
             } else {
                 vec![
@@ -1846,7 +1850,11 @@ async fn operation_location_invalid_resource_location() {
                         RESOURCE_URL,
                         operation_response(OPERATION_LOCATION, false),
                     ),
-                    (Method::Get, POLLING_URL, monitor_response(body)),
+                    (
+                        Method::Get,
+                        POLLING_URL,
+                        AsyncRawResponse::from_bytes(StatusCode::Ok, Headers::new(), body.to_vec()),
+                    ),
                 ]
             };
             let (pipeline, pending) = scripted_pipeline(responses);
@@ -1858,7 +1866,7 @@ async fn operation_location_invalid_resource_location() {
             );
             let error = poller.await.unwrap_err();
             assert_eq!(error.kind(), &crate::error::ErrorKind::DataConversion);
-            if body.windows(8).any(|value| value == b"http://[") {
+            if body == invalid_url_body.as_bytes() {
                 assert!(error.to_string().contains("resourceLocation"), "{error}");
             }
             assert!(pending.lock().unwrap().is_empty());
@@ -1869,8 +1877,8 @@ async fn operation_location_invalid_resource_location() {
 #[tokio::test]
 async fn initial_operation_location_requires_selected_final_location() {
     let mut headers = Headers::new();
-    headers.insert(OPERATION_LOCATION, "http://[");
-    headers.insert(LOCATION, "http://[");
+    headers.insert(OPERATION_LOCATION, INVALID_URL);
+    headers.insert(LOCATION, INVALID_URL);
     let (pipeline, pending) = scripted_pipeline(vec![(
         Method::Put,
         RESOURCE_URL,
@@ -3112,7 +3120,7 @@ async fn location_polling_preserves_state_after_transient_responses() {
     ] {
         let mut headers = Headers::new();
         headers.insert(RETRY_AFTER, "3");
-        headers.insert(LOCATION, "http://[");
+        headers.insert(LOCATION, INVALID_URL);
         let (pipeline, pending) = scripted_pipeline(vec![
             (
                 Method::Delete,
