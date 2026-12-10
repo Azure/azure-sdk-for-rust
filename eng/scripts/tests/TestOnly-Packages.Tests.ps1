@@ -40,6 +40,16 @@ BeforeAll {
   }
 }
 
+Describe 'Cosmos CI template contract' {
+  It 'declares the parameters supplied by the Cosmos pipeline' {
+    $pipeline = LoadFrom-Yaml ([System.IO.Path]::Combine($RepoRoot, 'sdk', 'cosmos', 'ci.yml'))
+    $template = LoadFrom-Yaml ([System.IO.Path]::Combine($RepoRoot, $pipeline.extends.template.TrimStart('/')))
+    foreach ($argument in $pipeline.extends.parameters.Keys) {
+      $template.parameters.name | Should -Contain $argument
+    }
+  }
+}
+
 Describe 'Test-only package discovery and PR selection' {
   BeforeEach {
     $RepoRoot = [System.IO.Path]::Combine($TestDrive, 'repo')
