@@ -393,7 +393,7 @@ mod tests {
     };
     use crate::{
         backend::{Backend, InMemoryBackend},
-        pool,
+        pool::Pool,
         runner::ParamDescriptor,
         ExclusiveAccount,
     };
@@ -419,9 +419,10 @@ mod tests {
             run: |_| Box::pin(async { Ok(()) }),
         };
         let backend: Arc<dyn Backend> = Arc::new(InMemoryBackend::default());
+        let pool = Arc::new(Pool::new(true));
         for &profile in SPEC.service_profiles {
-            let cell = pool::cell(&backend, profile).await?;
-            let ctx = Arc::new(SpecContext::new(cell, &SPEC, profile));
+            let cell = pool.open_cell(&backend, profile).await?;
+            let ctx = Arc::new(SpecContext::new(pool.clone(), cell, &SPEC, profile));
             let account = ExclusiveAccount::inject(&ctx, 0).await?;
             account
                 .take_region_offline(RegionAlias::PrimaryReadWrite)
