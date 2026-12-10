@@ -34,10 +34,11 @@ _Static_assert(offsetof(cosmos_operation_request_t, options_snapshot) == 224, "s
 static int test_options_default_is_all_unset(void)
 {
        int result = TEST_PASS;
-       cosmos_operation_options_t opts = cosmos_operation_options_default();
        ASSERT(strcmp(cosmos_version(), AZURECOSMOSDRIVER_H_VERSION) == 0,
               "loaded library matches generated header");
-       ASSERT(strcmp(AZURECOSMOSDRIVER_H_VERSION, "0.4.0") == 0, "expected breaking ABI version");
+       ASSERT(strcmp(AZURECOSMOSDRIVER_H_VERSION, "0.5.0") == 0, "expected breaking ABI version");
+       if (result != TEST_PASS) return result;
+       cosmos_operation_options_t opts = cosmos_operation_options_default();
        ASSERT(opts.throughput_bucket == -1 && opts.priority_level == 0, "throughput inherits");
        ASSERT(opts.max_throttle_retry_count == -1 &&
               opts.max_throttle_retry_wait_time.is_set == 0 &&

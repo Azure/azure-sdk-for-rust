@@ -11,7 +11,7 @@
 
 // Specifies the version of azurecosmosdriver this header file was generated from.
 // This should match the version of libazurecosmosdriver you are linking against.
-#define AZURECOSMOSDRIVER_H_VERSION "0.4.0"
+#define AZURECOSMOSDRIVER_H_VERSION "0.5.0"
 
 // Packed-status helpers (see cosmos_status_code_t). Emitted as macros so
 // they keep the SCREAMING_SNAKE_CASE spelling shared with the
@@ -1880,7 +1880,7 @@ typedef struct cosmos_partition_key_component_t {
  * `400` / `CLIENT_FFI_NULL_ARGUMENT`).
  *
  * All pointers are borrowed for the duration of the submit call only.
- * This unversioned record requires matching native 0.4.0 bindings. Hosts must
+ * This unversioned record requires matching native 0.5.0 bindings. Hosts must
  * verify the exact library version and artifact hash before passing range values.
  */
 typedef struct cosmos_operation_request_t {

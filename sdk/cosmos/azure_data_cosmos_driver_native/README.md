@@ -155,10 +155,10 @@ they validate the query and scope; older ones without it only check saved-range
 containment and pipeline shape. Opaque server tokens are passed through only
 where supported and do not provide client-side scope validation.
 
-This is the native 0.4.0 contract; 0.3.x used opaque range handles.
+These bounds were introduced in native 0.4.0; 0.3.x used opaque range handles.
 `cosmos_cursor_request_init` sets request `abi_version = 2`; version 1 is
 rejected before nested pointers are read. Ordinary operation requests have no
-version field: hosts must rebuild bindings and bundle the matching 0.4.0
+version field: hosts must rebuild bindings and bundle the matching 0.5.0
 header/library together, checking exact version and artifact hashes before use.
 Dynamic loaders must check `cosmos_version()` before initialization.
 Neither request size nor a pointer value identifies an old opaque range;
@@ -263,7 +263,7 @@ relative to another API is guaranteed without measuring the workload.
 
 ## Building
 
-Version **0.4.0** is a breaking C ABI revision. Check `cosmos_version()` against
+Version **0.5.0** is a breaking C ABI revision. Check `cosmos_version()` against
 `AZURECOSMOSDRIVER_H_VERSION` before any layout-sensitive call, including options
 returned by value. Rebuild host bindings and vendor the generated header together
 with the matching library; do not mix headers and libraries from different versions.

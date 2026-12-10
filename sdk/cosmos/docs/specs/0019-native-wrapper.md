@@ -193,8 +193,8 @@ A CI check should diff the regenerated header against `include/azurecosmosdriver
 Several of these patterns are inherited from earlier work — but the inheritance is *not* uniform, and this section calls out the lineage explicitly so reviewers can trace what is new vs. what is established prior art:
 
 - **From PR [#2906](https://github.com/Azure/azure-sdk-for-rust/pull/2906) (deleted `azure_data_cosmos_native` bootstrap)** — `c_str!` macro, `BUILD_IDENTIFIER` env var pattern, cbindgen-at-build with `.gitignore`d header (this crate **reverses** that to check the header in — see §5.1), `package.name` / `[lib].name` split, MPL-2.0 entry in `deny.toml`, CMake + Corrosion bootstrap.
-- **From PR #3347 and follow-ups** — `RuntimeContext` shape and ownership, the `cosmos_error_code_t` value-range layout (FFI / Cosmos / plumbing bands) — **since replaced** by the unified packed `cosmos_status_code_t` in [#4696](https://github.com/Azure/azure-sdk-for-rust/issues/4696) (§3.5.1), `cosmos_string_free` / `cosmos_bytes_free`, the `cosmos_*` symbol prefix convention, the `_t` suffix on type names, the `_unused: u8` placeholder pattern (which this crate **drops** — see §7). The `CallContext` thread-affine error slot from #3347 is **superseded** in this crate by the completion-queue invocation model in §3.1 / §3.6 — errors now flow through completion records, not a per-thread context.
-- **New in this crate** — every `cosmos_*` API documented in §3.5 and §4 below, the cbindgen `export.rename` / `item_types` policy from §2.2, the rich `cosmos_error_t` accessor + predicate surface from §3.5.2, the flat versioned request surface from §4.6, the driver cache normative documentation from §4.4.1, the ABI version major-equal / minor-≥ rule from §7.
+- **From PR #3347 and follow-ups** — `RuntimeContext` shape and ownership, the `cosmos_error_code_t` value-range layout (FFI / Cosmos / plumbing bands) — **since replaced** by the unified packed `cosmos_status_code_t` in [#4696](https://github.com/Azure/azure-sdk-for-rust/issues/4696) (§3.5.1), `cosmos_string_free` / `cosmos_bytes_free`, the `cosmos_*` symbol prefix convention, the `_t` suffix on type names, the `_unused: u8` placeholder pattern (which this crate **drops**). The `CallContext` thread-affine error slot from #3347 is **superseded** in this crate by the completion-queue invocation model in §3.1 / §3.6 — errors now flow through completion records, not a per-thread context.
+- **New in this crate** — every `cosmos_*` API documented in §3.5 and §4 below, the cbindgen `export.rename` / `item_types` policy from §2.2, the rich `cosmos_error_t` accessor + predicate surface from §3.5.2, the flat versioned request surface from §4.6, the driver cache normative documentation from §4.4.1, the ABI version policy from §7.
 
 When this spec says "inherited from the original wrapper" elsewhere, it means PR #2906 specifically. Patterns introduced in later PRs are called out by PR number at the point of use.
 
@@ -1869,25 +1869,17 @@ There are no per-runtime / per-driver setters — host SDKs that need to gate ba
 
 ## 7. Versioning & Compatibility
 
-- Crate version tracks `azure_data_cosmos_driver` minor versions.
-- ABI breaks (struct layout changes, function removal/signature change) require a **major** crate bump.
-- Adding new `cosmos_*_with_*` setter functions or new operation factories is **additive** and does not break ABI.
-- The `_unused: u8` placeholder pattern from the old wrapper is **dropped** — we use opaque builders instead, so empty option structs are never visible across the ABI.
-- A `cosmos_version()` and `cosmos_driver_abi_version()` pair are exported. ABI version is a `uint32_t` whose high 16 bits are the **major** version and low 16 bits are the **minor** version (additive growth bumps minor, breaking changes bump major). Consumers must check at startup that:
-  - `(cosmos_driver_abi_version() >> 16) == (COSMOSDRIVER_H_ABI_VERSION >> 16)` — major must match exactly; **and**
-  - `(cosmos_driver_abi_version() & 0xFFFF) >= (COSMOSDRIVER_H_ABI_VERSION & 0xFFFF)` — runtime minor must be ≥ the header's minor (additive growth is forward-compatible).
+The native crate version is the ABI version. Before `1.0.0`, a minor release
+may break the ABI and a patch release preserves it. From `1.0.0`, breaking
+changes require a major release; minor releases are additive and patches
+preserve the ABI. Document host-visible breaks in the changelog.
 
-  The reference C helper that consumers can copy:
-
-  ```c
-  bool cosmos_abi_compatible_with_header(void) {
-      uint32_t lib = cosmos_driver_abi_version();
-      uint32_t hdr = COSMOSDRIVER_H_ABI_VERSION;
-      return (lib >> 16) == (hdr >> 16) && (lib & 0xFFFF) >= (hdr & 0xFFFF);
-  }
-  ```
-
-  A strict `lib == hdr` check would defeat the additive-growth promise above (every additive minor bump would require every consumer to rebuild). The major-equal / minor-≥ rule is what makes "adding a new `cosmos_*_with_*` setter" actually additive.
+Hosts verify the exact native version selected by their bindings before
+calling layout-sensitive entry points. Dynamically loading hosts use
+`cosmos_version()` before initialization; bundled or statically linked hosts
+validate the selected native release during the build. See ADR-0017
+(`adrs/0017-native-abi-evolution.md`) and
+`sdk/cosmos/azure_data_cosmos_driver_native/docs/NATIVE_VERSIONING_AND_RELEASES.md`.
 
 ---
 

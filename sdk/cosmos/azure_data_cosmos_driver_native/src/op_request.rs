@@ -833,7 +833,7 @@ impl CosmosPreconditionKind {
 /// `400` / `CLIENT_FFI_NULL_ARGUMENT`).
 ///
 /// All pointers are borrowed for the duration of the submit call only.
-/// This unversioned record requires matching native 0.4.0 bindings. Hosts must
+/// This unversioned record requires matching native 0.5.0 bindings. Hosts must
 /// verify the exact library version and artifact hash before passing range values.
 #[repr(C)]
 pub struct CosmosOperationRequest {
