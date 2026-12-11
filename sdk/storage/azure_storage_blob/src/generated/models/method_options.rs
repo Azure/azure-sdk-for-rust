@@ -27,12 +27,6 @@ pub struct AppendBlobClientAppendBlockFromUrlOptions<'a> {
     /// Only the Bearer authorization scheme is supported, and the value must be a valid OAuth access token for the copy source.
     pub copy_source_authorization: Option<String>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -72,6 +66,12 @@ pub struct AppendBlobClientAppendBlockFromUrlOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// Specifies the CRC64 calculated for the range of bytes that must be read from the source.
     pub source_content_crc64: Option<Vec<u8>>,
@@ -117,12 +117,6 @@ pub struct AppendBlobClientAppendBlockOptions<'a> {
     /// AppendPositionConditionNotMet.
     pub append_position: Option<i64>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -160,6 +154,12 @@ pub struct AppendBlobClientAppendBlockOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 
@@ -194,12 +194,6 @@ pub struct AppendBlobClientCreateOptions<'a> {
 
     /// The blob tags.
     pub blob_tags_string: Option<String>,
-
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
 
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
@@ -246,6 +240,12 @@ pub struct AppendBlobClientCreateOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -256,12 +256,6 @@ pub struct AppendBlobClientSealOptions<'a> {
     /// A byte offset where the operation will only succeed if the append position is equal. If not, the request will fail with
     /// AppendPositionConditionNotMet.
     pub append_position: Option<i64>,
-
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
 
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
@@ -281,6 +275,12 @@ pub struct AppendBlobClientSealOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -288,17 +288,17 @@ pub struct AppendBlobClientSealOptions<'a> {
 /// Options to be passed to `BlobClient::abort_copy()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientAbortCopyOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
     pub lease_id: Option<String>,
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -307,12 +307,6 @@ pub struct BlobClientAbortCopyOptions<'a> {
 /// Options to be passed to `BlobClient::acquire_lease()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientAcquireLeaseOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
 
@@ -334,6 +328,12 @@ pub struct BlobClientAcquireLeaseOptions<'a> {
     /// The proposed lease ID for the lease.
     pub proposed_lease_id: Option<String>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -345,12 +345,6 @@ pub struct BlobClientBreakLeaseOptions<'a> {
     /// used if it is shorter than the time remaining on the lease. If longer, the time remaining on the lease is used.
     pub break_period: Option<i32>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
 
@@ -368,6 +362,12 @@ pub struct BlobClientBreakLeaseOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -376,12 +376,6 @@ pub struct BlobClientBreakLeaseOptions<'a> {
 /// Options to be passed to `BlobClient::change_lease()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientChangeLeaseOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
 
@@ -400,6 +394,12 @@ pub struct BlobClientChangeLeaseOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -407,12 +407,6 @@ pub struct BlobClientChangeLeaseOptions<'a> {
 /// Options to be passed to `BlobClient::create_snapshot()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientCreateSnapshotOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -449,6 +443,12 @@ pub struct BlobClientCreateSnapshotOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -456,14 +456,14 @@ pub struct BlobClientCreateSnapshotOptions<'a> {
 /// Options to be passed to `BlobClient::delete_immutability_policy()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientDeleteImmutabilityPolicyOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
@@ -486,12 +486,6 @@ pub struct BlobClientDeleteOptions<'a> {
 
     /// The delete type.
     pub blob_delete_type: Option<BlobDeleteType>,
-
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
 
     /// Required if the blob has associated snapshots. Specifies the delete behavior.
     pub delete_snapshots: Option<DeleteSnapshotsOptionType>,
@@ -517,6 +511,12 @@ pub struct BlobClientDeleteOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
 
@@ -530,12 +530,6 @@ pub struct BlobClientDeleteOptions<'a> {
 /// Options to be passed to `BlobClient::download_internal()`
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobClientDownloadInternalOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub(crate) default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub(crate) encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -577,6 +571,12 @@ pub(crate) struct BlobClientDownloadInternalOptions<'a> {
     /// as the range is less than or equal to 4 MiB in size.
     pub(crate) range_get_content_md5: Option<bool>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub(crate) request_priority: Option<u32>,
+
     /// Specifies the snapshot of the blob.
     pub(crate) snapshot: Option<String>,
 
@@ -594,14 +594,14 @@ pub(crate) struct BlobClientDownloadInternalOptions<'a> {
 /// Options to be passed to `BlobClient::get_account_info()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientGetAccountInfoOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -610,12 +610,6 @@ pub struct BlobClientGetAccountInfoOptions<'a> {
 /// Options to be passed to `BlobClient::get_layout()`
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobClientGetLayoutOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub(crate) default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub(crate) encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -656,6 +650,12 @@ pub(crate) struct BlobClientGetLayoutOptions<'a> {
     /// Specifies the range of the blob to operate on.
     pub(crate) range: Option<HttpRange>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub(crate) request_priority: Option<u32>,
+
     /// Specifies the snapshot of the blob.
     pub(crate) snapshot: Option<String>,
 
@@ -670,7 +670,6 @@ impl BlobClientGetLayoutOptions<'_> {
     /// Transforms this [`BlobClientGetLayoutOptions`] into a new `BlobClientGetLayoutOptions` that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobClientGetLayoutOptions<'static> {
         BlobClientGetLayoutOptions {
-            default_request_priority: self.default_request_priority,
             encryption_algorithm: self.encryption_algorithm,
             encryption_key: self.encryption_key,
             encryption_key_sha256: self.encryption_key_sha256,
@@ -687,6 +686,7 @@ impl BlobClientGetLayoutOptions<'_> {
                 ..self.method_options
             },
             range: self.range,
+            request_priority: self.request_priority,
             snapshot: self.snapshot,
             timeout: self.timeout,
             version_id: self.version_id,
@@ -697,12 +697,6 @@ impl BlobClientGetLayoutOptions<'_> {
 /// Options to be passed to `BlobClient::get_properties()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientGetPropertiesOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -733,6 +727,12 @@ pub struct BlobClientGetPropertiesOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
 
@@ -746,12 +746,6 @@ pub struct BlobClientGetPropertiesOptions<'a> {
 /// Options to be passed to `BlobClient::get_tags()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientGetTagsOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
 
@@ -773,6 +767,12 @@ pub struct BlobClientGetTagsOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
 
@@ -786,12 +786,6 @@ pub struct BlobClientGetTagsOptions<'a> {
 /// Options to be passed to `BlobClient::release_lease()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientReleaseLeaseOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
 
@@ -809,6 +803,12 @@ pub struct BlobClientReleaseLeaseOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -817,12 +817,6 @@ pub struct BlobClientReleaseLeaseOptions<'a> {
 /// Options to be passed to `BlobClient::renew_lease()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientRenewLeaseOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
 
@@ -841,6 +835,12 @@ pub struct BlobClientRenewLeaseOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -848,12 +848,6 @@ pub struct BlobClientRenewLeaseOptions<'a> {
 /// Options to be passed to `BlobClient::set_immutability_policy()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetImmutabilityPolicyOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob if it has not been modified since the specified date-time.
     pub if_unmodified_since: Option<OffsetDateTime>,
 
@@ -862,6 +856,12 @@ pub struct BlobClientSetImmutabilityPolicyOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
@@ -876,14 +876,14 @@ pub struct BlobClientSetImmutabilityPolicyOptions<'a> {
 /// Options to be passed to `BlobClient::set_legal_hold()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetLegalHoldOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
@@ -898,12 +898,6 @@ pub struct BlobClientSetLegalHoldOptions<'a> {
 /// Options to be passed to `BlobClient::set_metadata()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetMetadataOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -937,6 +931,12 @@ pub struct BlobClientSetMetadataOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -963,12 +963,6 @@ pub struct BlobClientSetPropertiesOptions<'a> {
     /// Specifies the blob's Content-Type. If specified, this property is stored with the blob and returned with a read request.
     pub blob_content_type: Option<String>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
 
@@ -989,6 +983,12 @@ pub struct BlobClientSetPropertiesOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -997,12 +997,6 @@ pub struct BlobClientSetPropertiesOptions<'a> {
 /// Options to be passed to `BlobClient::set_tags()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetTagsOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
 
@@ -1023,6 +1017,12 @@ pub struct BlobClientSetTagsOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1040,12 +1040,6 @@ pub struct BlobClientSetTagsOptions<'a> {
 /// Options to be passed to `BlobClient::set_tier()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetTierOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specifies a SQL-like where clause on blob tags to operate only on a blob with matching tags.
     pub if_tags: Option<String>,
 
@@ -1057,6 +1051,12 @@ pub struct BlobClientSetTierOptions<'a> {
 
     /// The priority of the rehydration operation.
     pub rehydrate_priority: Option<RehydratePriority>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
@@ -1073,12 +1073,6 @@ pub struct BlobClientSetTierOptions<'a> {
 pub struct BlobClientStartCopyFromUrlOptions<'a> {
     /// The blob tags.
     pub blob_tags_string: Option<String>,
-
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
 
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
@@ -1116,6 +1110,12 @@ pub struct BlobClientStartCopyFromUrlOptions<'a> {
     /// The priority of the rehydration operation.
     pub rehydrate_priority: Option<RehydratePriority>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// Overrides the sealed state of the destination blob.
     pub seal_blob: Option<bool>,
 
@@ -1144,14 +1144,14 @@ pub struct BlobClientStartCopyFromUrlOptions<'a> {
 /// Options to be passed to `BlobClient::undelete()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientUndeleteOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1160,12 +1160,6 @@ pub struct BlobClientUndeleteOptions<'a> {
 /// Options to be passed to `BlobContainerClient::acquire_lease()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientAcquireLeaseOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
     pub if_modified_since: Option<OffsetDateTime>,
 
@@ -1178,6 +1172,12 @@ pub struct BlobContainerClientAcquireLeaseOptions<'a> {
     /// The proposed lease ID for the lease.
     pub proposed_lease_id: Option<String>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -1189,12 +1189,6 @@ pub struct BlobContainerClientBreakLeaseOptions<'a> {
     /// used if it is shorter than the time remaining on the lease. If longer, the time remaining on the lease is used.
     pub break_period: Option<i32>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
     pub if_modified_since: Option<OffsetDateTime>,
 
@@ -1203,6 +1197,12 @@ pub struct BlobContainerClientBreakLeaseOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1211,12 +1211,6 @@ pub struct BlobContainerClientBreakLeaseOptions<'a> {
 /// Options to be passed to `BlobContainerClient::change_lease()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientChangeLeaseOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
     pub if_modified_since: Option<OffsetDateTime>,
 
@@ -1225,6 +1219,12 @@ pub struct BlobContainerClientChangeLeaseOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1239,12 +1239,6 @@ pub struct BlobContainerClientCreateOptions<'a> {
     /// Specifies the default encryption scope to set on the container and use for all future requests.
     pub default_encryption_scope: Option<String>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The metadata headers.
     pub metadata: Option<HashMap<String, String>>,
 
@@ -1254,6 +1248,12 @@ pub struct BlobContainerClientCreateOptions<'a> {
     /// Whether to prevent encryption scope override.
     pub prevent_encryption_scope_override: Option<bool>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -1261,14 +1261,14 @@ pub struct BlobContainerClientCreateOptions<'a> {
 /// Options to be passed to `BlobContainerClient::create_session()`
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientCreateSessionOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub(crate) method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub(crate) default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub(crate) method_options: ClientMethodOptions<'a>,
+    pub(crate) request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub(crate) timeout: Option<i32>,
@@ -1277,12 +1277,6 @@ pub(crate) struct BlobContainerClientCreateSessionOptions<'a> {
 /// Options to be passed to `BlobContainerClient::delete()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientDeleteOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
     pub if_modified_since: Option<OffsetDateTime>,
 
@@ -1295,6 +1289,12 @@ pub struct BlobContainerClientDeleteOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -1302,12 +1302,6 @@ pub struct BlobContainerClientDeleteOptions<'a> {
 /// Options to be passed to `BlobContainerClient::find_blobs_by_tags()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientFindBlobsByTagsOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify to include additional, optional information.
     pub include: Option<Vec<FilterBlobsIncludeItem>>,
 
@@ -1321,6 +1315,12 @@ pub struct BlobContainerClientFindBlobsByTagsOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: PagerOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -1329,7 +1329,6 @@ impl BlobContainerClientFindBlobsByTagsOptions<'_> {
     /// Transforms this [`BlobContainerClientFindBlobsByTagsOptions`] into a new `BlobContainerClientFindBlobsByTagsOptions` that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobContainerClientFindBlobsByTagsOptions<'static> {
         BlobContainerClientFindBlobsByTagsOptions {
-            default_request_priority: self.default_request_priority,
             include: self.include,
             marker: self.marker,
             maxresults: self.maxresults,
@@ -1337,6 +1336,7 @@ impl BlobContainerClientFindBlobsByTagsOptions<'_> {
                 context: self.method_options.context.into_owned(),
                 ..self.method_options
             },
+            request_priority: self.request_priority,
             timeout: self.timeout,
         }
     }
@@ -1345,17 +1345,17 @@ impl BlobContainerClientFindBlobsByTagsOptions<'_> {
 /// Options to be passed to `BlobContainerClient::get_access_policy()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientGetAccessPolicyOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
     pub lease_id: Option<String>,
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1364,14 +1364,14 @@ pub struct BlobContainerClientGetAccessPolicyOptions<'a> {
 /// Options to be passed to `BlobContainerClient::get_account_info()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientGetAccountInfoOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1380,17 +1380,17 @@ pub struct BlobContainerClientGetAccountInfoOptions<'a> {
 /// Options to be passed to `BlobContainerClient::get_properties()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientGetPropertiesOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
     pub lease_id: Option<String>,
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1399,12 +1399,6 @@ pub struct BlobContainerClientGetPropertiesOptions<'a> {
 /// Options to be passed to `BlobContainerClient::list_blobs_hierarchical_internal()`
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsHierarchicalInternalOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub(crate) default_request_priority: Option<u32>,
-
     /// Filters the results to return only names that are ordered before this value. Currently only applies to Apache Arrow scenario.
     pub(crate) end_before: Option<String>,
 
@@ -1424,6 +1418,12 @@ pub(crate) struct BlobContainerClientListBlobsHierarchicalInternalOptions<'a> {
     /// Filters the results to return only resources whose name begins with the specified prefix.
     pub(crate) prefix: Option<String>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub(crate) request_priority: Option<u32>,
+
     /// Specifies the relative path to list paths from. For non-recursive list, only one entity level is supported; for recursive
     /// list, multiple entity levels are supported. (Inclusive)
     pub(crate) start_from: Option<String>,
@@ -1435,12 +1435,6 @@ pub(crate) struct BlobContainerClientListBlobsHierarchicalInternalOptions<'a> {
 /// Options to be passed to `BlobContainerClient::list_blobs_hierarchical_xml()`
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsHierarchicalXmlOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub(crate) default_request_priority: Option<u32>,
-
     /// Specify to include additional, optional information.
     pub(crate) include: Option<Vec<ListBlobsIncludeItem>>,
 
@@ -1456,6 +1450,12 @@ pub(crate) struct BlobContainerClientListBlobsHierarchicalXmlOptions<'a> {
 
     /// Filters the results to return only resources whose name begins with the specified prefix.
     pub(crate) prefix: Option<String>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub(crate) request_priority: Option<u32>,
 
     /// Specifies the relative path to list paths from. For non-recursive list, only one entity level is supported; for recursive
     /// list, multiple entity levels are supported. (Inclusive)
@@ -1469,7 +1469,6 @@ impl BlobContainerClientListBlobsHierarchicalXmlOptions<'_> {
     /// Transforms this [`BlobContainerClientListBlobsHierarchicalXmlOptions`] into a new `BlobContainerClientListBlobsHierarchicalXmlOptions` that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobContainerClientListBlobsHierarchicalXmlOptions<'static> {
         BlobContainerClientListBlobsHierarchicalXmlOptions {
-            default_request_priority: self.default_request_priority,
             include: self.include,
             marker: self.marker,
             maxresults: self.maxresults,
@@ -1478,6 +1477,7 @@ impl BlobContainerClientListBlobsHierarchicalXmlOptions<'_> {
                 ..self.method_options
             },
             prefix: self.prefix,
+            request_priority: self.request_priority,
             start_from: self.start_from,
             timeout: self.timeout,
         }
@@ -1487,12 +1487,6 @@ impl BlobContainerClientListBlobsHierarchicalXmlOptions<'_> {
 /// Options to be passed to `BlobContainerClient::list_blobs_internal()`
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsInternalOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub(crate) default_request_priority: Option<u32>,
-
     /// Filters the results to return only names that are ordered before this value. Currently only applies to Apache Arrow scenario.
     pub(crate) end_before: Option<String>,
 
@@ -1512,6 +1506,12 @@ pub(crate) struct BlobContainerClientListBlobsInternalOptions<'a> {
     /// Filters the results to return only resources whose name begins with the specified prefix.
     pub(crate) prefix: Option<String>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub(crate) request_priority: Option<u32>,
+
     /// Specifies the relative path to list paths from. For non-recursive list, only one entity level is supported; for recursive
     /// list, multiple entity levels are supported. (Inclusive)
     pub(crate) start_from: Option<String>,
@@ -1523,12 +1523,6 @@ pub(crate) struct BlobContainerClientListBlobsInternalOptions<'a> {
 /// Options to be passed to `BlobContainerClient::list_blobs_xml()`
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsXmlOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub(crate) default_request_priority: Option<u32>,
-
     /// Specify to include additional, optional information.
     pub(crate) include: Option<Vec<ListBlobsIncludeItem>>,
 
@@ -1545,6 +1539,12 @@ pub(crate) struct BlobContainerClientListBlobsXmlOptions<'a> {
     /// Filters the results to return only resources whose name begins with the specified prefix.
     pub(crate) prefix: Option<String>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub(crate) request_priority: Option<u32>,
+
     /// Specifies the relative path to list paths from. For non-recursive list, only one entity level is supported; for recursive
     /// list, multiple entity levels are supported. (Inclusive)
     pub(crate) start_from: Option<String>,
@@ -1557,7 +1557,6 @@ impl BlobContainerClientListBlobsXmlOptions<'_> {
     /// Transforms this [`BlobContainerClientListBlobsXmlOptions`] into a new `BlobContainerClientListBlobsXmlOptions` that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobContainerClientListBlobsXmlOptions<'static> {
         BlobContainerClientListBlobsXmlOptions {
-            default_request_priority: self.default_request_priority,
             include: self.include,
             marker: self.marker,
             maxresults: self.maxresults,
@@ -1566,6 +1565,7 @@ impl BlobContainerClientListBlobsXmlOptions<'_> {
                 ..self.method_options
             },
             prefix: self.prefix,
+            request_priority: self.request_priority,
             start_from: self.start_from,
             timeout: self.timeout,
         }
@@ -1575,12 +1575,6 @@ impl BlobContainerClientListBlobsXmlOptions<'_> {
 /// Options to be passed to `BlobContainerClient::release_lease()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientReleaseLeaseOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
     pub if_modified_since: Option<OffsetDateTime>,
 
@@ -1589,6 +1583,12 @@ pub struct BlobContainerClientReleaseLeaseOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1597,12 +1597,6 @@ pub struct BlobContainerClientReleaseLeaseOptions<'a> {
 /// Options to be passed to `BlobContainerClient::renew_lease()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientRenewLeaseOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
     pub if_modified_since: Option<OffsetDateTime>,
 
@@ -1611,6 +1605,12 @@ pub struct BlobContainerClientRenewLeaseOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1622,12 +1622,6 @@ pub struct BlobContainerClientSetAccessPolicyOptions<'a> {
     /// The public access setting for the container.
     pub access: Option<PublicAccessType>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
     pub if_modified_since: Option<OffsetDateTime>,
 
@@ -1640,6 +1634,12 @@ pub struct BlobContainerClientSetAccessPolicyOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -1647,12 +1647,6 @@ pub struct BlobContainerClientSetAccessPolicyOptions<'a> {
 /// Options to be passed to `BlobContainerClient::set_metadata()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientSetMetadataOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
     pub if_modified_since: Option<OffsetDateTime>,
 
@@ -1662,6 +1656,12 @@ pub struct BlobContainerClientSetMetadataOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -1669,12 +1669,6 @@ pub struct BlobContainerClientSetMetadataOptions<'a> {
 /// Options to be passed to `BlobServiceClient::find_blobs_by_tags()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientFindBlobsByTagsOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify to include additional, optional information.
     pub include: Option<Vec<FilterBlobsIncludeItem>>,
 
@@ -1688,6 +1682,12 @@ pub struct BlobServiceClientFindBlobsByTagsOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: PagerOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -1696,7 +1696,6 @@ impl BlobServiceClientFindBlobsByTagsOptions<'_> {
     /// Transforms this [`BlobServiceClientFindBlobsByTagsOptions`] into a new `BlobServiceClientFindBlobsByTagsOptions` that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobServiceClientFindBlobsByTagsOptions<'static> {
         BlobServiceClientFindBlobsByTagsOptions {
-            default_request_priority: self.default_request_priority,
             include: self.include,
             marker: self.marker,
             maxresults: self.maxresults,
@@ -1704,6 +1703,7 @@ impl BlobServiceClientFindBlobsByTagsOptions<'_> {
                 context: self.method_options.context.into_owned(),
                 ..self.method_options
             },
+            request_priority: self.request_priority,
             timeout: self.timeout,
         }
     }
@@ -1712,14 +1712,14 @@ impl BlobServiceClientFindBlobsByTagsOptions<'_> {
 /// Options to be passed to `BlobServiceClient::get_account_info()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientGetAccountInfoOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1728,14 +1728,14 @@ pub struct BlobServiceClientGetAccountInfoOptions<'a> {
 /// Options to be passed to `BlobServiceClient::get_properties()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientGetPropertiesOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1744,14 +1744,14 @@ pub struct BlobServiceClientGetPropertiesOptions<'a> {
 /// Options to be passed to `BlobServiceClient::get_statistics()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientGetStatisticsOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1760,14 +1760,14 @@ pub struct BlobServiceClientGetStatisticsOptions<'a> {
 /// Options to be passed to `BlobServiceClient::get_user_delegation_key()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientGetUserDelegationKeyOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1776,12 +1776,6 @@ pub struct BlobServiceClientGetUserDelegationKeyOptions<'a> {
 /// Options to be passed to `BlobServiceClient::list_containers()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientListContainersOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify to include additional, optional information.
     pub include: Option<Vec<ListContainersIncludeType>>,
 
@@ -1798,6 +1792,12 @@ pub struct BlobServiceClientListContainersOptions<'a> {
     /// Filters the results to return only resources whose name begins with the specified prefix.
     pub prefix: Option<String>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -1806,7 +1806,6 @@ impl BlobServiceClientListContainersOptions<'_> {
     /// Transforms this [`BlobServiceClientListContainersOptions`] into a new `BlobServiceClientListContainersOptions` that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobServiceClientListContainersOptions<'static> {
         BlobServiceClientListContainersOptions {
-            default_request_priority: self.default_request_priority,
             include: self.include,
             marker: self.marker,
             maxresults: self.maxresults,
@@ -1815,6 +1814,7 @@ impl BlobServiceClientListContainersOptions<'_> {
                 ..self.method_options
             },
             prefix: self.prefix,
+            request_priority: self.request_priority,
             timeout: self.timeout,
         }
     }
@@ -1823,14 +1823,14 @@ impl BlobServiceClientListContainersOptions<'_> {
 /// Options to be passed to `BlobServiceClient::set_properties()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientSetPropertiesOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
+    /// Allows customization of the method call.
+    pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
     /// highest priority, 3 is the default priority, and 7 is the lowest priority.
     /// Integers outside this range do not cause the request to fail; the service uses
     /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
-    /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -1861,12 +1861,6 @@ pub struct BlockBlobClientCommitBlockListOptions<'a> {
     /// The blob tags.
     pub blob_tags_string: Option<String>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -1912,6 +1906,12 @@ pub struct BlockBlobClientCommitBlockListOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The tier to be set on the blob.
     pub tier: Option<AccessTier>,
 
@@ -1928,12 +1928,6 @@ pub struct BlockBlobClientCommitBlockListOptions<'a> {
 /// Options to be passed to `BlockBlobClient::get_block_list()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlockBlobClientGetBlockListOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specifies a SQL-like where clause on blob tags to operate only on a blob with matching tags.
     pub if_tags: Option<String>,
 
@@ -1942,6 +1936,12 @@ pub struct BlockBlobClientGetBlockListOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
@@ -1955,12 +1955,6 @@ pub struct BlockBlobClientGetBlockListOptions<'a> {
 pub struct BlockBlobClientStageBlockFromUrlOptions<'a> {
     /// Only the Bearer authorization scheme is supported, and the value must be a valid OAuth access token for the copy source.
     pub copy_source_authorization: Option<String>,
-
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
 
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
@@ -1982,6 +1976,12 @@ pub struct BlockBlobClientStageBlockFromUrlOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// Specifies the CRC64 calculated for the range of bytes that must be read from the source.
     pub source_content_crc64: Option<Vec<u8>>,
@@ -2020,12 +2020,6 @@ pub struct BlockBlobClientStageBlockFromUrlOptions<'a> {
 /// Options to be passed to `BlockBlobClient::stage_block()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlockBlobClientStageBlockOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -2043,6 +2037,12 @@ pub struct BlockBlobClientStageBlockOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
@@ -2088,12 +2088,6 @@ pub struct BlockBlobClientUploadBlobFromUrlOptions<'a> {
     /// Indicates if source tags should be copied or replaced with the tags specified. Default is 'Replace'.
     pub copy_source_tags: Option<BlobCopySourceTags>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -2132,6 +2126,12 @@ pub struct BlockBlobClientUploadBlobFromUrlOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// Specifies the MD5 hash calculated for the range of bytes that must be read from the copy source.
     pub source_content_md5: Option<Vec<u8>>,
@@ -2195,12 +2195,6 @@ pub(crate) struct BlockBlobClientUploadInternalOptions<'a> {
     /// The blob tags.
     pub(crate) blob_tags_string: Option<String>,
 
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub(crate) default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub(crate) encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -2246,6 +2240,12 @@ pub(crate) struct BlockBlobClientUploadInternalOptions<'a> {
     /// Allows customization of the method call.
     pub(crate) method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub(crate) request_priority: Option<u32>,
+
     /// Required if the request body is a structured message. Specifies the message schema version and properties.
     pub(crate) structured_body_type: Option<String>,
 
@@ -2269,12 +2269,6 @@ pub(crate) struct BlockBlobClientUploadInternalOptions<'a> {
 /// Options to be passed to `PageBlobClient::clear_pages()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientClearPagesOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -2317,6 +2311,12 @@ pub struct PageBlobClientClearPagesOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -2348,12 +2348,6 @@ pub struct PageBlobClientCreateOptions<'a> {
 
     /// The blob tags.
     pub blob_tags_string: Option<String>,
-
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
 
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
@@ -2400,6 +2394,12 @@ pub struct PageBlobClientCreateOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// Indicates the tier to be set on the page blob.
     pub tier: Option<PremiumPageBlobAccessTier>,
 
@@ -2410,12 +2410,6 @@ pub struct PageBlobClientCreateOptions<'a> {
 /// Options to be passed to `PageBlobClient::list_page_ranges()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientListPageRangesOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
 
@@ -2447,6 +2441,12 @@ pub struct PageBlobClientListPageRangesOptions<'a> {
     /// Specifies the range of the blob to operate on.
     pub range: Option<HttpRange>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
 
@@ -2458,7 +2458,6 @@ impl PageBlobClientListPageRangesOptions<'_> {
     /// Transforms this [`PageBlobClientListPageRangesOptions`] into a new `PageBlobClientListPageRangesOptions` that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> PageBlobClientListPageRangesOptions<'static> {
         PageBlobClientListPageRangesOptions {
-            default_request_priority: self.default_request_priority,
             if_match: self.if_match,
             if_modified_since: self.if_modified_since,
             if_none_match: self.if_none_match,
@@ -2472,6 +2471,7 @@ impl PageBlobClientListPageRangesOptions<'_> {
                 ..self.method_options
             },
             range: self.range,
+            request_priority: self.request_priority,
             snapshot: self.snapshot,
             timeout: self.timeout,
         }
@@ -2481,12 +2481,6 @@ impl PageBlobClientListPageRangesOptions<'_> {
 /// Options to be passed to `PageBlobClient::resize()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientResizeOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -2520,6 +2514,12 @@ pub struct PageBlobClientResizeOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -2529,12 +2529,6 @@ pub struct PageBlobClientResizeOptions<'a> {
 pub struct PageBlobClientSetSequenceNumberOptions<'a> {
     /// A value that can be used to track the request. The value of the sequence number must be between 0 and 2^63 - 1.
     pub blob_sequence_number: Option<i64>,
-
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
 
     /// Specify this value to operate only on a blob with a matching Etag value.
     pub if_match: Option<Etag>,
@@ -2557,6 +2551,12 @@ pub struct PageBlobClientSetSequenceNumberOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,
 }
@@ -2566,12 +2566,6 @@ pub struct PageBlobClientSetSequenceNumberOptions<'a> {
 pub struct PageBlobClientUploadPagesFromUrlOptions<'a> {
     /// Only the Bearer authorization scheme is supported, and the value must be a valid OAuth access token for the copy source.
     pub copy_source_authorization: Option<String>,
-
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
 
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
@@ -2618,6 +2612,12 @@ pub struct PageBlobClientUploadPagesFromUrlOptions<'a> {
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
 
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
+
     /// Specifies the CRC64 calculated for the range of bytes that must be read from the source.
     pub source_content_crc64: Option<Vec<u8>>,
 
@@ -2652,12 +2652,6 @@ pub struct PageBlobClientUploadPagesFromUrlOptions<'a> {
 /// Options to be passed to `PageBlobClient::upload_pages()`
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientUploadPagesOptions<'a> {
-    /// Specifies the default request priority from 0 through 7. Priority 0 is the
-    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
-    /// Integers outside this range do not cause the request to fail; the service uses
-    /// priority 3 instead.
-    pub default_request_priority: Option<u32>,
-
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
     pub encryption_algorithm: Option<EncryptionAlgorithmType>,
 
@@ -2699,6 +2693,12 @@ pub struct PageBlobClientUploadPagesOptions<'a> {
 
     /// Allows customization of the method call.
     pub method_options: ClientMethodOptions<'a>,
+
+    /// Specifies the request priority from 0 through 7. Priority 0 is the
+    /// highest priority, 3 is the default priority, and 7 is the lowest priority.
+    /// Integers outside this range do not cause the request to fail; the service uses
+    /// priority 3 instead.
+    pub request_priority: Option<u32>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
     pub timeout: Option<i32>,

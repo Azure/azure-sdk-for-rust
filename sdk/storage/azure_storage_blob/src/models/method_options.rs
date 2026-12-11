@@ -100,12 +100,12 @@ pub struct BlobClientDownloadOptions<'a> {
     /// as the range is less than or equal to 4 MiB in size.
     pub range_get_content_md5: Option<bool>,
 
-    /// Specifies the default request priority from 0 through 7 for each download request.
+    /// Specifies the request priority from 0 through 7 for each download request.
     ///
     /// Priority 0 is the highest priority, 3 is the default, and 7 is the lowest.
     /// If omitted, no priority header is sent. Values outside this range cause the service
     /// to use priority 3 instead.
-    pub default_request_priority: Option<u32>,
+    pub request_priority: Option<u32>,
 
     /// Specifies the snapshot of the blob.
     pub snapshot: Option<String>,
@@ -137,7 +137,7 @@ impl<'a> From<BlobClientDownloadOptions<'a>> for BlobClientDownloadInternalOptio
             range: None,
             range_get_content_crc64: value.range_get_content_crc64,
             range_get_content_md5: value.range_get_content_md5,
-            default_request_priority: value.default_request_priority,
+            request_priority: value.request_priority,
             snapshot: value.snapshot,
             structured_body_type: None,
             timeout: value.timeout,
@@ -168,12 +168,12 @@ pub struct BlobContainerClientListBlobsOptions<'a> {
     /// Filters the results to return only resources whose name begins with the specified prefix.
     pub prefix: Option<String>,
 
-    /// Specifies the default request priority from 0 through 7 for each page request.
+    /// Specifies the request priority from 0 through 7 for each page request.
     ///
     /// Priority 0 is the highest priority, 3 is the default, and 7 is the lowest.
     /// If omitted, no priority header is sent. Values outside this range cause the service
     /// to use priority 3 instead.
-    pub default_request_priority: Option<u32>,
+    pub request_priority: Option<u32>,
 
     /// Specifies the relative path to list paths from.
     pub start_from: Option<String>,
@@ -195,7 +195,7 @@ impl BlobContainerClientListBlobsOptions<'_> {
                 ..self.method_options
             },
             prefix: self.prefix,
-            default_request_priority: self.default_request_priority,
+            request_priority: self.request_priority,
             start_from: self.start_from,
             timeout: self.timeout,
         }
@@ -215,7 +215,7 @@ impl BlobContainerClientListBlobsOptions<'_> {
             maxresults: self.maxresults,
             method_options,
             prefix: self.prefix.clone(),
-            default_request_priority: self.default_request_priority,
+            request_priority: self.request_priority,
             start_from: self.start_from.clone(),
             timeout: self.timeout,
         }
@@ -244,12 +244,12 @@ pub struct BlobContainerClientListBlobsHierarchicalOptions<'a> {
     /// Filters the results to return only resources whose name begins with the specified prefix.
     pub prefix: Option<String>,
 
-    /// Specifies the default request priority from 0 through 7 for each page request.
+    /// Specifies the request priority from 0 through 7 for each page request.
     ///
     /// Priority 0 is the highest priority, 3 is the default, and 7 is the lowest.
     /// If omitted, no priority header is sent. Values outside this range cause the service
     /// to use priority 3 instead.
-    pub default_request_priority: Option<u32>,
+    pub request_priority: Option<u32>,
 
     /// Specifies the relative path to list paths from.
     pub start_from: Option<String>,
@@ -271,7 +271,7 @@ impl BlobContainerClientListBlobsHierarchicalOptions<'_> {
                 ..self.method_options
             },
             prefix: self.prefix,
-            default_request_priority: self.default_request_priority,
+            request_priority: self.request_priority,
             start_from: self.start_from,
             timeout: self.timeout,
         }
@@ -291,7 +291,7 @@ impl BlobContainerClientListBlobsHierarchicalOptions<'_> {
             maxresults: self.maxresults,
             method_options,
             prefix: self.prefix.clone(),
-            default_request_priority: self.default_request_priority,
+            request_priority: self.request_priority,
             start_from: self.start_from.clone(),
             timeout: self.timeout,
         }
@@ -384,13 +384,13 @@ pub struct BlockBlobClientUploadOptions<'a> {
     /// [Setting Timeouts for Blob Service Operations.](https://docs.microsoft.com/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations)
     pub per_request_timeout: Option<i32>,
 
-    /// Specifies the default request priority from 0 through 7 for each upload request,
+    /// Specifies the request priority from 0 through 7 for each upload request,
     /// including staging blocks and committing the block list.
     ///
     /// Priority 0 is the highest priority, 3 is the default, and 7 is the lowest.
     /// If omitted, no priority header is sent. Values outside this range cause the service
     /// to use priority 3 instead.
-    pub default_request_priority: Option<u32>,
+    pub request_priority: Option<u32>,
 
     /// The tier to be set on the blob.
     pub tier: Option<AccessTier>,
@@ -404,42 +404,42 @@ mod tests {
     };
 
     #[test]
-    fn download_default_request_priority_conversion() {
-        for default_request_priority in [None, Some(0), Some(1), Some(7), Some(8), Some(u32::MAX)] {
+    fn download_request_priority_conversion() {
+        for request_priority in [None, Some(0), Some(1), Some(7), Some(8), Some(u32::MAX)] {
             let options = BlobClientDownloadOptions {
-                default_request_priority,
+                request_priority,
                 ..Default::default()
             };
             let internal = BlobClientDownloadInternalOptions::from(options);
-            assert_eq!(internal.default_request_priority, default_request_priority);
+            assert_eq!(internal.request_priority, request_priority);
         }
     }
 
     #[test]
-    fn list_blobs_default_request_priority_conversion() {
-        for default_request_priority in [None, Some(0), Some(1), Some(7), Some(8), Some(u32::MAX)] {
+    fn list_blobs_request_priority_conversion() {
+        for request_priority in [None, Some(0), Some(1), Some(7), Some(8), Some(u32::MAX)] {
             let options = BlobContainerClientListBlobsOptions {
-                default_request_priority,
+                request_priority,
                 ..Default::default()
             }
             .into_owned();
-            assert_eq!(options.default_request_priority, default_request_priority);
+            assert_eq!(options.request_priority, request_priority);
             let internal = options.to_internal(Default::default());
-            assert_eq!(internal.default_request_priority, default_request_priority);
+            assert_eq!(internal.request_priority, request_priority);
         }
     }
 
     #[test]
-    fn list_blobs_hierarchical_default_request_priority_conversion() {
-        for default_request_priority in [None, Some(0), Some(1), Some(7), Some(8), Some(u32::MAX)] {
+    fn list_blobs_hierarchical_request_priority_conversion() {
+        for request_priority in [None, Some(0), Some(1), Some(7), Some(8), Some(u32::MAX)] {
             let options = BlobContainerClientListBlobsHierarchicalOptions {
-                default_request_priority,
+                request_priority,
                 ..Default::default()
             }
             .into_owned();
-            assert_eq!(options.default_request_priority, default_request_priority);
+            assert_eq!(options.request_priority, request_priority);
             let internal = options.to_internal(Default::default());
-            assert_eq!(internal.default_request_priority, default_request_priority);
+            assert_eq!(internal.request_priority, request_priority);
         }
     }
 }

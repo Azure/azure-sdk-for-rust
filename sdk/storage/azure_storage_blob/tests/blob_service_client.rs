@@ -29,7 +29,7 @@ async fn test_blob_service_client_request_priority(ctx: TestContext) -> Result<(
 
     let response = service_client
         .get_account_info(Some(BlobServiceClientGetAccountInfoOptions {
-            default_request_priority: Some(1),
+            request_priority: Some(1),
             ..Default::default()
         }))
         .await?;

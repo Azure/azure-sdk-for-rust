@@ -136,7 +136,7 @@ impl BlockBlobClient {
             legal_hold: options.legal_hold,
             metadata: options.metadata.clone(),
             method_options: options.method_options.clone(),
-            default_request_priority: options.default_request_priority,
+            request_priority: options.request_priority,
             structured_body_type: None,
             structured_content_length: None,
             tier: options.tier.clone(),
@@ -151,7 +151,7 @@ impl BlockBlobClient {
             encryption_scope: options.encryption_scope.clone(),
             lease_id: options.lease_id.clone(),
             method_options: options.method_options.clone(),
-            default_request_priority: options.default_request_priority,
+            request_priority: options.request_priority,
             timeout: options.per_request_timeout,
             transactional_content_crc64: None,
             transactional_content_md5: None,
@@ -179,7 +179,7 @@ impl BlockBlobClient {
             legal_hold: options.legal_hold,
             metadata: options.metadata,
             method_options: options.method_options,
-            default_request_priority: options.default_request_priority,
+            request_priority: options.request_priority,
             tier: options.tier,
             timeout: options.per_request_timeout,
             transactional_content_crc64: None,
@@ -351,14 +351,14 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn upload_default_request_priority_forwarding() -> azure_core::Result<()> {
-        for default_request_priority in [None, Some(0), Some(1), Some(7), Some(8), Some(u32::MAX)] {
+    async fn upload_request_priority_forwarding() -> azure_core::Result<()> {
+        for request_priority in [None, Some(0), Some(1), Some(7), Some(8), Some(u32::MAX)] {
             for partition_size in [2, 8] {
                 let requests = Arc::new(Mutex::new(Vec::new()));
                 let observed = requests.clone();
                 let transport = Transport::new(Arc::new(MockHttpClient::new(move |request| {
                     assert_eq!(request.method(), Method::Put);
-                    let expected = default_request_priority.map(|value| value.to_string());
+                    let expected = request_priority.map(|value| value.to_string());
                     assert_eq!(
                         request
                             .headers()
@@ -396,7 +396,7 @@ mod tests {
                     .upload(
                         RequestContent::from(b"data".to_vec()),
                         Some(BlockBlobClientUploadOptions {
-                            default_request_priority,
+                            request_priority,
                             partition_size: NonZero::new(partition_size),
                             parallel: NonZero::new(1),
                             ..Default::default()
