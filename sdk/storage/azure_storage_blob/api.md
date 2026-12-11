@@ -21,25 +21,18 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 pub use azure_storage_blob::clients::*;
 pub fn format_filter_expression(tags: &std::collections::HashMap<String, String>) -> Result<String, std::io::Error>;
-pub struct ContainerSessionProvider {
+#[derive(Clone, Debug)]
+pub struct SessionContext {
 }
-impl ContainerSessionProvider {
-    pub fn new(service_url: &Url, credential: Arc<dyn TokenCredential>, options: Option<BlobServiceClientOptions>) -> Result<Self>;
-}
-impl Debug for ContainerSessionProvider {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
-}
-#[async_trait]
-impl SessionProvider for ContainerSessionProvider {
-    async fn get_session(&self, request: &Request) -> Result<SessionTokenInfo>;
-    async fn invalidate_session(&self, request: &Request, current: &SessionTokenInfo);
-    fn is_request_eligible(&self, request: &Request) -> bool;
+impl SessionContext {
+    pub fn new(url: Url) -> Self;
+    pub fn url(&self) -> &Url;
 }
 #[derive(Clone, Debug, Default)]
 pub struct SessionOptions {
     pub mode: SessionMode,
     pub account_name: Option<String>,
-    pub session_provider: Option<std::sync::Arc<dyn SessionProvider>>,
+    pub session_cache: Option<std::sync::Arc<dyn SessionCache>>,
 }
 #[derive(Clone, Debug)]
 pub struct StorageError {
@@ -63,6 +56,19 @@ impl TryFrom<Error> for StorageError {
     type Error = Error;
     fn try_from(error: azure_core::Error) -> std::result::Result<Self, <Self as >::Error>;
 }
+pub struct TokenCredentialSessionCache {
+}
+impl TokenCredentialSessionCache {
+    pub fn new(service_url: &Url, credential: Arc<dyn TokenCredential>, options: Option<BlobServiceClientOptions>) -> Result<Self>;
+}
+impl Debug for TokenCredentialSessionCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+}
+#[async_trait]
+impl SessionCache for TokenCredentialSessionCache {
+    async fn get_session(&self, context: &SessionContext) -> Result<Option<SessionTokenInfo>>;
+    async fn invalidate_session(&self, context: &SessionContext, current: &SessionTokenInfo);
+}
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SessionMode {
     #[default]
@@ -70,10 +76,9 @@ pub enum SessionMode {
     Enabled,
 }
 #[async_trait]
-pub trait SessionProvider: sealed::Sealed + fmt::Debug + Send + Sync {
-    async fn get_session(&self, request: &Request) -> Result<SessionTokenInfo>;
-    async fn invalidate_session(&self, request: &Request, current: &SessionTokenInfo);
-    fn is_request_eligible(&self, request: &Request) -> bool;
+pub trait SessionCache: sealed::Sealed + fmt::Debug + Send + Sync {
+    async fn get_session(&self, context: &SessionContext) -> Result<Option<SessionTokenInfo>>;
+    async fn invalidate_session(&self, context: &SessionContext, current: &SessionTokenInfo);
 }
 pub type Result<T> = std::result::Result<T, StorageError>;
 pub mod clients {
