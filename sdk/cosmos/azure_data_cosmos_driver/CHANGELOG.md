@@ -4,9 +4,17 @@
 
 ### Features Added
 
+- Added `DistributedTransactionResponseMode`, and `max_retry_attempts_on_aborted_transactions` and `max_retry_wait_time_on_aborted_transactions` driver options for distributed transaction retries (`unstable_dtx`). ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- Distributed write transactions now send `x-ms-cosmos-internal-is-dtx-retry` and `x-ms-cosmos-internal-is-dtx-cross-region-redirect` headers. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+
 ### Breaking Changes
 
 ### Bugs Fixed
+
+- An all-not-modified distributed read (`200` with sub-status `5425`) now reports `304 NotModified`. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- A durably aborted distributed write transaction (`452`) is retried under a new idempotency token. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- Distributed transaction session tokens are captured from eligible non-success sub-operations, and malformed tokens, including non-string values, fail under Session consistency before retrying while preserving response diagnostics. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
+- Distributed write retry headers now advance after bodyless HTTP `429` responses without counting socket resends; DTX token validation rejects legacy V1 payloads without changing ordinary session-token support. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 
 ### Other Changes
 
