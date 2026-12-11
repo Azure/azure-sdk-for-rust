@@ -2327,6 +2327,20 @@ impl CosmosDriver {
             .collect()
     }
 
+    /// Refreshes account metadata and regional routing without waiting for the
+    /// regular refresh interval. This unsupported API is for testing only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if account metadata cannot be fetched or cached.
+    #[cfg(feature = "__internal_testing")]
+    #[doc(hidden)]
+    pub async fn __test_only_refresh_account_metadata(&self) -> crate::error::Result<()> {
+        self.location_state_store
+            .refresh_account_properties_inner(None)
+            .await
+    }
+
     /// Test-only API. Forces `per_partition_automatic_failover_enabled = true`
     /// on the driver's partition state.
     #[cfg(any(test, feature = "__internal_testing"))]

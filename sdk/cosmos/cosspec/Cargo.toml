@@ -18,6 +18,7 @@ azure_core = { workspace = true, default-features = false }
 azure_identity.workspace = true
 azure_data_cosmos = { path = "../azure_data_cosmos", features = [
   "__internal_in_memory_emulator",
+  "__internal_testing",
   "__internal_transport_observer",
 ] }
 azure_data_cosmos_driver = { path = "../azure_data_cosmos_driver", features = [
