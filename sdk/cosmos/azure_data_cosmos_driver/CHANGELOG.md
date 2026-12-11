@@ -8,6 +8,8 @@
 
 ### Bugs Fixed
 
+- Apply client identity and throttling retry defaults to initial account discovery and retain client identity during HTTP version fallback. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
+
 ### Other Changes
 
 ## 1.1.1 (2026-12-07)

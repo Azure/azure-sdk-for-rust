@@ -591,6 +591,10 @@ impl CosmosDriver {
         config
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "metadata probes need transport, client identity and retry policy"
+    )]
     async fn fetch_account_properties_with_version(
         runtime: &CosmosDriverRuntime,
         http_client_factory: &Arc<
@@ -598,6 +602,7 @@ impl CosmosDriver {
         >,
         account: &AccountReference,
         version: TransportHttpVersion,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
         throttling: Option<&ThrottlingRetryOptions>,
@@ -609,7 +614,7 @@ impl CosmosDriver {
             version,
             &endpoint,
         )?;
-        let user_agent = Self::user_agent_header(runtime.user_agent());
+        let user_agent = Self::user_agent_header(user_agent);
         let props = Self::fetch_account_properties_with_transport(
             runtime,
             &metadata_transport,
@@ -638,12 +643,13 @@ impl CosmosDriver {
         override_http_client_factory: Option<
             &Arc<dyn crate::pipeline::transport::http_client_factory::HttpClientFactory>,
         >,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
         throttling: Option<&ThrottlingRetryOptions>,
     ) -> crate::error::Result<super::cache::AccountProperties> {
         let endpoint = AccountEndpoint::from(account);
-        let user_agent = Self::user_agent_header(runtime.user_agent());
+        let user_agent = Self::user_agent_header(user_agent);
 
         let metadata_transport = if let Some(factory) = override_http_client_factory {
             // Bootstrap with driver-specific fault-injecting factory:
@@ -691,15 +697,19 @@ impl CosmosDriver {
             dyn crate::pipeline::transport::http_client_factory::HttpClientFactory,
         >,
         account: &AccountReference,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
+        throttling: &ThrottlingRetryOptions,
     ) -> crate::error::Result<(TransportHttpVersion, super::cache::AccountProperties)> {
         match Self::fetch_initial_account_properties_for_endpoint(
             runtime,
             http_client_factory,
             account,
+            user_agent,
             client_id,
             fault_injection_enabled,
+            throttling,
         )
         .await
         {
@@ -717,8 +727,10 @@ impl CosmosDriver {
                         runtime,
                         http_client_factory,
                         &backup_account,
+                        user_agent,
                         client_id,
                         fault_injection_enabled,
+                        throttling,
                     )
                     .await
                     {
@@ -757,8 +769,10 @@ impl CosmosDriver {
             dyn crate::pipeline::transport::http_client_factory::HttpClientFactory,
         >,
         account: &AccountReference,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
+        throttling: &ThrottlingRetryOptions,
     ) -> crate::error::Result<(TransportHttpVersion, super::cache::AccountProperties)> {
         if !runtime.connection_pool().is_http2_allowed() {
             // User explicitly disabled HTTP/2 — skip the probe.
@@ -767,9 +781,10 @@ impl CosmosDriver {
                 http_client_factory,
                 account,
                 TransportHttpVersion::Http11,
+                user_agent,
                 client_id,
                 fault_injection_enabled,
-                None,
+                Some(throttling),
             )
             .await?;
             return Ok((TransportHttpVersion::Http11, props));
@@ -785,9 +800,10 @@ impl CosmosDriver {
             } else {
                 None
             },
+            user_agent,
             client_id,
             fault_injection_enabled,
-            None,
+            Some(throttling),
         )
         .await
         {
@@ -816,9 +832,10 @@ impl CosmosDriver {
                     http_client_factory,
                     account,
                     TransportHttpVersion::Http11,
+                    user_agent,
                     client_id,
                     fault_injection_enabled,
-                    None,
+                    Some(throttling),
                 )
                 .await?;
                 Ok((TransportHttpVersion::Http11, props))
@@ -1325,6 +1342,7 @@ impl CosmosDriver {
                     transport_holder,
                     current_version,
                     &endpoint,
+                    user_agent,
                     client_id,
                     fault_injection_enabled,
                     throttling,
@@ -1341,6 +1359,7 @@ impl CosmosDriver {
                     current_version,
                     &endpoint,
                     error,
+                    user_agent,
                     client_id,
                     fault_injection_enabled,
                     throttling,
@@ -1476,6 +1495,7 @@ impl CosmosDriver {
         transport_holder: &Arc<ArcSwap<CosmosTransport>>,
         current_version: TransportHttpVersion,
         endpoint: &AccountEndpoint,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
         throttling: Option<&ThrottlingRetryOptions>,
@@ -1495,6 +1515,7 @@ impl CosmosDriver {
             } else {
                 None
             },
+            user_agent,
             client_id,
             fault_injection_enabled,
             throttling,
@@ -1547,6 +1568,7 @@ impl CosmosDriver {
         current_version: TransportHttpVersion,
         endpoint: &AccountEndpoint,
         error: crate::error::CosmosError,
+        user_agent: &UserAgent,
         client_id: &azure_core::http::headers::HeaderValue,
         fault_injection_enabled: bool,
         throttling: Option<&ThrottlingRetryOptions>,
@@ -1571,6 +1593,7 @@ impl CosmosDriver {
                 http_client_factory,
                 account,
                 fallback_version,
+                user_agent,
                 client_id,
                 fault_injection_enabled,
                 throttling,
@@ -2347,12 +2370,21 @@ impl CosmosDriver {
                 false
             }
         };
+        let defaults = OperationOptions::default();
+        let view = self.operation_options_view(&defaults);
+        let throttling = view.throttling_retry_options();
+        let throttling = ThrottlingRetryOptions {
+            max_retry_count: throttling.max_retry_count().copied(),
+            max_retry_wait_time: throttling.max_retry_wait_time().copied(),
+        };
         let (negotiated_version, properties) = Self::fetch_initial_account_properties(
             &self.runtime,
             &self.http_client_factory,
             account,
+            &self.user_agent,
             &self.client_id,
             fault_injection_enabled,
+            &throttling,
         )
         .await?;
 
@@ -6523,8 +6555,10 @@ mod tests {
             &runtime,
             runtime.http_client_factory(),
             &account,
+            runtime.user_agent(),
             &TEST_CLIENT_ID,
             false,
+            &ThrottlingRetryOptions::default(),
         )
         .await
         .unwrap();
@@ -6535,6 +6569,96 @@ mod tests {
             matches!(config.version_policy, HttpVersionPolicy::Http11Only)
                 && config.allow_invalid_cert
         }));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_http11_fallback_uses_client_identity_and_retry_budget() {
+        #[derive(Debug)]
+        struct ProbeClient {
+            policy: HttpVersionPolicy,
+            requests: Arc<Mutex<Vec<(HttpVersionPolicy, String)>>>,
+        }
+
+        #[async_trait]
+        impl TransportClient for ProbeClient {
+            async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                self.requests.lock().unwrap().push((
+                    self.policy,
+                    request
+                        .headers
+                        .get_optional_str(&azure_core::http::headers::USER_AGENT)
+                        .unwrap()
+                        .to_owned(),
+                ));
+                if self.policy == HttpVersionPolicy::Http2Only {
+                    return Err(TransportError::new(
+                        crate::error::CosmosError::builder()
+                            .with_status(crate::error::status_codes::TRANSPORT_HTTP2_INCOMPATIBLE)
+                            .with_source(h2::Error::from(h2::Reason::HTTP_1_1_REQUIRED))
+                            .build(),
+                        crate::diagnostics::RequestSentStatus::NotSent,
+                    ));
+                }
+                let mut headers = Headers::new();
+                headers.insert("x-ms-retry-after-ms", "1");
+                Ok(HttpResponse {
+                    status: 429,
+                    headers,
+                    body: b"{}".to_vec(),
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct ProbeFactory(Arc<Mutex<Vec<(HttpVersionPolicy, String)>>>);
+        impl HttpClientFactory for ProbeFactory {
+            fn build(
+                &self,
+                _: &ConnectionPoolOptions,
+                config: HttpClientConfig,
+            ) -> crate::error::Result<Arc<dyn TransportClient>> {
+                Ok(Arc::new(ProbeClient {
+                    policy: config.version_policy,
+                    requests: Arc::clone(&self.0),
+                }))
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = CosmosDriverRuntimeBuilder::new()
+            .with_user_agent_suffix(UserAgentSuffix::try_new("runtime-tag").unwrap())
+            .with_http_client_factory(Arc::new(ProbeFactory(Arc::clone(&requests))))
+            .build()
+            .await
+            .unwrap();
+        let options =
+            DriverOptions::builder(signed_test_account("https://test.documents.azure.com:443/"))
+                .with_user_agent_suffix(UserAgentSuffix::try_new("client-tag").unwrap())
+                .with_operation_options(
+                    OperationOptionsBuilder::new()
+                        .with_throttling_retry_options(
+                            ThrottlingRetryOptionsBuilder::new()
+                                .with_max_retry_wait_time(Duration::ZERO)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .build();
+        assert!(runtime.create_driver(options).await.is_err());
+        let requests = requests.lock().unwrap();
+        assert!(requests
+            .iter()
+            .any(|(policy, _)| *policy == HttpVersionPolicy::Http2Only));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(policy, _)| *policy == HttpVersionPolicy::Http11Only)
+                .count(),
+            1
+        );
+        assert!(requests
+            .iter()
+            .all(|(_, agent)| { agent.contains("client-tag") && !agent.contains("runtime-tag") }));
     }
 
     #[tokio::test]

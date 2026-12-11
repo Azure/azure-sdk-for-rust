@@ -5,11 +5,10 @@
 //! [`azure_data_cosmos_driver::options::DriverOptions`].
 //!
 //! Construction is a single flat call: the host fills a
-//! [`CosmosDriverOptionsConfig`] `#[repr(C)]` struct (preferred regions + a
-//! pointer to the flat `cosmos_operation_options_t`) and
-//! passes it, together with the account handle, to
-//! [`cosmos_driver_options_build`]. Drivers that don't configure operation
-//! options inherit the driver's own defaults.
+//! [`CosmosDriverOptionsConfig`] `#[repr(C)]` struct and passes it, together
+//! with the account handle, to
+//! [`cosmos_driver_options_build`](crate::configuration::cosmos_driver_options_build).
+//! Unset fields inherit the driver's defaults.
 //!
 //! The settings frequently confused with "per-driver" defaults
 //! (excluded regions, consistency, content-response-on-write,
@@ -18,11 +17,12 @@
 //! `operation_options` pointer — not as additional fields on the driver
 //! options.
 //!
-//! Transport-side knobs (connection pool, user-agent suffix, workload
-//! id, correlation id) live on the runtime options, not here.
+//! Connection-pool and runtime identity settings live on the runtime options;
+//! the client can override its user-agent suffix.
 //!
 use crate::{
-    op_request::{decode_tristate_bool, TRISTATE_UNSET},
+    configuration::CosmosDriverOptionsConfig,
+    op_request::decode_tristate_bool,
     string::{required_text, validate_array, CosmosStringView},
 };
 use std::sync::Arc;
@@ -31,10 +31,7 @@ use azure_data_cosmos_driver::options::{DriverOptions, DriverOptionsBuilder, Reg
 
 use crate::account_ref::AccountRefHandle;
 use crate::error::{CosmosErrorCode, CosmosStatusCode};
-use crate::fault_injection::{
-    decode_rules, CosmosFaultInjectionRecordHeader, CosmosFaultInjectionRule,
-    COSMOS_FAULT_INJECTION_ABI_VERSION_1,
-};
+use crate::fault_injection::decode_rules;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Built options handle
@@ -47,7 +44,7 @@ pub struct DriverOptionsHandle {
 }
 
 impl DriverOptionsHandle {
-    fn into_raw(inner: DriverOptions) -> *mut Self {
+    pub(crate) fn into_raw(inner: DriverOptions) -> *mut Self {
         Arc::into_raw(Arc::new(DriverOptionsHandle { inner })) as *mut Self
     }
 
@@ -93,7 +90,7 @@ pub extern "C" fn cosmos_driver_options_free(options: *mut DriverOptionsHandle) 
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Decodes a `(ptr, len)` array of counted UTF-8 region names into a
-/// `Vec<Region>` for the flat [`cosmos_driver_options_build`].
+/// `Vec<Region>` for the flat client configuration.
 ///
 /// A NULL pointer with `len == 0` yields an empty list (clears the regions).
 /// A NULL pointer with `len > 0`, a NULL entry, or non-UTF-8 input is an error.
@@ -128,240 +125,48 @@ unsafe fn decode_preferred_regions(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Flat single-call construction (cosmos_driver_options_config_t /
-// cosmos_driver_options_build)
-//
-// Per ADR 0005, Flat native ABI data model, a host fills out
-// one flat `#[repr(C)]` struct and hands it across the boundary in a single
-// `cosmos_driver_options_build` call. The account stays a handle (it owns
-// `Arc`-shared state and cannot round-trip as bytes). This is the only
-// driver-options-construction surface — the per-field incremental builder was
-// removed in P5 (no back-compat).
+// Helpers for flat single-call driver-options construction.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Flat C ABI config for building a `cosmos_driver_options_t` in a single call.
-///
-/// All fields are sentinel-encoded so a zeroed struct (or a NULL pointer passed
-/// to [`cosmos_driver_options_build`]) means "no preferred regions and the
-/// driver's default operation options":
-///
-/// - `preferred_regions` / `preferred_regions_len`: NULL / `0` = no preferred
-///   regions. A non-NULL pointer with `0` length is treated as empty.
-/// - `operation_options`: pointer to a flat
-///   [`cosmos_operation_options_t`](crate::op_request::CosmosOperationOptions),
-///   or NULL to inherit the driver defaults.
-/// The account reference stays a separate handle parameter on
-/// [`cosmos_driver_options_build`] — it owns `Arc`-shared state and cannot be
-/// flattened into bytes.
-///
-/// Construct with [`cosmos_driver_options_config_default`] to obtain an
-/// all-unset value, then set the fields you care about.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CosmosDriverOptionsConfig {
-    /// Preferred regions for routing — array of counted UTF-8 region
-    /// names. NULL / `0` length = none.
-    pub preferred_regions: *const CosmosStringView,
-    /// Number of entries in `preferred_regions`.
-    pub preferred_regions_len: usize,
-    /// Per-driver default operation options, or NULL to inherit the driver
-    /// defaults.
-    pub operation_options: *const crate::op_request::CosmosOperationOptions,
+pub(crate) enum DriverOptionsBuildError {
+    Status(CosmosStatusCode),
+    Driver(azure_data_cosmos_driver::error::CosmosError),
 }
 
-/// Versioned driver-options record with native fault-injection rules.
-///
-/// The caller owns every pointer reachable from this record. The build call
-/// validates and copies all regions, operation options, rules, headers, and
-/// body bytes before returning; none of those input buffers need to outlive
-/// [`cosmos_driver_options_build_v2`].
-///
-/// `fault_injection_rules` is a strided array. For v1 records set
-/// `fault_injection_rule_stride` to `sizeof(cosmos_fault_injection_rule_t)`.
-/// A future larger rule record can be passed without changing this layout by
-/// increasing its own `struct_size` and the stride while retaining ABI version
-/// 1. A new ABI version is rejected until the native wrapper supports it.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct CosmosDriverOptionsConfigV2 {
-    pub header: CosmosFaultInjectionRecordHeader,
-    pub preferred_regions: *const CosmosStringView,
-    pub preferred_regions_len: usize,
-    pub operation_options: *const crate::op_request::CosmosOperationOptions,
-    pub fault_injection_rules: *const CosmosFaultInjectionRule,
-    pub fault_injection_rules_len: usize,
-    pub fault_injection_rule_stride: usize,
-    /// Whether to reject unsafe user-defined names before request planning,
-    /// including item names supplied to Create and Upsert.
-    ///
-    /// Tri-state bool: `0` leaves the driver default unchanged, `1` disables
-    /// validation, and `2` enables validation. The driver default is enabled.
-    pub resource_name_validation_enabled: i8,
-}
-
-/// Returns an all-unset [`CosmosDriverOptionsConfig`] by value. The host
-/// mutates the fields it cares about and leaves the rest at their default
-/// sentinels.
-#[no_mangle]
-pub extern "C" fn cosmos_driver_options_config_default() -> CosmosDriverOptionsConfig {
-    CosmosDriverOptionsConfig {
-        preferred_regions: std::ptr::null(),
-        preferred_regions_len: 0,
-        operation_options: std::ptr::null(),
+impl From<CosmosStatusCode> for DriverOptionsBuildError {
+    fn from(status: CosmosStatusCode) -> Self {
+        Self::Status(status)
     }
 }
 
-/// Returns an all-unset versioned driver-options record.
-#[no_mangle]
-pub extern "C" fn cosmos_driver_options_config_v2_default() -> CosmosDriverOptionsConfigV2 {
-    CosmosDriverOptionsConfigV2 {
-        header: CosmosFaultInjectionRecordHeader {
-            struct_size: std::mem::size_of::<CosmosDriverOptionsConfigV2>(),
-            version: COSMOS_FAULT_INJECTION_ABI_VERSION_1,
-        },
-        preferred_regions: std::ptr::null(),
-        preferred_regions_len: 0,
-        operation_options: std::ptr::null(),
-        fault_injection_rules: std::ptr::null(),
-        fault_injection_rules_len: 0,
-        fault_injection_rule_stride: std::mem::size_of::<CosmosFaultInjectionRule>(),
-        resource_name_validation_enabled: TRISTATE_UNSET,
-    }
-}
-
-/// Builds a `cosmos_driver_options_t *` from an account reference and a flat
-/// [`CosmosDriverOptionsConfig`] in a single call.
+/// Builds common driver options while retaining driver errors.
 ///
-/// # Parameters
+/// # Safety
 ///
-/// - `account` — non-NULL account reference. Cloned into the options, so
-///   freeing `account` afterwards does not invalidate the result.
-/// - `config` — the flat config. A NULL pointer means "no preferred regions,
-///   default operation options" (equivalent to
-///   [`cosmos_driver_options_config_default`]).
-/// - `out_options` — on success, receives the new options handle. Must be
-///   non-NULL.
-///
-/// # Returns
-///
-/// A packed [`crate::error::CosmosStatusCode`] (`(http << 16) | sub_status`;
-/// decode with `COSMOS_STATUS_HTTP` / `COSMOS_STATUS_SUB`):
-///
-/// - `COSMOS_STATUS_SUCCESS` (`0`) with `*out_options` populated.
-/// - `400` / `CLIENT_FFI_NULL_ARGUMENT` when `account` or `out_options` is
-///   NULL, or a region entry is NULL.
-/// - `400` / `CLIENT_FFI_INVALID_UTF8` when a region name is not valid UTF-8.
-/// - `400` / `CLIENT_FFI_INVALID_OPTION_VALUE` when an operation-option value
-///   is out of range.
-#[no_mangle]
-pub extern "C" fn cosmos_driver_options_build(
+/// Non-NULL inputs and their borrowed payloads must be valid during the call.
+pub(crate) unsafe fn build_options(
     account: *const AccountRefHandle,
-    config: *const CosmosDriverOptionsConfig,
-    out_options: *mut *mut DriverOptionsHandle,
-) -> CosmosStatusCode {
-    if out_options.is_null() {
-        return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
-    }
-    let Some(account_inner) = AccountRefHandle::from_ptr(account) else {
-        return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
-    };
+    cfg: &CosmosDriverOptionsConfig,
+) -> Result<DriverOptions, DriverOptionsBuildError> {
+    let account_inner = AccountRefHandle::from_ptr(account)
+        .ok_or(CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code())?;
 
-    let mut builder = DriverOptionsBuilder::new(account_inner.inner.clone());
-
-    if !config.is_null() {
-        // SAFETY: caller guarantees `config` points at a valid
-        // `CosmosDriverOptionsConfig` whose pointer fields satisfy their
-        // documented contracts for the duration of the call.
-        let cfg = unsafe { &*config };
-
-        // SAFETY: caller contract on the region array pointer + length.
-        let regions = match unsafe {
-            decode_preferred_regions(cfg.preferred_regions, cfg.preferred_regions_len)
-        } {
-            Ok(v) => v,
-            Err(code) => return code.as_status_code(),
-        };
-        if !regions.is_empty() {
-            builder = builder.with_preferred_regions(regions);
-        }
-
-        if !cfg.operation_options.is_null() {
-            // SAFETY: caller guarantees the operation-options struct and its
-            // pointer fields per the `cosmos_operation_options_t` contract.
-            let driver_opts = match unsafe { (*cfg.operation_options).to_driver() } {
-                Ok(o) => o,
-                Err(code) => return code.as_status_code(),
-            };
-            builder = builder.with_operation_options(driver_opts);
-        }
-    }
-
-    let handle = DriverOptionsHandle::into_raw(builder.build());
-    // SAFETY: caller guarantees `out_options` is writable for one
-    // `*mut DriverOptionsHandle`.
-    unsafe {
-        *out_options = handle;
-    }
-    CosmosErrorCode::CosmosErrorCodeSuccess.as_status_code()
-}
-
-/// Builds driver options from the versioned v2 record.
-///
-/// On success the returned handle owns Rust copies of every configured rule.
-/// The handle may be freed immediately after driver construction because the
-/// driver clones the rules' `Arc` ownership.
-#[no_mangle]
-pub extern "C" fn cosmos_driver_options_build_v2(
-    account: *const AccountRefHandle,
-    config: *const CosmosDriverOptionsConfigV2,
-    out_options: *mut *mut DriverOptionsHandle,
-) -> CosmosStatusCode {
-    if account.is_null()
-        || config.is_null()
-        || out_options.is_null()
-        || !config.is_aligned()
-        || !out_options.is_aligned()
-    {
-        return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
-    }
-    let Some(account_inner) = AccountRefHandle::from_ptr(account) else {
-        return CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code();
-    };
-    // SAFETY: the caller supplies a complete record from the matching native
-    // release.
-    let header = unsafe { (*config).header };
-    if header.version != COSMOS_FAULT_INJECTION_ABI_VERSION_1
-        || header.struct_size < std::mem::size_of::<CosmosDriverOptionsConfigV2>()
-    {
-        return CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code();
-    }
-
-    // SAFETY: the validated record size covers every field.
-    let cfg = unsafe { &*config };
     let resource_name_validation_enabled =
-        match decode_tristate_bool(cfg.resource_name_validation_enabled) {
-            Ok(enabled) => enabled,
-            Err(code) => return code.as_status_code(),
-        };
+        decode_tristate_bool(cfg.resource_name_validation_enabled)
+            .map_err(CosmosErrorCode::as_status_code)?;
 
     // SAFETY: caller contract on the region array pointer + length.
     let regions =
-        match unsafe { decode_preferred_regions(cfg.preferred_regions, cfg.preferred_regions_len) }
-        {
-            Ok(regions) => regions,
-            Err(code) => return code.as_status_code(),
-        };
+        unsafe { decode_preferred_regions(cfg.preferred_regions, cfg.preferred_regions_len) }
+            .map_err(CosmosErrorCode::as_status_code)?;
     // SAFETY: caller contract on the strided rules and nested borrowed inputs.
-    let rules = match unsafe {
+    let rules = unsafe {
         decode_rules(
             cfg.fault_injection_rules,
             cfg.fault_injection_rules_len,
             cfg.fault_injection_rule_stride,
         )
-    } {
-        Ok(rules) => rules,
-        Err(status) => return status,
-    };
+    }?;
 
     let mut builder = DriverOptionsBuilder::new(account_inner.inner.clone());
     if !regions.is_empty() {
@@ -369,34 +174,25 @@ pub extern "C" fn cosmos_driver_options_build_v2(
     }
     if !cfg.operation_options.is_null() {
         // SAFETY: caller guarantees a valid operation-options record.
-        let operation_options = match unsafe { (*cfg.operation_options).to_driver() } {
-            Ok(options) => options,
-            Err(code) => return code.as_status_code(),
-        };
+        let operation_options = unsafe { (*cfg.operation_options).to_driver() }
+            .map_err(CosmosErrorCode::as_status_code)?;
         builder = builder.with_operation_options(operation_options);
     }
     if let Some(enabled) = resource_name_validation_enabled {
         builder = builder.with_resource_name_validation(enabled);
     }
     if !rules.is_empty() {
-        builder = match builder.with_fault_injection_rules(rules) {
-            Ok(builder) => builder,
-            Err(error) => return CosmosStatusCode::from_driver_error(&error),
-        };
+        builder = builder
+            .with_fault_injection_rules(rules)
+            .map_err(DriverOptionsBuildError::Driver)?;
     }
-
-    let handle = DriverOptionsHandle::into_raw(builder.build());
-    // SAFETY: caller guarantees one writable output pointer.
-    unsafe {
-        *out_options = handle;
-    }
-    CosmosErrorCode::CosmosErrorCodeSuccess.as_status_code()
+    Ok(builder.build())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::string::view;
+    use crate::{configuration::cosmos_driver_options_build, string::view};
 
     #[test]
     fn preferred_regions_reject_nul_suffix_and_invalid_metadata() {
@@ -454,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_build_copies_fault_rule_inputs() {
+    fn build_copies_fault_rule_inputs() {
         use crate::fault_injection::{
             cosmos_fault_injection_condition_default, cosmos_fault_injection_result_default,
             cosmos_fault_injection_rule_default, CosmosFaultInjectionOperationType,
@@ -478,12 +274,13 @@ mod tests {
         rule.condition = &condition;
         rule.result = &result;
         rule.hit_limit = 0;
-        let mut config = cosmos_driver_options_config_v2_default();
+        let mut config = CosmosDriverOptionsConfig::default();
         config.fault_injection_rules = &rule;
         config.fault_injection_rules_len = 1;
+        config.fault_injection_rule_stride = std::mem::size_of_val(&rule);
         let mut options = ptr::null_mut();
         assert_eq!(
-            cosmos_driver_options_build_v2(account, &config, &mut options),
+            cosmos_driver_options_build(account, &config, &mut options, ptr::null_mut()),
             crate::error::COSMOS_STATUS_SUCCESS
         );
         assert!(!options.is_null());
@@ -511,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_build_rejects_duplicate_rule_ids_and_invalid_stride() {
+    fn build_rejects_duplicate_rule_ids_and_invalid_stride() {
         use crate::fault_injection::{
             cosmos_fault_injection_condition_default, cosmos_fault_injection_result_default,
             cosmos_fault_injection_rule_default,
@@ -529,12 +326,13 @@ mod tests {
         rule.condition = &condition;
         rule.result = &result;
         let rules = [rule, rule];
-        let mut config = cosmos_driver_options_config_v2_default();
+        let mut config = CosmosDriverOptionsConfig::default();
         config.fault_injection_rules = rules.as_ptr();
         config.fault_injection_rules_len = rules.len();
+        config.fault_injection_rule_stride = std::mem::size_of_val(&rule);
         let mut options = ptr::null_mut();
         assert_ne!(
-            cosmos_driver_options_build_v2(account, &config, &mut options),
+            cosmos_driver_options_build(account, &config, &mut options, ptr::null_mut()),
             crate::error::COSMOS_STATUS_SUCCESS
         );
         assert!(options.is_null());
@@ -542,7 +340,7 @@ mod tests {
         config.fault_injection_rules_len = 1;
         config.fault_injection_rule_stride = 1;
         assert_eq!(
-            cosmos_driver_options_build_v2(account, &config, &mut options),
+            cosmos_driver_options_build(account, &config, &mut options, ptr::null_mut()),
             CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code()
         );
         assert!(options.is_null());
@@ -550,15 +348,15 @@ mod tests {
     }
 
     #[test]
-    fn v2_build_configures_resource_name_validation() {
+    fn build_configures_resource_name_validation() {
         let account = make_account();
 
         for (value, expected) in [(1, false), (2, true)] {
-            let mut config = cosmos_driver_options_config_v2_default();
+            let mut config = CosmosDriverOptionsConfig::default();
             config.resource_name_validation_enabled = value;
             let mut options = ptr::null_mut();
             assert_eq!(
-                cosmos_driver_options_build_v2(account, &config, &mut options),
+                cosmos_driver_options_build(account, &config, &mut options, ptr::null_mut()),
                 crate::error::COSMOS_STATUS_SUCCESS
             );
             let handle = DriverOptionsHandle::inner_arc(options).unwrap();
@@ -567,19 +365,11 @@ mod tests {
             cosmos_driver_options_free(options);
         }
 
-        let mut invalid = cosmos_driver_options_config_v2_default();
+        let mut invalid = CosmosDriverOptionsConfig::default();
         invalid.resource_name_validation_enabled = 3;
         let mut options = ptr::null_mut();
         assert_eq!(
-            cosmos_driver_options_build_v2(account, &invalid, &mut options),
-            CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
-        );
-        assert!(options.is_null());
-
-        let mut undersized = cosmos_driver_options_config_v2_default();
-        undersized.header.struct_size -= 1;
-        assert_eq!(
-            cosmos_driver_options_build_v2(account, &undersized, &mut options),
+            cosmos_driver_options_build(account, &invalid, &mut options, ptr::null_mut()),
             CosmosErrorCode::CosmosErrorCodeInvalidOptionValue.as_status_code()
         );
         assert!(options.is_null());
@@ -591,7 +381,7 @@ mod tests {
 
     #[test]
     fn config_default_is_all_unset() {
-        let c = cosmos_driver_options_config_default();
+        let c = CosmosDriverOptionsConfig::default();
         assert!(c.preferred_regions.is_null());
         assert_eq!(c.preferred_regions_len, 0);
         assert!(c.operation_options.is_null());
@@ -600,17 +390,17 @@ mod tests {
     #[test]
     fn flat_build_rejects_null_args() {
         let mut opts: *mut DriverOptionsHandle = ptr::null_mut();
-        let cfg = cosmos_driver_options_config_default();
+        let cfg = CosmosDriverOptionsConfig::default();
         // NULL account.
         assert_eq!(
-            cosmos_driver_options_build(ptr::null(), &cfg, &mut opts),
+            cosmos_driver_options_build(ptr::null(), &cfg, &mut opts, ptr::null_mut()),
             CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code()
         );
         assert!(opts.is_null());
         // NULL out_options.
         let account = make_account();
         assert_eq!(
-            cosmos_driver_options_build(account, &cfg, ptr::null_mut()),
+            cosmos_driver_options_build(account, &cfg, ptr::null_mut(), ptr::null_mut()),
             CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code()
         );
         crate::account_ref::cosmos_account_ref_free(account);
@@ -622,7 +412,7 @@ mod tests {
         let mut opts: *mut DriverOptionsHandle = ptr::null_mut();
         // A NULL config means "no regions, default operation options".
         assert_eq!(
-            cosmos_driver_options_build(account, ptr::null(), &mut opts),
+            cosmos_driver_options_build(account, ptr::null(), &mut opts, ptr::null_mut()),
             CosmosErrorCode::CosmosErrorCodeSuccess.as_status_code()
         );
         assert!(!opts.is_null());
@@ -641,14 +431,14 @@ mod tests {
         let arr = [view(r1.as_bytes()), view(r2.as_bytes())];
         let op_opts = crate::op_request::cosmos_operation_options_default();
 
-        let mut cfg = cosmos_driver_options_config_default();
+        let mut cfg = CosmosDriverOptionsConfig::default();
         cfg.preferred_regions = arr.as_ptr();
         cfg.preferred_regions_len = arr.len();
         cfg.operation_options = &op_opts;
 
         let mut opts: *mut DriverOptionsHandle = ptr::null_mut();
         assert_eq!(
-            cosmos_driver_options_build(account, &cfg, &mut opts),
+            cosmos_driver_options_build(account, &cfg, &mut opts, ptr::null_mut()),
             CosmosErrorCode::CosmosErrorCodeSuccess.as_status_code()
         );
         let inner = DriverOptionsHandle::inner_arc(opts).unwrap();
@@ -670,12 +460,12 @@ mod tests {
     fn flat_build_rejects_null_region_entry() {
         let account = make_account();
         let arr = [CosmosStringView::default()];
-        let mut cfg = cosmos_driver_options_config_default();
+        let mut cfg = CosmosDriverOptionsConfig::default();
         cfg.preferred_regions = arr.as_ptr();
         cfg.preferred_regions_len = 1;
         let mut opts: *mut DriverOptionsHandle = ptr::null_mut();
         assert_eq!(
-            cosmos_driver_options_build(account, &cfg, &mut opts),
+            cosmos_driver_options_build(account, &cfg, &mut opts, ptr::null_mut()),
             CosmosErrorCode::CosmosErrorCodeInvalidArgument.as_status_code()
         );
         assert!(opts.is_null());
