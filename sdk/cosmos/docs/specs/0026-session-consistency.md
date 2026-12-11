@@ -252,16 +252,19 @@ Inapplicable explicit tokens are stripped without session-related metadata I/O.
 The shared attempt resolver applies this precedence for both sequential and
 hedged requests:
 
-1. **Caller-supplied progress wins.** Both gateways merge range-prefixed progress
-   for the target and its known parents, ignoring unrelated segments.
+1. **Caller-supplied progress wins.** Single-segment tokens, bare or range-prefixed,
+   pass through unchanged on both gateways, without parsing, validation, range
+   matching, session-only topology loading, or a fallback diagnostic. Only
+   compound (comma-separated) explicit tokens are scoped: both gateways merge
+   progress for the target and its known parents, ignoring unrelated segments.
    The original token is retained for
    retries, hedges, and pages; cached progress is never substituted.
 2. **Automatic progress** uses the same target and known-parent merge rules on
    both gateways. Never send the full cached composite as a fallback.
 
-These rules cover automatic cached progress and range-prefixed explicit tokens,
-whether single or compound. Single range-local values without a range ID remain
-passthrough and do not load topology.
+The scoping rules below cover automatic cached progress and compound explicit
+tokens only. Automatic progress remains scoped even when the cache contains
+only one range. A comma, including a trailing comma, selects compound scoping.
 
 - **Scope first:** select the target and known-parent progress, then validate
   only those values. Unrelated or unknown IDs cannot block usable progress.
@@ -272,23 +275,31 @@ passthrough and do not load topology.
   Later calls may try again; concurrent callers share the refresh.
 - **Errors:** topology-loading failures use the fallback below, retaining usable
   cached topology. Cancellation and exhausted end-to-end deadlines still fail.
+- **Untouched automatic lineage:** after refresh, an online target with no cached
+  progress stays at Session without a token when all cached range IDs are known.
+  Unknown cached IDs remain unsafe because they may be newer target descendants.
 - **Unsafe values:** malformed target-lineage values, duplicate relevant IDs or
   region fields, and mixed token kinds cannot be scoped and do not themselves
   trigger a refresh. Whitespace around IDs and values is ignored.
-- **Fallback:** both paths omit unsafe or missing progress and record
-  `compound_session_token_fallback`; Session reads use Eventual. The diagnostic records
-  `session_downgraded_to_eventual` or `consistency_unchanged`, never token contents.
+- **Fallback:** both paths omit unsafe progress, and explicit scoping also omits
+  missing progress. The `compound_session_token_fallback` diagnostic records
+  `session_downgraded_to_eventual` for Session-effective reads and
+  `consistency_unchanged` for other fallback cases, never token contents. This
+  classification does not change the configured consistency, read strategy, or
+  consistency headers. Omitted prior progress is not enforced, so the request
+  cannot guarantee read-your-writes against that progress.
   Pipeline attempts re-evaluate the original token; transport retries within an
   attempt keep the same token, consistency, and fallback decision.
-  Classic Session reads without a token were already effectively Eventual.
 - **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
   or updates the automatic session cache. That option still controls response capture.
 - **Stale parents:** usable old-parent progress avoids refresh even when the token
   also names a newer child unknown to the snapshot.
 
-After refreshing, send any safe target-lineage progress available; unrelated
-or still-unknown IDs are never forwarded. No session-only metadata I/O occurs
-when tokens are inapplicable or the automatic cache has no progress.
+After refreshing for scoped tokens, send any safe target-lineage progress available;
+unrelated or still-unknown segments are never forwarded. Explicit single tokens
+remain unchanged even if they name a non-target or unknown range, have an invalid
+value, or topology is unavailable. No session-only metadata I/O occurs for those
+tokens, when tokens are inapplicable, or when the automatic cache has no progress.
 Query-plan requests never carry a session token.
 Operations with no container reference never resolve an automatic token.
 
@@ -337,9 +348,11 @@ old RID's tokens are dropped, because a recreated container's LSNs are unrelated
 Session state is *global to the client* but tokens are *per partition key range*,
 and requests are *per region*. Three interactions follow:
 
-- **Partition scoping.** Both gateways resolve the target from its logical key
-  or physical range and the routing map (§4). Response range IDs can inform
-  later pipeline attempts; transport retries preserve their prepared token.
+- **Partition scoping.** For automatic and compound explicit tokens, both
+  gateways resolve the target from its logical key or physical range and the
+  routing map (§4). Explicit single tokens bypass scoping on both gateways.
+  Response range IDs can inform later pipeline attempts; transport retries
+  preserve their prepared token.
 - **Region progress inside the token.** V2 tokens carry per-region LSNs, so a
   token gathered in one region is meaningful in another. Failing over to a
   region that has not yet replicated those LSNs is exactly the `1002` case in §7.
@@ -347,12 +360,13 @@ and requests are *per region*. Three interactions follow:
   can be resolved.
 
 Cached session tokens are **never cleared** by routing decisions. Failover,
-hedging, and session retries all preserve the cache. The explicit-token
+hedging, and session retries all preserve the cache. The compound explicit-token
 fallback in §4 omits only the affected attempt's token and records
 `compound_session_token_fallback` in request diagnostics; it does not discard
 cached or caller-owned progress.
 
-Cross-region hedging resolves the token for each arm's range and transport, and a `1002`
+Cross-region hedging scopes automatic and compound explicit tokens for each arm;
+single explicit tokens pass through unchanged. A `1002`
 observed on either arm propagates into the surrounding retry state (see
 0009 (`0009-cross-region-hedging.md`)).
 

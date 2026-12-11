@@ -38,7 +38,7 @@ impl TransportMode {
     }
 }
 
-/// Consistency outcome when a gateway falls back to sending without the caller's compound token.
+/// Diagnostic classification when a gateway omits caller-supplied or cached session progress.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SessionTokenFallback {
     ConsistencyUnchanged,
