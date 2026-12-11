@@ -11,7 +11,9 @@ use crate::{
     },
     string::{optional_text, CosmosStringView},
 };
+use azure_data_cosmos_driver::models::MaxItemCountHint;
 use azure_data_cosmos_driver::models::{ChangeFeedStartFrom, CosmosOperation};
+use std::num::NonZeroU32;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 /// Retained feed input. Initialize with `cosmos_cursor_request_init`.
@@ -31,6 +33,90 @@ pub struct CosmosCursorRequest {
     pub start_time: CosmosStringView,
     /// Must be zero.
     pub reserved: [u32; 4],
+}
+
+/// Optional retained-feed options for `cosmos_cursor_open_submit`.
+///
+/// Zero-initialize the record and set the size/version fields below; zero in every
+/// other field inherits the driver default. All values are copied before submit returns.
+#[repr(C)]
+pub struct CosmosFeedOptions {
+    /// Readable record size, including zero-filled future extension bytes.
+    pub struct_size_bytes: u32,
+    /// Must be 1.
+    pub abi_version: u32,
+    /// 0 inherits the planner default; 1 applies the full `u64` value, including zero.
+    pub has_max_buffered_query_window: u8,
+    /// Maximum finite buffered query window. Ignored only when unset and zero.
+    pub max_buffered_query_window: u64,
+    /// 0 keeps the request's `max_item_count`; 1 is ServerDecides; 2 is a positive limit.
+    pub max_item_count_kind: u32,
+    /// 1..=u32::MAX for kind 2, otherwise zero. Explicit kinds require a negative request
+    /// `max_item_count`.
+    ///
+    /// Sent as a decimal `x-ms-max-item-count` header. Values above `i32::MAX` are forwarded
+    /// as-is, but transports may treat them as server-decided or unset: Gateway 2.0 encodes
+    /// `u32::MAX` as its -1 sentinel, and the in-memory emulator pages them as unset.
+    pub max_item_count_limit: u32,
+}
+
+pub(crate) unsafe fn build_cursor_request_with_options(
+    input: *const CosmosCursorRequest,
+    options: *const CosmosFeedOptions,
+) -> Result<BuiltRequest, CosmosErrorCode> {
+    let invalid = CosmosErrorCode::CosmosErrorCodeInvalidOptionValue;
+    if options.is_null() {
+        // SAFETY: forwarded cursor input allocation contract.
+        return unsafe { build_cursor_request(input) };
+    }
+    if !options.is_aligned() {
+        return Err(CosmosErrorCode::CosmosErrorCodeInvalidArgument);
+    }
+    // SAFETY: caller supplies the readable size/version prefix.
+    let size = unsafe { std::ptr::addr_of!((*options).struct_size_bytes).read() } as usize;
+    let known = std::mem::size_of::<CosmosFeedOptions>();
+    if size < known || size > isize::MAX as usize {
+        return Err(invalid);
+    }
+    // SAFETY: declared size covers the full record and extension bytes.
+    let (options, extension) = unsafe {
+        (
+            &*options,
+            std::slice::from_raw_parts(options.cast::<u8>().add(known), size - known),
+        )
+    };
+    if options.abi_version != 1 || extension.iter().any(|byte| *byte != 0) {
+        return Err(invalid);
+    }
+    match options.has_max_buffered_query_window {
+        0 if options.max_buffered_query_window == 0 => {}
+        1 => {}
+        _ => return Err(invalid),
+    }
+    let hint = match (options.max_item_count_kind, options.max_item_count_limit) {
+        (0, 0) => None,
+        (1, 0) => Some(MaxItemCountHint::ServerDecides),
+        (2, limit) => Some(MaxItemCountHint::Limit(
+            NonZeroU32::new(limit).ok_or(invalid)?,
+        )),
+        _ => return Err(invalid),
+    };
+    // SAFETY: all request input is copied and validated synchronously.
+    let mut built = unsafe { build_cursor_request(input)? };
+    if let Some(hint) = hint {
+        // SAFETY: build_cursor_request validated the full input allocation.
+        if unsafe { (*input).operation.max_item_count } >= 0 {
+            return Err(invalid);
+        }
+        built.operation = built.operation.with_max_item_count(hint);
+    }
+    if options.has_max_buffered_query_window == 1 {
+        // A window affects planning, never paging or checkpoint eligibility.
+        built.plan_options = built
+            .plan_options
+            .with_max_buffered_query_window(options.max_buffered_query_window);
+    }
+    Ok(built)
 }
 
 /// Initialize a caller-owned full-size cursor request.

@@ -65,6 +65,45 @@ for the full design.
 | Custom per-operation request headers | ✅ via `cosmos_CosmosOperationOptions.custom_headers` (array of `cosmos_CosmosHeaderKv`) |
 | Driver fault injection | Supported through versioned `cosmos_driver_options_config_v2_t` records |
 
+## Retained-feed options
+
+`cosmos_cursor_open_submit` takes an optional `cosmos_feed_options_t`; pass NULL
+to use the driver defaults. No initializer function is needed; zero in every
+payload field also inherits the driver default:
+
+```c
+cosmos_feed_options_t options = {
+    .struct_size_bytes = sizeof(cosmos_feed_options_t),
+    .abi_version = 1,
+};
+cosmos_operation_handle_t *op =
+    cosmos_cursor_open_submit(driver, &request, &options, queue, user_data, &status);
+```
+
+A set buffered window forwards the full `uint64_t` value, including zero, into
+fresh and resumed planning. Unset retains the native default of 1000. Finite buffered TOP and OFFSET-plus-take windows must fit the
+configured limit. Checkpoint support is independent: an unsupported checkpoint
+does not stop a retained buffered cursor.
+
+Page-hint kind 0 keeps the request's `max_item_count`, kind 1 selects
+`ServerDecides`, and kind 2 accepts a positive limit through `UINT32_MAX`.
+Explicit kinds require a negative request `max_item_count`. Unused payloads,
+unknown kinds, and invalid versions are rejected rather than narrowed or silently
+ignored. Inputs are copied before submit returns.
+
+In 0.5.0, `cosmos_cursor_open_submit` gained the `options` parameter without
+changing its symbol name. Every call, including calls with NULL options, needs
+the matching 0.5.0 header and library. A mismatch still links and loads, but
+passes arguments to the wrong parameters. Dynamic loaders must check
+`cosmos_version()` before use.
+
+Kind 2 is sent as a decimal `x-ms-max-item-count` header, so limits above
+`INT32_MAX` are forwarded as-is, but transports may treat them as server-decided or
+unset. Gateway 2.0 encodes `UINT32_MAX` as its `-1` (server decides) page-size
+sentinel, and the in-memory emulator parses the header as a signed 32-bit value and
+pages larger limits as unset. Gateway 1.0 forwards the header verbatim; the
+service's handling of such values is not specified here.
+
 ## Feed ranges
 
 `cosmos_feed_range_t` is a caller-constructible value containing two counted

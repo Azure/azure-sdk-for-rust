@@ -11,7 +11,7 @@
 
 // Specifies the version of azurecosmosdriver this header file was generated from.
 // This should match the version of libazurecosmosdriver you are linking against.
-#define AZURECOSMOSDRIVER_H_VERSION "0.4.0"
+#define AZURECOSMOSDRIVER_H_VERSION "0.5.0"
 
 // Packed-status helpers (see cosmos_status_code_t). Emitted as macros so
 // they keep the SCREAMING_SNAKE_CASE spelling shared with the
@@ -1914,6 +1914,44 @@ typedef struct cosmos_cursor_request_t {
 } cosmos_cursor_request_t;
 
 /**
+ * Optional retained-feed options for `cosmos_cursor_open_submit`.
+ *
+ * Zero-initialize the record and set the size/version fields below; zero in every
+ * other field inherits the driver default. All values are copied before submit returns.
+ */
+typedef struct cosmos_feed_options_t {
+  /**
+   * Readable record size, including zero-filled future extension bytes.
+   */
+  uint32_t struct_size_bytes;
+  /**
+   * Must be 1.
+   */
+  uint32_t abi_version;
+  /**
+   * 0 inherits the planner default; 1 applies the full `u64` value, including zero.
+   */
+  uint8_t has_max_buffered_query_window;
+  /**
+   * Maximum finite buffered query window. Ignored only when unset and zero.
+   */
+  uint64_t max_buffered_query_window;
+  /**
+   * 0 keeps the request's `max_item_count`; 1 is ServerDecides; 2 is a positive limit.
+   */
+  uint32_t max_item_count_kind;
+  /**
+   * 1..=u32::MAX for kind 2, otherwise zero. Explicit kinds require a negative request
+   * `max_item_count`.
+   *
+   * Sent as a decimal `x-ms-max-item-count` header. Values above `i32::MAX` are forwarded
+   * as-is, but transports may treat them as server-decided or unset: Gateway 2.0 encodes
+   * `u32::MAX` as its -1 sentinel, and the in-memory emulator pages them as unset.
+   */
+  uint32_t max_item_count_limit;
+} cosmos_feed_options_t;
+
+/**
  * Borrowed item bytes; zero-length members retain their position.
  */
 typedef struct cosmos_cursor_bytes_t {
@@ -2644,10 +2682,13 @@ struct cosmos_completion_queue_t *cosmos_cursor_queue_create(const struct cosmos
                                                              uint32_t max_capacity);
 
 /**
- * Plan without consuming a data page. Input pointers need only survive this call.
+ * Plans a retained cursor without consuming a data page.
+ *
+ * NULL `options` inherits the driver defaults. Input pointers need only survive this call.
  */
 struct cosmos_operation_handle_t *cosmos_cursor_open_submit(const struct cosmos_driver_t *driver,
                                                             const struct cosmos_cursor_request_t *request,
+                                                            const struct cosmos_feed_options_t *options,
                                                             struct cosmos_completion_queue_t *queue,
                                                             intptr_t user_data,
                                                             cosmos_status_code_t *out_pre_error);

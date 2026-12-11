@@ -8,7 +8,7 @@ use crate::{
         CompletionQueue, CompletionQueueInner, CosmosCompletion, CosmosCompletionQueueState,
         CosmosOperationHandleState, CqOptions, OperationHandle, OperationInner, PendingCompletion,
     },
-    cursor_request::{build_cursor_request, CosmosCursorRequest},
+    cursor_request::{build_cursor_request_with_options, CosmosCursorRequest, CosmosFeedOptions},
     driver::DriverHandle,
     error::{CosmosErrorCode, CosmosStatusCode, COSMOS_STATUS_SUCCESS},
     options_snapshot::OperationOptionsSnapshot,
@@ -395,18 +395,21 @@ pub extern "C" fn cosmos_cursor_queue_create(
     )
 }
 
-/// Plan without consuming a data page. Input pointers need only survive this call.
+/// Plans a retained cursor without consuming a data page.
+///
+/// NULL `options` inherits the driver defaults. Input pointers need only survive this call.
 #[no_mangle]
 pub extern "C" fn cosmos_cursor_open_submit(
     driver: *const DriverHandle,
     request: *const CosmosCursorRequest,
+    options: *const CosmosFeedOptions,
     queue: *mut CompletionQueue,
     user_data: isize,
     out_pre_error: *mut CosmosStatusCode,
 ) -> *mut OperationHandle {
     open_cursor(driver, queue, user_data, out_pre_error, || {
-        // SAFETY: forwarded cursor request allocation contract.
-        unsafe { build_cursor_request(request) }
+        // SAFETY: caller supplies readable records and nested borrowed inputs.
+        unsafe { build_cursor_request_with_options(request, options) }
     })
 }
 
