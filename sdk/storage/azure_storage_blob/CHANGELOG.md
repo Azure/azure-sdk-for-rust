@@ -4,6 +4,8 @@
 
 ### Features Added
 
+- Added `unsafe` `BlobClient::download_into_raw()`, which downloads a blob or range in parallel directly into a caller-owned raw pointer and capacity. Prefer `BlobClient::download_into()` unless you need to manage the destination memory yourself.
+
 ### Breaking Changes
 
 ### Bugs Fixed

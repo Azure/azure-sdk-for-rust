@@ -3,9 +3,11 @@
 
 pub(crate) mod defaults;
 mod download;
+mod raw_destination;
 mod upload;
 
 pub(crate) use download::*;
+pub(crate) use raw_destination::RawDestination;
 pub(crate) use upload::*;
 
 use std::{cmp::max, future::Future, num::NonZero, pin::Pin};
