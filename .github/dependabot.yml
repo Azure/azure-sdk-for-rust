@@ -13,6 +13,10 @@ updates:
     # crates.io releases before Dependabot updates land in CI.
     versioning-strategy: "lockfile-only"
     open-pull-requests-limit: 10
+    ignore:
+      # uuid 1.27 and later require a newer Rust version than the workspace MSRV.
+      - dependency-name: "uuid"
+        versions: [">=1.27.0"]
     groups:
       cargo:
         patterns:
