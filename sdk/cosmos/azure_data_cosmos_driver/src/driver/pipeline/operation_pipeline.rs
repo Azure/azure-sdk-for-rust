@@ -65,8 +65,8 @@ use super::{
     hedging_diagnostics::{HedgeDiagnostics, HedgingStrategyConfig},
     hedging_eligibility::evaluate_hedge_eligibility,
     retry_evaluation::{
-        build_service_error, evaluate_hedge_leg_effects, evaluate_transport_result,
-        is_region_confirming_status, partition_effects_for_deferral,
+        build_service_error, build_session_retry_state, evaluate_hedge_leg_effects,
+        evaluate_transport_result, is_region_confirming_status, partition_effects_for_deferral,
     },
 };
 
@@ -1042,6 +1042,7 @@ pub(crate) async fn execute_operation_pipeline(
         {
             let admitted = evaluate_hedge_eligibility(
                 operation,
+                &overrides,
                 options,
                 &location.account,
                 &routing,
@@ -1100,13 +1101,7 @@ pub(crate) async fn execute_operation_pipeline(
                     partition_key_range_id: retry_state.partition_key_range_id.clone(),
                     location_state_store,
                 };
-                // Latch the one-race-per-operation cap before dispatch
-                // so the post-`BothTransient` fallback iteration's
-                // STAGE 5b suppresses a second hedge upgrade. The
-                // `BothTransient` handler below preserves this flag
-                // since it mutates only `partition_key_range_id`,
-                // `failover_retry_count`, and `location` on
-                // `retry_state` — see [`OperationRetryState`].
+                // Session and failover retries after this race must be sequential.
                 retry_state.hedge_already_fired = true;
                 match execute_hedged(
                     &attempt_ctx,
@@ -1120,59 +1115,14 @@ pub(crate) async fn execute_operation_pipeline(
                 .await
                 {
                     HedgedRaceResult::Terminal(result) => return result,
-                    HedgedRaceResult::BothTransient {
-                        primary_region,
-                        secondary_region,
-                        strategy_config,
-                        primary_region_for_diag,
-                        secondary_region_for_diag,
-                        last_error,
-                        diagnostics: returned_diagnostics,
-                        partition_key_range_id: race_pk_range_id,
-                        observed_session_unavailable: race_observed_1002,
-                    } => {
-                        // Both legs failed with retriable errors; fall back
-                        // into the failover loop against the untried regions.
-                        if !last_error.status().is_throttled() {
-                            tracing::warn!(
-                                activity_id = %activity_id,
-                                primary_region = ?primary_region.as_ref().map(crate::options::Region::as_str),
-                                secondary_region = ?secondary_region.as_ref().map(crate::options::Region::as_str),
-                                "hedge race: both transient on STAGE 2b; attempting failover fallback",
-                            );
-                        }
-                        diagnostics = returned_diagnostics;
-                        // Fold race-observed PK-range-id and 1002 latch back
-                        // into retry_state so the fallback behaves like a
-                        // non-hedged attempt that saw the same conditions.
-                        if retry_state.partition_key_range_id.is_none() {
-                            retry_state.partition_key_range_id = race_pk_range_id;
-                        }
-                        propagate_hedge_session_unavailable(&mut retry_state, race_observed_1002);
-                        if let Err(e) = try_advance_after_both_transient(
+                    HedgedRaceResult::BothTransient(race) => {
+                        diagnostics = race.resume(
                             &mut retry_state,
                             &location,
-                            operation.is_read_only(),
-                            primary_region.as_ref(),
-                            secondary_region.as_ref(),
-                            last_error,
-                        ) {
-                            // Budget exhausted: the race is the terminal
-                            // outcome, so stamp the both-transient result
-                            // before grafting diagnostics onto the error.
-                            // `deadline_elapsed = false`: the budget, not
-                            // the deadline, ended the race.
-                            diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
-                                strategy_config,
-                                primary_region_for_diag,
-                                secondary_region_for_diag,
-                                false,
-                            ));
-                            let diagnostics_ctx = Arc::new(diagnostics.complete());
-                            return Err(crate::error::CosmosErrorBuilder::from_error(e)
-                                .with_diagnostics(diagnostics_ctx)
-                                .build());
-                        }
+                            location_state_store,
+                            operation,
+                            &routing.endpoint,
+                        )?;
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
                         continue;
                     }
@@ -1316,7 +1266,7 @@ pub(crate) async fn execute_operation_pipeline(
         let cold_capacity_failover =
             overrides.region_pin.is_none() && is_capacity_throttle(&result);
         if is_pk_range_throttle(operation, &result) && !cold_capacity_failover {
-            return finalize_hedge_attempt(Box::new(result), diagnostics);
+            return finalize_hedge_attempt(Box::new(result), diagnostics, None);
         }
 
         if container_recreation_refresh_eligible(
@@ -1428,6 +1378,7 @@ pub(crate) async fn execute_operation_pipeline(
             maybe_upgrade_to_hedge(
                 action,
                 operation,
+                &overrides,
                 options,
                 &location.account,
                 location.cross_region_hedging_disabled,
@@ -1495,6 +1446,7 @@ pub(crate) async fn execute_operation_pipeline(
                     result,
                     diagnostics,
                     routing.routing_fallback.is_some(),
+                    routed_query_range_id(operation, &overrides, pipeline_type),
                 );
             }
             OperationAction::FailoverRetry { new_state, delay } => {
@@ -1661,6 +1613,7 @@ pub(crate) async fn execute_operation_pipeline(
                 // `hedge_already_fired` since no race actually started.
                 let secondary_routing = match evaluate_hedge_eligibility(
                     operation,
+                    &overrides,
                     options,
                     &location.account,
                     &primary_routing,
@@ -1736,58 +1689,14 @@ pub(crate) async fn execute_operation_pipeline(
                 .await
                 {
                     HedgedRaceResult::Terminal(result) => return result,
-                    HedgedRaceResult::BothTransient {
-                        primary_region,
-                        secondary_region,
-                        strategy_config,
-                        primary_region_for_diag,
-                        secondary_region_for_diag,
-                        last_error,
-                        diagnostics: returned_diagnostics,
-                        partition_key_range_id: race_pk_range_id,
-                        observed_session_unavailable: race_observed_1002,
-                    } => {
-                        // Both legs returned a retriable failure with
-                        // budget remaining — fall back into the failover
-                        // loop (same shape as the STAGE 2b post-race
-                        // fallback earlier in this function).
-                        if !last_error.status().is_throttled() {
-                            tracing::warn!(
-                                activity_id = %activity_id,
-                                primary_region = ?primary_region.as_ref().map(crate::options::Region::as_str),
-                                secondary_region = ?secondary_region.as_ref().map(crate::options::Region::as_str),
-                                "hedge race: both transient on STAGE 7; attempting failover fallback",
-                            );
-                        }
-                        diagnostics = returned_diagnostics;
-                        // Same fold-back as the STAGE 2b handler above.
-                        if retry_state.partition_key_range_id.is_none() {
-                            retry_state.partition_key_range_id = race_pk_range_id;
-                        }
-                        propagate_hedge_session_unavailable(&mut retry_state, race_observed_1002);
-                        if let Err(e) = try_advance_after_both_transient(
+                    HedgedRaceResult::BothTransient(race) => {
+                        diagnostics = race.resume(
                             &mut retry_state,
                             &location,
-                            operation.is_read_only(),
-                            primary_region.as_ref(),
-                            secondary_region.as_ref(),
-                            last_error,
-                        ) {
-                            // Budget exhausted: stamp the both-transient
-                            // result before grafting diagnostics onto the
-                            // error (see STAGE 2b). `deadline_elapsed =
-                            // false`: the budget, not the deadline, ended it.
-                            diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
-                                strategy_config,
-                                primary_region_for_diag,
-                                secondary_region_for_diag,
-                                false,
-                            ));
-                            let diagnostics_ctx = Arc::new(diagnostics.complete());
-                            return Err(crate::error::CosmosErrorBuilder::from_error(e)
-                                .with_diagnostics(diagnostics_ctx)
-                                .build());
-                        }
+                            location_state_store,
+                            operation,
+                            &primary_routing.endpoint,
+                        )?;
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
                         continue;
                     }
@@ -2882,6 +2791,7 @@ fn build_cosmos_response(
     result: Box<TransportResult>,
     mut diagnostics: DiagnosticsContextBuilder,
     routing_fallback: bool,
+    query_wire_range: Option<&str>,
 ) -> crate::error::Result<CosmosResponse> {
     match result.outcome {
         TransportOutcome::Success {
@@ -2889,6 +2799,14 @@ fn build_cosmos_response(
             cosmos_headers,
             body,
         } => {
+            if let Some(target) = query_wire_range {
+                diagnostics.mark_served_query_page(
+                    cosmos_headers
+                        .partition_key_range_id
+                        .as_deref()
+                        .unwrap_or(target),
+                );
+            }
             diagnostics.set_operation_status(status.status_code(), status.sub_status());
 
             let diagnostics_ctx = Arc::new(diagnostics.complete());
@@ -3381,12 +3299,19 @@ async fn populate_hub_region_cache_for_hedge_winner(
 fn record_hedge_outcome(
     location_state_store: &LocationStateStore,
     outcome: HedgeOutcome,
+    result: &TransportResult,
     partition: Option<&PartitionKeyRangeId>,
     primary_region: Option<&Region>,
 ) {
     let Some(partition) = partition else {
         return;
     };
+    // A retired range ends the page race, but says nothing about either
+    // region's health. Neither trip nor reset the PPCB counter for it.
+    if matches!(&result.outcome, TransportOutcome::HttpError { status, .. } if status.is_partition_topology_change())
+    {
+        return;
+    }
     match outcome {
         HedgeOutcome::AlternateWin => {
             location_state_store.record_consecutive_hedge_win(partition, primary_region)
@@ -3488,79 +3413,116 @@ struct AttemptContext<'a> {
 /// running.
 ///
 /// `Final` carries the [`TransportResult`] that becomes the operation's
-/// outcome (success or final-classified HTTP error). `Transient`
-/// indicates the attempt should be ignored in favor of the other side
-/// (5xx / 429 / 408 / 410 / 404-1002 / 403-with-sub / transport error /
-/// deadline) — when both sides land retriable, the most recent error
-/// is surfaced as the operation error.
+/// outcome (success or final-classified HTTP error). A transient result lets
+/// the partner finish. Physical query pages retain service errors that can
+/// drive session retry or container recovery when neither leg wins.
 enum HedgeClass {
     Final(Box<TransportResult>),
-    Transient,
+    Transient(Option<crate::error::CosmosError>),
 }
 
-/// Pure classifier for a per-attempt result.
-///
-/// `Err` (e.g. failure constructing the request) and any non-final
-/// TransportOutcome map to `Transient`. A `Success` is always final; an
-/// `HttpError` is final iff [`CosmosStatus::is_final_result`] returns `true` for its
-/// status.
-fn classify_hedge_result(result: crate::error::Result<TransportResult>) -> HedgeClass {
-    match result {
-        Ok(tr) => match &tr.outcome {
-            TransportOutcome::Success { .. } => HedgeClass::Final(Box::new(tr)),
-            TransportOutcome::HttpError { status, .. } => {
-                if status.is_final_result() {
-                    HedgeClass::Final(Box::new(tr))
-                } else {
-                    HedgeClass::Transient
-                }
-            }
-            TransportOutcome::TransportError { .. } | TransportOutcome::DeadlineExceeded { .. } => {
-                HedgeClass::Transient
-            }
-        },
-        Err(_) => HedgeClass::Transient,
+#[derive(Clone, Copy)]
+enum HedgeRacePolicy {
+    Standard,
+    Metadata,
+    RangeQueryPage,
+}
+
+/// A physical query leaf has a range on the wire, not just a range resolved for session scoping.
+fn routed_query_range_id<'a>(
+    operation: &CosmosOperation,
+    overrides: &'a OperationOverrides,
+    pipeline: PipelineKind,
+) -> Option<&'a str> {
+    if pipeline.is_data_plane()
+        && operation.operation_type() == OperationType::Query
+        && operation.resource_type() == crate::models::ResourceType::Document
+    {
+        overrides.partition_key_range_id.as_deref()
+    } else {
+        None
     }
 }
 
-/// Classifies the SECONDARY (hedge) leg, applying the metadata
-/// primary-authoritative rule.
-///
-/// For the two metadata cache reads the primary region is authoritative: a
-/// hedge may improve latency by winning with a definitive **success**, but it
-/// must never override the primary with a definitive **error** (e.g. a
-/// not-yet-replicated secondary returning `404` for a freshly-created container,
-/// or a `409`/`412`/`429`-final). When `primary_authoritative` is set, a
-/// secondary that produced a `Final` but non-`Success` outcome is therefore
-/// downgraded to [`HedgeClass::Transient`] so the race discards it and awaits
-/// the primary's authoritative outcome. A secondary definitive success still
-/// wins; a secondary transient stays transient. Data-plane hedging passes
-/// `false` and keeps the first-`Final`-wins semantics of
-/// [`classify_hedge_result`].
-///
-/// `hub_only_read` must be set only for a read whose leg sent the
-/// hub-region-processing-only header: its `403/3` means "not the hub here".
-fn classify_secondary_hedge_result(
-    result: crate::error::Result<TransportResult>,
-    primary_authoritative: bool,
-    hub_only_read: bool,
-) -> HedgeClass {
-    match classify_hedge_result(result) {
-        HedgeClass::Final(tr)
-            if primary_authoritative && !matches!(tr.outcome, TransportOutcome::Success { .. }) =>
-        {
-            HedgeClass::Transient
+impl HedgeRacePolicy {
+    fn for_operation(
+        operation: &CosmosOperation,
+        overrides: &OperationOverrides,
+        pipeline: PipelineKind,
+    ) -> Self {
+        if pipeline.is_metadata() {
+            Self::Metadata
+        } else if routed_query_range_id(operation, overrides, pipeline).is_some() {
+            Self::RangeQueryPage
+        } else {
+            Self::Standard
         }
-        HedgeClass::Final(tr)
-            if hub_only_read
-                && matches!(
-                    &tr.outcome,
-                    TransportOutcome::HttpError { status, .. } if status.is_write_forbidden()
-                ) =>
-        {
-            HedgeClass::Transient
+    }
+
+    fn classify(self, result: crate::error::Result<TransportResult>) -> HedgeClass {
+        match result {
+            Ok(tr) if self.result_is_final(&tr) => HedgeClass::Final(Box::new(tr)),
+            Ok(TransportResult {
+                outcome:
+                    TransportOutcome::HttpError {
+                        status,
+                        cosmos_headers,
+                        body,
+                        ..
+                    },
+                ..
+            }) if matches!(self, Self::RangeQueryPage)
+                && (status == crate::error::status_codes::NAME_CACHE_STALE
+                    || status.is_read_session_not_available()) =>
+            {
+                HedgeClass::Transient(Some(build_service_error(&status, &cosmos_headers, &body)))
+            }
+            _ => HedgeClass::Transient(None),
         }
-        other => other,
+    }
+
+    /// A metadata secondary may win only with a success (e.g. a lagging
+    /// secondary could return 404 for a freshly created container). On a
+    /// read that sent the hub-only header, 403/3 means "not the hub here".
+    fn classify_secondary(
+        self,
+        result: crate::error::Result<TransportResult>,
+        hub_only_read: bool,
+    ) -> HedgeClass {
+        match self.classify(result) {
+            HedgeClass::Final(tr)
+                if matches!(self, Self::Metadata)
+                    && !matches!(tr.outcome, TransportOutcome::Success { .. }) =>
+            {
+                HedgeClass::Transient(None)
+            }
+            HedgeClass::Final(tr)
+                if hub_only_read
+                    && matches!(
+                        &tr.outcome,
+                        TransportOutcome::HttpError { status, .. } if status.is_write_forbidden()
+                    ) =>
+            {
+                HedgeClass::Transient(None)
+            }
+            other => other,
+        }
+    }
+
+    /// A topology response invalidates the page's physical target. Surface it to
+    /// dataflow rather than accepting a page from a region still serving the old range.
+    fn result_is_final(self, tr: &TransportResult) -> bool {
+        match &tr.outcome {
+            TransportOutcome::Success { .. } => true,
+            TransportOutcome::HttpError { status, .. } => {
+                status.is_final_result()
+                    || (matches!(self, Self::RangeQueryPage)
+                        && status.is_partition_topology_change())
+            }
+            TransportOutcome::TransportError { .. } | TransportOutcome::DeadlineExceeded { .. } => {
+                false
+            }
+        }
     }
 }
 
@@ -3573,17 +3535,6 @@ fn is_capacity_throttle(result: &TransportResult) -> bool {
     matches!(&result.outcome, TransportOutcome::HttpError { status, .. }
         if status.is_throttled()
             && status.sub_status() == Some(crate::error::status_codes::substatus::SYSTEM_RESOURCE_UNAVAILABLE))
-}
-
-/// Non-consuming version of `classify_hedge_result` for the pre-threshold branch.
-fn result_is_final(tr: &TransportResult) -> bool {
-    match &tr.outcome {
-        TransportOutcome::Success { .. } => true,
-        TransportOutcome::HttpError { status, .. } => status.is_final_result(),
-        TransportOutcome::TransportError { .. } | TransportOutcome::DeadlineExceeded { .. } => {
-            false
-        }
-    }
 }
 
 /// Peeks at a hedge-leg's [`TransportResult`] for the partition-key-range-id
@@ -3600,10 +3551,10 @@ fn result_is_final(tr: &TransportResult) -> bool {
 /// `partition.is_none()`) and partition-level overrides could not be
 /// installed for later failures.
 ///
-/// Called at each `classify_hedge_result` site in [`execute_hedged`] to
+/// Called at each post-threshold classification site in [`execute_hedged`] to
 /// accumulate the first non-`None` id observed across either leg, which
 /// is then surfaced via
-/// [`HedgedRaceResult::BothTransient::partition_key_range_id`] for the
+/// [`TransientHedgeRace::partition_key_range_id`] for the
 /// caller to write back into `retry_state` before the loop re-enters.
 fn pk_range_id_from_result(
     result: &crate::error::Result<TransportResult>,
@@ -3644,10 +3595,11 @@ fn pk_range_id_from_result(
 fn finalize_hedge_attempt(
     result: Box<TransportResult>,
     diagnostics: DiagnosticsContextBuilder,
+    query_wire_range: Option<&str>,
 ) -> crate::error::Result<CosmosResponse> {
     match result.outcome {
-        outcome @ TransportOutcome::Success { .. } => {
-            build_cosmos_response(Box::new(TransportResult { outcome }), diagnostics, false)
+        TransportOutcome::Success { .. } => {
+            build_cosmos_response(result, diagnostics, false, query_wire_range)
         }
         TransportOutcome::HttpError {
             status,
@@ -3662,6 +3614,12 @@ fn finalize_hedge_attempt(
                 sub_status = ?status.sub_status(),
                 "non-retriable http error in hedging attempt",
             );
+            let mut diagnostics = diagnostics;
+            if status.is_partition_topology_change() {
+                // The last recorded request can belong to the cancelled or
+                // transient partner, not to the leg whose 410 we return.
+                diagnostics.set_operation_status(status.status_code(), status.sub_status());
+            }
             let diagnostics_ctx = Arc::new(diagnostics.complete());
             let base = build_service_error(&status, &cosmos_headers, &body);
             Err(crate::error::CosmosErrorBuilder::from_error(base)
@@ -3730,6 +3688,7 @@ fn finalize_hedge_attempt(
 fn maybe_upgrade_to_hedge<'a>(
     action: OperationAction,
     operation: &CosmosOperation,
+    overrides: &OperationOverrides,
     options: &OperationOptionsView<'_>,
     account_state: &AccountEndpointState,
     cross_region_hedging_disabled: bool,
@@ -3756,6 +3715,7 @@ fn maybe_upgrade_to_hedge<'a>(
 
     match evaluate_hedge_eligibility(
         operation,
+        overrides,
         options,
         account_state,
         primary,
@@ -4201,11 +4161,8 @@ fn deadline_elapsed(deadline: Option<Instant>) -> bool {
 ///   produce so STAGE 7 remains the canonical translation point.
 /// - [`HedgedRaceResult::BothTransient`] — both legs returned transient
 ///   outcomes **and** the deadline has not elapsed. The operation
-///   pipeline must consume the two regions used in the race against
-///   [`OperationRetryState::failover_retry_count`] (incrementing by 2)
-///   and re-enter the loop against the remaining regions. If the budget
-///   is exhausted, `last_error` is surfaced as the operation's terminal
-///   error.
+///   pipeline uses the session budget when both regions lack the requested
+///   query session. Otherwise it charges the two regions to failover.
 ///
 /// Without this loop-fallback the hedge-eligible code path would be
 /// strictly *less* resilient than the non-hedged path in multi-region
@@ -4227,37 +4184,65 @@ pub(crate) enum HedgedRaceResult {
     /// directly to the caller.
     Terminal(crate::error::Result<CosmosResponse>),
 
-    /// Both legs returned `Transient` outcomes without the deadline
-    /// firing. The caller must:
-    ///
-    /// 1. Increment `failover_retry_count` by 2 (the race consumed two
-    ///    regions).
-    /// 2. If the budget is exhausted, return `last_error` as the
-    ///    operation's terminal error.
-    /// 3. Otherwise advance the [`LocationIndex`] past the two consumed
-    ///    regions and `continue` the operation loop.
-    ///
-    /// `primary_region` / `secondary_region` are surfaced via tracing.
-    /// `partition_key_range_id` and `observed_session_unavailable` carry
-    /// state the race observed that the fallback folds back into
-    /// `retry_state` before re-entering.
-    ///
-    /// `strategy_config` and the `*_for_diag` regions are carried so the
-    /// fallback can stamp `HedgeDiagnostics::both_transient` only when the
-    /// failover budget is exhausted (the terminal outcome). They are not
-    /// stamped on the non-terminal path, where a later successful retry
-    /// would otherwise carry a misleading `terminal_state = BothTransient`.
-    BothTransient {
-        primary_region: Option<Region>,
-        secondary_region: Option<Region>,
-        strategy_config: HedgingStrategyConfig,
-        primary_region_for_diag: Region,
-        secondary_region_for_diag: Region,
-        last_error: crate::error::CosmosError,
-        diagnostics: DiagnosticsContextBuilder,
-        partition_key_range_id: Option<PartitionKeyRangeId>,
-        observed_session_unavailable: bool,
-    },
+    BothTransient(TransientHedgeRace),
+}
+
+#[derive(Debug)]
+pub(crate) struct TransientHedgeRace {
+    primary_region: Option<Region>,
+    secondary_region: Option<Region>,
+    strategy_config: HedgingStrategyConfig,
+    primary_region_for_diag: Region,
+    secondary_region_for_diag: Region,
+    last_error: crate::error::CosmosError,
+    diagnostics: DiagnosticsContextBuilder,
+    partition_key_range_id: Option<PartitionKeyRangeId>,
+    observed_session_unavailable: bool,
+}
+
+impl TransientHedgeRace {
+    /// Resumes the ordinary operation loop without starting another hedge.
+    fn resume(
+        self,
+        state: &mut OperationRetryState,
+        location: &LocationSnapshot,
+        store: &LocationStateStore,
+        operation: &CosmosOperation,
+        primary_endpoint: &CosmosEndpoint,
+    ) -> crate::error::Result<DiagnosticsContextBuilder> {
+        if state.partition_key_range_id.is_none() {
+            state.partition_key_range_id = self.partition_key_range_id;
+        }
+        let retry = if self.last_error.status().is_read_session_not_available() {
+            // Both query legs reported session lag. Advance once, independently of failover.
+            if let Some(next) = build_session_retry_state(state) {
+                advance_to_next_attempt(state, next, store, operation, primary_endpoint);
+                Ok(())
+            } else {
+                Err(self.last_error)
+            }
+        } else {
+            propagate_hedge_session_unavailable(state, self.observed_session_unavailable);
+            try_advance_after_both_transient(
+                state,
+                location,
+                operation.is_read_only(),
+                self.primary_region.as_ref(),
+                self.secondary_region.as_ref(),
+                self.last_error,
+            )
+        };
+        match retry {
+            Ok(()) => Ok(self.diagnostics),
+            Err(error) => Err(both_transient_budget_error(
+                error,
+                self.diagnostics,
+                self.strategy_config,
+                self.primary_region_for_diag,
+                self.secondary_region_for_diag,
+            )),
+        }
+    }
 }
 
 /// Applies one hedge leg's `LocationEffect`s to the shared
@@ -4399,7 +4384,11 @@ async fn execute_hedged(
     // replication-lag race where a not-yet-consistent secondary returns 404/409
     // before a slow-but-good primary). Data-plane hedging keeps first-Final-wins.
     // The metadata pipeline is the only place the two metadata read pairs run.
-    let metadata_primary_authoritative = ctx.pipeline_type.is_metadata();
+    let policy = HedgeRacePolicy::for_operation(ctx.operation, ctx.overrides, ctx.pipeline_type);
+    let query_wire_range = match policy {
+        HedgeRacePolicy::RangeQueryPage => ctx.overrides.partition_key_range_id.as_deref(),
+        _ => None,
+    };
 
     tracing::debug!(
         activity_id = %ctx.activity_id,
@@ -4496,8 +4485,8 @@ async fn execute_hedged(
         Either::Left(((result, diag), _timer)) => {
             // Primary resolved before either timer. Short-circuiting
             // the secondary launch is only safe when the primary's
-            // outcome is **final** (HTTP success or application-classified
-            // error per `CosmosStatus::is_final_result`). A *retriable* outcome
+            // outcome is **final** (including a range page's topology change,
+            // which dataflow must handle). A *retriable* outcome
             // (5xx / 429 / 408 / 410 / 404-1002 / 403-with-sub /
             // transport error / deadline) must still race against the
             // secondary so a healthy alternate region can win —
@@ -4506,7 +4495,7 @@ async fn execute_hedged(
             // performed without the hedge upgrade.
             let primary_was_final = matches!(
                 &result,
-                Ok(tr) if result_is_final(tr),
+                Ok(tr) if policy.result_is_final(tr),
             );
             if primary_was_final {
                 // Zero-overhead happy path — no secondary attempt is
@@ -4545,18 +4534,19 @@ async fn execute_hedged(
                 // though the response now carries the resolved range.
                 let pk_range_id_for_feedback =
                     pk_range_id_from_result(&result).or_else(|| ctx.partition_key_range_id.clone());
+                let tr = result.expect("Ok by primary_was_final guard");
                 record_hedge_outcome(
                     ctx.location_state_store,
                     HedgeOutcome::PrimaryWin,
+                    &tr,
                     pk_range_id_for_feedback.as_ref(),
                     primary_region.as_ref(),
                 );
-                // result is Ok by the `primary_was_final` guard above.
-                let tr = result.expect("Ok by primary_was_final guard");
                 capture_session_token_for_winner(ctx, &tr);
                 return HedgedRaceResult::Terminal(finalize_hedge_attempt(
                     Box::new(tr),
                     parent_diagnostics,
+                    query_wire_range,
                 ));
             }
             // Primary resolved pre-threshold but transient (or `Err`). Do
@@ -4692,7 +4682,7 @@ async fn execute_hedged(
         (result, diag)
             if result.as_ref().is_ok_and(|throttle| {
                 is_pk_range_throttle(ctx.operation, throttle)
-                    && (!result_is_final(throttle) || !primary_first)
+                    && (!policy.result_is_final(throttle) || !primary_first)
             }) =>
         {
             apply_hedge_leg_effects(
@@ -4739,7 +4729,7 @@ async fn execute_hedged(
             if partner.as_ref().is_some_and(|(result, _)| {
                 result.as_ref().is_ok_and(|result| {
                     is_pk_range_throttle(ctx.operation, result)
-                        && (result_is_final(&throttle) || result_is_final(result))
+                        && (policy.result_is_final(&throttle) || policy.result_is_final(result))
                 })
             }) {
                 let (Ok(partner), partner_diag) = partner.expect("throttled partner completed")
@@ -4761,12 +4751,13 @@ async fn execute_hedged(
                     finalize_hedge_attempt(
                         Box::new(if primary_first { throttle } else { partner }),
                         parent_diagnostics,
+                        query_wire_range,
                     )
                 });
             }
             if partner.as_ref().is_none_or(|(result, _)| {
                 result.as_ref().is_ok_and(|result| {
-                    is_pk_range_throttle(ctx.operation, result) && !result_is_final(result)
+                    is_pk_range_throttle(ctx.operation, result) && !policy.result_is_final(result)
                 })
             }) {
                 parent_diagnostics.merge_hedge_attempt(diag);
@@ -4786,7 +4777,7 @@ async fn execute_hedged(
                     else {
                         unreachable!("throttle is an HTTP error");
                     };
-                    return HedgedRaceResult::BothTransient {
+                    return HedgedRaceResult::BothTransient(TransientHedgeRace {
                         primary_region,
                         secondary_region,
                         strategy_config,
@@ -4796,7 +4787,7 @@ async fn execute_hedged(
                         diagnostics: parent_diagnostics,
                         partition_key_range_id: None,
                         observed_session_unavailable: false,
-                    };
+                    });
                 }
                 parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
                     strategy_config,
@@ -4807,7 +4798,7 @@ async fn execute_hedged(
                 return HedgedRaceResult::Terminal(if deadline_elapsed(ctx.deadline) {
                     Err(application_cancelled_error(parent_diagnostics))
                 } else {
-                    finalize_hedge_attempt(Box::new(throttle), parent_diagnostics)
+                    finalize_hedge_attempt(Box::new(throttle), parent_diagnostics, query_wire_range)
                 });
             }
             parent_diagnostics.merge_hedge_attempt(diag);
@@ -4846,7 +4837,7 @@ async fn execute_hedged(
                 )
                 .await;
             }
-            match classify_secondary_hedge_result(primary_result, false, false) {
+            match policy.classify(primary_result) {
                 HedgeClass::Final(tr) => {
                     // Primary won post-threshold; drop secondary.
                     parent_diagnostics.set_hedge_diagnostics(
@@ -4878,15 +4869,20 @@ async fn execute_hedged(
                     record_hedge_outcome(
                         ctx.location_state_store,
                         HedgeOutcome::PrimaryWin,
+                        &tr,
                         captured_pk_range_id
                             .as_ref()
                             .or(ctx.partition_key_range_id.as_ref()),
                         primary_region.as_ref(),
                     );
                     capture_session_token_for_winner(ctx, &tr);
-                    HedgedRaceResult::Terminal(finalize_hedge_attempt(tr, parent_diagnostics))
+                    HedgedRaceResult::Terminal(finalize_hedge_attempt(
+                        tr,
+                        parent_diagnostics,
+                        query_wire_range,
+                    ))
                 }
-                HedgeClass::Transient => {
+                HedgeClass::Transient(primary_error) => {
                     // Primary transient — wait for secondary (observing deadline).
                     let Some((secondary_result, secondary_diag)) =
                         await_attempt_or_deadline_harvest(
@@ -4934,11 +4930,7 @@ async fn execute_hedged(
                         )
                         .await;
                     }
-                    match classify_secondary_hedge_result(
-                        secondary_result,
-                        metadata_primary_authoritative,
-                        hub_only_read,
-                    ) {
+                    match policy.classify_secondary(secondary_result, hub_only_read) {
                         HedgeClass::Final(tr) => {
                             parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::hedge_won(
                                 strategy_config,
@@ -4958,6 +4950,7 @@ async fn execute_hedged(
                             record_hedge_outcome(
                                 ctx.location_state_store,
                                 HedgeOutcome::AlternateWin,
+                                &tr,
                                 captured_pk_range_id
                                     .as_ref()
                                     .or(ctx.partition_key_range_id.as_ref()),
@@ -4977,9 +4970,10 @@ async fn execute_hedged(
                             HedgedRaceResult::Terminal(finalize_hedge_attempt(
                                 tr,
                                 parent_diagnostics,
+                                query_wire_range,
                             ))
                         }
-                        HedgeClass::Transient => {
+                        HedgeClass::Transient(secondary_error) => {
                             // Both legs transient. Delegate to the helper
                             // so the diagnostics-attachment + tracing +
                             // outcome classification stay in one place.
@@ -4998,6 +4992,7 @@ async fn execute_hedged(
                                 parent_diagnostics,
                                 captured_pk_range_id,
                                 race_observed_session_unavailable,
+                                query_page_recovery_error(primary_error, secondary_error),
                             )
                         }
                     }
@@ -5023,11 +5018,7 @@ async fn execute_hedged(
                 )
                 .await;
             }
-            match classify_secondary_hedge_result(
-                secondary_result,
-                metadata_primary_authoritative,
-                hub_only_read,
-            ) {
+            match policy.classify_secondary(secondary_result, hub_only_read) {
                 HedgeClass::Final(tr) => {
                     parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::hedge_won(
                         strategy_config,
@@ -5056,6 +5047,7 @@ async fn execute_hedged(
                     record_hedge_outcome(
                         ctx.location_state_store,
                         HedgeOutcome::AlternateWin,
+                        &tr,
                         captured_pk_range_id
                             .as_ref()
                             .or(ctx.partition_key_range_id.as_ref()),
@@ -5072,9 +5064,13 @@ async fn execute_hedged(
                             .or(ctx.partition_key_range_id.as_ref()),
                     )
                     .await;
-                    HedgedRaceResult::Terminal(finalize_hedge_attempt(tr, parent_diagnostics))
+                    HedgedRaceResult::Terminal(finalize_hedge_attempt(
+                        tr,
+                        parent_diagnostics,
+                        query_wire_range,
+                    ))
                 }
-                HedgeClass::Transient => {
+                HedgeClass::Transient(secondary_error) => {
                     // Secondary transient — wait for primary (observing deadline).
                     let Some((primary_result, primary_diag)) = await_attempt_or_deadline_harvest(
                         primary_remaining,
@@ -5119,7 +5115,7 @@ async fn execute_hedged(
                         )
                         .await;
                     }
-                    match classify_secondary_hedge_result(primary_result, false, false) {
+                    match policy.classify(primary_result) {
                         HedgeClass::Final(tr) => {
                             parent_diagnostics.set_hedge_diagnostics(
                                 HedgeDiagnostics::primary_won_after_hedge(
@@ -5141,6 +5137,7 @@ async fn execute_hedged(
                             record_hedge_outcome(
                                 ctx.location_state_store,
                                 HedgeOutcome::PrimaryWin,
+                                &tr,
                                 captured_pk_range_id
                                     .as_ref()
                                     .or(ctx.partition_key_range_id.as_ref()),
@@ -5150,9 +5147,10 @@ async fn execute_hedged(
                             HedgedRaceResult::Terminal(finalize_hedge_attempt(
                                 tr,
                                 parent_diagnostics,
+                                query_wire_range,
                             ))
                         }
-                        HedgeClass::Transient => {
+                        HedgeClass::Transient(primary_error) => {
                             // Both legs transient. Same loop-fallback
                             // semantics as the symmetric Either::Left arm
                             // — see [`finalize_both_transient`].
@@ -5167,6 +5165,7 @@ async fn execute_hedged(
                                 parent_diagnostics,
                                 captured_pk_range_id,
                                 race_observed_session_unavailable,
+                                query_page_recovery_error(primary_error, secondary_error),
                             )
                         }
                     }
@@ -5252,6 +5251,25 @@ fn transient_outcome_error(
         .build()
 }
 
+/// A stale name is actionable from either leg; session retry requires agreement from both.
+fn query_page_recovery_error(
+    primary: Option<crate::error::CosmosError>,
+    secondary: Option<crate::error::CosmosError>,
+) -> Option<crate::error::CosmosError> {
+    match (primary, secondary) {
+        (Some(p), Some(s))
+            if p.status().is_read_session_not_available()
+                && s.status().is_read_session_not_available() =>
+        {
+            Some(p)
+        }
+        (p, s) => p
+            .into_iter()
+            .chain(s)
+            .find(|e| e.status() == crate::error::status_codes::NAME_CACHE_STALE),
+    }
+}
+
 /// Centralizes the diagnostics attachment, structured tracing, and
 /// outcome classification for the **both-legs-transient** terminal
 /// state of [`execute_hedged`]'s Stage 4 race.
@@ -5280,11 +5298,7 @@ fn transient_outcome_error(
 /// loop's write-back contract (see the variant docs).
 #[allow(
     clippy::too_many_arguments,
-    reason = "All ten values come from `execute_hedged`'s state and \
-              are passed through to a single helper call site. Bundling \
-              them into a struct would add an indirection without \
-              improving readability — the two-region pairing (raw / \
-              for-diag) is intentional and explicit at the call site."
+    reason = "Both completion orders finalize the same race state and regional diagnostics."
 )]
 fn finalize_both_transient(
     activity_id: &ActivityId,
@@ -5297,6 +5311,7 @@ fn finalize_both_transient(
     mut parent_diagnostics: DiagnosticsContextBuilder,
     partition_key_range_id: Option<PartitionKeyRangeId>,
     observed_session_unavailable: bool,
+    recovery_error: Option<crate::error::CosmosError>,
 ) -> HedgedRaceResult {
     let deadline_was_elapsed = deadline_elapsed(deadline);
     tracing::warn!(
@@ -5335,8 +5350,10 @@ fn finalize_both_transient(
             observed_session_unavailable,
             "execute_hedged: both legs transient; bubbling up for failover-loop fallback",
         );
-        HedgedRaceResult::BothTransient {
-            last_error: transient_outcome_error(primary_region.as_ref(), secondary_region.as_ref()),
+        HedgedRaceResult::BothTransient(TransientHedgeRace {
+            last_error: recovery_error.unwrap_or_else(|| {
+                transient_outcome_error(primary_region.as_ref(), secondary_region.as_ref())
+            }),
             primary_region,
             secondary_region,
             strategy_config,
@@ -5345,8 +5362,26 @@ fn finalize_both_transient(
             diagnostics: parent_diagnostics,
             partition_key_range_id,
             observed_session_unavailable,
-        }
+        })
     }
+}
+
+/// The selected error can be from either leg, not necessarily the last recorded attempt.
+fn both_transient_budget_error(
+    error: crate::error::CosmosError,
+    mut diagnostics: DiagnosticsContextBuilder,
+    strategy: HedgingStrategyConfig,
+    primary: Region,
+    secondary: Region,
+) -> crate::error::CosmosError {
+    let status = error.status();
+    diagnostics.set_operation_status(status.status_code(), status.sub_status());
+    diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
+        strategy, primary, secondary, false,
+    ));
+    crate::error::CosmosErrorBuilder::from_error(error)
+        .with_diagnostics(Arc::new(diagnostics.complete()))
+        .build()
 }
 
 /// Handles the [`HedgedRaceResult::BothTransient`] outcome of
@@ -5515,13 +5550,13 @@ mod tests {
     use super::{
         build_transport_request, container_recreation_retry_eligible,
         partition_key_range_id_from_overrides, prepare_session_token_for_attempt,
-        resolve_session_token_for_attempt, AttemptSessionToken, OperationOverrides,
-        TransportRequestContext,
+        resolve_session_token_for_attempt, AttemptSessionToken, HedgeRacePolicy,
+        OperationOverrides, TransportRequestContext,
     };
-    #[cfg(feature = "fault_injection")]
-    use crate::options::Region;
     use crate::{
-        diagnostics::ExecutionContext,
+        diagnostics::{
+            ExecutionContext, PipelineKind, TransportHttpVersion, TransportKind, TransportSecurity,
+        },
         driver::{
             cache::ContainerRoutingMap,
             pipeline::components::RoutingDecision,
@@ -5537,7 +5572,7 @@ mod tests {
             DefaultConsistencyLevel, EffectivePartitionKey, FeedRange, ItemReference, PartitionKey,
             PartitionKeyDefinition, PartitionKeyValue, SessionToken, SystemProperties,
         },
-        options::{PriorityLevel, ReadConsistencyStrategy, ResolvedThroughputControl},
+        options::{PriorityLevel, ReadConsistencyStrategy, Region, ResolvedThroughputControl},
         pipeline::transport::{
             cosmos_transport_client::HttpRequest, types::TransportMode,
             wrap_request_for_gateway_v2, EndpointKey, GatewayV2Headers,
@@ -12750,7 +12785,7 @@ mod tests {
     fn classify_hedge_result_success_is_final() {
         let tr = http_result(200, None);
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12760,7 +12795,7 @@ mod tests {
         // 409 is a final HTTP error — terminates hedging.
         let tr = http_result(409, None);
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12770,9 +12805,153 @@ mod tests {
         // 503 ServiceUnavailable is transient — keeps the other side racing.
         let tr = http_result(503, None);
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
+            super::HedgeClass::Transient(None)
         ));
+    }
+
+    #[test]
+    fn stale_name_is_only_retained_for_physical_query_pages() {
+        for policy in [HedgeRacePolicy::Standard, HedgeRacePolicy::Metadata] {
+            assert!(matches!(
+                policy.classify(Ok(http_result(410, Some(1000)))),
+                super::HedgeClass::Transient(None)
+            ));
+        }
+        for secondary in [false, true] {
+            let result = Ok(http_result(410, Some(1000)));
+            let class = if secondary {
+                HedgeRacePolicy::RangeQueryPage.classify_secondary(result, false)
+            } else {
+                HedgeRacePolicy::RangeQueryPage.classify(result)
+            };
+            let super::HedgeClass::Transient(Some(error)) = class else {
+                panic!("a stale name must leave the partner eligible to win");
+            };
+            assert_eq!(error.status(), crate::error::status_codes::NAME_CACHE_STALE);
+        }
+    }
+
+    #[test]
+    fn query_session_retry_requires_two_session_misses() {
+        use crate::error::status_codes::{NAME_CACHE_STALE, READ_SESSION_NOT_AVAILABLE};
+
+        let error = |status| {
+            crate::error::CosmosError::builder()
+                .with_status(status)
+                .build()
+        };
+        for (primary, secondary, expected) in [
+            (
+                Some(READ_SESSION_NOT_AVAILABLE),
+                Some(READ_SESSION_NOT_AVAILABLE),
+                Some(READ_SESSION_NOT_AVAILABLE),
+            ),
+            (Some(READ_SESSION_NOT_AVAILABLE), None, None),
+            (None, Some(READ_SESSION_NOT_AVAILABLE), None),
+            (
+                Some(NAME_CACHE_STALE),
+                Some(READ_SESSION_NOT_AVAILABLE),
+                Some(NAME_CACHE_STALE),
+            ),
+            (
+                Some(READ_SESSION_NOT_AVAILABLE),
+                Some(NAME_CACHE_STALE),
+                Some(NAME_CACHE_STALE),
+            ),
+        ] {
+            assert_eq!(
+                super::query_page_recovery_error(primary.map(error), secondary.map(error))
+                    .map(|e| e.status()),
+                expected
+            );
+        }
+        for policy in [HedgeRacePolicy::Standard, HedgeRacePolicy::Metadata] {
+            assert!(matches!(
+                policy.classify(Ok(http_result(404, Some(1002)))),
+                super::HedgeClass::Transient(None)
+            ));
+        }
+    }
+
+    #[test]
+    fn topology_410_is_final_only_for_a_wire_range_targeted_document_query() {
+        let query = CosmosOperation::query_items(test_container(), Some(FeedRange::full()));
+        let item = ItemReference::from_name(&test_container(), PartitionKey::from("pk"), "doc");
+        let read = CosmosOperation::read_item(item);
+        let offers = CosmosOperation::query_offers(test_account());
+        let wire_range = OperationOverrides {
+            partition_key_range_id: Some("7".into()),
+            ..Default::default()
+        };
+        let logical = OperationOverrides {
+            resolved_partition_key_range_id: Some("7".into()),
+            logical_partition_key_target: true,
+            ..Default::default()
+        };
+        let topology = http_result(410, Some(1002));
+        for (operation, overrides, expected) in [
+            (&query, &wire_range, true),
+            (&query, &logical, false),
+            (&query, &OperationOverrides::default(), false),
+            (&read, &wire_range, false),
+            (&offers, &wire_range, false),
+        ] {
+            let policy = HedgeRacePolicy::for_operation(
+                operation,
+                overrides,
+                super::PipelineKind::DataPlane,
+            );
+            assert_eq!(policy.result_is_final(&topology), expected);
+        }
+    }
+
+    #[test]
+    fn range_query_page_topology_from_either_leg_preserves_the_service_error() {
+        let policy = HedgeRacePolicy::RangeQueryPage;
+        for substatus in [1002, 1007, 1008] {
+            for primary_topology in [true, false] {
+                // A transient partner, if observed first, must not take the
+                // both-transient path once the other leg reports a stale range.
+                for transient in [
+                    http_result(404, Some(1002)),
+                    http_result(503, None),
+                    http_result(410, Some(1000)),
+                ] {
+                    let partner = if primary_topology {
+                        policy.classify_secondary(Ok(transient), true)
+                    } else {
+                        policy.classify(Ok(transient))
+                    };
+                    assert!(matches!(partner, super::HedgeClass::Transient(_)));
+                }
+                let status = crate::models::CosmosStatus::new(azure_core::http::StatusCode::Gone)
+                    .with_sub_status(substatus);
+                let topology = super::TransportResult::from_http_response(
+                    status,
+                    CosmosResponseHeaders {
+                        partition_key_range_id: Some("7".into()),
+                        ..Default::default()
+                    },
+                    b"retired physical range".to_vec(),
+                );
+                let selected = if primary_topology {
+                    policy.classify(Ok(topology))
+                } else {
+                    policy.classify_secondary(Ok(topology), true)
+                };
+                let super::HedgeClass::Final(result) = selected else {
+                    panic!("a topology response must terminate the page race immediately");
+                };
+                let err = super::finalize_hedge_attempt(result, test_diagnostics(), Some("7"))
+                    .unwrap_err();
+                assert_eq!(err.status(), status);
+                assert_eq!(err.diagnostics().unwrap().effective_status(), Some(status));
+                let headers = err.response().unwrap().headers();
+                assert_eq!(headers.partition_key_range_id.as_deref(), Some("7"));
+                assert!(err.to_string().contains("retired physical range"));
+            }
+        }
     }
 
     // ── classify_secondary_hedge_result (metadata primary-authoritative) ──
@@ -12783,8 +12962,8 @@ mod tests {
         // must NOT win — downgraded to Transient so the primary is awaited.
         let tr = http_result(404, None);
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(tr), true, false),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Metadata.classify_secondary(Ok(tr), false),
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -12793,7 +12972,7 @@ mod tests {
         // Data-plane (primary_authoritative = false) keeps first-Final-wins.
         let tr = http_result(404, None);
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(tr), false, false),
+            HedgeRacePolicy::Standard.classify_secondary(Ok(tr), false),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12804,7 +12983,7 @@ mod tests {
         // (the latency benefit).
         let tr = http_result(200, None);
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(tr), true, false),
+            HedgeRacePolicy::Metadata.classify_secondary(Ok(tr), false),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12813,24 +12992,24 @@ mod tests {
     fn secondary_transient_stays_transient_when_metadata() {
         let tr = http_result(503, None);
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(tr), true, false),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Metadata.classify_secondary(Ok(tr), false),
+            super::HedgeClass::Transient(None)
         ));
     }
 
     #[test]
     fn secondary_write_forbidden_keeps_racing_only_on_hub_only_read() {
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(http_result(403, Some(3))), false, true),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify_secondary(Ok(http_result(403, Some(3))), true),
+            super::HedgeClass::Transient(None)
         ));
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(http_result(403, Some(3))), false, false),
+            HedgeRacePolicy::Standard.classify_secondary(Ok(http_result(403, Some(3))), false),
             super::HedgeClass::Final(_)
         ));
         // Only 403/3 means "not the hub"; other 403s stay final on a hub-only read.
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(http_result(403, Some(5))), false, true),
+            HedgeRacePolicy::Standard.classify_secondary(Ok(http_result(403, Some(5))), true),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12987,8 +13166,8 @@ mod tests {
         // 404/1002 ReadSessionNotAvailable is retriable.
         let tr = http_result(404, Some(1002));
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -12997,8 +13176,8 @@ mod tests {
         let tr =
             super::TransportResult::deadline_exceeded(crate::diagnostics::RequestSentStatus::Sent);
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -13008,8 +13187,8 @@ mod tests {
             .with_message("synthetic build error")
             .build();
         assert!(matches!(
-            super::classify_hedge_result(Err(err)),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify(Err(err)),
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -13028,19 +13207,19 @@ mod tests {
     #[test]
     fn result_is_final_success_is_true() {
         let tr = http_result(200, None);
-        assert!(super::result_is_final(&tr));
+        assert!(HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
     fn result_is_final_409_conflict_is_true() {
         let tr = http_result(409, None);
-        assert!(super::result_is_final(&tr));
+        assert!(HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
     fn result_is_final_503_is_false() {
         let tr = http_result(503, None);
-        assert!(!super::result_is_final(&tr));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
@@ -13049,31 +13228,32 @@ mod tests {
         // pre-threshold branch must NOT record PrimaryWin (per the
         // c328cf50 over-correction).
         let tr = http_result(404, Some(1002));
-        assert!(!super::result_is_final(&tr));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
     fn result_is_final_deadline_exceeded_is_false() {
         let tr =
             super::TransportResult::deadline_exceeded(crate::diagnostics::RequestSentStatus::Sent);
-        assert!(!super::result_is_final(&tr));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
     fn result_is_final_429_ru_budget_and_hot_partition_are_final() {
         // RU-budget / hot-partition throttles cannot be relieved by racing a
         // second region, so they short-circuit the race.
-        assert!(super::result_is_final(&http_result(429, Some(3200)))); // RU_BUDGET_EXCEEDED
-        assert!(super::result_is_final(&http_result(429, Some(3210)))); // RU_BUDGET_EXCEEDED_FOR_MASTER
-        assert!(super::result_is_final(&http_result(429, Some(3214)))); // HOT_PARTITION_KEY_THROTTLED
+        assert!(HedgeRacePolicy::Standard.result_is_final(&http_result(429, Some(3200)))); // RU_BUDGET_EXCEEDED
+        assert!(HedgeRacePolicy::Standard.result_is_final(&http_result(429, Some(3210)))); // RU_BUDGET_EXCEEDED_FOR_MASTER
+        assert!(HedgeRacePolicy::Standard.result_is_final(&http_result(429, Some(3214))));
+        // HOT_PARTITION_KEY_THROTTLED
     }
 
     #[test]
     fn result_is_final_429_generic_and_3092_are_transient() {
         // A generic 429 and the transient-capacity 3092 sub-status keep the
         // other leg racing — another region may have spare capacity.
-        assert!(!super::result_is_final(&http_result(429, None)));
-        assert!(!super::result_is_final(&http_result(429, Some(3092))));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&http_result(429, None)));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&http_result(429, Some(3092))));
     }
 
     /// Cross-check: every `Ok(tr)` shape that `classify_hedge_result`
@@ -13102,9 +13282,9 @@ mod tests {
             super::TransportResult::deadline_exceeded(crate::diagnostics::RequestSentStatus::Sent),
         ];
         for tr in cases {
-            let by_peek = super::result_is_final(&tr);
+            let by_peek = HedgeRacePolicy::Standard.result_is_final(&tr);
             let by_classify = matches!(
-                super::classify_hedge_result(Ok(tr)),
+                HedgeRacePolicy::Standard.classify(Ok(tr)),
                 super::HedgeClass::Final(_)
             );
             assert_eq!(
@@ -13117,10 +13297,52 @@ mod tests {
     // ── finalize_hedge_attempt (Part 4b) ──────────────────────────────
 
     #[test]
+    fn successful_leaf_marks_the_raw_attempt_before_aggregation() {
+        let endpoint = CosmosEndpoint::regional(
+            Region::WEST_US_2,
+            Url::parse("https://acct.example/").unwrap(),
+        );
+        for (target, returned, expected) in [
+            (Some("7"), Some("8"), Some("8")),
+            (Some("7"), None, Some("7")),
+            (None, Some("8"), None),
+        ] {
+            let mut parent = test_diagnostics();
+            let mut primary = parent.clone_for_hedge_attempt();
+            let handle = primary.start_request(
+                ExecutionContext::Initial,
+                PipelineKind::DataPlane,
+                TransportSecurity::Secure,
+                TransportKind::Gateway,
+                TransportHttpVersion::Http2,
+                &endpoint,
+            );
+            let headers = CosmosResponseHeaders {
+                partition_key_range_id: returned.map(str::to_owned),
+                ..Default::default()
+            };
+            let status = crate::models::CosmosStatus::new(azure_core::http::StatusCode::Ok);
+            primary.record_response(handle, status.status_code(), &headers);
+            parent.merge_hedge_attempt(primary);
+            let tr = super::TransportResult::from_http_response(status, headers, Vec::new());
+            let response = super::finalize_hedge_attempt(Box::new(tr), parent, target).unwrap();
+            let diagnostics = response.diagnostics();
+            assert!(!diagnostics.hedging_started());
+            let attempt = serde_json::to_value(&diagnostics.requests()[0]).unwrap();
+            assert_eq!(attempt["partition_key_range_id"].as_str(), expected);
+            assert_eq!(
+                attempt["served_query_page"].as_bool(),
+                expected.map(|_| true)
+            );
+            assert_eq!(attempt["region"], Region::WEST_US_2.as_str());
+        }
+    }
+
+    #[test]
     fn finalize_hedge_attempt_http_error_returns_error_with_status() {
         let tr = Box::new(http_result(409, None));
         let diagnostics = test_diagnostics();
-        let err = super::finalize_hedge_attempt(tr, diagnostics)
+        let err = super::finalize_hedge_attempt(tr, diagnostics, None)
             .expect_err("409 should be surfaced as an error");
         assert_eq!(u16::from(err.status().status_code()), 409);
     }
@@ -13131,7 +13353,7 @@ mod tests {
             crate::diagnostics::RequestSentStatus::Sent,
         ));
         let diagnostics = test_diagnostics();
-        let err = super::finalize_hedge_attempt(tr, diagnostics)
+        let err = super::finalize_hedge_attempt(tr, diagnostics, None)
             .expect_err("deadline should produce an error");
         assert!(err.to_string().contains("deadline exceeded"));
     }
@@ -13760,15 +13982,17 @@ mod tests {
             test_diagnostics(),
             None,
             false,
+            None,
         );
 
-        let super::HedgedRaceResult::BothTransient {
+        let super::HedgedRaceResult::BothTransient(super::TransientHedgeRace {
             strategy_config: carried_strategy,
             primary_region_for_diag,
             secondary_region_for_diag,
-            mut diagnostics,
+            diagnostics,
+            last_error,
             ..
-        } = race
+        }) = race
         else {
             panic!("deadline-not-elapsed both-transient must return BothTransient");
         };
@@ -13780,16 +14004,19 @@ mod tests {
         assert_eq!(primary_region_for_diag, primary_for_diag);
         assert_eq!(secondary_region_for_diag, secondary_for_diag);
 
-        // Reproduce the budget-exhausted handler step: stamp the
-        // both-transient hedge result with `deadline_elapsed = false`
-        // (the budget, not the deadline, ended the race).
-        diagnostics.set_hedge_diagnostics(super::HedgeDiagnostics::both_transient(
+        let error = super::both_transient_budget_error(
+            last_error,
+            diagnostics,
             carried_strategy,
             primary_region_for_diag,
             secondary_region_for_diag,
-            false,
-        ));
-        let ctx = diagnostics.complete();
+        );
+        assert_eq!(
+            error.status(),
+            crate::error::status_codes::TRANSPORT_GENERATED_503
+        );
+        let ctx = error.diagnostics().unwrap();
+        assert_eq!(ctx.effective_status(), Some(error.status()));
 
         let hedge = ctx
             .hedge_diagnostics()

@@ -189,6 +189,27 @@ fn round_trip_state(state: PipelineNodeState, op: &CosmosOperation) -> PipelineN
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn unordered_query_has_one_leaf_in_flight() -> Result<()> {
+    let mut topology = MockTopologyProvider::new(vec![Ok(vec![
+        resolved("", "80", "pk-left")?,
+        resolved("80", "FF", "pk-right")?,
+    ])]);
+    let mut pipeline = build_sequential_drain(
+        &full_range_plan(),
+        &mut topology,
+        &cross_partition_query_operation(),
+        None,
+    )
+    .await?;
+    super::assert_serial_leaf_requests(
+        &mut pipeline,
+        [page_response(b"left", None), page_response(b"right", None)],
+    )
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rolling_query_checkpoints_cross_the_released_v1_codec_without_replay() -> Result<()> {
     for seed_v2 in [false, true] {
         let operation = cross_partition_query_operation();
