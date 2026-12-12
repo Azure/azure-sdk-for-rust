@@ -206,17 +206,22 @@ async fn recreate_and_seed(emulator: &InMemoryEmulatorHttpClient) {
     seed_at(emulator, GATEWAY_URL, ITEM_ID).await;
 }
 
-async fn seed_at(
+async fn seed_at(emulator: &InMemoryEmulatorHttpClient, gateway_url: &str, id: &str) {
+    seed_in_partition(emulator, gateway_url, id, PARTITION_KEY_VALUE).await;
+}
+
+async fn seed_in_partition(
     emulator: &InMemoryEmulatorHttpClient,
     gateway_url: &str,
     id: &str,
+    partition_key: &str,
 ) -> SessionToken {
     let request = create_item_request(
         gateway_url,
         DATABASE_NAME,
         CONTAINER_NAME,
-        &serde_json::json!({"id": id, "pk": PARTITION_KEY_VALUE, "value": 1}),
-        &serde_json::to_string(&[PARTITION_KEY_VALUE]).unwrap(),
+        &serde_json::json!({"id": id, "pk": partition_key, "value": 1}),
+        &serde_json::to_string(&[partition_key]).unwrap(),
         false,
     );
     let response = emulator.execute_request(&request).await.unwrap();
@@ -964,7 +969,13 @@ async fn generation_bound_plan(
     guard: PlanGuard,
 ) -> OperationPlan {
     if matches!(guard, PlanGuard::ExplicitSessionToken) {
-        let token = seed_at(&fixture.emulator, GATEWAY_URL, "old-session").await;
+        // Progress for the first query range avoids a topology refresh before the injected fault.
+        let token =
+            seed_in_partition(&fixture.emulator, GATEWAY_URL, "old-session", "seed-0").await;
+        assert!(
+            token.as_str().starts_with("0:"),
+            "expected a range-0 session token, got {token:?}"
+        );
         return fixture
             .plan(fixture.query().with_session_token(token), options, None)
             .await;
