@@ -15,10 +15,10 @@ use azure_core::{
 
 /// Fake server for [`KeyVaultOperationsClient`](crate::clients::KeyVaultOperationsClient).
 ///
-/// Implement the operations used by your test. Implement unused child server traits with an empty `impl`.
+/// Implement the operations and child server accessors used by your test.
 ///
 /// # Panics
-/// Default operation implementations call [`unimplemented!()`].
+/// Default operation and accessor implementations call [`unimplemented!()`].
 #[async_trait]
 pub trait KeyVaultOperationsServer: Send + Sync {
     /// Handles [`KeyVaultOperationsClient::list()`](crate::clients::KeyVaultOperationsClient::list).

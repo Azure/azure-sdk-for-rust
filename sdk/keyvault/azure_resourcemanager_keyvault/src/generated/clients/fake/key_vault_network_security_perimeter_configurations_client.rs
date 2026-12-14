@@ -69,10 +69,10 @@ pub(crate) fn capture_key_vault_network_security_perimeter_configurations_client
 }
 /// Fake server for [`KeyVaultNetworkSecurityPerimeterConfigurationsClient`](crate::clients::KeyVaultNetworkSecurityPerimeterConfigurationsClient).
 ///
-/// Implement the operations used by your test. Implement unused child server traits with an empty `impl`.
+/// Implement the operations and child server accessors used by your test.
 ///
 /// # Panics
-/// Default operation implementations call [`unimplemented!()`].
+/// Default operation and accessor implementations call [`unimplemented!()`].
 #[async_trait]
 pub trait KeyVaultNetworkSecurityPerimeterConfigurationsServer: Send + Sync {
     /// Handles [`KeyVaultNetworkSecurityPerimeterConfigurationsClient::get_configuration()`](crate::clients::KeyVaultNetworkSecurityPerimeterConfigurationsClient::get_configuration).

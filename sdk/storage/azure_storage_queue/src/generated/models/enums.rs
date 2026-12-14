@@ -15,7 +15,7 @@ pub enum GeoReplicationStatus {
     /// The geo replication is unavailable.
     Unavailable,
 
-    /// Any other value not defined in `GeoReplicationStatus`.
+    /// Any other value not defined in [`GeoReplicationStatus`].
     UnknownValue(String),
 }
 
@@ -200,6 +200,6 @@ pub enum StorageErrorCode {
     /// UnsupportedXmlNode
     UnsupportedXmlNode,
 
-    /// Any other value not defined in `StorageErrorCode`.
+    /// Any other value not defined in [`StorageErrorCode`].
     UnknownValue(String),
 }

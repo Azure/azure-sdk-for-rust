@@ -28,7 +28,10 @@ use crate::{
     cache::{AcquireFn, AutoRefreshingCache, RefreshableValue},
     generated::{
         clients::BlobClient,
-        models::{BlobClientGetLayoutOptions, BlobLayoutEndpoints, BlobLayoutRange},
+        models::{
+            BlobClientGetLayoutOptions, BlobClientGetLayoutResult, BlobLayoutEndpoints,
+            BlobLayoutRange,
+        },
     },
 };
 
@@ -240,7 +243,8 @@ fn parse_endpoint_authority(endpoint: &str) -> Option<(String, Option<u16>)> {
 /// Returns `Ok(Some(_))` when a non-empty layout is available; `Ok(None)` when the
 /// download should proceed normally without routing (no layout, HTTP 400, or 5xx);
 /// and `Err(_)` when the download must fail (HTTP 403/404/409/412, a transport
-/// error, or a response deserialization error).
+/// error, or a response deserialization error). HTTP 204 ends pagination without
+/// adding any ranges.
 ///
 /// The generated pager owns request construction, response handling, and
 /// continuation. Conditions supplied in `options` pin every page to one blob version.
@@ -256,7 +260,8 @@ pub(crate) async fn fetch_layout(
 
     while let Some(response) = pages.next().await {
         let response = match response {
-            Ok(response) => response,
+            Ok(BlobClientGetLayoutResult::Ok(response)) => response,
+            Ok(BlobClientGetLayoutResult::NoContent(_)) => break,
             Err(err) => return classify_layout_error(err),
         };
         let page = response.into_body().xml::<InternalBlobLayout>()?;
@@ -821,12 +826,8 @@ mod tests {
         );
     }
 
-    // This is a characterization test for the current emitter bug: 204 is an accepted
-    // success response, but the generated pager attempts to deserialize its empty body as XML.
-    // Once the emitter is fixed, this test should be changed to assert the corrected empty or
-    // optional result generated for a successful 204 response.
     #[tokio::test]
-    async fn generated_get_layout_fails_to_deserialize_valid_no_content_response() {
+    async fn fetch_layout_no_content_falls_back() {
         let mock: Arc<dyn HttpClient> = Arc::new(MockHttpClient::new(|_req| {
             async move {
                 Ok(AsyncRawResponse::from_bytes(
@@ -839,18 +840,14 @@ mod tests {
         }));
 
         let client = layout_client(mock);
-        let mut pages = client.get_layout(None).unwrap();
-
-        let error = pages
-            .next()
-            .await
-            .expect("the service returned one response")
-            .expect_err("HTTP 204 should expose the generated XML deserialization bug");
-
-        assert_eq!(*error.kind(), ErrorKind::DataConversion);
-        assert!(error
-            .to_string()
-            .contains("failed to deserialize the following xml"));
+        let layout = fetch_layout(
+            &client,
+            &Context::new(),
+            &BlobClientGetLayoutOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(layout.is_none());
     }
 
     #[tokio::test]

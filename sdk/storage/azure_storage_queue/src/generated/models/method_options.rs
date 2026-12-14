@@ -10,7 +10,7 @@ use azure_core::{
 };
 use std::collections::HashMap;
 
-/// Options to be passed to `QueueClient::clear()`
+/// Options to be passed to [`QueueClient::clear()`](crate::generated::clients::QueueClient::clear())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientClearOptions<'a> {
     /// Allows customization of the method call.
@@ -20,7 +20,7 @@ pub struct QueueClientClearOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::create()`
+/// Options to be passed to [`QueueClient::create()`](crate::generated::clients::QueueClient::create())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientCreateOptions<'a> {
     /// The metadata headers.
@@ -33,7 +33,7 @@ pub struct QueueClientCreateOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::delete_message()`
+/// Options to be passed to [`QueueClient::delete_message()`](crate::generated::clients::QueueClient::delete_message())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientDeleteMessageOptions<'a> {
     /// Allows customization of the method call.
@@ -43,7 +43,7 @@ pub struct QueueClientDeleteMessageOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::delete()`
+/// Options to be passed to [`QueueClient::delete()`](crate::generated::clients::QueueClient::delete())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientDeleteOptions<'a> {
     /// Allows customization of the method call.
@@ -53,7 +53,7 @@ pub struct QueueClientDeleteOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::get_access_policy()`
+/// Options to be passed to [`QueueClient::get_access_policy()`](crate::generated::clients::QueueClient::get_access_policy())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientGetAccessPolicyOptions<'a> {
     /// Allows customization of the method call.
@@ -63,7 +63,7 @@ pub struct QueueClientGetAccessPolicyOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::get_properties()`
+/// Options to be passed to [`QueueClient::get_properties()`](crate::generated::clients::QueueClient::get_properties())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientGetPropertiesOptions<'a> {
     /// Allows customization of the method call.
@@ -73,7 +73,7 @@ pub struct QueueClientGetPropertiesOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::peek_messages()`
+/// Options to be passed to [`QueueClient::peek_messages()`](crate::generated::clients::QueueClient::peek_messages())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientPeekMessagesOptions<'a> {
     /// Allows customization of the method call.
@@ -89,7 +89,7 @@ pub struct QueueClientPeekMessagesOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::receive_messages()`
+/// Options to be passed to [`QueueClient::receive_messages()`](crate::generated::clients::QueueClient::receive_messages())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientReceiveMessagesOptions<'a> {
     /// Allows customization of the method call.
@@ -110,7 +110,7 @@ pub struct QueueClientReceiveMessagesOptions<'a> {
     pub visibility_timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::send_message()`
+/// Options to be passed to [`QueueClient::send_message()`](crate::generated::clients::QueueClient::send_message())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientSendMessageOptions<'a> {
     /// Specifies the time-to-live interval for the message, in seconds.
@@ -132,7 +132,7 @@ pub struct QueueClientSendMessageOptions<'a> {
     pub visibility_timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::set_access_policy()`
+/// Options to be passed to [`QueueClient::set_access_policy()`](crate::generated::clients::QueueClient::set_access_policy())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientSetAccessPolicyOptions<'a> {
     /// Allows customization of the method call.
@@ -142,7 +142,7 @@ pub struct QueueClientSetAccessPolicyOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::set_metadata()`
+/// Options to be passed to [`QueueClient::set_metadata()`](crate::generated::clients::QueueClient::set_metadata())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientSetMetadataOptions<'a> {
     /// Allows customization of the method call.
@@ -152,7 +152,7 @@ pub struct QueueClientSetMetadataOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueClient::update_message()`
+/// Options to be passed to [`QueueClient::update_message()`](crate::generated::clients::QueueClient::update_message())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueClientUpdateMessageOptions<'a> {
     /// Allows customization of the method call.
@@ -166,7 +166,7 @@ pub struct QueueClientUpdateMessageOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueServiceClient::get_properties()`
+/// Options to be passed to [`QueueServiceClient::get_properties()`](crate::generated::clients::QueueServiceClient::get_properties())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueServiceClientGetPropertiesOptions<'a> {
     /// Allows customization of the method call.
@@ -176,7 +176,7 @@ pub struct QueueServiceClientGetPropertiesOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueServiceClient::get_statistics()`
+/// Options to be passed to [`QueueServiceClient::get_statistics()`](crate::generated::clients::QueueServiceClient::get_statistics())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueServiceClientGetStatisticsOptions<'a> {
     /// Allows customization of the method call.
@@ -186,7 +186,7 @@ pub struct QueueServiceClientGetStatisticsOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueServiceClient::get_user_delegation_key()`
+/// Options to be passed to [`QueueServiceClient::get_user_delegation_key()`](crate::generated::clients::QueueServiceClient::get_user_delegation_key())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueServiceClientGetUserDelegationKeyOptions<'a> {
     /// Allows customization of the method call.
@@ -196,7 +196,7 @@ pub struct QueueServiceClientGetUserDelegationKeyOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `QueueServiceClient::list_queues()`
+/// Options to be passed to [`QueueServiceClient::list_queues()`](crate::generated::clients::QueueServiceClient::list_queues())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueServiceClientListQueuesOptions<'a> {
     /// Specify to include additional, optional information.
@@ -223,7 +223,7 @@ pub struct QueueServiceClientListQueuesOptions<'a> {
 }
 
 impl QueueServiceClientListQueuesOptions<'_> {
-    /// Transforms this [`QueueServiceClientListQueuesOptions`] into a new `QueueServiceClientListQueuesOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`QueueServiceClientListQueuesOptions`] into a new [`QueueServiceClientListQueuesOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> QueueServiceClientListQueuesOptions<'static> {
         QueueServiceClientListQueuesOptions {
             include: self.include,
@@ -239,7 +239,7 @@ impl QueueServiceClientListQueuesOptions<'_> {
     }
 }
 
-/// Options to be passed to `QueueServiceClient::set_properties()`
+/// Options to be passed to [`QueueServiceClient::set_properties()`](crate::generated::clients::QueueServiceClient::set_properties())
 #[derive(Clone, Default, SafeDebug)]
 pub struct QueueServiceClientSetPropertiesOptions<'a> {
     /// Allows customization of the method call.

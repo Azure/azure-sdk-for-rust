@@ -31,6 +31,51 @@ const OPERATION: &str = "/operations/1";
 const REQUEST_ID: HeaderName = HeaderName::from_static("x-ms-client-request-id");
 
 #[tokio::test]
+async fn get_operations_decode_success_statuses() -> Result<()> {
+    let connection_path = format!("{VAULT}/privateEndpointConnections/connection");
+    let (client, pending) = scripted_client(vec![
+        step(Method::Get, HSM, StatusCode::Ok, br#"{"name":"hsm"}"#),
+        step(Method::Get, HSM, StatusCode::NoContent, b""),
+        step(
+            Method::Get,
+            &connection_path,
+            StatusCode::Ok,
+            br#"{"name":"connection"}"#,
+        ),
+        step(Method::Get, &connection_path, StatusCode::NoContent, b""),
+    ])?;
+
+    let hsms = client.get_key_vault_managed_hsms_client();
+    let models::KeyVaultManagedHsmsClientGetResult::Ok(response) =
+        hsms.get("group", "hsm", None).await?
+    else {
+        panic!("expected a Managed HSM response body");
+    };
+    assert_eq!(response.into_model()?.name.as_deref(), Some("hsm"));
+    assert!(matches!(
+        hsms.get("group", "hsm", None).await?,
+        models::KeyVaultManagedHsmsClientGetResult::NoContent(_)
+    ));
+
+    let connections = client.get_key_vault_private_endpoint_connections_client();
+    let models::KeyVaultPrivateEndpointConnectionsClientGetResult::Ok(response) = connections
+        .get("group", "vault", "connection", None)
+        .await?
+    else {
+        panic!("expected a private endpoint connection response body");
+    };
+    assert_eq!(response.into_model()?.name.as_deref(), Some("connection"));
+    assert!(matches!(
+        connections
+            .get("group", "vault", "connection", None)
+            .await?,
+        models::KeyVaultPrivateEndpointConnectionsClientGetResult::NoContent(_)
+    ));
+    assert!(pending.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn secret_update_includes_properties_and_value() -> Result<()> {
     let mut update = step(
         Method::Patch,

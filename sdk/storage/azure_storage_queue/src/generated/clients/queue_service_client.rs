@@ -28,7 +28,7 @@ pub struct QueueServiceClient {
     pub(crate) version: String,
 }
 
-/// Options used when creating a `QueueServiceClient`
+/// Options used when creating a [`QueueServiceClient`]
 #[derive(Clone, SafeDebug)]
 pub struct QueueServiceClientOptions {
     /// Allows customization of the client.
