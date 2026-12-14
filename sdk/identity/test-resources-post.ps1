@@ -152,7 +152,7 @@ function Wait-IdentityEndpoint {
   }
   $elapsed = [Math]::Round(((Get-Date) - $started).TotalSeconds, 1)
   $httpDetails = if ($lastHttpFailure -and $lastHttpFailure -ne $failure) { " Last HTTP failure: $lastHttpFailure" } else { '' }
-  throw "Timed out waiting for $Name authentication and storage access at $Uri after ${elapsed}s: $failure$httpDetails"
+  throw "Timed out waiting for $Name endpoint at $Uri after ${elapsed}s: $failure$httpDetails"
 }
 
 function Write-IdentityAksDiagnostics {
@@ -161,11 +161,12 @@ function Write-IdentityAksDiagnostics {
   $serviceName = "$PodName-service"
   foreach ($arguments in @(
     @('get', 'pod', $PodName, '-o', 'wide'),
-    @('get', 'service', $serviceName, '-o', 'wide'),
+    @('describe', 'service', $serviceName),
+    @('get', 'service', $serviceName, '-o', 'jsonpath={.spec.loadBalancerSourceRanges}'),
     @('get', 'endpointslices', '-l', "kubernetes.io/service-name=$serviceName", '-o', 'wide'),
+    @('get', 'networkpolicy'),
     @('logs', $PodName, '--tail=100'),
-    @('get', 'events', '--field-selector', "involvedObject.name=$PodName", '--sort-by=.metadata.creationTimestamp'),
-    @('get', 'events', '--field-selector', "involvedObject.name=$serviceName", '--sort-by=.metadata.creationTimestamp')
+    @('get', 'events', '--field-selector', "involvedObject.name=$PodName", '--sort-by=.metadata.creationTimestamp')
   )) {
     try {
       Write-Host "AKS diagnostic: kubectl $($arguments -join ' ')"
@@ -173,6 +174,74 @@ function Write-IdentityAksDiagnostics {
     }
     catch {
       Write-Warning "AKS diagnostic failed: $($_.Exception.Message)"
+    }
+  }
+}
+
+function Write-IdentityAksClientRoute {
+  param([uri] $Uri)
+
+  Write-Host "AKS diagnostic: agent route to $($Uri.Host); HTTP proxy configured: $([bool] ($env:HTTP_PROXY -or $env:http_proxy -or $env:ALL_PROXY))"
+  if ($IsLinux -and (Get-Command ip -CommandType Application -ErrorAction SilentlyContinue)) {
+    try {
+      ip route get $Uri.DnsSafeHost
+    }
+    catch {
+      Write-Warning "AKS agent route lookup failed: $($_.Exception.Message)"
+    }
+  }
+}
+
+function Start-IdentityAksPortForward {
+  param([string] $Kubeconfig, [string] $PodName, [int] $Port)
+
+  $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+  $startInfo.FileName = 'kubectl'
+  $startInfo.UseShellExecute = $false
+  $startInfo.RedirectStandardOutput = $true
+  foreach ($argument in @('--kubeconfig', $Kubeconfig, '--namespace', 'default', 'port-forward',
+      '--pod-running-timeout=5s', '--address', '127.0.0.1', "pod/$PodName", ":$Port")) {
+    $startInfo.ArgumentList.Add($argument)
+  }
+  [System.Diagnostics.Process]::Start($startInfo)
+}
+
+function Test-IdentityAksPodEndpoint {
+  param([string] $Kubeconfig, [string] $PodName, [uri] $Uri)
+
+  $process = Start-IdentityAksPortForward -Kubeconfig $Kubeconfig -PodName $PodName -Port $Uri.Port
+  try {
+    $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
+    $startupTimeout = [TimeSpan]::FromSeconds(10)
+    while ($elapsed.Elapsed -lt $startupTimeout) {
+      $remaining = $startupTimeout - $elapsed.Elapsed
+      if ($remaining -le [TimeSpan]::Zero) {
+        break
+      }
+      $line = $process.StandardOutput.ReadLineAsync().WaitAsync($remaining).GetAwaiter().GetResult()
+      if ($null -eq $line) {
+        break
+      }
+      if ($line -match '^Forwarding from 127\.0\.0\.1:(\d+) -> ') {
+        $probeUri = [System.UriBuilder]::new($Uri)
+        $probeUri.Host = '127.0.0.1'
+        $probeUri.Port = [int] $Matches[1]
+        $response = Invoke-WebRequest -Uri $probeUri.Uri -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -NoProxy -SkipHttpErrorCheck
+        Write-Host "AKS diagnostic: pod HTTP status $($response.StatusCode) via port-forward (public ingress bypassed)"
+        return
+      }
+    }
+    throw 'kubectl port-forward did not report a listening port'
+  }
+  finally {
+    try {
+      if (!$process.HasExited) {
+        $process.Kill()
+        $null = $process.WaitForExit(2000)
+      }
+    }
+    finally {
+      $process.Dispose()
     }
   }
 }
@@ -187,6 +256,44 @@ function Publish-IdentityVariable {
     Write-Host "PowerShell: `$env:$Name = '$Value'"
     Write-Host "sh: export $Name='$Value'"
   }
+}
+
+function Deploy-IdentityAksManifest {
+  param([string] $Kubeconfig, [string] $Manifest, [string] $PodName, [string] $StorageName)
+
+  $aksPhase = 'manifest deployment'
+  $aksUri = $null
+  try {
+    kubectl --kubeconfig $Kubeconfig --namespace default delete pod $PodName --ignore-not-found=true --wait=true "--timeout=${ReadinessTimeoutSeconds}s"
+    kubectl --kubeconfig $Kubeconfig --namespace default --request-timeout=30s apply -f $Manifest --wait=true
+    $aksPhase = 'pod readiness'
+    kubectl --kubeconfig $Kubeconfig --namespace default wait --for=condition=Ready "pod/$PodName" "--timeout=${ReadinessTimeoutSeconds}s"
+    $aksPhase = 'Service external IP assignment'
+    $serviceIP = Wait-IdentityAddress -Name AKS -GetAddress {
+      kubectl --kubeconfig $Kubeconfig --namespace default --request-timeout=10s get service "$PodName-service" -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+    }
+    $aksPhase = 'public endpoint verification'
+    $aksUri = [uri] "http://${serviceIP}:8080/api?test=workload-identity&storage-name=$StorageName"
+    Wait-IdentityEndpoint -Name AKS -Uri $aksUri
+  }
+  catch {
+    Write-Warning "AKS failed during $aksPhase"
+    if ($CI -and $aksUri) {
+      Write-Host "##vso[task.setvariable variable=IDENTITY_AKS_DIAGNOSTIC_IP;]$serviceIP"
+    }
+    try {
+      Write-IdentityAksDiagnostics -Kubeconfig $Kubeconfig -PodName $PodName
+      if ($aksUri) {
+        Write-IdentityAksClientRoute -Uri $aksUri
+        Test-IdentityAksPodEndpoint -Kubeconfig $Kubeconfig -PodName $PodName -Uri $aksUri
+      }
+    }
+    catch {
+      Write-Warning "AKS diagnostics could not finish: $($_.Exception.Message)"
+    }
+    throw
+  }
+  Publish-IdentityVariable -Name IDENTITY_AKS_IP -Value $serviceIP
 }
 
 if ($CI) {
@@ -301,20 +408,7 @@ spec:
     targetPort: 8080
   type: LoadBalancer
 "@
-  kubectl --kubeconfig $kubeconfig delete pod $containerName --ignore-not-found=true --wait=true "--timeout=${ReadinessTimeoutSeconds}s"
-  kubectl --kubeconfig $kubeconfig apply -f $manifest --wait=true
-  kubectl --kubeconfig $kubeconfig wait --for=condition=Ready "pod/$containerName" "--timeout=${ReadinessTimeoutSeconds}s"
-  $serviceIP = Wait-IdentityAddress -Name AKS -GetAddress {
-    kubectl --kubeconfig $kubeconfig get service "$($containerName)-service" -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
-  }
-  try {
-    Wait-IdentityEndpoint -Name AKS -Uri "http://${serviceIP}:8080/api?test=workload-identity&storage-name=$storageName"
-  }
-  catch {
-    Write-IdentityAksDiagnostics -Kubeconfig $kubeconfig -PodName $containerName
-    throw
-  }
-  Publish-IdentityVariable -Name IDENTITY_AKS_IP -Value $serviceIP
+  Deploy-IdentityAksManifest -Kubeconfig $kubeconfig -Manifest $manifest -PodName $containerName -StorageName $storageName
   Write-Host "##[endgroup]"
 }
 finally {
