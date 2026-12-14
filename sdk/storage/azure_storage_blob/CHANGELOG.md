@@ -9,6 +9,9 @@
 - Renamed `SessionProvider` to `SessionCache`.
 - Renamed `ContainerSessionProvider` to `TokenCredentialSessionCache`.
 - Renamed `SessionOptions::session_provider` to `SessionOptions::session_cache`.
+- Changed `SessionCache::get_session()` to accept the new `SessionContext` type via `&SessionContext` instead of `&Request` and return `Result<Option<SessionTokenInfo>>`, with `None` indicating bearer fallback.
+- Changed `SessionCache::invalidate_session()` to accept `&SessionContext` instead of `&Request`.
+- Removed `SessionProvider::is_request_eligible()`; request eligibility is now checked by the authentication policy.
 
 ### Bugs Fixed
 
