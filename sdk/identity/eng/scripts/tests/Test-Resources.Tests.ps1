@@ -5,23 +5,17 @@ BeforeAll {
   $identityRoot = [System.IO.Path]::Combine($PSScriptRoot, '..', '..', '..')
   $postScript = [System.IO.Path]::Combine($identityRoot, 'test-resources-post.ps1')
   $diagnosticScript = [System.IO.Path]::Combine($PSScriptRoot, '..', 'Get-DeploymentDiagnostics.ps1')
-
-  function Get-IdentityDiagnosticFunctions([string] $Path) {
-    $tokens = $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref] $tokens, [ref] $errors)
-    if ($errors.Count) {
-      throw ($errors -join "`n")
-    }
-    $functions = $ast.EndBlock.Statements |
-      Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } |
-      ForEach-Object { $_.Extent.Text }
-    [scriptblock]::Create($functions -join "`n")
+  $cleanupScript = [System.IO.Path]::Combine($PSScriptRoot, '..', 'Remove-TestKubeconfig.ps1')
+  $tokens = $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile($postScript, [ref] $tokens, [ref] $errors)
+  if ($errors.Count) {
+    throw ($errors -join "`n")
   }
-
   # Load functions without running the provisioning entry point.
-  . (Get-IdentityDiagnosticFunctions $postScript)
-  . (Get-IdentityDiagnosticFunctions $diagnosticScript)
-
+  $functions = $ast.EndBlock.Statements |
+    Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } |
+    ForEach-Object { $_.Extent.Text }
+  . ([scriptblock]::Create($functions -join "`n"))
   function kubectl {}
   function az {}
 }
@@ -29,138 +23,127 @@ BeforeAll {
 Describe 'AKS manifest deployment' {
   BeforeEach {
     $ReadinessTimeoutSeconds = 180
-    $CI = $false
     $deployment = @{ Kubeconfig = 'test-config'; Manifest = 'test-pod'; PodName = 'identity'; StorageName = 'storage' }
     Mock kubectl {}
-    Mock Wait-IdentityAddress { '192.0.2.10' }
-    Mock Wait-IdentityEndpoint {}
+    Mock Wait-IdentityAksEndpoint {}
     Mock Write-IdentityAksDiagnostics {}
-    Mock Write-IdentityAksClientRoute {}
-    Mock Test-IdentityAksPodEndpoint {}
     Mock Publish-IdentityVariable {}
   }
 
-  It 'publishes the public address only after successful endpoint validation' {
+  It 'publishes the pod and kubeconfig after in-pod validation' {
     Deploy-IdentityAksManifest @deployment
-    Should -Invoke Wait-IdentityEndpoint -Exactly -Times 1 -ParameterFilter {
-      $Uri.Host -eq '192.0.2.10' -and $Uri.Query -eq '?test=workload-identity&storage-name=storage'
+    Should -Invoke Wait-IdentityAksEndpoint -Exactly -Times 1 -ParameterFilter {
+      $Kubeconfig -eq 'test-config' -and $PodName -eq 'identity' -and $StorageName -eq 'storage'
     }
     Should -Invoke Publish-IdentityVariable -Exactly -Times 1 -ParameterFilter {
-      $Name -eq 'IDENTITY_AKS_IP' -and $Value -eq '192.0.2.10'
+      $Name -eq 'IDENTITY_AKS_KUBECONFIG' -and $Value -eq 'test-config'
     }
-    Should -Invoke Test-IdentityAksPodEndpoint -Exactly -Times 0
+    Should -Invoke Publish-IdentityVariable -Exactly -Times 1 -ParameterFilter {
+      $Name -eq 'IDENTITY_AKS_POD_NAME' -and $Value -eq 'identity'
+    }
   }
 
-  It 'does not publish the address even if the pod endpoint diagnostics succeed' {
-    Mock Wait-IdentityEndpoint { throw 'public TCP timeout' }
-    { Deploy-IdentityAksManifest @deployment } | Should -Throw '*public TCP timeout*'
+  It 'preserves the endpoint failure and does not publish credentials' {
+    Mock Wait-IdentityAksEndpoint { throw 'storage not ready' }
+    Mock Write-IdentityAksDiagnostics { throw 'diagnostics unavailable' }
+    { Deploy-IdentityAksManifest @deployment } | Should -Throw '*storage not ready*'
     Should -Invoke Write-IdentityAksDiagnostics -Exactly -Times 1
-    Should -Invoke Test-IdentityAksPodEndpoint -Exactly -Times 1
     Should -Invoke Publish-IdentityVariable -Exactly -Times 0
   }
 
-  It 'collects diagnostics on an early failure and preserves the original error' {
-    Mock Wait-IdentityAddress { throw 'Service IP was not assigned' }
-    Mock Write-IdentityAksDiagnostics { throw 'diagnostics unavailable' }
-    { Deploy-IdentityAksManifest @deployment } | Should -Throw '*Service IP was not assigned*'
+  It 'does not probe or publish when pod readiness fails' {
+    Mock kubectl { throw 'pod not ready' } -ParameterFilter { $args -contains '--for=condition=Ready' }
+    { Deploy-IdentityAksManifest @deployment } | Should -Throw '*pod not ready*'
     Should -Invoke Write-IdentityAksDiagnostics -Exactly -Times 1
-    Should -Invoke Test-IdentityAksPodEndpoint -Exactly -Times 0
+    Should -Invoke Wait-IdentityAksEndpoint -Exactly -Times 0
     Should -Invoke Publish-IdentityVariable -Exactly -Times 0
   }
 }
 
-Describe 'AKS endpoint phases' {
+Describe 'AKS endpoint readiness' {
   BeforeEach {
-    $EndpointReadinessTimeoutSeconds = 5
+    $AksEndpointReadinessTimeoutSeconds = 10
     $script:clock = [DateTime]::new(2026, 1, 1)
     Mock Get-Date { $script:clock }
     Mock Start-Sleep { $script:clock = $script:clock.AddSeconds(5) }
-    Mock Test-IdentityTcpConnection {}
-    Mock Invoke-WebRequest { @{ StatusCode = 404 } } -ParameterFilter { $Uri.AbsolutePath -eq '/' }
-    Mock Invoke-WebRequest { @{ StatusCode = 500; Content = 'storage rejected the request' } } -ParameterFilter { $Uri.AbsolutePath -eq '/api' }
+    $probe = @{ Kubeconfig = 'test-config'; PodName = 'identity'; StorageName = 'storage' }
   }
 
-  It 'reports TCP failure without calling the application' {
-    Mock Test-IdentityTcpConnection { throw [System.TimeoutException]::new('timed out') }
-    { Wait-IdentityEndpoint -Name AKS -Uri 'http://192.0.2.10:8080/api' } | Should -Throw '*TCP connectivity: timed out*'
-    Should -Invoke Invoke-WebRequest -Exactly -Times 0
+  It 'retries a transient HTTP error against the pod loopback endpoint' {
+    Mock Invoke-IdentityAksProbe {
+      if ($TimeoutSeconds -eq 10) { @{ Failure = 'HTTP 500: storage not ready' } } else { @{} }
+    }
+    Wait-IdentityAksEndpoint @probe
+    Should -Invoke Invoke-IdentityAksProbe -Exactly -Times 2 -ParameterFilter {
+      $Uri.AbsoluteUri -eq 'http://127.0.0.1:8080/api?test=workload-identity&storage-name=storage'
+    }
   }
 
-  It 'distinguishes a reachable endpoint with a storage failure' {
-    { Wait-IdentityEndpoint -Name AKS -Uri 'http://192.0.2.10:8080/api' } |
-      Should -Throw '*Authentication and storage access: HTTP 500: storage rejected the request*'
+  It 'reports the last exec failure when the deadline expires' {
+    Mock Invoke-IdentityAksProbe { @{ Failure = 'kubectl exec timed out' } }
+    { Wait-IdentityAksEndpoint @probe } | Should -Throw '*Timed out waiting for AKS*kubectl exec timed out*'
+    Should -Invoke Invoke-IdentityAksProbe -Exactly -Times 2
+  }
+
+  It 'does not retry a missing curl executable' {
+    Mock Invoke-IdentityAksProbe { @{ Failure = 'curl: executable file not found'; Permanent = $true } }
+    { Wait-IdentityAksEndpoint @probe } | Should -Throw '*executable file not found*'
+    Should -Invoke Start-Sleep -Exactly -Times 0
   }
 }
 
-Describe 'AKS diagnostic port forwarding' {
+Describe 'AKS probe subprocess' -Skip:$IsWindows {
   BeforeEach {
-    $script:tunnel = [pscustomobject] @{
-      StandardOutput = [System.IO.StringReader]::new("Forwarding from 127.0.0.1:12345 -> 8080`n")
-      HasExited = $false
-      Disposed = $false
-    }
-    $tunnel | Add-Member -MemberType ScriptMethod -Name Kill -Value { $this.HasExited = $true }
-    $tunnel | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { $true }
-    $tunnel | Add-Member -MemberType ScriptMethod -Name Dispose -Value {
-      $this.StandardOutput.Dispose()
-      $this.Disposed = $true
-    }
-    Mock Start-IdentityAksPortForward { $script:tunnel }
-    Mock Invoke-WebRequest { @{ StatusCode = 200 } }
-    $probe = @{ Kubeconfig = 'test-config'; PodName = 'identity'; Uri = 'http://192.0.2.10:8080/api?test=workload-identity' }
+    $previousPath = $env:PATH
+    $env:PATH = "$TestDrive$([System.IO.Path]::PathSeparator)$previousPath"
+    $kubectlPath = [System.IO.Path]::Combine($TestDrive, 'kubectl')
+    $command = @{ Kubeconfig = 'path with spaces'; PodName = 'identity'; Uri = 'http://127.0.0.1:8080/api?test=workload-identity&storage-name=storage'; TimeoutSeconds = 5 }
   }
 
-  It 'probes the loopback URL and disposes the child process' {
-    Test-IdentityAksPodEndpoint @probe
-    Should -Invoke Invoke-WebRequest -Exactly -Times 1 -ParameterFilter {
-      $NoProxy -and $Uri.AbsoluteUri -eq 'http://127.0.0.1:12345/api?test=workload-identity'
-    }
-    $tunnel.HasExited | Should -BeTrue
-    $tunnel.Disposed | Should -BeTrue
+  AfterEach {
+    $env:PATH = $previousPath
   }
 
-  It 'disposes the child process when the HTTP check throws' {
-    Mock Invoke-WebRequest { throw 'probe failed' }
-    { Test-IdentityAksPodEndpoint @probe } | Should -Throw '*probe failed*'
-    $tunnel.HasExited | Should -BeTrue
-    $tunnel.Disposed | Should -BeTrue
+  It 'checks the exit code and HTTP status from the native process' {
+    Set-Content -LiteralPath $kubectlPath -Value @'
+#!/bin/sh
+[ "$2" = "path with spaces" ] || exit 1
+for last do :; done
+[ "$last" = "http://127.0.0.1:8080/api?test=workload-identity&storage-name=storage" ] || exit 1
+printf '\n503'
+'@
+    [System.IO.File]::SetUnixFileMode($kubectlPath, [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute')
+    (Invoke-IdentityAksProbe @command).Failure | Should -Be 'HTTP 503: '
+    Set-Content -LiteralPath $kubectlPath -Value "#!/bin/sh`nprintf '\n200'`nexit 1"
+    (Invoke-IdentityAksProbe @command).Failure | Should -BeLike 'kubectl exec exited with code 1:*'
   }
 }
 
-Describe 'Azure network diagnostic scoping' {
+Describe 'Identity kubeconfig cleanup' {
+  It 'removes only the generated file and tolerates repeated cleanup' {
+    $path = [System.IO.Path]::Combine($TestDrive, 'identity-aks-0123456789abcdef0123456789abcdef.kubeconfig')
+    Set-Content -LiteralPath $path -Value 'temporary'
+    & $cleanupScript -Kubeconfig $path -TempDirectory $TestDrive
+    & $cleanupScript -Kubeconfig $path -TempDirectory $TestDrive
+    $path | Should -Not -Exist
+  }
+
+  It 'rejects a matching filename outside the agent temporary directory' {
+    $path = [System.IO.Path]::Combine($TestDrive, 'identity-aks-0123456789abcdef0123456789abcdef.kubeconfig')
+    Set-Content -LiteralPath $path -Value 'do not delete'
+    { & $cleanupScript -Kubeconfig $path -TempDirectory ([System.IO.Path]::Combine($TestDrive, 'other')) } |
+      Should -Throw '*outside the expected identity test path*'
+    $path | Should -Exist
+  }
+}
+
+Describe 'Azure deployment diagnostic scoping' {
   It 'does not inspect resources when the build and job do not match' {
     Mock az {
       $global:LASTEXITCODE = 0
       '[{"name":"other-job-group","tags":{"BuildId":"123","BuildJob":"other-job","ServiceDirectory":"identity"}}]'
     }
-    & $diagnosticScript -BuildId '123' -BuildJob 'this-job' -AksFrontendIp '192.0.2.10'
+    & $diagnosticScript -BuildId '123' -BuildJob 'this-job'
     Should -Invoke az -Exactly -Times 1
-  }
-
-  It 'collects metrics and rules only for the frontend associated with the Service IP' {
-    Mock Invoke-IdentityAzDiagnostic { @{ id = '/pip/test' } } -ParameterFilter { $Label -eq 'AKS Service public IP' }
-    Mock Invoke-IdentityAzDiagnostic {
-      @{ id = '/lb/other'; frontends = @(@{ id = '/frontend/other'; publicIp = '/pip/other' }) }
-      @{
-        id = '/lb/selected'
-        frontends = @(@{ id = '/frontend/selected'; publicIp = '/pip/test' })
-        rules = @(
-          @{ name = 'selected-rule'; frontendPort = 8080; frontendIpConfiguration = @{ id = '/frontend/selected' } },
-          @{ name = 'other-frontend'; frontendPort = 8080; frontendIpConfiguration = @{ id = '/frontend/other' } },
-          @{ name = 'other-port'; frontendPort = 80; frontendIpConfiguration = @{ id = '/frontend/selected' } }
-        )
-      }
-    } -ParameterFilter { $Label -eq 'AKS load balancers' }
-    Mock Invoke-IdentityAzDiagnostic {} -ParameterFilter { $Label -eq 'AKS Service load balancer health' }
-    Mock Write-IdentityDiagnosticRecords {}
-
-    Write-IdentityLoadBalancerDiagnostics -NodeResourceGroup 'test-node-group' -FrontendIp '192.0.2.10'
-
-    Should -Invoke Invoke-IdentityAzDiagnostic -Exactly -Times 1 -ParameterFilter {
-      $Label -eq 'AKS Service load balancer health' -and $Arguments -contains '/lb/selected'
-    }
-    Should -Invoke Write-IdentityDiagnosticRecords -Exactly -Times 1 -ParameterFilter {
-      $Label -eq 'AKS Service load balancer' -and $Records[0].rules.name -eq 'selected-rule' -and $Records[0].rules.Count -eq 1
-    }
   }
 }

@@ -30,6 +30,9 @@ param (
   [ValidateRange(1, 1800)]
   [int] $EndpointReadinessTimeoutSeconds = 900,
 
+  [ValidateRange(1, 1800)]
+  [int] $AksEndpointReadinessTimeoutSeconds = 180,
+
   # Captures any arguments from eng/New-TestResources.ps1 not declared here (no parameter errors).
   [Parameter(ValueFromRemainingArguments = $true)]
   $RemainingArguments
@@ -158,13 +161,8 @@ function Wait-IdentityEndpoint {
 function Write-IdentityAksDiagnostics {
   param([string] $Kubeconfig, [string] $PodName)
 
-  $serviceName = "$PodName-service"
   foreach ($arguments in @(
     @('get', 'pod', $PodName, '-o', 'wide'),
-    @('describe', 'service', $serviceName),
-    @('get', 'service', $serviceName, '-o', 'jsonpath={.spec.loadBalancerSourceRanges}'),
-    @('get', 'endpointslices', '-l', "kubernetes.io/service-name=$serviceName", '-o', 'wide'),
-    @('get', 'networkpolicy'),
     @('logs', $PodName, '--tail=100'),
     @('get', 'events', '--field-selector', "involvedObject.name=$PodName", '--sort-by=.metadata.creationTimestamp')
   )) {
@@ -178,60 +176,53 @@ function Write-IdentityAksDiagnostics {
   }
 }
 
-function Write-IdentityAksClientRoute {
-  param([uri] $Uri)
-
-  Write-Host "AKS diagnostic: agent route to $($Uri.Host); HTTP proxy configured: $([bool] ($env:HTTP_PROXY -or $env:http_proxy -or $env:ALL_PROXY))"
-  if ($IsLinux -and (Get-Command ip -CommandType Application -ErrorAction SilentlyContinue)) {
-    try {
-      ip route get $Uri.DnsSafeHost
-    }
-    catch {
-      Write-Warning "AKS agent route lookup failed: $($_.Exception.Message)"
-    }
-  }
-}
-
-function Start-IdentityAksPortForward {
-  param([string] $Kubeconfig, [string] $PodName, [int] $Port)
+function Invoke-IdentityAksProbe {
+  param([string] $Kubeconfig, [string] $PodName, [uri] $Uri, [int] $TimeoutSeconds)
 
   $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
   $startInfo.FileName = 'kubectl'
   $startInfo.UseShellExecute = $false
   $startInfo.RedirectStandardOutput = $true
-  foreach ($argument in @('--kubeconfig', $Kubeconfig, '--namespace', 'default', 'port-forward',
-      '--pod-running-timeout=5s', '--address', '127.0.0.1', "pod/$PodName", ":$Port")) {
+  $startInfo.RedirectStandardError = $true
+  foreach ($argument in @('--kubeconfig', $Kubeconfig, '--namespace', 'default', 'exec',
+      '--pod-running-timeout=5s', "pod/$PodName", '--', 'curl', '--silent', '--show-error',
+      '--noproxy', '*', '--connect-timeout', '5', '--max-time', '20', '--write-out', '\n%{http_code}', $Uri.AbsoluteUri)) {
     $startInfo.ArgumentList.Add($argument)
   }
-  [System.Diagnostics.Process]::Start($startInfo)
-}
 
-function Test-IdentityAksPodEndpoint {
-  param([string] $Kubeconfig, [string] $PodName, [uri] $Uri)
-
-  $process = Start-IdentityAksPortForward -Kubeconfig $Kubeconfig -PodName $PodName -Port $Uri.Port
+  $process = [System.Diagnostics.Process]::Start($startInfo)
   try {
     $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
-    $startupTimeout = [TimeSpan]::FromSeconds(10)
-    while ($elapsed.Elapsed -lt $startupTimeout) {
-      $remaining = $startupTimeout - $elapsed.Elapsed
-      if ($remaining -le [TimeSpan]::Zero) {
-        break
-      }
-      $line = $process.StandardOutput.ReadLineAsync().WaitAsync($remaining).GetAwaiter().GetResult()
-      if ($null -eq $line) {
-        break
-      }
-      if ($line -match '^Forwarding from 127\.0\.0\.1:(\d+) -> ') {
-        $probeUri = [System.UriBuilder]::new($Uri)
-        $probeUri.Host = '127.0.0.1'
-        $probeUri.Port = [int] $Matches[1]
-        $response = Invoke-WebRequest -Uri $probeUri.Uri -ConnectionTimeoutSeconds 10 -OperationTimeoutSeconds 10 -NoProxy -SkipHttpErrorCheck
-        Write-Host "AKS diagnostic: pod HTTP status $($response.StatusCode) via port-forward (public ingress bypassed)"
-        return
+    $timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    if (!$process.WaitForExit($TimeoutSeconds * 1000)) {
+      return @{ Failure = "kubectl exec timed out after ${TimeoutSeconds}s" }
+    }
+    $remaining = $timeout - $elapsed.Elapsed
+    if ($remaining -le [TimeSpan]::Zero) {
+      return @{ Failure = "kubectl exec timed out after ${TimeoutSeconds}s" }
+    }
+    $null = [System.Threading.Tasks.Task]::WhenAll([System.Threading.Tasks.Task[]] @($stdout, $stderr)).
+      WaitAsync($remaining).GetAwaiter().GetResult()
+    $output = $stdout.GetAwaiter().GetResult().TrimEnd()
+    if ($process.ExitCode -ne 0) {
+      $detail = $stderr.GetAwaiter().GetResult().Trim()
+      return @{
+        Failure = "kubectl exec exited with code $($process.ExitCode): $detail"
+        Permanent = $detail -match '(?i)executable file not found|error loading config file|forbidden|unauthorized'
       }
     }
-    throw 'kubectl port-forward did not report a listening port'
+    if ($output -match '(?s)^(?:(.*)\n)?([0-9]{3})$') {
+      if ($Matches[2] -eq '200') {
+        return @{}
+      }
+      return @{ Failure = "HTTP $($Matches[2]): $(([string] $Matches[1]).Trim())" }
+    }
+    return @{ Failure = 'kubectl exec did not return an HTTP status'; Permanent = $true }
+  }
+  catch [System.TimeoutException] {
+    return @{ Failure = "kubectl exec timed out after ${TimeoutSeconds}s" }
   }
   finally {
     try {
@@ -244,6 +235,36 @@ function Test-IdentityAksPodEndpoint {
       $process.Dispose()
     }
   }
+}
+
+function Wait-IdentityAksEndpoint {
+  param([string] $Kubeconfig, [string] $PodName, [string] $StorageName)
+
+  if ($StorageName -cnotmatch '^[a-z0-9]{3,24}$') {
+    throw 'Invalid storage account name in AKS test configuration'
+  }
+  $uri = [uri] "http://127.0.0.1:8080/api?test=workload-identity&storage-name=$StorageName"
+  $deadline = (Get-Date).AddSeconds($AksEndpointReadinessTimeoutSeconds)
+  $failure = 'no response'
+  while (($remaining = [Math]::Floor(($deadline - (Get-Date)).TotalSeconds)) -ge 1) {
+    $result = Invoke-IdentityAksProbe -Kubeconfig $Kubeconfig -PodName $PodName -Uri $uri -TimeoutSeconds ([int] [Math]::Min(30, $remaining))
+    if (!$result.Failure) {
+      Write-Host 'AKS workload identity and storage access succeeded (HTTP 200 in the pod)'
+      return
+    }
+    $failure = $result.Failure
+    if ($failure.Length -gt 2048) {
+      $failure = $failure.Substring(0, 2048) + ' [truncated]'
+    }
+    if ($result.Permanent) {
+      throw "AKS pod endpoint test failed: $failure"
+    }
+    $remaining = ($deadline - (Get-Date)).TotalSeconds
+    if ($remaining -gt 0) {
+      Start-Sleep -Seconds ([Math]::Min(5, $remaining))
+    }
+  }
+  throw "Timed out waiting for AKS authentication and storage access: $failure"
 }
 
 function Publish-IdentityVariable {
@@ -262,38 +283,27 @@ function Deploy-IdentityAksManifest {
   param([string] $Kubeconfig, [string] $Manifest, [string] $PodName, [string] $StorageName)
 
   $aksPhase = 'manifest deployment'
-  $aksUri = $null
   try {
+    kubectl --kubeconfig $Kubeconfig --namespace default --request-timeout=30s delete service "$PodName-service" --ignore-not-found=true --wait=false
     kubectl --kubeconfig $Kubeconfig --namespace default delete pod $PodName --ignore-not-found=true --wait=true "--timeout=${ReadinessTimeoutSeconds}s"
     kubectl --kubeconfig $Kubeconfig --namespace default --request-timeout=30s apply -f $Manifest --wait=true
     $aksPhase = 'pod readiness'
     kubectl --kubeconfig $Kubeconfig --namespace default wait --for=condition=Ready "pod/$PodName" "--timeout=${ReadinessTimeoutSeconds}s"
-    $aksPhase = 'Service external IP assignment'
-    $serviceIP = Wait-IdentityAddress -Name AKS -GetAddress {
-      kubectl --kubeconfig $Kubeconfig --namespace default --request-timeout=10s get service "$PodName-service" -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
-    }
-    $aksPhase = 'public endpoint verification'
-    $aksUri = [uri] "http://${serviceIP}:8080/api?test=workload-identity&storage-name=$StorageName"
-    Wait-IdentityEndpoint -Name AKS -Uri $aksUri
+    $aksPhase = 'in-pod authentication and storage verification'
+    Wait-IdentityAksEndpoint -Kubeconfig $Kubeconfig -PodName $PodName -StorageName $StorageName
   }
   catch {
     Write-Warning "AKS failed during $aksPhase"
-    if ($CI -and $aksUri) {
-      Write-Host "##vso[task.setvariable variable=IDENTITY_AKS_DIAGNOSTIC_IP;]$serviceIP"
-    }
     try {
       Write-IdentityAksDiagnostics -Kubeconfig $Kubeconfig -PodName $PodName
-      if ($aksUri) {
-        Write-IdentityAksClientRoute -Uri $aksUri
-        Test-IdentityAksPodEndpoint -Kubeconfig $Kubeconfig -PodName $PodName -Uri $aksUri
-      }
     }
     catch {
       Write-Warning "AKS diagnostics could not finish: $($_.Exception.Message)"
     }
     throw
   }
-  Publish-IdentityVariable -Name IDENTITY_AKS_IP -Value $serviceIP
+  Publish-IdentityVariable -Name IDENTITY_AKS_POD_NAME -Value $PodName
+  Publish-IdentityVariable -Name IDENTITY_AKS_KUBECONFIG -Value $Kubeconfig
 }
 
 if ($CI) {
@@ -309,6 +319,7 @@ Push-Location ([System.IO.Path]::Combine($PSScriptRoot, 'azure_identity', 'tests
 $dockerfile = $null
 $manifest = $null
 $kubeconfig = $null
+$keepKubeconfig = $false
 try {
   Write-Host "##[group]Building test app"
   cargo install --path . --root target
@@ -320,7 +331,7 @@ try {
   $dockerfile = New-TemporaryFile
   Set-Content -LiteralPath $dockerfile -Value @"
 FROM mcr.microsoft.com/mirror/docker/library/ubuntu:24.04
-RUN apt update && apt install ca-certificates --no-install-recommends -y
+RUN apt update && apt install ca-certificates curl --no-install-recommends -y
 COPY target/bin/deployed_live_test .
 CMD ["./deployed_live_test"]
 "@
@@ -359,8 +370,30 @@ CMD ["./deployed_live_test"]
   Write-Host "##[endgroup]"
 
   Write-Host "##[group]Deploying to AKS"
-  $kubeconfig = New-TemporaryFile
-  az aks get-credentials -g $rg -n $aksName --file $kubeconfig --overwrite-existing
+  $tempDirectory = if ($CI) { $env:AGENT_TEMPDIRECTORY } else { [System.IO.Path]::GetTempPath() }
+  if ([string]::IsNullOrWhiteSpace($tempDirectory)) {
+    throw 'AGENT_TEMPDIRECTORY is required for the CI kubeconfig'
+  }
+  $path = [System.IO.Path]::Combine($tempDirectory, "identity-aks-$([guid]::NewGuid().ToString('N')).kubeconfig")
+  $fileOptions = [System.IO.FileStreamOptions]::new()
+  $fileOptions.Mode = [System.IO.FileMode]::CreateNew
+  $fileOptions.Access = [System.IO.FileAccess]::Write
+  if (!$IsWindows) {
+    $fileOptions.UnixCreateMode = [System.IO.UnixFileMode]'UserRead, UserWrite'
+  }
+  $file = [System.IO.File]::Open($path, $fileOptions)
+  $kubeconfig = $path
+  try {
+    $credentials = az aks get-credentials -g $rg -n $aksName --file -
+    $config = $credentials -join "`n"
+    if ([string]::IsNullOrWhiteSpace($config)) {
+      throw 'Azure CLI did not return a kubeconfig'
+    }
+    $file.Write([System.Text.Encoding]::UTF8.GetBytes($config + "`n"))
+  }
+  finally {
+    $file.Dispose()
+  }
   az aks update --attach-acr $DeploymentOutputs['IDENTITY_ACR_NAME'] -g $rg -n $aksName
   $manifest = New-TemporaryFile
   Set-Content -LiteralPath $manifest -Value @"
@@ -378,7 +411,6 @@ metadata:
   name: $containerName
   namespace: default
   labels:
-    app: $containerName
     azure.workload.identity/use: "true"
 spec:
   serviceAccountName: $serviceAccountName
@@ -393,27 +425,17 @@ spec:
         port: 8080
   nodeSelector:
     kubernetes.io/os: linux
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: $containerName-service
-  namespace: default
-spec:
-  selector:
-    app: $containerName
-  ports:
-  - protocol: TCP
-    port: 8080
-    targetPort: 8080
-  type: LoadBalancer
 "@
   Deploy-IdentityAksManifest -Kubeconfig $kubeconfig -Manifest $manifest -PodName $containerName -StorageName $storageName
+  $keepKubeconfig = $true
   Write-Host "##[endgroup]"
 }
 finally {
   try {
-    foreach ($file in @($dockerfile, $manifest, $kubeconfig)) {
+    if (!$keepKubeconfig -and $kubeconfig) {
+      Remove-Item -LiteralPath $kubeconfig -ErrorAction SilentlyContinue
+    }
+    foreach ($file in @($dockerfile, $manifest)) {
       if ($file -and (Test-Path -LiteralPath $file)) {
         Remove-Item -LiteralPath $file
       }
