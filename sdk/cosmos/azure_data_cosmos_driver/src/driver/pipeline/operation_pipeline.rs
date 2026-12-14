@@ -6606,9 +6606,16 @@ mod tests {
         );
         let prefix =
             FeedRange::for_partition(PartitionKey::from("tenant"), &properties.partition_key);
-        let operation = CosmosOperation::query_items(container, Some(prefix.clone()));
+        let operation = CosmosOperation::query_items(container, Some(prefix.clone()))
+            .with_session_token("7:1#100,8:1#200");
+        let map = test_session_topology(serde_json::json!([
+            {"id":"7","minInclusive":"","maxExclusive":"80"},
+            {"id":"8","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        let manager = SessionManager::new();
         let overrides = OperationOverrides {
             partition_key_range_id: Some("7".into()),
+            session_token_routing_map: Some(Arc::clone(&map)),
             feed_range: Some(prefix.clone()),
             pkrange_bounds: Some(FeedRange::full()),
             continuation: Some("page-two".into()),
@@ -6622,19 +6629,49 @@ mod tests {
         .collect();
         let activity_id = ActivityId::from_string("hpk-prefix".into());
         for mode in [TransportMode::GatewayV2, TransportMode::Gateway] {
+            // An incomplete logical key alone cannot validate a previously resolved range.
+            let logical = OperationOverrides {
+                logical_partition_key_target: true,
+                resolved_partition_key_range_id: Some("8".into()),
+                session_token_routing_map: Some(Arc::clone(&map)),
+                ..Default::default()
+            };
+            assert!(matches!(
+                prepare_session_token_for_attempt(
+                    &manager,
+                    &operation,
+                    mode,
+                    partition_key_range_id_from_overrides(&logical).as_ref(),
+                    &logical,
+                    false,
+                    true,
+                ),
+                AttemptSessionToken::CannotScope
+            ));
             for execution_context in [ExecutionContext::Initial, ExecutionContext::OperationRetry] {
                 let mut routing = test_routing();
                 routing.transport_mode = mode;
-                let context = TransportRequestContext {
+                let mut context = TransportRequestContext {
                     routing: &routing,
                     activity_id: &activity_id,
                     execution_context,
                     deadline: None,
                     effective_consistency: DefaultConsistencyLevel::Session,
                     read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
-                    resolved_session_token: Some(SessionToken::new("7:1#100")),
+                    resolved_session_token: None,
                     throughput_control: None,
                 };
+                let fallback = prepare_session_token_for_attempt(
+                    &manager,
+                    &operation,
+                    mode,
+                    partition_key_range_id_from_overrides(&overrides).as_ref(),
+                    &overrides,
+                    false,
+                    true,
+                )
+                .apply(&operation, &mut context);
+                assert!(fallback.is_none());
                 let request = build_transport_request(
                     &operation,
                     &overrides,

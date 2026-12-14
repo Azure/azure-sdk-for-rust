@@ -10,6 +10,7 @@ use crate::in_memory_emulator::{
 use crate::{
     diagnostics::{RequestDiagnostics, RequestEventType},
     driver::{cache::AccountProperties, CosmosDriverRuntimeBuilder},
+    error::status_codes,
     models::{
         AccountEndpoint, AccountReference, ContainerProperties, ContainerReference,
         CosmosOperation, CosmosResponseHeaders, CosmosStatus, FeedRange, ItemReference,
@@ -66,6 +67,9 @@ fn assert_session_token_fallback(request: &RequestDiagnostics, expected: Option<
 enum Scenario {
     Success,
     ExplicitSession,
+    MissingItem,
+    SessionUnavailable,
+    OfflineTarget,
     UnrelatedRangeSplit,
     TargetRangeSplit,
     NoTargetProgress,
@@ -223,6 +227,8 @@ impl TransportClient for ScenarioClient {
                             br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"20"},{"id":"1","minInclusive":"20","maxExclusive":"FF"}],"_count":2}"#.to_vec()
                         } else if self.scenario == Scenario::UnrelatedRangeSplit {
                             br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"20"},{"id":"2","minInclusive":"20","maxExclusive":"30","parents":["1"]},{"id":"3","minInclusive":"30","maxExclusive":"FF","parents":["1"]}],"_count":3}"#.to_vec()
+                        } else if self.scenario == Scenario::OfflineTarget {
+                            br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"80","status":"offline"},{"id":"1","minInclusive":"80","maxExclusive":"FF"}],"_count":2}"#.to_vec()
                         } else if split {
                             br#"{"PartitionKeyRanges":[{"id":"1","minInclusive":"","maxExclusive":"80","parents":["0"]},{"id":"2","minInclusive":"80","maxExclusive":"FF","parents":["0"]}],"_count":2}"#.to_vec()
                         } else if matches!(
@@ -239,6 +245,8 @@ impl TransportClient for ScenarioClient {
                         } else if matches!(
                             self.scenario,
                             Scenario::ExplicitSession
+                                | Scenario::MissingItem
+                                | Scenario::SessionUnavailable
                                 | Scenario::ExplicitSessionRetry
                                 | Scenario::GatewaySessionThrottle { .. }
                                 | Scenario::ActivateBeforeHedge
@@ -351,6 +359,11 @@ impl TransportClient for ScenarioClient {
             } else {
                 200
             }
+        } else if self.scenario == Scenario::SessionUnavailable {
+            headers.insert("x-ms-substatus", "1002");
+            404
+        } else if self.scenario == Scenario::MissingItem {
+            404
         } else if split {
             headers.insert("x-ms-documentdb-partitionkeyrangeid", "1");
             headers.insert("x-ms-session-token", "1:1#300#1=30");
@@ -385,6 +398,8 @@ impl TransportClient for ScenarioClient {
         let response_session = matches!(
             self.scenario,
             Scenario::ExplicitSession
+                | Scenario::MissingItem
+                | Scenario::SessionUnavailable
                 | Scenario::ExplicitSessionRetry
                 | Scenario::UnrelatedRangeSplit
                 | Scenario::TargetRangeSplit
@@ -402,7 +417,11 @@ impl TransportClient for ScenarioClient {
         }
         if let Some(frame) = frame {
             Ok(thin_response(
-                status,
+                if self.scenario == Scenario::SessionUnavailable {
+                    status_codes::READ_SESSION_NOT_AVAILABLE
+                } else {
+                    CosmosStatus::new(StatusCode::from(status))
+                },
                 frame.activity_id,
                 body,
                 response_session,
@@ -421,14 +440,14 @@ impl TransportClient for ScenarioClient {
 }
 
 fn thin_response(
-    status: u16,
+    status: CosmosStatus,
     activity_id: Uuid,
     body: Vec<u8>,
     session_token: Option<String>,
     partition_key_range_id: Option<String>,
 ) -> HttpResponse {
     let response = RntbdResponse {
-        status: CosmosStatus::new(StatusCode::from(status)),
+        status,
         activity_id,
         body,
         continuation_token: None,
@@ -1026,7 +1045,11 @@ async fn failed_warm_session_refresh_uses_structured_fallback_for_all_callers() 
 #[tokio::test]
 async fn automatic_topology_failures_use_structured_fallback() {
     for v2 in [false, true] {
-        for scenario in [Scenario::TopologyUnavailable, Scenario::EmptyTopology] {
+        for scenario in [
+            Scenario::TopologyUnavailable,
+            Scenario::EmptyTopology,
+            Scenario::OfflineTarget,
+        ] {
             let (driver, client, read) = setup(account_properties(1, v2, false), scenario).await;
             let response = driver
                 .execute_singleton_operation(read, options(false))
@@ -1056,20 +1079,25 @@ async fn automatic_topology_failures_use_structured_fallback() {
 }
 
 #[tokio::test]
-async fn batch_and_multi_write_topology_failure_keep_session_on_both_gateways() {
+async fn batch_and_multi_write_keep_session_with_unavailable_topology_on_both_gateways() {
+    let compound = "unknown:1#20,2:1#30";
+    let single = "2:1#30";
     for v2 in [false, true] {
-        for automatic in [false, true] {
-            for batch in [false, true] {
+        for (explicit, expected) in [
+            (None, None),
+            (Some(compound), None),
+            (Some(single), Some(single)),
+        ] {
+            for (batch, multi_write) in [(true, false), (true, true), (false, true)] {
                 let mut properties = account_properties(1, v2, false);
-                properties["enableMultipleWriteLocations"] = true.into();
+                properties["enableMultipleWriteLocations"] = multi_write.into();
                 properties["thinClientWritableLocations"] =
                     properties["thinClientReadableLocations"].clone();
-                let token = "unknown:1#20,2:1#30";
                 let (driver, client, read) = setup_with_session_token(
                     properties,
                     Scenario::TopologyUnavailable,
                     PartitionTopologyCacheMode::Lazy,
-                    Some(token),
+                    Some(compound),
                 )
                 .await;
                 let container = read.container().unwrap().clone();
@@ -1084,10 +1112,10 @@ async fn batch_and_multi_write_topology_failure_keep_session_on_both_gateways() 
                     ))
                     .with_body(br#"{"id":"one","pk":"key"}"#.to_vec())
                 };
-                let operation = if automatic {
-                    operation
-                } else {
+                let operation = if let Some(token) = explicit {
                     operation.with_session_token(token)
+                } else {
+                    operation
                 };
                 let response = driver
                     .execute_singleton_operation(operation, options(false))
@@ -1095,14 +1123,17 @@ async fn batch_and_multi_write_topology_failure_keep_session_on_both_gateways() 
                     .unwrap();
                 assert_session_token_fallback(
                     &response.diagnostics_ref().requests()[0],
-                    Some("consistency_unchanged"),
+                    expected.is_none().then_some("consistency_unchanged"),
                 );
-                assert!(client.range_requests.load(Ordering::SeqCst) > 0);
+                assert_eq!(
+                    client.range_requests.load(Ordering::SeqCst),
+                    usize::from(expected.is_none())
+                );
                 let requests = client.requests.lock().unwrap();
                 assert_eq!(requests.len(), 1);
                 let request = &requests[0];
                 assert_eq!(request.thin, v2);
-                assert_eq!(request.session, None);
+                assert_eq!(request.session.as_deref(), expected);
                 if v2 {
                     assert_eq!(request.read_consistency_strategy, None);
                     assert_eq!(request.consistency_level, Some(0x02));
@@ -1720,6 +1751,126 @@ async fn eventual_explicit_tokens_skip_session_processing_across_retries_and_hed
 }
 
 #[tokio::test]
+async fn operation_token_wins_but_only_an_ordinary_404_advances_the_cache() {
+    for v2 in [false, true] {
+        for (scenario, cached) in [
+            (Scenario::MissingItem, "0:1#900#1=90,1:1#200#1=20"),
+            (Scenario::SessionUnavailable, COMPOSITE_TOKEN),
+        ] {
+            let (driver, client, read) = setup(account_properties(1, v2, false), scenario).await;
+            let mut request_options = options(false);
+            request_options.max_session_retry_count = Some(0);
+            request_options.custom_headers = Some(
+                [(
+                    HeaderName::from_static(crate::models::request_header_names::SESSION_TOKEN),
+                    HeaderValue::from_static("0:1#55"),
+                )]
+                .into_iter()
+                .collect(),
+            );
+            let error = driver
+                .execute_singleton_operation(
+                    read.clone().with_session_token("0:1#10,1:1#20"),
+                    request_options,
+                )
+                .await
+                .unwrap_err();
+            if scenario == Scenario::SessionUnavailable {
+                assert_eq!(
+                    error.status(),
+                    status_codes::CLIENT_READ_SESSION_NOT_AVAILABLE
+                );
+            } else {
+                assert_eq!(error.status().status_code(), StatusCode::NotFound);
+            }
+            assert_session_token_fallback(&error.diagnostics().unwrap().requests()[0], None);
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].thin, v2);
+            assert_eq!(requests[0].session.as_deref(), Some("0:1#10"));
+            assert_eq!(
+                driver
+                    .session_manager
+                    .resolve_session_token(&read, None, None)
+                    .unwrap()
+                    .as_str(),
+                cached
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn query_without_logical_key_scopes_progress_by_physical_target_on_both_gateways() {
+    let compound = "0:1#10#1=9,3:1#20#2=19";
+    for v2 in [false, true] {
+        for (target, explicit, expected, refreshes) in [
+            (Some("2"), Some(compound), Some("2:1#10#1=9"), 0),
+            (Some("3"), Some(compound), Some("3:1#20#1=9#2=19"), 0),
+            (Some("3"), None, Some("3:1#90#1=69#2=89"), 0),
+            (Some("3"), Some("0:bad,3:1#20"), None, 0),
+            (Some("3"), Some("2:1#40,7:1#20"), None, 1),
+            (Some("7"), Some("7:1#99,3:1#20"), None, 1),
+            (None, Some(COMPOSITE_TOKEN), None, 1),
+            (None, None, None, 1),
+            (None, Some("3:1#20"), Some("3:1#20"), 0),
+        ] {
+            let (driver, client, read) = setup_with_session_token(
+                account_properties(1, v2, false),
+                Scenario::TargetRangeSplit,
+                PartitionTopologyCacheMode::Lazy,
+                Some("0:1#70#1=69,3:1#90#2=89"),
+            )
+            .await;
+            client.unrelated_range_split.store(true, Ordering::SeqCst);
+            let container = read.container().unwrap().clone();
+            driver
+                .resolve_all_partition_key_ranges(&container, false)
+                .await
+                .unwrap();
+            let fetches = client.range_requests.load(Ordering::SeqCst);
+            let mut query = CosmosOperation::query_items(container, Some(FeedRange::full()))
+                .with_body(br#"{"query":"SELECT * FROM c"}"#.to_vec());
+            assert!(query.partition_key().is_none());
+            if let Some(token) = explicit {
+                query = query.with_session_token(token);
+            }
+            let overrides = OperationOverrides {
+                partition_key_range_id: target.map(str::to_owned),
+                ..Default::default()
+            };
+            let response = driver
+                .execute_operation_direct(&query, overrides, &options(false))
+                .await
+                .unwrap();
+            assert_session_token_fallback(
+                &response.diagnostics_ref().requests()[0],
+                expected
+                    .is_none()
+                    .then_some("session_downgraded_to_eventual"),
+            );
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            assert_eq!(request.thin, v2);
+            assert_eq!(
+                request.session.as_deref(),
+                expected,
+                "target={target:?}, explicit={explicit:?}, v2={v2}"
+            );
+            assert_eq!(request.range_requests_at_send, fetches + refreshes);
+            if v2 {
+                assert_eq!(request.consistency_level, Some(0x02));
+                assert_eq!(request.read_consistency_strategy, None);
+            } else {
+                assert_eq!(request.gateway_consistency_level, None);
+                assert_eq!(request.gateway_read_consistency_strategy, None);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn unscoped_query_transport_retries_keep_session_and_fallback_without_a_token() {
     let (driver, client, read) = setup(
         account_properties(1, false, false),
@@ -2170,6 +2321,8 @@ async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
             .execute_singleton_operation(first, options(false))
             .await
             .unwrap();
+        assert!(driver.session_manager.has_session_token(&read));
+        let fetches = client.range_requests.load(Ordering::SeqCst);
         let batch = CosmosOperation::batch(container, PartitionKey::from(second))
             .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec());
         let response = driver
@@ -2182,6 +2335,7 @@ async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].thin, v2);
         assert_eq!(requests[1].session, None);
+        assert_eq!(requests[1].range_requests_at_send, fetches + 1);
         if v2 {
             assert_eq!(requests[1].consistency_level, Some(0x02));
         } else {
@@ -2454,7 +2608,7 @@ async fn single_explicit_tokens_bypass_unavailable_topology_on_both_gateways() {
     for v2 in [false, true] {
         for capturing_disabled in [false, true] {
             for custom_header in [false, true] {
-                for token in ["0:1#10#1=9", "1:1#20#1=19", "0:not-a-token", "1#10#1=9"] {
+                for token in ["0:1#10#1=9", "1:1#20#1=19", "0:not-a-token", "1#10#1=9", ""] {
                     let (driver, client, read) = setup(
                         account_properties(1, v2, false),
                         Scenario::TopologyUnavailable,
@@ -2492,7 +2646,11 @@ async fn single_explicit_tokens_bypass_unavailable_topology_on_both_gateways() {
                     assert_eq!(requests.len(), 1);
                     let request = &requests[0];
                     assert_eq!(request.thin, v2);
-                    assert_eq!(request.session.as_deref(), Some(token));
+                    // Gateway V2 skips empty strings when encoding the session field.
+                    assert_eq!(
+                        request.session.as_deref(),
+                        (!v2 || !token.is_empty()).then_some(token)
+                    );
                     assert_eq!(request.range_requests_at_send, 0);
                     if v2 {
                         assert_eq!(request.read_consistency_strategy, Some(0x02));
@@ -2511,14 +2669,15 @@ async fn single_explicit_tokens_bypass_unavailable_topology_on_both_gateways() {
 }
 
 #[tokio::test]
-async fn compound_explicit_topology_fetch_failures_use_structured_fallback_on_both_gateways() {
+async fn compound_explicit_topology_failures_use_structured_fallback_on_both_gateways() {
     for v2 in [false, true] {
-        for token in ["0:1#10#1=9,1:1#20#1=19", "0:1#10#1=9,"] {
-            let (driver, client, read) = setup(
-                account_properties(1, v2, false),
-                Scenario::TopologyUnavailable,
-            )
-            .await;
+        for (scenario, token) in [
+            (Scenario::TopologyUnavailable, "0:1#10#1=9,1:1#20#1=19"),
+            (Scenario::TopologyUnavailable, "0:1#10#1=9,"),
+            (Scenario::EmptyTopology, "0:1#10#1=9,1:1#20#1=19"),
+            (Scenario::OfflineTarget, "0:1#10#1=9,1:1#20#1=19"),
+        ] {
+            let (driver, client, read) = setup(account_properties(1, v2, false), scenario).await;
             let response = driver
                 .execute_singleton_operation(read.with_session_token(token), options(false))
                 .await
@@ -2527,7 +2686,12 @@ async fn compound_explicit_topology_fetch_failures_use_structured_fallback_on_bo
                 &response.diagnostics_ref().requests()[0],
                 Some("session_downgraded_to_eventual"),
             );
-            assert_eq!(client.range_requests.load(Ordering::SeqCst), 1);
+            let fetches = client.range_requests.load(Ordering::SeqCst);
+            if scenario == Scenario::TopologyUnavailable {
+                assert_eq!(fetches, 1);
+            } else {
+                assert!(fetches > 0);
+            }
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].thin, v2);
@@ -2544,24 +2708,6 @@ async fn compound_explicit_topology_fetch_failures_use_structured_fallback_on_bo
             }
         }
     }
-}
-
-#[tokio::test]
-async fn successful_empty_topology_keeps_session_without_a_token() {
-    let (driver, client, read) =
-        setup(account_properties(2, true, true), Scenario::EmptyTopology).await;
-    let read = read.with_session_token("0:1#10#1=9,1:1#20#1=19");
-    driver
-        .execute_singleton_operation(read, options(false))
-        .await
-        .unwrap();
-    assert!(client.range_requests.load(Ordering::SeqCst) > 0);
-    let requests = client.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0].thin);
-    assert_eq!(requests[0].session, None);
-    assert_eq!(requests[0].read_consistency_strategy, None);
-    assert_eq!(requests[0].consistency_level, Some(0x02));
 }
 
 #[tokio::test]
