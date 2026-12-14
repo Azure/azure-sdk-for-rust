@@ -17,14 +17,14 @@
 //!     .read()
 //!     .process()
 //!     .protocol(SasProtocol::Https)
-//!     .build();
+//!     .build()?;
 //! # Ok(())
 //! # }
 //! ```
 
 use crate::builder::SasBuilder;
 use crate::common::sealed::Sealed;
-use crate::common::{CommonFields, SasResource, ValidatedKey};
+use crate::common::{ensure_no_newline, CommonFields, SasResource, ValidatedKey};
 use crate::SAS_VERSION;
 
 /// A queue resource for user delegation SAS.
@@ -43,6 +43,10 @@ impl QueueResource {
 
     pub(crate) fn canonicalized_resource(&self, account: &str) -> String {
         format!("/queue/{}/{}", account, self.queue)
+    }
+
+    pub(crate) fn validate(&self) -> azure_core::Result<()> {
+        ensure_no_newline("queue", &self.queue)
     }
 }
 
@@ -114,6 +118,10 @@ impl SasBuilder<'_, QueueState> {
 }
 
 impl SasResource for QueueState {
+    fn validate(&self) -> azure_core::Result<()> {
+        self.resource.validate()
+    }
+
     fn string_to_sign(&self, common: &CommonFields, key: &ValidatedKey<'_>) -> String {
         let sp = self.permissions.to_sas_str();
         let canonical = self.resource.canonicalized_resource(&common.account);
