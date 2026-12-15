@@ -87,6 +87,7 @@ enum Scenario {
     ActivateBeforeHedge,
     SplitOnWrite,
     SplitOnRead,
+    SplitOnCorrection,
     SplitOnConflict,
     SplitTopologyUnavailable,
     ServedRange {
@@ -203,6 +204,7 @@ impl TransportClient for ScenarioClient {
                         self.scenario,
                         Scenario::SplitOnWrite
                             | Scenario::SplitOnRead
+                            | Scenario::SplitOnCorrection
                             | Scenario::SplitOnConflict
                             | Scenario::SplitTopologyUnavailable
                     );
@@ -400,6 +402,15 @@ impl TransportClient for ScenarioClient {
                 503
             } else if attempt < 2 {
                 429
+            } else {
+                200
+            }
+        } else if self.scenario == Scenario::SplitOnCorrection {
+            headers.insert("x-ms-documentdb-partitionkeyrangeid", "1");
+            // The primary stalls, the alternate wins, and the corrected read encounters a split.
+            if attempt == 2 {
+                headers.insert("x-ms-substatus", "1002");
+                410
             } else {
                 200
             }
@@ -3756,6 +3767,122 @@ async fn compound_range_mismatch_preserves_the_response_on_refresh_failure() {
             .events()
             .iter()
             .any(|e| e.event_type() == &RequestEventType::SessionTopologyRefreshFailed));
+    }
+}
+
+#[tokio::test]
+async fn compound_range_mismatch_uses_the_hedge_winner_without_a_second_race() {
+    for v2 in [false, true] {
+        for alternate in [false, true] {
+            let (driver, client, read, before) = setup_served_range(
+                v2,
+                CosmosStatus::new(StatusCode::Ok),
+                if alternate { "0" } else { "2" },
+                "2",
+            )
+            .await;
+            let (release, gate) = futures::channel::oneshot::channel();
+            if alternate {
+                *client.response_gate.lock().unwrap() = Some(gate);
+            }
+            let mut opts = options(true);
+            opts.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+            let response = driver
+                .execute_singleton_operation(read.with_session_token(SPLIT_PROGRESS), opts)
+                .await
+                .unwrap();
+            let race = response.diagnostics_ref().hedge_diagnostics().unwrap();
+            assert_eq!(
+                response.diagnostics_ref().total_request_charge().value(),
+                5.0
+            );
+            assert_eq!(client.range_requests.load(Ordering::SeqCst), before + 2);
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), if alternate { 3 } else { 2 });
+            if alternate {
+                assert!(release.is_canceled());
+                assert_eq!(race.response_region(), Some(&Region::WEST_US));
+                assert_session_read(&requests[1], v2, Some("0:1#14#1=8"));
+            }
+            assert!(requests.last().unwrap().host.contains("test-east"));
+            assert_eq!(response.serving_region(), Some(Region::EAST_US));
+            assert_session_read(&requests[0], v2, Some("0:1#14#1=8"));
+            assert_session_read(requests.last().unwrap(), v2, Some("2:1#90#1=89"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn compound_range_mismatch_keeps_the_serving_region_after_split_recovery() {
+    for v2 in [false, true] {
+        let (driver, client, read) = setup_with_session_token(
+            account_properties(2, v2, v2),
+            Scenario::SplitOnCorrection,
+            PartitionTopologyCacheMode::Lazy,
+            None,
+        )
+        .await;
+        let (release, gate) = futures::channel::oneshot::channel();
+        *client.response_gate.lock().unwrap() = Some(gate);
+        let mut opts = options(true);
+        opts.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+        let response = driver
+            .execute_singleton_operation(read.with_session_token(COMPOSITE_TOKEN), opts)
+            .await
+            .unwrap();
+        assert!(release.is_canceled());
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_session_read(&requests[1], v2, Some(SCOPED_TOKEN));
+        assert_session_read(&requests[2], v2, Some("1:1#200#1=20"));
+        assert!(requests[3].host.contains("test-east"));
+        let diagnostics = response.diagnostics_ref();
+        assert!(diagnostics
+            .requests()
+            .iter()
+            .any(|r| *r.status() == status_codes::PARTITION_KEY_RANGE_GONE));
+        assert_eq!(
+            diagnostics.hedge_diagnostics().unwrap().response_region(),
+            Some(&Region::WEST_US)
+        );
+        assert_eq!(response.serving_region(), Some(Region::EAST_US));
+    }
+}
+
+#[tokio::test]
+async fn compound_range_mismatch_never_replays_writes_or_batches() {
+    for v2 in [false, true] {
+        for batch in [false, true] {
+            let mut properties = account_properties(1, v2, false);
+            properties["enableMultipleWriteLocations"] = true.into();
+            properties["thinClientWritableLocations"] =
+                properties["thinClientReadableLocations"].clone();
+            let (driver, client, read) = setup(properties, Scenario::SplitOnWrite).await;
+            let container = read.container().unwrap().clone();
+            let operation = if batch {
+                CosmosOperation::batch(container, PartitionKey::from("key"))
+                    .with_body(br#"[{"operationType":"Delete","id":"one"}]"#.to_vec())
+            } else {
+                CosmosOperation::create_item(ItemReference::from_name(
+                    &container,
+                    PartitionKey::from("key"),
+                    "one",
+                ))
+                .with_body(br#"{"id":"one","pk":"key"}"#.to_vec())
+            };
+            let response = driver
+                .execute_singleton_operation(
+                    operation.with_session_token(COMPOSITE_TOKEN),
+                    options(false),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::Created);
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].thin, v2);
+            assert_eq!(requests[0].session.as_deref(), Some(SCOPED_TOKEN));
+        }
     }
 }
 
