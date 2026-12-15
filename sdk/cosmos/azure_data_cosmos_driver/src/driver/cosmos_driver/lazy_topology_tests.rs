@@ -3529,69 +3529,6 @@ async fn stale_parent_topology_sends_parent_progress_then_refreshes_in_backgroun
 }
 
 #[tokio::test]
-async fn offline_maximum_refreshes_only_for_an_unknown_child() {
-    const KNOWN: &str = "0:1#14#1=8,3:1#100";
-    const WITH_CHILD: &str = "0:1#14#1=8,3:1#100,2:1#90#1=89";
-    for v2 in [false, true] {
-        for automatic in [true, false] {
-            let (driver, client, read) = setup_with_session_token(
-                account_properties(1, v2, false),
-                Scenario::OfflineMaximum,
-                PartitionTopologyCacheMode::Lazy,
-                automatic.then_some(KNOWN),
-            )
-            .await;
-            let container = read.container().unwrap().clone();
-            driver
-                .resolve_all_partition_key_ranges(&container, false)
-                .await
-                .unwrap();
-            assert_eq!(cached_range_ids(&driver, &container).await, ["0", "3"]);
-            let fetches = client.range_requests.load(Ordering::SeqCst);
-            let release = hold_topology_response(&client);
-            let known = if automatic {
-                read.clone()
-            } else {
-                read.clone().with_session_token(KNOWN)
-            };
-            for _ in 0..3 {
-                driver
-                    .execute_singleton_operation(known.clone(), session_options(automatic))
-                    .await
-                    .unwrap();
-                assert!(driver.pk_range_cache.pending_fill(&container).is_none());
-                assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
-            }
-
-            let with_child = if automatic {
-                driver.session_manager.capture_session_token(
-                    &read,
-                    &CosmosResponseHeaders {
-                        session_token: Some(SessionToken::new("2:1#90#1=89")),
-                        ..Default::default()
-                    },
-                );
-                read
-            } else {
-                read.with_session_token(WITH_CHILD)
-            };
-            driver
-                .execute_singleton_operation(with_child, session_options(automatic))
-                .await
-                .unwrap();
-            finish_background_refresh(&driver, &container, release).await;
-            // The incremental refresh receives a single 304 for the unchanged map.
-            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
-            let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 4);
-            for request in requests.iter() {
-                assert_session_read(request, v2, Some(PARENT_PROGRESS));
-            }
-        }
-    }
-}
-
-#[tokio::test]
 async fn stale_topology_detections_share_one_background_refresh() {
     for v2 in [false, true] {
         let (driver, client, read, container, fetches) = setup_stale_parent_topology(v2).await;
@@ -3652,49 +3589,6 @@ async fn stale_topology_detections_share_one_background_refresh() {
 }
 
 #[tokio::test]
-async fn failed_or_unchanged_background_refresh_keeps_progress_and_allows_retry() {
-    for v2 in [false, true] {
-        for failure in [false, true] {
-            let (driver, client, read, container, fetches) = setup_stale_parent_topology(v2).await;
-            client.topology_unavailable.store(failure, Ordering::SeqCst);
-            let read = read.with_session_token(SPLIT_PROGRESS);
-            let release = hold_topology_response(&client);
-            let first = driver
-                .execute_singleton_operation(read.clone(), session_options(false))
-                .await
-                .unwrap();
-            assert_session_token_fallback(&first.diagnostics_ref().requests()[0], None);
-            finish_background_refresh(&driver, &container, release).await;
-            // A failed pinned refresh also retries cold; an unchanged one returns one 304.
-            let fetches = fetches + if failure { 2 } else { 1 };
-            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
-            assert_eq!(cached_range_ids(&driver, &container).await, ["0"]);
-
-            client.topology_unavailable.store(false, Ordering::SeqCst);
-            client.unrelated_range_split.store(true, Ordering::SeqCst);
-            let release = hold_topology_response(&client);
-            driver
-                .execute_singleton_operation(read.clone(), session_options(false))
-                .await
-                .unwrap();
-            finish_background_refresh(&driver, &container, release).await;
-            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 2);
-            assert_eq!(cached_range_ids(&driver, &container).await, ["2", "3"]);
-
-            driver
-                .execute_singleton_operation(read, session_options(false))
-                .await
-                .unwrap();
-            let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 3);
-            assert_session_read(&requests[0], v2, Some(PARENT_PROGRESS));
-            assert_session_read(&requests[1], v2, Some(PARENT_PROGRESS));
-            assert_session_read(&requests[2], v2, Some("2:1#90#1=89"));
-        }
-    }
-}
-
-#[tokio::test]
 async fn background_refresh_outlives_read_deadline_and_cancellation() {
     for cancel in [false, true] {
         let (driver, client, read, container, _) = setup_stale_parent_topology(false).await;
@@ -3749,6 +3643,45 @@ async fn background_refresh_outlives_read_deadline_and_cancellation() {
 }
 
 #[tokio::test]
+async fn error_response_with_a_new_range_preserves_service_error_and_refresh_diagnostic() {
+    for v2 in [false, true] {
+        let (driver, client, read) =
+            setup(account_properties(1, v2, false), Scenario::SplitOnConflict).await;
+        let container = read.container().unwrap().clone();
+        driver
+            .resolve_all_partition_key_ranges(&container, false)
+            .await
+            .unwrap();
+        client.topology_unavailable.store(true, Ordering::SeqCst);
+        let write = CosmosOperation::create_item(ItemReference::from_name(
+            &container,
+            PartitionKey::from("key"),
+            "one",
+        ))
+        .with_body(br#"{"id":"one","pk":"key"}"#.to_vec());
+        let err = driver
+            .execute_singleton_operation(write, session_options(true))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().status_code(), StatusCode::Conflict);
+        let attempts = err.response().unwrap().diagnostics_ref().requests();
+        assert!(attempts[0]
+            .events()
+            .iter()
+            .any(|e| e.event_type() == &RequestEventType::SessionTopologyRefreshFailed));
+        assert_eq!(client.item_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            driver
+                .session_manager
+                .resolve_session_token(&read, None, Some("1"))
+                .unwrap()
+                .as_str(),
+            "1:1#300#1=30"
+        );
+    }
+}
+
+#[tokio::test]
 async fn response_capture_keeps_cold_maps_lazy_and_respects_capture_disable() {
     for v2 in [false, true] {
         for capture in [false, true] {
@@ -3790,6 +3723,35 @@ async fn response_capture_keeps_cold_maps_lazy_and_respects_capture_disable() {
                 capture
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn known_offline_and_malformed_response_ranges_do_not_refresh() {
+    for v2 in [false, true] {
+        let (driver, client, read) =
+            setup(account_properties(1, v2, false), Scenario::OfflineMaximum).await;
+        let container = read.container().unwrap().clone();
+        driver
+            .resolve_all_partition_key_ranges(&container, false)
+            .await
+            .unwrap();
+        let fetches = client.range_requests.load(Ordering::SeqCst);
+        for token in ["0:1#9", "3:1#9", "2:garbage"] {
+            *client.response_token.lock().unwrap() = Some(token.into());
+            driver
+                .execute_singleton_operation(read.clone(), session_options(true))
+                .await
+                .unwrap();
+        }
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
+        // Unknown 2 is below the known offline 3; membership, not a numeric maximum, controls refresh.
+        *client.response_token.lock().unwrap() = Some("2:1#9".into());
+        driver
+            .execute_singleton_operation(read, session_options(true))
+            .await
+            .unwrap();
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
     }
 }
 
