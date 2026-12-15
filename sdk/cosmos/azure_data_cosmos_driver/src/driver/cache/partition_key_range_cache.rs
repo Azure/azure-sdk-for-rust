@@ -80,11 +80,14 @@ impl From<ContainerRoutingMap> for RoutingMapSnapshot {
 type CachedRoutingMap = crate::error::Result<RoutingMapSnapshot>;
 type RoutingMapLookup = crate::error::Result<Option<Arc<ContainerRoutingMap>>>;
 type RoutingMapRefresh = crate::error::Result<Option<RoutingMapSnapshot>>;
+type SharedFill = Shared<BoxFuture<'static, RoutingMapRefresh>>;
 
 struct PendingRoutingMap {
-    result: Shared<BoxFuture<'static, RoutingMapRefresh>>,
+    result: SharedFill,
     abort: AbortHandle,
     finished: Arc<AtomicBool>,
+    /// Started without a waiter; plain lookups keep using the published map meanwhile.
+    background: bool,
 }
 
 impl std::fmt::Debug for PendingRoutingMap {
@@ -96,6 +99,15 @@ impl std::fmt::Debug for PendingRoutingMap {
 impl Drop for PendingRoutingMap {
     fn drop(&mut self) {
         self.abort.abort();
+    }
+}
+
+// A background fill may have no waiter to notice that the runtime dropped the worker.
+struct FillCompletion(Arc<AtomicBool>);
+
+impl Drop for FillCompletion {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -184,19 +196,19 @@ impl PartitionKeyRangeCache {
             + Send
             + 'static,
     {
-        let cached = if force_refresh {
-            None
-        } else {
-            self.cache.get(container).await
-        };
-        let lookup = {
-            let mut pending = self.pending.lock().expect("pk-range fills mutex poisoned");
-            if pending.get(container).is_some_and(|fill| {
-                fill.finished.load(Ordering::Acquire) || fill.result.peek().is_some()
-            }) {
-                pending.remove(container);
-            }
-            if !pending.contains_key(container) {
+        let lookup = loop {
+            let cached = if force_refresh {
+                None
+            } else {
+                self.cache.get(container).await
+            };
+            let background = {
+                let mut pending = self.pending.lock().expect("pk-range fills mutex poisoned");
+                Self::discard_finished_fill(&mut pending, container);
+                let fill = pending.get(container);
+                if let Some(foreground) = fill.filter(|fill| !fill.background) {
+                    break foreground.result.clone();
+                }
                 if let Some(Ok(snapshot)) = cached.as_deref() {
                     if !snapshot.map.ranges().is_empty() {
                         return Ok(Some(RoutingMapSnapshot {
@@ -205,52 +217,27 @@ impl PartitionKeyRangeCache {
                         }));
                     }
                 }
-            }
-            let fill = pending.entry(container.clone()).or_insert_with(|| {
-                let cache = Arc::clone(&self.cache);
-                let container = container.clone();
-                let (sender, receiver) = oneshot::channel();
-                let (abort, registration) = AbortHandle::new_pair();
-                let finished = Arc::new(AtomicBool::new(false));
-                let worker_finished = Arc::clone(&finished);
-                let worker = async move {
-                    let result = Self::lookup_inner(
-                        &cache,
-                        &container,
-                        force_refresh,
-                        None,
-                        fetch_pk_ranges,
-                    )
-                    .await;
-                    let _ = sender.send(result);
-                    worker_finished.store(true, Ordering::Release);
+                let Some(fill) = fill else {
+                    let fill = self.spawn_fill(container, force_refresh, None, fetch_pk_ranges);
+                    let result = fill.result.clone();
+                    pending.insert(container.clone(), fill);
+                    break result;
                 };
-                // Abortable also cancels on runtimes whose task handle only detaches.
-                drop(
-                    azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
-                        let _ = Abortable::new(worker, registration).await;
-                    })),
-                );
-                PendingRoutingMap {
-                    result: async move {
-                        receiver.await.unwrap_or_else(|_| {
-                            tracing::error!("partition key range fill stopped before completion");
-                            Err(crate::error::CosmosError::builder()
-                                .with_status(
-                                    crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED,
-                                )
-                                .with_message("partition key range fill stopped before completion")
-                                .build())
-                        })
-                    }
-                    .boxed()
-                    .shared(),
-                    abort,
-                    finished,
+                fill.result.clone()
+            };
+            // A skipped or invalidated refresh cannot satisfy this lookup. Retry on its original deadline.
+            if let Some(snapshot) = Self::wait_for_fill(background, deadline).await? {
+                if matches!(self.cache.get(container).await.as_deref(),
+                    Some(Ok(current)) if Arc::ptr_eq(&current.map, &snapshot.map))
+                {
+                    return Ok(Some(snapshot));
                 }
-            });
-            fill.result.clone()
+            }
         };
+        Self::wait_for_fill(lookup, deadline).await
+    }
+
+    async fn wait_for_fill(lookup: SharedFill, deadline: Option<Instant>) -> RoutingMapRefresh {
         let timer = crate::driver::pipeline::operation_pipeline::deadline_signal(deadline);
         pin_mut!(lookup, timer);
         match futures::future::select(timer, lookup).await {
@@ -262,6 +249,74 @@ impl PartitionKeyRangeCache {
                 .with_message("partition key range lookup exceeded the caller's deadline")
                 .build()),
             Either::Right((result, _)) => result,
+        }
+    }
+
+    fn discard_finished_fill(
+        pending: &mut HashMap<ContainerReference, PendingRoutingMap>,
+        container: &ContainerReference,
+    ) {
+        if pending.get(container).is_some_and(|fill| {
+            fill.finished.load(Ordering::Acquire) || fill.result.peek().is_some()
+        }) {
+            pending.remove(container);
+        }
+    }
+
+    /// Spawns one cache-owned fill; `observed` limits a refresh to that published map.
+    fn spawn_fill<F, Fut>(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+        observed: Option<Arc<ContainerRoutingMap>>,
+        fetch_pk_ranges: F,
+    ) -> PendingRoutingMap
+    where
+        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
+            + Send
+            + 'static,
+    {
+        let cache = Arc::clone(&self.cache);
+        let container = container.clone();
+        let background = observed.is_some();
+        let (sender, receiver) = oneshot::channel();
+        let (abort, registration) = AbortHandle::new_pair();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = FillCompletion(Arc::clone(&finished));
+        let worker = async move {
+            let result = Self::lookup_inner(
+                &cache,
+                &container,
+                force_refresh,
+                observed.as_ref(),
+                fetch_pk_ranges,
+            )
+            .await;
+            let _ = sender.send(result);
+            drop(worker_finished);
+        };
+        // Abortable also cancels on runtimes whose task handle only detaches.
+        drop(
+            azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
+                let _ = Abortable::new(worker, registration).await;
+            })),
+        );
+        PendingRoutingMap {
+            result: async move {
+                receiver.await.unwrap_or_else(|_| {
+                    tracing::error!("partition key range fill stopped before completion");
+                    Err(crate::error::CosmosError::builder()
+                        .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                        .with_message("partition key range fill stopped before completion")
+                        .build())
+                })
+            }
+            .boxed()
+            .shared(),
+            abort,
+            finished,
+            background,
         }
     }
 
