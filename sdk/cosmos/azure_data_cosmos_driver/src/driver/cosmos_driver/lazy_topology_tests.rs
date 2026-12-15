@@ -1303,41 +1303,33 @@ async fn automatic_preparation_formats_only_target_lineage_progress() {
 }
 
 #[tokio::test]
-async fn selected_mixed_token_kinds_fall_back_without_refreshing() {
+async fn automatic_selected_mixed_token_kinds_fall_back_without_refreshing() {
     for v2 in [false, true] {
-        for automatic in [false, true] {
-            let token = "0:5,2:1#100";
-            let (driver, client, read) = setup_with_session_token(
-                account_properties(1, v2, false),
-                Scenario::TargetRangeSplit,
-                PartitionTopologyCacheMode::Lazy,
-                Some(token),
-            )
-            .await;
-            client.unrelated_range_split.store(true, Ordering::SeqCst);
-            driver
-                .resolve_all_partition_key_ranges(read.container().unwrap(), false)
-                .await
-                .unwrap();
-            let fetches = client.range_requests.load(Ordering::SeqCst);
-            let read = if automatic {
-                read
-            } else {
-                read.with_session_token(token)
-            };
-            let response = driver
-                .execute_singleton_operation(read, options(false))
-                .await
-                .unwrap();
-            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
-            assert_session_token_fallback(
-                &response.diagnostics_ref().requests()[0],
-                Some("session_downgraded_to_eventual"),
-            );
-            let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].session, None);
-        }
+        let (driver, client, read) = setup_with_session_token(
+            account_properties(1, v2, false),
+            Scenario::TargetRangeSplit,
+            PartitionTopologyCacheMode::Lazy,
+            Some("0:5,2:1#100"),
+        )
+        .await;
+        client.unrelated_range_split.store(true, Ordering::SeqCst);
+        driver
+            .resolve_all_partition_key_ranges(read.container().unwrap(), false)
+            .await
+            .unwrap();
+        let fetches = client.range_requests.load(Ordering::SeqCst);
+        let response = driver
+            .execute_singleton_operation(read, session_options(true))
+            .await
+            .unwrap();
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
+        assert_session_token_fallback(
+            &response.diagnostics_ref().requests()[0],
+            Some("session_downgraded_to_eventual"),
+        );
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_session_read(&requests[0], v2, None);
     }
 }
 
@@ -1920,6 +1912,7 @@ async fn query_without_logical_key_scopes_progress_by_physical_target_on_both_ga
             (Some("3"), Some(compound), Some("3:1#20#1=9#2=19"), 0),
             (Some("3"), None, Some("3:1#90#1=69#2=89"), 0),
             (Some("3"), Some("0:bad,3:1#20"), None, 0),
+            (Some("3"), Some("2:bad,3:1#20"), Some("3:1#20"), 0),
             (Some("3"), Some("2:1#40,7:1#20"), None, 1),
             (Some("7"), Some("7:1#99,3:1#20"), None, 1),
             (None, Some(COMPOSITE_TOKEN), None, 1),
@@ -2688,29 +2681,97 @@ async fn session_topology_refresh_budget_is_shared_across_service_unavailable_re
 }
 
 #[tokio::test]
-async fn malformed_target_progress_uses_the_same_fallback_on_both_gateways() {
+async fn invalid_explicit_progress_is_omitted_when_a_retry_learns_the_target() {
     for v2 in [false, true] {
-        let (driver, client, read) =
-            setup(account_properties(1, v2, false), Scenario::ExplicitSession).await;
+        let (driver, client, read) = setup(
+            account_properties(2, v2, v2),
+            Scenario::GatewaySessionEarlyHedge,
+        )
+        .await;
+        let query = CosmosOperation::query_items(
+            read.container().unwrap().clone(),
+            Some(FeedRange::full()),
+        )
+        .with_body(br#"{"query":"SELECT * FROM c"}"#.to_vec())
+        .with_session_token("0:bad,1:1#20");
+        let response = driver
+            .execute_operation_direct(
+                &query,
+                OperationOverrides::default(),
+                &session_options(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::Ok);
+        let requests = client.requests.lock().unwrap();
+        let attempts = response.diagnostics_ref().requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(attempts.len(), requests.len());
+        for (request, attempt) in requests.iter().zip(attempts.iter()) {
+            assert_session_read(request, v2, None);
+            assert_eq!(
+                request.range_requests_at_send,
+                requests[0].range_requests_at_send
+            );
+            assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
+    for v2 in [false, true] {
+        let mut properties = account_properties(1, v2, false);
+        properties["thinClientWritableLocations"] =
+            properties["thinClientReadableLocations"].clone();
+        let (driver, client, read) = setup(properties, Scenario::TargetRangeSplit).await;
+        client.unrelated_range_split.store(true, Ordering::SeqCst);
+        let container = read.container().unwrap();
         driver
-            .resolve_all_partition_key_ranges(read.container().unwrap(), false)
+            .resolve_all_partition_key_ranges(container, false)
             .await
             .unwrap();
         let fetches = client.range_requests.load(Ordering::SeqCst);
-        let read = read.with_session_token("0:not-a-token,unknown:1#20#1=19");
-        let response = driver
-            .execute_singleton_operation(read, options(false))
-            .await
-            .unwrap();
-        assert_session_token_fallback(
-            &response.diagnostics_ref().requests()[0],
-            Some("session_downgraded_to_eventual"),
-        );
+        let batch = CosmosOperation::batch(container.clone(), PartitionKey::from("key"))
+            .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec());
+        for token in [
+            "2:not-a-token,0:1#20",
+            "2:1#10,0:not-a-token",
+            "2:1#10,2:1#20#1=9#1=8",
+            "2:1#10,0",
+            "0:5,2:1#100",
+            "2:1#100,2:5",
+        ] {
+            for (operation, detail) in [
+                (&read, "session_downgraded_to_eventual"),
+                (&batch, "consistency_unchanged"),
+            ] {
+                let before = client.item_requests.load(Ordering::SeqCst);
+                let response = driver
+                    .execute_singleton_operation(
+                        operation.clone().with_session_token(token),
+                        session_options(true),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(client.item_requests.load(Ordering::SeqCst), before + 1);
+                assert_session_token_fallback(
+                    &response.diagnostics_ref().requests()[0],
+                    Some(detail),
+                );
+                let requests = client.requests.lock().unwrap();
+                let request = &requests[before];
+                if operation.is_read_only() {
+                    assert_session_read(request, v2, None);
+                } else {
+                    assert_eq!(request.thin, v2);
+                    assert_eq!(request.session, None);
+                    assert_eq!(request.consistency_level, v2.then_some(0x02));
+                    assert_eq!(request.gateway_consistency_level, None);
+                }
+            }
+        }
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].thin, v2);
-        assert_eq!(requests[0].session, None);
     }
 }
 
@@ -2719,7 +2780,15 @@ async fn single_explicit_tokens_bypass_unavailable_topology_on_both_gateways() {
     for v2 in [false, true] {
         for capturing_disabled in [false, true] {
             for custom_header in [false, true] {
-                for token in ["0:1#10#1=9", "1:1#20#1=19", "0:not-a-token", "1#10#1=9", ""] {
+                for token in [
+                    "0:1#10#1=9",
+                    "1:1#20#1=19",
+                    "0:not-a-token",
+                    "1#10#1=9",
+                    "100",
+                    "0:100",
+                    "",
+                ] {
                     let (driver, client, read) = setup(
                         account_properties(1, v2, false),
                         Scenario::TopologyUnavailable,
