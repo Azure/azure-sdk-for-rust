@@ -34,54 +34,6 @@ fn unknown_range(map: &ContainerRoutingMap, id: &str) -> bool {
     map.range(id).is_none() && !map.is_gone(id)
 }
 
-/// Cached progress and range IDs for one collection, discarded together on remap.
-#[derive(Debug, Default)]
-struct CollectionProgress {
-    by_range: HashMap<String, SessionTokenValue>,
-    numeric_max: Option<(i32, String)>,
-    non_numeric: Vec<String>,
-}
-
-impl CollectionProgress {
-    fn observe_range(&mut self, id: &str) {
-        let id = id.trim();
-        if id.is_empty() {
-            return;
-        }
-        match id.parse::<i32>() {
-            Ok(number) => {
-                if self
-                    .numeric_max
-                    .as_ref()
-                    .is_none_or(|(max, _)| number > *max)
-                {
-                    self.numeric_max = Some((number, id.to_owned()));
-                }
-            }
-            Err(_) if !self.non_numeric.iter().any(|known| known == id) => {
-                self.non_numeric.push(id.to_owned())
-            }
-            Err(_) => {}
-        }
-    }
-
-    fn outpaces(&self, map: &ContainerRoutingMap) -> bool {
-        let high_water = map.highest_non_offline_pk_range_id();
-        let numeric_lag = self.numeric_max.as_ref().is_some_and(|(max, id)| {
-            if *max <= high_water {
-                return false;
-            }
-            // A known offline or gone maximum can mask a lower, unknown split child.
-            unknown_range(map, id)
-                || self.by_range.keys().any(|key| {
-                    let key = key.trim();
-                    key.parse::<i32>().is_ok_and(|n| n > high_water) && unknown_range(map, key)
-                })
-        });
-        numeric_lag || self.non_numeric.iter().any(|id| unknown_range(map, id))
-    }
-}
-
 /// An in-memory cache of session tokens for Cosmos DB containers.
 ///
 /// Tokens are stored **per partition-key-range within each collection**, keyed
@@ -100,7 +52,7 @@ struct SessionContainerInner {
     #[cfg(test)]
     composite_token_builds: std::sync::atomic::AtomicU64,
     /// `collection_rid → (pk_range_id → SessionTokenValue)`
-    tokens: HashMap<ResourceId, CollectionProgress>,
+    tokens: HashMap<ResourceId, HashMap<String, SessionTokenValue>>,
     /// `collection_name_path → collection_rid` (name path = `dbs/{db}/colls/{coll}`)
     name_to_rid: HashMap<String, ResourceId>,
 }
@@ -226,7 +178,7 @@ impl SessionContainer {
         inner
             .composite_token_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pk_map = &inner.tokens.get(collection_rid)?.by_range;
+        let pk_map = inner.tokens.get(collection_rid)?;
         if pk_map.is_empty() {
             return None;
         }
@@ -271,7 +223,7 @@ impl SessionContainer {
             guard
                 .tokens
                 .get(rid)
-                .is_some_and(|progress| !progress.by_range.is_empty())
+                .is_some_and(|tokens| !tokens.is_empty())
         };
         has_tokens(container.rid())
             || guard
@@ -297,7 +249,7 @@ impl SessionContainer {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
 
         let lookup = |rid: &str| -> Option<SessionToken> {
-            let vector = guard.tokens.get(rid)?.by_range.get(pk_range_id)?;
+            let vector = guard.tokens.get(rid)?.get(pk_range_id)?;
             Some(SessionToken::new(format!("{pk_range_id}:{vector}")))
         };
 
@@ -336,7 +288,7 @@ impl SessionContainer {
                 .and_then(|resolved_rid| guard.tokens.get(resolved_rid))
         })?;
 
-        Self::build_parent_token(&progress.by_range, partition_key_range_id, parents)
+        Self::build_parent_token(progress, partition_key_range_id, parents)
     }
 
     fn build_parent_token(
@@ -367,39 +319,22 @@ impl SessionContainer {
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
     ) -> Result<Option<SessionToken>, ScopingError> {
-        self.scope_cached_token(container, partition_key_range_id, topology)
-            .map(|scoped| scoped.token)
-    }
-
-    /// Scopes cached progress and reports whether any cached range outpaces `topology`.
-    pub(crate) fn scope_cached_token(
-        &self,
-        container: &ContainerReference,
-        partition_key_range_id: Option<&str>,
-        topology: Option<&ContainerRoutingMap>,
-    ) -> Result<ScopedSessionToken, ScopingError> {
-        let unscoped = || ScopedSessionToken {
-            token: None,
-            progress_range_id: None,
-            topology_lagging: false,
-        };
         let guard = self.inner.read().unwrap_or_else(|error| error.into_inner());
         let rid = if guard
             .tokens
             .get(container.rid())
-            .is_some_and(|progress| !progress.by_range.is_empty())
+            .is_some_and(|tokens| !tokens.is_empty())
         {
             container.rid()
         } else {
             let Some(rid) = guard.name_to_rid.get(index_path(container)) else {
-                return Ok(unscoped());
+                return Ok(None);
             };
             rid.as_str()
         };
-        let Some(progress) = guard.tokens.get(rid) else {
-            return Ok(unscoped());
+        let Some(tokens) = guard.tokens.get(rid) else {
+            return Ok(None);
         };
-        let tokens = &progress.by_range;
         let map = topology.ok_or(ScopingError::UnsafeScoping)?;
         let range = partition_key_range_id
             .and_then(|id| map.range(id))
@@ -414,11 +349,7 @@ impl SessionContainer {
         if token.is_none() && tokens.keys().any(|id| map.range(id).is_none()) {
             return Err(ScopingError::UnknownProgress);
         }
-        Ok(ScopedSessionToken {
-            topology_lagging: token.is_some() && progress.outpaces(map),
-            token,
-            progress_range_id: progress.numeric_max.as_ref().map(|(max, _)| *max),
-        })
+        Ok(token)
     }
 
     #[cfg(test)]
@@ -517,9 +448,7 @@ impl SessionContainer {
         Ok(parsed
             .into_iter()
             .filter_map(|(pk_range_id, new_token)| {
-                progress.observe_range(pk_range_id);
                 progress
-                    .by_range
                     .entry(pk_range_id.to_owned())
                     .and_modify(|existing| {
                         existing.merge(&new_token);
