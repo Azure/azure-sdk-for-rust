@@ -54,6 +54,48 @@ pub(super) async fn retry_if<T, E: Display>(
     result
 }
 
+#[cfg(all(
+    test,
+    feature = "__internal_in_memory_emulator",
+    feature = "fault_injection"
+))]
+pub(super) mod outage {
+    use super::{sleep, Duration, Instant};
+    use azure_data_cosmos_driver::fault_injection::{
+        FaultInjectionConditionBuilder, FaultInjectionErrorType, FaultInjectionResultBuilder,
+        FaultInjectionRule, FaultInjectionRuleBuilder, FaultOperationType,
+    };
+    use std::{future::Future, sync::Arc};
+
+    pub(crate) fn connection_fault(operation: FaultOperationType) -> Arc<FaultInjectionRule> {
+        Arc::new(
+            FaultInjectionRuleBuilder::new(
+                operation.to_string(),
+                FaultInjectionResultBuilder::new()
+                    .with_error(FaultInjectionErrorType::ConnectionError)
+                    .build(),
+            )
+            .with_condition(
+                FaultInjectionConditionBuilder::new()
+                    .with_operation_type(operation)
+                    .build(),
+            )
+            .build(),
+        )
+    }
+
+    pub(crate) async fn recover<T>(fault: &FaultInjectionRule, read: impl Future<Output = T>) -> T {
+        let started = Instant::now();
+        let (result, ()) = tokio::join!(read, async {
+            sleep(Duration::from_millis(500)).await;
+            fault.disable();
+        });
+        assert!(fault.hit_count() > 0);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{retry_read, status_codes, CosmosError, Duration, Error, Instant};

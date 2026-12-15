@@ -480,3 +480,100 @@ async fn discover_account(
     })
     .await
 }
+
+#[cfg(all(test, feature = "fault_injection"))]
+mod tests {
+    use super::super::read_retry::outage::{connection_fault, recover};
+    use super::{
+        discover_account, AccountReference, CosmosOperation, DualBackend,
+        InMemoryEmulatorHttpClient, ItemReference, OperationOptions, StatusCode,
+        VirtualAccountConfig, VirtualRegion, COLLECTION_CREATE_IN_PROGRESS,
+        OWNER_RESOURCE_NOT_FOUND,
+    };
+    use azure_data_cosmos_driver::{
+        fault_injection::{
+            CustomResponseBuilder, FaultInjectionConditionBuilder, FaultInjectionResultBuilder,
+            FaultInjectionRuleBuilder, FaultOperationType,
+        },
+        models::PartitionKey,
+        options::Region,
+    };
+    use std::{error::Error, sync::Arc, time::Duration};
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn sentinel_waits_for_advertised_satellite_after_account_recovery(
+    ) -> Result<(), Box<dyn Error>> {
+        let east = "https://eastus2.emulator.local";
+        let emulator = Arc::new(InMemoryEmulatorHttpClient::new(VirtualAccountConfig::new(
+            vec![
+                VirtualRegion::new("East US 2", east.parse()?),
+                VirtualRegion::new("West US 3", "https://westus3.emulator.local".parse()?),
+            ],
+        )?));
+        emulator.store().create_database("db");
+        emulator
+            .store()
+            .create_container("db", "coll", "/pk".into());
+        let account_fault = connection_fault(FaultOperationType::MetadataReadDatabaseAccount);
+        let propagating = |id, region, code| {
+            Arc::new(
+                FaultInjectionRuleBuilder::new(
+                    id,
+                    FaultInjectionResultBuilder::new()
+                        .with_custom_response(
+                            CustomResponseBuilder::new(StatusCode::NotFound)
+                                .with_sub_status(code)
+                                .build(),
+                        )
+                        .build(),
+                )
+                .with_condition(
+                    FaultInjectionConditionBuilder::new()
+                        .with_operation_type(FaultOperationType::ReadItem)
+                        .with_region(region)
+                        .build(),
+                )
+                .with_hit_limit(1)
+                .build(),
+            )
+        };
+        let owner = propagating(
+            "east-owner",
+            Region::EAST_US_2,
+            OWNER_RESOURCE_NOT_FOUND.value(),
+        );
+        let satellite = propagating(
+            "west-provisioning",
+            Region::WEST_US_3,
+            COLLECTION_CREATE_IN_PROGRESS.value(),
+        );
+        let runtime = emulator
+            .runtime_builder_with_fault_rules(vec![
+                account_fault.clone(),
+                owner.clone(),
+                satellite.clone(),
+            ])
+            .build()
+            .await?;
+        let account = AccountReference::with_account_key(east.parse()?, "dGVzdGtleQ==");
+        let driver = recover(&account_fault, discover_account(&runtime, &account)).await?;
+        let container = driver
+            .resolve_container("db", "coll", OperationOptions::default())
+            .await?;
+        let seed = ItemReference::from_name(&container, PartitionKey::from("pk1"), "seed");
+        driver
+            .execute_singleton_operation(
+                CosmosOperation::create_item(seed.clone())
+                    .with_body(br#"{"pk":"pk1","id":"seed"}"#.to_vec()),
+                OperationOptions::default(),
+            )
+            .await?;
+        let started = Instant::now();
+        DualBackend::wait_for_sentinel_readable_from_all_regions(&driver, seed).await?;
+        assert_eq!(owner.hit_count(), 1);
+        assert_eq!(satellite.hit_count(), 1);
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        Ok(())
+    }
+}
