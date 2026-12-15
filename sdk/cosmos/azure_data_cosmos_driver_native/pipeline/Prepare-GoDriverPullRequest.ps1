@@ -115,9 +115,37 @@ foreach ($requiredEvidenceFile in $requiredEvidenceFiles) {
     [void]$expectedFiles.Add($requiredEvidenceFile)
 }
 
+$provenanceDocument = Get-Content (Join-Path $generatedRootPath 'provenance.json') -Raw | ConvertFrom-Json
+# Optional per-module evidence that schema 3 provenance binds by hash.
+$moduleEvidence = @(
+    [pscustomobject]@{ File = 'NOTICE.txt'; Field = 'notice_sha256' }
+    [pscustomobject]@{ File = 'sbom.spdx.json'; Field = 'sbom_sha256' }
+    [pscustomobject]@{ File = 'sbom.spdx3.json'; Field = 'sbom_spdx3_sha256' }
+    [pscustomobject]@{ File = 'libazurecosmosdriver.spdx.json'; Field = 'component_sbom_sha256' }
+)
+$boundEvidence = @(
+    $moduleEvidence | Where-Object {
+        $field = $_.Field
+        @($provenanceDocument.targets | Where-Object { $_.PSObject.Properties.Name -contains $field }).Count -gt 0
+    }
+)
+if ($boundEvidence.Count -gt 0 -and $provenanceDocument.schema_version -ne 3) {
+    throw "provenance.json binds module evidence but has schema version '$($provenanceDocument.schema_version)'."
+}
+if ($boundEvidence.Count -eq 0 -and $provenanceDocument.schema_version -eq 3) {
+    throw 'provenance.json schema version 3 must bind module evidence.'
+}
+$boundSboms = @($boundEvidence | Where-Object Field -ne 'notice_sha256')
+if ($boundSboms.Count -notin 0, 3) {
+    throw 'provenance.json must bind all three SBOMs or none.'
+}
+
 foreach ($modulePath in $modulePaths) {
     [void]$expectedFiles.Add("$modulePath/go.mod")
     [void]$expectedFiles.Add("$modulePath/$($matrix.header_filename)")
+    foreach ($evidence in $boundEvidence) {
+        [void]$expectedFiles.Add("$modulePath/$($evidence.File)")
+    }
 }
 
 foreach ($target in $matrix.targets) {
@@ -230,7 +258,7 @@ if ($missingChecksums.Count -gt 0 -or $unexpectedChecksums.Count -gt 0) {
 
 $provenancePath = Join-Path $generatedRootPath 'provenance.json'
 $provenance = Get-Content $provenancePath -Raw | ConvertFrom-Json
-if ($provenance.schema_version -ne 2) {
+if ($provenance.schema_version -notin 2, 3) {
     throw "Unsupported provenance.json schema version: '$($provenance.schema_version)'."
 }
 $verifiedProvenanceTargets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -264,6 +292,15 @@ foreach ($target in @($provenance.targets)) {
     $headerHash = (Get-FileHash $headerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ([string]$target.header_sha256 -cne $headerHash) {
         throw "provenance.json target '$targetId' has an invalid header_sha256."
+    }
+
+    foreach ($evidence in $boundEvidence) {
+        $evidencePath = Join-Path $generatedRootPath "$($expectedTarget.ModulePath)/$($evidence.File)"
+        $evidenceHash = (Get-FileHash $evidencePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $declaredHash = if ($target.PSObject.Properties.Name -contains $evidence.Field) { [string]$target.($evidence.Field) } else { '' }
+        if ($declaredHash -cne $evidenceHash) {
+            throw "provenance.json target '$targetId' has an invalid $($evidence.Field)."
+        }
     }
 }
 $missingProvenanceTargets = @(
