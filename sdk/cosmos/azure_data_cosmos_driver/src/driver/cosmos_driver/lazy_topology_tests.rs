@@ -230,14 +230,14 @@ impl TransportClient for ScenarioClient {
                             br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"20"},{"id":"1","minInclusive":"20","maxExclusive":"FF"}],"_count":2}"#.to_vec()
                         } else if self.scenario == Scenario::UnrelatedRangeSplit {
                             br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"20"},{"id":"2","minInclusive":"20","maxExclusive":"30","parents":["1"]},{"id":"3","minInclusive":"30","maxExclusive":"FF","parents":["1"]}],"_count":3}"#.to_vec()
-                        } else if self.scenario == Scenario::OfflineTarget {
+                        } else if matches!(
+                            self.scenario,
+                            Scenario::OfflineTarget | Scenario::MixedSessionEarlyHedge
+                        ) {
                             br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"80","status":"offline"},{"id":"1","minInclusive":"80","maxExclusive":"FF"}],"_count":2}"#.to_vec()
                         } else if split {
                             br#"{"PartitionKeyRanges":[{"id":"1","minInclusive":"","maxExclusive":"80","parents":["0"]},{"id":"2","minInclusive":"80","maxExclusive":"FF","parents":["0"]}],"_count":2}"#.to_vec()
-                        } else if matches!(
-                            self.scenario,
-                            Scenario::EmptyTopology | Scenario::MixedSessionEarlyHedge
-                        ) {
+                        } else if self.scenario == Scenario::EmptyTopology {
                             br#"{"PartitionKeyRanges":[],"_count":0}"#.to_vec()
                         } else if matches!(
                             self.scenario,
@@ -1141,7 +1141,7 @@ async fn automatic_topology_failures_use_structured_fallback() {
 }
 
 #[tokio::test]
-async fn batch_and_multi_write_keep_session_with_unavailable_topology_on_both_gateways() {
+async fn batch_and_multi_write_require_bootstrap_only_for_explicit_compounds() {
     let compound = "unknown:1#20,2:1#30";
     let single = "2:1#30";
     for v2 in [false, true] {
@@ -1179,10 +1179,19 @@ async fn batch_and_multi_write_keep_session_with_unavailable_topology_on_both_ga
                 } else {
                     operation
                 };
-                let response = driver
+                let result = driver
                     .execute_singleton_operation(operation, options(false))
-                    .await
-                    .unwrap();
+                    .await;
+                if explicit == Some(compound) {
+                    assert_eq!(
+                        result.unwrap_err().status().status_code(),
+                        StatusCode::BadRequest
+                    );
+                    assert_eq!(client.range_requests.load(Ordering::SeqCst), 1);
+                    assert_eq!(client.item_requests.load(Ordering::SeqCst), 0);
+                    continue;
+                }
+                let response = result.unwrap();
                 assert_session_token_fallback(
                     &response.diagnostics_ref().requests()[0],
                     expected.is_none().then_some("consistency_unchanged"),
@@ -2769,42 +2778,34 @@ async fn single_explicit_tokens_bypass_unavailable_topology_on_both_gateways() {
 }
 
 #[tokio::test]
-async fn compound_explicit_topology_failures_use_structured_fallback_on_both_gateways() {
+async fn explicit_compounds_require_an_initial_map_before_dispatch_on_both_gateways() {
     for v2 in [false, true] {
         for (scenario, token) in [
             (Scenario::TopologyUnavailable, "0:1#10#1=9,1:1#20#1=19"),
             (Scenario::TopologyUnavailable, "0:1#10#1=9,"),
             (Scenario::EmptyTopology, "0:1#10#1=9,1:1#20#1=19"),
-            (Scenario::OfflineTarget, "0:1#10#1=9,1:1#20#1=19"),
         ] {
             let (driver, client, read) = setup(account_properties(1, v2, false), scenario).await;
-            let response = driver
+            let error = driver
                 .execute_singleton_operation(read.with_session_token(token), options(false))
                 .await
-                .unwrap();
-            assert_session_token_fallback(
-                &response.diagnostics_ref().requests()[0],
-                Some("session_downgraded_to_eventual"),
-            );
+                .unwrap_err();
+            assert_eq!(client.item_requests.load(Ordering::SeqCst), 0);
             let fetches = client.range_requests.load(Ordering::SeqCst);
+            let diagnostics = error.diagnostics().expect("bootstrap failure diagnostics");
+            assert_eq!(diagnostics.effective_status(), Some(error.status()));
             if scenario == Scenario::TopologyUnavailable {
+                assert_eq!(error.status(), CosmosStatus::new(StatusCode::BadRequest));
+                assert_eq!(error.response().unwrap().status(), StatusCode::BadRequest);
+                assert_eq!(diagnostics.request_count(), 1);
                 assert_eq!(fetches, 1);
             } else {
-                assert!(fetches > 0);
-            }
-            let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].thin, v2);
-            assert_eq!(requests[0].session, None);
-            if v2 {
-                assert_eq!(requests[0].read_consistency_strategy, None);
-                assert_eq!(requests[0].consistency_level, Some(0x02));
-            } else {
+                assert_eq!(diagnostics.request_count(), 0);
                 assert_eq!(
-                    requests[0].gateway_read_consistency_strategy.as_deref(),
-                    None
+                    error.status(),
+                    status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED
                 );
-                assert_eq!(requests[0].gateway_consistency_level, None);
+                assert!(fetches > 0);
             }
         }
     }

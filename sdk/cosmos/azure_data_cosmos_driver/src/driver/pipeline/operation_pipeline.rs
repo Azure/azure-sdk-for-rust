@@ -312,7 +312,8 @@ async fn load_session_topology(
     };
     refresh.blocking_attempted = true;
     let force_refresh = overrides.session_token_routing_map.is_some();
-    match driver
+    let explicit_bootstrap = explicit.is_some() && !force_refresh;
+    let lookup = driver
         .load_session_token_routing_map(
             container,
             operation_options.clone(),
@@ -320,8 +321,17 @@ async fn load_session_topology(
             force_refresh,
         )
         .await
-    {
-        Ok(map) => overrides.session_token_routing_map = map,
+        .and_then(|map| {
+            map.ok_or_else(|| {
+                crate::error::CosmosError::builder()
+                    .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                    .with_message("no complete partition map available for session token scoping")
+                    .build()
+            })
+        });
+    match lookup {
+        Ok(map) => overrides.session_token_routing_map = Some(map),
+        Err(error) if explicit_bootstrap => return Err(error),
         Err(error)
             if matches!(
                 error.status().sub_status(),
@@ -334,8 +344,11 @@ async fn load_session_topology(
             return Err(error)
         }
         Err(error) => {
-            tracing::warn!(%error, "session topology unavailable; using structured fallback");
-            overrides.session_token_routing_map = None;
+            tracing::warn!(%error, "session topology refresh failed");
+            // A retry may learn a physical target that the last usable map can still scope.
+            if explicit.is_none() {
+                overrides.session_token_routing_map = None;
+            }
         }
     }
     Ok(())
@@ -460,6 +473,20 @@ fn prepare_session_token_for_attempt(
         Ok(token) => AttemptSessionToken::Resolved(token),
         Err(_) => AttemptSessionToken::CannotScope,
     }
+}
+
+fn with_session_preparation_diagnostics(
+    error: crate::error::CosmosError,
+    mut diagnostics: DiagnosticsContextBuilder,
+) -> crate::error::CosmosError {
+    if error.diagnostics_ref().is_some() {
+        return error;
+    }
+    let status = error.status();
+    diagnostics.set_operation_status(status.status_code(), status.sub_status());
+    crate::error::CosmosErrorBuilder::from_error(error)
+        .with_diagnostics(Arc::new(diagnostics.complete()))
+        .build()
 }
 
 fn unresolved_session_response_range<'a>(
@@ -1001,7 +1028,7 @@ pub(crate) async fn execute_operation_pipeline(
             !session_capturing_disabled && attempt_session_token_applicable;
         let attempt_session_token_capture_active = session_token_capture_active;
         if attempt_session_token_applicable {
-            load_session_topology(
+            if let Err(error) = load_session_topology(
                 driver,
                 operation,
                 retry_state.partition_key_range_id.as_ref(),
@@ -1010,7 +1037,10 @@ pub(crate) async fn execute_operation_pipeline(
                 &mut session_topology_refresh,
                 attempt_session_token_resolution_active.then_some(session_manager),
             )
-            .await?;
+            .await
+            {
+                return Err(with_session_preparation_diagnostics(error, diagnostics));
+            }
         }
         let attempt_session_token = prepare_session_token_for_attempt(
             session_manager,
@@ -1711,7 +1741,7 @@ pub(crate) async fn execute_operation_pipeline(
                 };
                 // Retry advancement may change the target before either hedge leg is prepared.
                 if attempt_session_token_applicable {
-                    load_session_topology(
+                    if let Err(error) = load_session_topology(
                         driver,
                         operation,
                         retry_state.partition_key_range_id.as_ref(),
@@ -1720,7 +1750,10 @@ pub(crate) async fn execute_operation_pipeline(
                         &mut session_topology_refresh,
                         attempt_session_token_resolution_active.then_some(session_manager),
                     )
-                    .await?;
+                    .await
+                    {
+                        return Err(with_session_preparation_diagnostics(error, diagnostics));
+                    }
                 }
                 let attempt_ctx = AttemptContext {
                     operation,
