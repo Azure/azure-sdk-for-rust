@@ -2701,24 +2701,6 @@ impl CosmosDriver {
             })?
     }
 
-    /// Starts a background session-topology refresh from `observed` without waiting for it.
-    ///
-    /// The cache owns the fill, so the caller's deadline and cancellation do not apply.
-    pub(crate) async fn start_session_topology_refresh(
-        &self,
-        container: &ContainerReference,
-        observed: &Arc<ContainerRoutingMap>,
-        operation_options: OperationOptions,
-    ) -> bool {
-        self.pk_range_cache
-            .start_refresh_if_current(
-                container,
-                observed,
-                self.pk_range_page_fetcher(operation_options, None),
-            )
-            .await
-    }
-
     /// Captures the response barrier before waiting for a refresh of an already initialized map.
     pub(crate) async fn capture_response_session_token(
         &self,

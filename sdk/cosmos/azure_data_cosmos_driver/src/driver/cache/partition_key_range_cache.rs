@@ -312,7 +312,8 @@ impl PartitionKeyRangeCache {
         Ok(())
     }
 
-    pub(crate) async fn start_refresh_if_current<F, Fut>(
+    #[cfg(test)]
+    async fn start_refresh_if_current<F, Fut>(
         &self,
         container: &ContainerReference,
         observed: &Arc<ContainerRoutingMap>,
