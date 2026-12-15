@@ -257,7 +257,6 @@ impl PartitionKeyRangeCache {
     /// Returns `false` without fetching when a fill is already pending or `observed` is
     /// no longer the published map. The worker rechecks `observed` atomically before
     /// fetching, and a failed refresh keeps the previous map.
-    #[cfg(test)]
     pub(crate) async fn start_refresh_if_current<F, Fut>(
         &self,
         container: &ContainerReference,

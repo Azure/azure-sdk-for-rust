@@ -629,6 +629,29 @@ fn options(hedging: bool) -> OperationOptions {
     }
 }
 
+/// Holds the next topology response so a background refresh cannot finish early.
+fn hold_topology_response(client: &ScenarioClient) -> futures::channel::oneshot::Sender<()> {
+    let (release, gate) = futures::channel::oneshot::channel();
+    *client.range_gate.lock().unwrap() = Some(gate);
+    release
+}
+
+/// Releases a held background refresh and waits until the cache publishes its result.
+async fn finish_background_refresh(
+    driver: &CosmosDriver,
+    container: &ContainerReference,
+    release: futures::channel::oneshot::Sender<()>,
+) {
+    let refresh = driver
+        .pk_range_cache
+        .pending_fill(container)
+        .expect("stale topology starts a background refresh");
+    let _ = release.send(());
+    tokio::time::timeout(Duration::from_secs(2), refresh)
+        .await
+        .expect("background refresh completes once released");
+}
+
 #[tokio::test]
 async fn stale_topology_gateway_first_send_preserves_target_progress() {
     let (driver, client, read) = setup(
@@ -644,6 +667,7 @@ async fn stale_topology_gateway_first_send_preserves_target_progress() {
     let fetches = client.range_requests.load(Ordering::SeqCst);
     assert!(fetches > 0);
     client.unrelated_range_split.store(true, Ordering::SeqCst);
+    let release = hold_topology_response(&client);
     let read = read.with_session_token("2:1#7,0:1#99");
     let mut request_options = options(false);
     request_options.session_capturing_disabled = Some(true);
@@ -662,17 +686,21 @@ async fn stale_topology_gateway_first_send_preserves_target_progress() {
     );
 
     assert_eq!(response.status(), StatusCode::Ok);
-    assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
-    let requests = client.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert!(!requests[0].thin);
-    assert_eq!(requests[0].session.as_deref(), Some("0:1#99"));
-    assert_eq!(requests[0].range_requests_at_send, fetches);
-    assert_eq!(
-        requests[0].gateway_read_consistency_strategy.as_deref(),
-        Some("Session")
-    );
-    assert_session_token_fallback(&response.diagnostics().requests()[0], None);
+    {
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].thin);
+        assert_eq!(requests[0].session.as_deref(), Some("0:1#99"));
+        // The held background refresh may have started, but cannot finish before the send.
+        assert!(requests[0].range_requests_at_send <= fetches + 1);
+        assert_eq!(
+            requests[0].gateway_read_consistency_strategy.as_deref(),
+            Some("Session")
+        );
+        assert_session_token_fallback(&response.diagnostics().requests()[0], None);
+    }
+    finish_background_refresh(&driver, read.container().unwrap(), release).await;
+    assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 2);
     assert_eq!(
         driver
             .session_manager
@@ -709,6 +737,9 @@ async fn both_gateways_scope_before_validating_unrelated_values() {
                         .unwrap();
                     client.unrelated_range_split.store(true, Ordering::SeqCst);
                     let fetches = client.range_requests.load(Ordering::SeqCst);
+                    // Child 2 is newer than the snapshot, so it starts a background refresh.
+                    let lagging = original.contains("2:");
+                    let release = hold_topology_response(&client);
                     let mut request_options = options(false);
                     request_options.session_capturing_disabled = Some(capturing_disabled);
                     request_options.read_consistency_strategy =
@@ -741,16 +772,24 @@ async fn both_gateways_scope_before_validating_unrelated_values() {
                         Some("0:1#900#1=90")
                     );
                     assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
-                    let expected_fetches = fetches;
+                    if lagging {
+                        finish_background_refresh(&driver, read.container().unwrap(), release)
+                            .await;
+                    } else {
+                        assert!(driver
+                            .pk_range_cache
+                            .pending_fill(read.container().unwrap())
+                            .is_none());
+                    }
                     assert_eq!(
                         client.range_requests.load(Ordering::SeqCst),
-                        expected_fetches
+                        fetches + if lagging { 2 } else { 0 }
                     );
                     let requests = client.requests.lock().unwrap();
                     assert_eq!(requests.len(), 1);
                     assert_eq!(requests[0].thin, v2);
                     assert_eq!(requests[0].session.as_deref(), Some("0:1#99"), "{original}");
-                    assert_eq!(requests[0].range_requests_at_send, expected_fetches);
+                    assert!(requests[0].range_requests_at_send <= fetches + usize::from(lagging));
                     if v2 {
                         assert_ne!(requests[0].read_consistency_strategy, Some(0x01));
                     } else {
@@ -780,12 +819,13 @@ async fn both_gateways_scope_before_validating_unrelated_values() {
 #[tokio::test]
 async fn both_gateways_refresh_only_when_target_lineage_has_no_progress() {
     for v2 in [false, true] {
-        for (token, automatic, expected, refreshes) in [
-            ("2:1#120", false, "2:1#120", 0),
-            ("2:1#120", true, "2:1#120", 2),
-            ("2:1#120,3:1#8", false, "2:1#120", 2),
-            ("0:1#30,2:1#120", false, "0:1#30", 0),
-            ("0:1#30,2:1#120", true, "0:1#30", 0),
+        // Background refreshes do not delay the send; blocking refreshes do.
+        for (token, automatic, expected, refreshes, background) in [
+            ("2:1#120", false, "2:1#120", 0, false),
+            ("2:1#120", true, "2:1#120", 2, false),
+            ("2:1#120,3:1#8", false, "2:1#120", 2, false),
+            ("0:1#30,2:1#120", false, "0:1#30", 0, true),
+            ("0:1#30,2:1#120", true, "0:1#30", 0, true),
         ] {
             let (driver, client, read) = setup_with_session_token(
                 account_properties(1, v2, false),
@@ -798,8 +838,10 @@ async fn both_gateways_refresh_only_when_target_lineage_has_no_progress() {
                 .resolve_all_partition_key_ranges(read.container().unwrap(), false)
                 .await
                 .unwrap();
+            let container = read.container().unwrap().clone();
             let fetches = client.range_requests.load(Ordering::SeqCst);
             client.unrelated_range_split.store(true, Ordering::SeqCst);
+            let release = background.then(|| hold_topology_response(&client));
             let mut request_options = options(false);
             request_options.session_capturing_disabled = Some(!automatic);
             request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
@@ -813,9 +855,13 @@ async fn both_gateways_refresh_only_when_target_lineage_has_no_progress() {
                 .await
                 .unwrap();
 
+            match release {
+                Some(release) => finish_background_refresh(&driver, &container, release).await,
+                None => assert!(driver.pk_range_cache.pending_fill(&container).is_none()),
+            }
             assert_eq!(
                 client.range_requests.load(Ordering::SeqCst),
-                fetches + refreshes
+                fetches + refreshes + if background { 2 } else { 0 }
             );
             let attempts = response.diagnostics_ref().requests();
             assert_eq!(attempts.len(), 1);
@@ -824,7 +870,11 @@ async fn both_gateways_refresh_only_when_target_lineage_has_no_progress() {
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].thin, v2);
             assert_eq!(requests[0].session.as_deref(), Some(expected));
-            assert_eq!(requests[0].range_requests_at_send, fetches + refreshes);
+            if background {
+                assert!(requests[0].range_requests_at_send <= fetches + 1);
+            } else {
+                assert_eq!(requests[0].range_requests_at_send, fetches + refreshes);
+            }
             if v2 {
                 assert_ne!(requests[0].read_consistency_strategy, Some(0x01));
             } else {
@@ -866,7 +916,10 @@ async fn unchanged_topology_refresh_scopes_or_omits_progress_on_both_gateways() 
                 };
                 let mut request_options = options(false);
                 request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+                let container = read.container().unwrap().clone();
                 for call in 1..=2 {
+                    // Usable progress sends first; the unknown ID refreshes in the background.
+                    let release = target_progress.then(|| hold_topology_response(&client));
                     let response = driver
                         .execute_singleton_operation(read.clone(), request_options.clone())
                         .await
@@ -876,7 +929,11 @@ async fn unchanged_topology_refresh_scopes_or_omits_progress_on_both_gateways() 
                         &response.diagnostics_ref().requests()[0],
                         fallback.then_some("session_downgraded_to_eventual"),
                     );
-                    let expected_fetches = fetches + if target_progress { 0 } else { call };
+                    if let Some(release) = release {
+                        finish_background_refresh(&driver, &container, release).await;
+                    }
+                    // Each call refreshes once: blocking without target progress, else in background.
+                    let expected_fetches = fetches + call;
                     assert_eq!(
                         client.range_requests.load(Ordering::SeqCst),
                         expected_fetches
@@ -888,7 +945,9 @@ async fn unchanged_topology_refresh_scopes_or_omits_progress_on_both_gateways() 
                         request.session.as_deref(),
                         target_progress.then_some("0:1#99")
                     );
-                    assert_eq!(request.range_requests_at_send, expected_fetches);
+                    if !target_progress {
+                        assert_eq!(request.range_requests_at_send, expected_fetches);
+                    }
                     if v2 {
                         assert_eq!(request.read_consistency_strategy, Some(0x02));
                     } else {
@@ -1165,17 +1224,20 @@ async fn automatic_preparation_formats_only_target_lineage_progress() {
                 .resolve_all_partition_key_ranges(read.container().unwrap(), false)
                 .await
                 .unwrap();
+            let container = read.container().unwrap().clone();
             let fetches = client.range_requests.load(Ordering::SeqCst);
             assert_eq!(driver.session_manager.composite_token_build_count(), 0);
+            // Target progress sends first; cached IDs above the map refresh in the background.
+            let release = target_progress.then(|| hold_topology_response(&client));
             let response = driver
                 .execute_singleton_operation(read, options(false))
                 .await
                 .unwrap();
             assert_eq!(driver.session_manager.composite_token_build_count(), 0);
-            assert_eq!(
-                client.range_requests.load(Ordering::SeqCst),
-                fetches + usize::from(!target_progress)
-            );
+            if let Some(release) = release {
+                finish_background_refresh(&driver, &container, release).await;
+            }
+            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
             assert_session_token_fallback(
                 &response.diagnostics_ref().requests()[0],
                 (!target_progress).then_some("session_downgraded_to_eventual"),

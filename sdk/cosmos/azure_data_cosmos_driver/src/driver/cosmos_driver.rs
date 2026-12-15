@@ -2700,6 +2700,24 @@ impl CosmosDriver {
             })?
     }
 
+    /// Starts a background session-topology refresh from `observed` without waiting for it.
+    ///
+    /// The cache owns the fill, so the caller's deadline and cancellation do not apply.
+    pub(crate) async fn start_session_topology_refresh(
+        &self,
+        container: &ContainerReference,
+        observed: &Arc<ContainerRoutingMap>,
+        operation_options: OperationOptions,
+    ) -> bool {
+        self.pk_range_cache
+            .start_refresh_if_current(
+                container,
+                observed,
+                self.pk_range_page_fetcher(operation_options, None),
+            )
+            .await
+    }
+
     /// Builds the page-fetch closure used by the partition-key-range cache.
     ///
     /// Cold reads are hedge-eligible. Continuation reads use the cached region

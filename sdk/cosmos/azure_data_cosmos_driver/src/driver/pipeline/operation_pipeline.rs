@@ -225,6 +225,7 @@ fn set_session_token_header(headers: &mut Headers, token: Option<&SessionToken>)
 
 struct SessionTopologyRefresh {
     blocking_attempted: bool,
+    background_started: bool,
     deadline: Option<Instant>,
 }
 
@@ -286,6 +287,17 @@ async fn load_session_topology(
         };
         match scoped {
             Ok(scoped) if scoped.token.is_some() => {
+                if scoped.topology_lagging && !refresh.background_started {
+                    refresh.background_started = true;
+                    start_session_topology_refresh(
+                        driver,
+                        operation,
+                        overrides,
+                        operation_options,
+                        scoped.progress_range_id,
+                    )
+                    .await;
+                }
                 return Ok(());
             }
             Ok(_) | Err(ScopingError::UnknownProgress) => {}
@@ -327,6 +339,33 @@ async fn load_session_topology(
         }
     }
     Ok(())
+}
+
+/// Starts a cache-owned topology refresh when progress names ranges newer than the snapshot.
+async fn start_session_topology_refresh(
+    driver: &CosmosDriver,
+    operation: &CosmosOperation,
+    overrides: &OperationOverrides,
+    operation_options: &OperationOptions,
+    progress_range_id: Option<i32>,
+) {
+    let (Some(container), Some(map)) = (
+        operation.container(),
+        overrides.session_token_routing_map.as_ref(),
+    ) else {
+        return;
+    };
+    if driver
+        .start_session_topology_refresh(container, map, operation_options.clone())
+        .await
+    {
+        tracing::debug!(
+            container = %container.name(),
+            progress_range_id = ?progress_range_id,
+            topology_range_id = map.highest_non_offline_pk_range_id(),
+            "session progress is newer than the routing map; refreshing topology in the background"
+        );
+    }
 }
 
 fn explicit_session_target_id(
@@ -912,6 +951,7 @@ pub(crate) async fn execute_operation_pipeline(
 
     let mut session_topology_refresh = SessionTopologyRefresh {
         blocking_attempted: false,
+        background_started: false,
         deadline,
     };
     loop {
