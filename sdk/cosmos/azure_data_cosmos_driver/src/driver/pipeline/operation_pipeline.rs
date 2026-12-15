@@ -229,6 +229,27 @@ struct SessionTopologyRefresh {
     deadline: Option<Instant>,
 }
 
+impl SessionTopologyRefresh {
+    fn response<'a>(
+        &self,
+        driver: &'a CosmosDriver,
+        operation: &'a CosmosOperation,
+        overrides: &'a OperationOverrides,
+        options: &'a OperationOptions,
+        capture: bool,
+    ) -> SessionResponse<'a> {
+        SessionResponse {
+            driver,
+            operation,
+            overrides,
+            options,
+            deadline: self.deadline,
+            capture,
+            can_correct: true,
+        }
+    }
+}
+
 fn explicit_session_token_needs_scoping(token: &SessionToken) -> bool {
     token.as_str().contains(',')
 }
@@ -995,7 +1016,6 @@ pub(crate) async fn execute_operation_pipeline(
             .is_session_effective(account_default_consistency);
         let attempt_session_token_resolution_active =
             !session_capturing_disabled && attempt_session_token_applicable;
-        let attempt_session_token_capture_active = session_token_capture_active;
         if attempt_session_token_applicable {
             if let Err(error) = load_session_topology(
                 driver,
@@ -1220,8 +1240,15 @@ pub(crate) async fn execute_operation_pipeline(
 
         // ── STAGE 3: Build transport request ───────────────────────────
         let execution_context = compute_execution_context(&retry_state);
+        let mut response_session = session_topology_refresh.response(
+            driver,
+            operation,
+            &overrides,
+            operation_options,
+            session_token_capture_active,
+        );
 
-        let mut transport_request = {
+        let (mut transport_request, sent_token) = {
             let mut ctx = TransportRequestContext {
                 routing: &routing,
                 activity_id,
@@ -1237,14 +1264,15 @@ pub(crate) async fn execute_operation_pipeline(
                 throughput_control,
             };
             let session_token_fallback = attempt_session_token.apply(operation, &mut ctx);
-            build_transport_request_with_fault_injection(
+            let request = build_transport_request_with_fault_injection(
                 operation,
                 &overrides,
                 custom_headers,
                 &ctx,
                 session_token_fallback,
                 fault_injection_enabled,
-            )?
+            )?;
+            (request, ctx.resolved_session_token)
         };
 
         // Spec 0010, Hub-region processing header, §3 / public spec §3.4:
@@ -1262,6 +1290,18 @@ pub(crate) async fn execute_operation_pipeline(
         );
 
         apply_optional_request_headers(&mut transport_request, operation, options);
+
+        // Replaying a change feed from "now" would move its checkpoint past intervening writes.
+        if operation.is_change_feed()
+            && transport_request
+                .headers
+                .get_optional_str(&HeaderName::from_static(
+                    request_header_names::IF_NONE_MATCH,
+                ))
+                == Some("*")
+        {
+            response_session.can_correct = false;
+        }
 
         tracing::trace!(
             method = ?transport_request.method,
@@ -1339,17 +1379,9 @@ pub(crate) async fn execute_operation_pipeline(
         // Abort, or a retry action. 409/412 map to Abort, and the Abort
         // variant does not carry headers — capturing after evaluation
         // would silently drop tokens from those responses.
-        if attempt_session_token_capture_active {
-            capture_response_session(
-                driver,
-                operation,
-                operation_options,
-                deadline,
-                &result,
-                &mut diagnostics,
-            )
+        response_session
+            .process(sent_token.as_ref(), &result, &mut diagnostics)
             .await;
-        }
 
         let cold_capacity_failover =
             overrides.region_pin.is_none() && is_capacity_throttle(&result);
@@ -4055,6 +4087,86 @@ async fn capture_response_session(
     {
         tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");
         diagnostics.record_session_refresh_failure(error.status());
+    }
+}
+
+struct SessionResponse<'a> {
+    driver: &'a CosmosDriver,
+    operation: &'a CosmosOperation,
+    overrides: &'a OperationOverrides,
+    options: &'a OperationOptions,
+    deadline: Option<Instant>,
+    capture: bool,
+    can_correct: bool,
+}
+
+impl SessionResponse<'_> {
+    fn mismatch<'a>(
+        &self,
+        sent: Option<&SessionToken>,
+        result: &'a TransportResult,
+    ) -> Option<&'a str> {
+        let sent = sent?;
+        if !self.can_correct
+            || !self.operation.is_read_only()
+            || !self.operation.is_idempotent()
+            || self.operation.is_patch_sub_operation()
+            || !self
+                .operation
+                .resource_type()
+                .is_partitioned(self.operation.operation_type())
+        {
+            return None;
+        }
+        match &result.outcome {
+            TransportOutcome::Success { .. } => {}
+            TransportOutcome::HttpError { status, .. }
+                if status.is_not_found()
+                    && self.operation.resource_type() == ResourceType::Document
+                    && self.operation.operation_type() == OperationType::Read => {}
+            _ => return None,
+        }
+        let original = self.operation.request_headers().session_token.as_ref()?;
+        if !explicit_session_token_needs_scoping(original) {
+            return None;
+        }
+        let served = result.cosmos_headers()?.partition_key_range_id.as_deref()?;
+        let (scoped, _) = sent.as_str().split_once(':')?;
+        (!served.trim().is_empty() && served != scoped).then_some(served)
+    }
+
+    async fn process(
+        &self,
+        sent: Option<&SessionToken>,
+        result: &TransportResult,
+        diagnostics: &mut DiagnosticsContextBuilder,
+    ) {
+        let Some(headers) = result.cosmos_headers() else {
+            return;
+        };
+        let served = self.mismatch(sent, result);
+        let capture = self.capture
+            && should_capture_session_token_from_status(
+                headers.substatus.as_ref(),
+                &result.outcome,
+            );
+        if !capture && served.is_none() {
+            return;
+        }
+        if let Err(error) = self
+            .driver
+            .capture_response_session_token(
+                self.operation,
+                capture.then_some(headers),
+                served.and(self.overrides.session_token_routing_map.as_ref()),
+                self.options,
+                self.deadline,
+            )
+            .await
+        {
+            tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");
+            diagnostics.record_session_refresh_failure(error.status());
+        }
     }
 }
 
