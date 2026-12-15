@@ -3497,6 +3497,125 @@ async fn unknown_response_range_waits_for_one_refresh_before_returning() {
 }
 
 #[tokio::test]
+async fn response_refresh_failure_retains_the_response_and_captured_progress() {
+    for v2 in [false, true] {
+        let (driver, client, read, container, _) = setup_stale_parent_topology(v2).await;
+        *client.response_token.lock().unwrap() = Some("2:1#1000#1=999".into());
+        client.topology_unavailable.store(true, Ordering::SeqCst);
+        let response = driver
+            .execute_singleton_operation(read.clone(), session_options(true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::Ok);
+        assert!(response.diagnostics_ref().requests()[0]
+            .events()
+            .iter()
+            .any(|e| e.event_type() == &RequestEventType::SessionTopologyRefreshFailed));
+        assert_eq!(cached_range_ids(&driver, &container).await, ["0"]);
+        assert_eq!(
+            driver
+                .session_manager
+                .resolve_session_token(&read, None, Some("2"))
+                .unwrap()
+                .as_str(),
+            "2:1#1000#1=999"
+        );
+        client.topology_unavailable.store(false, Ordering::SeqCst);
+        client.unrelated_range_split.store(true, Ordering::SeqCst);
+        driver
+            .execute_singleton_operation(read, session_options(true))
+            .await
+            .unwrap();
+        assert_eq!(cached_range_ids(&driver, &container).await, ["2", "3"]);
+        assert_eq!(client.item_requests.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn hedge_winner_drops_loser_before_waiting_for_new_response_range() {
+    let (driver, client, read) = setup_with_session_token(
+        account_properties(2, false, false),
+        Scenario::TargetRangeSplit,
+        PartitionTopologyCacheMode::Lazy,
+        Some(SPLIT_PROGRESS),
+    )
+    .await;
+    driver
+        .resolve_all_partition_key_ranges(read.container().unwrap(), false)
+        .await
+        .unwrap();
+    let fetches = client.range_requests.load(Ordering::SeqCst);
+    client.unrelated_range_split.store(true, Ordering::SeqCst);
+    *client.response_token.lock().unwrap() = Some("2:1#1000".into());
+    let (loser, gate) = futures::channel::oneshot::channel();
+    *client.response_gate.lock().unwrap() = Some(gate);
+    let release = hold_topology_response(&client);
+    let mut read = Box::pin(driver.execute_singleton_operation(read, options(true)));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.range_requests.load(Ordering::SeqCst) == fetches {
+            assert!(futures::poll!(&mut read).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.item_requests.load(Ordering::SeqCst), 2);
+    assert!(loser.is_canceled());
+    release.send(()).unwrap();
+    assert_eq!(read.await.unwrap().status(), StatusCode::Ok);
+}
+
+#[tokio::test]
+async fn response_refresh_deadline_and_cancellation_detach_only_the_waiter() {
+    for cancel in [false, true] {
+        let (driver, client, read, container, fetches) = setup_stale_parent_topology(false).await;
+        client.unrelated_range_split.store(true, Ordering::SeqCst);
+        *client.response_token.lock().unwrap() = Some("2:1#1000#1=999".into());
+        let release = hold_topology_response(&client);
+        let mut opts = session_options(true);
+        opts.end_to_end_latency_policy = Some(EndToEndOperationLatencyPolicy::new(
+            Duration::from_millis(250),
+        ));
+        let mut request = Box::pin(driver.execute_singleton_operation(read.clone(), opts));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.range_requests.load(Ordering::SeqCst) == fetches {
+                assert!(futures::poll!(&mut request).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if cancel {
+            drop(request);
+        } else {
+            let response = tokio::time::timeout(Duration::from_secs(2), request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::Ok);
+            assert!(response.diagnostics_ref().requests()[0]
+                .events()
+                .iter()
+                .any(|e| e.event_type() == &RequestEventType::SessionTopologyRefreshFailed));
+        }
+        assert_eq!(
+            driver
+                .session_manager
+                .resolve_session_token(&read, None, Some("2"))
+                .unwrap()
+                .as_str(),
+            "2:1#1000#1=999"
+        );
+        let completion = driver.pk_range_cache.pending_fill(&container).unwrap();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), completion)
+            .await
+            .unwrap();
+        assert_eq!(cached_range_ids(&driver, &container).await, ["2", "3"]);
+    }
+}
+
+#[tokio::test]
 async fn error_response_with_a_new_range_preserves_service_error_and_refresh_diagnostic() {
     for v2 in [false, true] {
         let (driver, client, read) =
