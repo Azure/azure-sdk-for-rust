@@ -1208,7 +1208,9 @@ async fn batch_and_multi_write_require_bootstrap_only_for_explicit_compounds() {
                 let response = result.unwrap();
                 assert_session_token_fallback(
                     &response.diagnostics_ref().requests()[0],
-                    expected.is_none().then_some("consistency_unchanged"),
+                    expected
+                        .is_none()
+                        .then_some("session_downgraded_to_eventual"),
                 );
                 assert_eq!(
                     client.range_requests.load(Ordering::SeqCst),
@@ -2751,10 +2753,7 @@ async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
             "0:5,2:1#100",
             "2:1#100,2:5",
         ] {
-            for (operation, detail) in [
-                (&read, "session_downgraded_to_eventual"),
-                (&batch, "consistency_unchanged"),
-            ] {
+            for operation in [&read, &batch] {
                 let before = client.item_requests.load(Ordering::SeqCst);
                 let response = driver
                     .execute_singleton_operation(
@@ -2766,7 +2765,7 @@ async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
                 assert_eq!(client.item_requests.load(Ordering::SeqCst), before + 1);
                 assert_session_token_fallback(
                     &response.diagnostics_ref().requests()[0],
-                    Some(detail),
+                    Some("session_downgraded_to_eventual"),
                 );
                 let requests = client.requests.lock().unwrap();
                 let request = &requests[before];

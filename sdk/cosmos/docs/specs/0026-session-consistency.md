@@ -295,8 +295,8 @@ only one range. A comma, including a trailing comma, selects compound scoping.
 - **Fallback:** automatic scoping also omits unsafe progress, including mixed simple
   and vector values. Explicit scoping omits missing progress after loading a map.
   The `compound_session_token_fallback` diagnostic records
-  `session_downgraded_to_eventual` for Session-effective reads and
-  `consistency_unchanged` for other fallback cases, never token contents. This
+  `session_downgraded_to_eventual` for every fallback, including batches and
+  writes on multi-write accounts. It never records token contents. This
   classification does not change the configured consistency, read strategy, or
   consistency headers. Omitted prior progress is not enforced, so the request
   cannot guarantee read-your-writes against that progress.

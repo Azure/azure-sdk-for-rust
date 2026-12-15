@@ -185,33 +185,13 @@ enum AttemptSessionToken {
 }
 
 impl AttemptSessionToken {
-    fn apply(
-        self,
-        operation: &CosmosOperation,
-        ctx: &mut TransportRequestContext<'_>,
-    ) -> Option<SessionTokenFallback> {
-        let (token, fallback) = self.resolve(
-            operation.is_read_only()
-                && ctx
-                    .read_consistency_strategy
-                    .is_session_effective(ctx.effective_consistency),
-        );
+    fn apply(self, ctx: &mut TransportRequestContext<'_>) -> Option<SessionTokenFallback> {
+        let (token, fallback) = match self {
+            Self::Resolved(token) => (token, None),
+            Self::CannotScope => (None, Some(SessionTokenFallback)),
+        };
         ctx.resolved_session_token = token;
         fallback
-    }
-
-    fn resolve(self, session_read: bool) -> (Option<SessionToken>, Option<SessionTokenFallback>) {
-        match self {
-            Self::Resolved(token) => (token, None),
-            Self::CannotScope => (
-                None,
-                Some(if session_read {
-                    SessionTokenFallback::SessionDowngradedToEventual
-                } else {
-                    SessionTokenFallback::ConsistencyUnchanged
-                }),
-            ),
-        }
     }
 }
 
@@ -1331,7 +1311,7 @@ pub(crate) async fn execute_operation_pipeline(
                 resolved_session_token: None,
                 throughput_control,
             };
-            let session_token_fallback = attempt_session_token.apply(operation, &mut ctx);
+            let session_token_fallback = attempt_session_token.apply(&mut ctx);
             let request = build_transport_request_with_fault_injection(
                 operation,
                 &overrides,
@@ -4040,7 +4020,7 @@ async fn perform_single_attempt(
             effective_consistency: ctx.effective_consistency,
             read_consistency_strategy: ctx.read_consistency_strategy,
         };
-        let session_token_fallback = attempt_session_token.apply(ctx.operation, &mut request_ctx);
+        let session_token_fallback = attempt_session_token.apply(&mut request_ctx);
         build_transport_request_with_fault_injection(
             ctx.operation,
             ctx.overrides,
@@ -6371,7 +6351,7 @@ mod tests {
             automatic,
             true,
         )
-        .apply(operation, &mut ctx);
+        .apply(&mut ctx);
         assert_eq!(ctx.effective_consistency, expected_consistency);
         assert_eq!(ctx.read_consistency_strategy, expected_strategy);
         build_transport_request(operation, overrides, None, &ctx)
@@ -6451,7 +6431,7 @@ mod tests {
                         true,
                         true,
                     )
-                    .apply(operation, &mut ctx);
+                    .apply(&mut ctx);
                     assert!(ctx.resolved_session_token.is_none());
                     assert_eq!(ctx.effective_consistency, DefaultConsistencyLevel::Session);
                     assert_eq!(
@@ -6460,11 +6440,7 @@ mod tests {
                     );
                     assert_eq!(
                         fallback.map(|fallback| fallback.as_str()),
-                        expected_fallback.then_some(if operation.is_read_only() {
-                            "session_downgraded_to_eventual"
-                        } else {
-                            "consistency_unchanged"
-                        })
+                        expected_fallback.then_some("session_downgraded_to_eventual")
                     );
                 }
             }
@@ -6475,71 +6451,54 @@ mod tests {
     fn token_fallback_never_changes_consistency_or_read_strategy() {
         let routing = test_routing();
         let activity_id = ActivityId::from_string("token-fallback".to_owned());
-        let read = CosmosOperation::read_item(ItemReference::from_name(
-            &test_container(),
-            PartitionKey::from("pk"),
-            "item",
-        ));
-        let batch = CosmosOperation::batch(test_container(), PartitionKey::from("pk"));
-        for (consistency, strategy, session_read) in [
+        for (consistency, strategy) in [
             (
                 DefaultConsistencyLevel::Session,
                 ReadConsistencyStrategy::Default,
-                true,
             ),
             (
                 DefaultConsistencyLevel::Session,
                 ReadConsistencyStrategy::Session,
-                true,
             ),
             (
                 DefaultConsistencyLevel::Eventual,
                 ReadConsistencyStrategy::Default,
-                false,
             ),
             (
                 DefaultConsistencyLevel::Eventual,
                 ReadConsistencyStrategy::Session,
-                true,
             ),
             (
                 DefaultConsistencyLevel::Session,
                 ReadConsistencyStrategy::Eventual,
-                false,
             ),
             (
                 DefaultConsistencyLevel::Strong,
                 ReadConsistencyStrategy::LatestCommitted,
-                false,
             ),
             (
                 DefaultConsistencyLevel::Strong,
                 ReadConsistencyStrategy::Default,
-                false,
             ),
         ] {
-            for operation in [&read, &batch] {
-                let mut ctx = TransportRequestContext {
-                    routing: &routing,
-                    activity_id: &activity_id,
-                    execution_context: ExecutionContext::Initial,
-                    deadline: None,
-                    effective_consistency: consistency,
-                    read_consistency_strategy: strategy,
-                    resolved_session_token: Some(SessionToken::new("old".to_owned())),
-                    throughput_control: None,
-                };
-                let fallback = AttemptSessionToken::CannotScope.apply(operation, &mut ctx);
-                assert!(ctx.resolved_session_token.is_none());
-                assert_eq!(ctx.effective_consistency, consistency);
-                assert_eq!(ctx.read_consistency_strategy, strategy);
-                let expected = if operation.is_read_only() && session_read {
-                    "session_downgraded_to_eventual"
-                } else {
-                    "consistency_unchanged"
-                };
-                assert_eq!(fallback.map(|fallback| fallback.as_str()), Some(expected));
-            }
+            let mut ctx = TransportRequestContext {
+                routing: &routing,
+                activity_id: &activity_id,
+                execution_context: ExecutionContext::Initial,
+                deadline: None,
+                effective_consistency: consistency,
+                read_consistency_strategy: strategy,
+                resolved_session_token: Some(SessionToken::new("old".to_owned())),
+                throughput_control: None,
+            };
+            let fallback = AttemptSessionToken::CannotScope.apply(&mut ctx);
+            assert!(ctx.resolved_session_token.is_none());
+            assert_eq!(ctx.effective_consistency, consistency);
+            assert_eq!(ctx.read_consistency_strategy, strategy);
+            assert_eq!(
+                fallback.map(|fallback| fallback.as_str()),
+                Some("session_downgraded_to_eventual")
+            );
         }
     }
 
@@ -6987,7 +6946,7 @@ mod tests {
                     false,
                     true,
                 )
-                .apply(&operation, &mut context);
+                .apply(&mut context);
                 assert!(fallback.is_none());
                 let request = build_transport_request(
                     &operation,

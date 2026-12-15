@@ -1040,8 +1040,8 @@ pub enum RequestEventType {
 
     /// The request omitted compound caller-supplied or cached session progress.
     ///
-    /// Details use `session_downgraded_to_eventual` for Session reads and `consistency_unchanged`
-    /// otherwise. These labels describe unenforced progress; configured consistency is unchanged.
+    /// The detail `session_downgraded_to_eventual` means the omitted progress isn't enforced.
+    /// The configured consistency and read strategy don't change.
     CompoundSessionTokenFallback,
 
     /// A response triggered a session routing refresh that failed or timed out.

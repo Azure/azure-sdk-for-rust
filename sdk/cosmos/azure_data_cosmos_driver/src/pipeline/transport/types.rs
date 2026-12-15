@@ -38,19 +38,13 @@ impl TransportMode {
     }
 }
 
-/// Diagnostic classification when a gateway omits caller-supplied or cached session progress.
+/// Marks a send that omitted caller-supplied or cached session progress.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SessionTokenFallback {
-    ConsistencyUnchanged,
-    SessionDowngradedToEventual,
-}
+pub(crate) struct SessionTokenFallback;
 
 impl SessionTokenFallback {
     pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::ConsistencyUnchanged => "consistency_unchanged",
-            Self::SessionDowngradedToEventual => "session_downgraded_to_eventual",
-        }
+        "session_downgraded_to_eventual"
     }
 }
 
