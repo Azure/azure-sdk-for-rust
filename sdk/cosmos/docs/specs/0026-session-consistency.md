@@ -268,38 +268,33 @@ only one range. A comma, including a trailing comma, selects compound scoping.
 
 - **Scope first:** select the target and known-parent progress, then validate
   only those values. Unrelated or unknown IDs cannot block usable progress.
-- **Blocking refresh:** load or refresh only when the target cannot be resolved or its
+- **Request preparation:** load or refresh only when the target cannot be resolved or its
   lineage has no progress.
   One cold lookup or warm forced refresh is allowed per pipeline call (each page
   and fan-out partition request), shared by retries and hedges and deadline-bound.
   Later calls may try again; concurrent callers share the refresh.
-- **Background refresh:** when scoping succeeds but progress indicates an unknown
-  newer range, send the scoped token without waiting and start
-  one cache-owned incremental refresh. Single caller tokens bypass this detection.
-  A retry can detect newly captured progress
-  even after a blocking lookup. The request does not own the background refresh's
-  lifetime or deadline. It is skipped while another fill is pending or after a newer map is
-  published; failures keep the previous map. Later requests use the refreshed map.
-- **Detecting stale topology:** a range ID is unknown if the map neither lists
-  it nor marks it gone. Unknown numeric IDs trigger a background refresh only
-  above the map's highest non-offline ID. Unknown non-numeric IDs need no
-  comparison. Check explicit compound IDs while parsing each segment.
-  For cached progress, maintain the numeric maximum on capture and discard it
-  on remap. No numeric scan is needed if the maximum is at or below the map's
-  threshold or if it exceeds the threshold and is unknown. Only when a higher
-  maximum is known (offline or gone) check the other IDs above the threshold
-  for a missing child.
-- **Errors:** topology-loading failures use the fallback below, retaining usable
-  cached topology. Cancellation and exhausted end-to-end deadlines still fail.
+- **Usable parent:** send available target or parent progress without a lookup.
+  An unrelated ID in the outgoing token is not evidence that the route changed.
+- **Initial load:** without a usable map, an explicit compound token requires a
+  successful lookup. Propagate metadata errors before data dispatch. If recovery
+  produces no map, return `503/20305`. A loaded map with no online target or no
+  matching progress is not a load error.
+- **Refresh failure:** reuse the last map to scope explicit progress if possible.
+  Otherwise omit the token and diagnose the fallback. Automatic lookup failures
+  use the fallback even on the first load. Cancellation and exhausted operation
+  deadlines still stop the request before dispatch.
 - **Untouched automatic lineage:** after refresh, an online target with no cached
   progress stays at Session without a token when all cached range IDs are present.
   Unknown IDs may be newer descendants; retired ranges may be unrecorded ancestors.
   Both remain ambiguous and use the fallback.
-- **Unsafe values:** malformed target-lineage values, duplicate relevant IDs or
-  region fields, and mixed token kinds cannot be scoped and do not themselves
-  trigger a refresh. Whitespace around IDs and values is ignored.
-- **Fallback:** both paths omit unsafe progress, and explicit scoping also omits
-  missing progress. The `compound_session_token_fallback` diagnostic records
+- **Explicit progress:** merge repeated target and parent IDs of the same kind.
+  Ignore whitespace around range IDs and values. If a selected value is malformed
+  (including repeated region fields), or selected values mix simple and vector
+  formats, omit the entire token. Do not send a partial merge, substitute cached
+  progress, refresh the map, or retry because of invalid input.
+- **Fallback:** automatic scoping also omits unsafe progress, including mixed simple
+  and vector values. Explicit scoping omits missing progress after loading a map.
+  The `compound_session_token_fallback` diagnostic records
   `session_downgraded_to_eventual` for Session-effective reads and
   `consistency_unchanged` for other fallback cases, never token contents. This
   classification does not change the configured consistency, read strategy, or
@@ -309,10 +304,6 @@ only one range. A comma, including a trailing comma, selects compound scoping.
   attempt keep the same token, consistency, and fallback decision.
 - **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
   or updates the automatic session cache. That option still controls response capture.
-- **Stale parents:** usable old-parent progress avoids a blocking refresh even when
-  the token also names a newer child unknown to the snapshot. That child starts the
-  background refresh above, so this request and others before it completes may
-  still send parent-only progress.
 
 After refreshing for scoped tokens, send any safe target-lineage progress available;
 unrelated or still-unknown segments are never forwarded. Explicit single tokens
@@ -350,11 +341,18 @@ Capture rules:
   `1002`. A `404/1002` is never captured — it is the trigger for session retry.
 - **Requires a resolved container reference**; the cache is keyed by collection.
 
-`SessionContainer::set_session_token` splits the header into segments, parses
+The session container splits the header into segments, parses
 each value, and merges it into `collection_rid → (pk_range_id → value)` using the
 version-aware merge from §2.3. Malformed segments are skipped silently on the
 normal path; the strict variant (`set_session_token_checked`) is used only by
 distributed transactions (§9).
+
+When an accepted response token names a range absent from an initialized routing
+map (neither listed nor gone), the driver captures the progress and waits for one
+shared incremental refresh before returning the response. Known offline IDs do
+not trigger a refresh. A cold lazy map stays cold. A metadata error or timeout
+keeps the data response and records `session_topology_refresh_failed`; it does not
+replay the operation. See the [session token scoping design](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0034-session-token-scoping.md).
 
 A secondary `dbs/{db}/colls/{coll}` → RID index supports name-based lookup and
 **container-recreation detection**: if the name now maps to a different RID, the
@@ -370,8 +368,15 @@ and requests are *per region*. Three interactions follow:
 - **Partition scoping.** For automatic and compound explicit tokens, both
   gateways resolve the target from its logical key or physical range and the
   routing map (§4). Explicit single tokens bypass scoping on both gateways.
-  Response range IDs can inform later pipeline attempts; transport retries
-  preserve their prepared token.
+  Unknown IDs in a captured response token trigger cache repair (§5).
+  Separately, a successful replay-safe read or ordinary item `404` can report a serving
+  range different from the scoped caller token. Even with capture disabled,
+  refresh once and re-evaluate the original compound against the original
+  request. Retry once only if the refreshed map confirms the reported target
+  and yields a safe barrier. The range header never overrides routing. Both
+  signals share the same fill; transport retries preserve their prepared token.
+  A change feed starting at `Now` keeps its first checkpoint without replay.
+  `404/1002` and `410` retain their existing recovery paths.
 - **Region progress inside the token.** V2 tokens carry per-region LSNs, so a
   token gathered in one region is meaningful in another. Failing over to a
   region that has not yet replicated those LSNs is exactly the `1002` case in §7.

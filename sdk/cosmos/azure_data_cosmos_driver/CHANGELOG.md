@@ -8,8 +8,11 @@
 
 ### Bugs Fixed
 
-- Send caller-supplied single session tokens unchanged on both gateways, preserve configured consistency and read strategy when compound or cached tokens cannot be scoped, and keep Session consistency on untouched known partition ranges. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
-- Refresh stale partition topology in the background when compound or cached session progress indicates a missing split child, without delaying usable progress or treating known offline ranges and split-away parents as unknown. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+- Send caller-supplied single session tokens unchanged on both gateways. Keep configured consistency and read strategy on untouched ranges and when omitting unsafe cached progress, including mixed simple and vector values. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+- Return initial partition map load errors before sending requests with caller-supplied compound tokens. If a later refresh fails, use the previous map to select safe progress or omit the token with a diagnostic. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+- Merge compatible duplicate target or parent segments in caller-supplied compound tokens. If selected values are malformed or mix simple and vector formats, omit the token with a diagnostic and keep configured consistency. Ignore unrelated values. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+- Refresh an initialized partition map before returning a response whose session token names an unknown range. A failed refresh preserves the response and captured progress and records `session_topology_refresh_failed`. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+- Retry a replay-safe read once when the serving range differs from the scoped caller token and the refreshed map confirms a new scope for the original compound token. Diagnostics include charges for both attempts. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
 
 ### Other Changes
 

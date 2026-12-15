@@ -856,18 +856,26 @@ impl AsRef<str> for OperationType {
 /// Both gateways scope compound (comma-separated) tokens to the target
 /// partition and its known parents. Invalid unrelated segments do not suppress valid target progress.
 /// Whitespace around range IDs and values is ignored.
-/// The target lineage is selected before its values are validated. The request waits for
-/// topology only when the target is unresolved or its lineage has no progress. Retries
-/// and hedges share one such lookup or refresh per page and fan-out partition request.
-/// If progress indicates a missing split child, the driver sends the usable token
-/// without waiting for a background refresh. Requests may still send only the parent's
-/// progress until the updated topology is available.
-/// Unresolved or ambiguous progress, including after a topology-loading failure,
-/// is omitted with a structured fallback diagnostic, without changing the configured
-/// consistency or read strategy. The omitted progress is not enforced.
-/// Transport retries preserve that attempt's token and consistency decision.
-/// Cancellation and exhausted end-to-end deadlines still fail the operation.
+/// Duplicate selected ranges of the same kind are merged. If a selected value is
+/// malformed or the selection mixes simple and vector values, the driver omits
+/// the entire token without substituting cached progress.
+///
+/// If the driver can't load the initial partition map for a caller-supplied compound
+/// token, it returns an error without sending the data request. If a later refresh
+/// fails, the driver uses the last map to select valid target or parent progress.
+/// Retries and hedges share one request-side lookup or refresh per page and fan-out partition request.
 /// Automatic cached progress is always scoped, even when it contains only one range.
+/// If the driver can't safely select progress, it omits the token and records a
+/// diagnostic without changing the configured consistency or read strategy.
+///
+/// If a captured response token names an unknown range in an initialized partition map,
+/// the driver waits for a refresh before returning. Refresh failure preserves the response.
+///
+/// If a replay-safe read with a scoped caller token reports a different serving range, the
+/// driver checks the refreshed map. When the map confirms the new target and
+/// the original compound token can be scoped to it, the driver retries the read
+/// once. This can incur an additional request charge even with capture disabled.
+/// A change feed starting from `Now` keeps its first checkpoint instead of retrying.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);
 
