@@ -276,6 +276,32 @@ pub(crate) enum SessionTokenValue {
 }
 
 impl SessionTokenValue {
+    /// Compares a single response value with the corrected barrier, not cached progress.
+    pub(crate) fn response_satisfies(response: &str, required: &str) -> bool {
+        match (Self::parse(response), Self::parse(required)) {
+            (Ok(Self::Simple(actual)), Ok(Self::Simple(required))) => actual >= required,
+            (Ok(Self::Vector(actual)), Ok(Self::Vector(required))) => {
+                // The general parser skips empty fields and overwrites duplicate regions.
+                if response.split('#').skip(2).count() != actual.region_progress.len() {
+                    return false;
+                }
+                if actual.version == required.version {
+                    return actual.region_progress.len() == required.region_progress.len()
+                        && actual.is_as_recent_as(&required);
+                }
+                // Global LSNs aren't comparable across topologies. Shared regions must not regress.
+                actual.version > required.version
+                    && required.region_progress.iter().all(|(region, lsn)| {
+                        actual
+                            .region_progress
+                            .get(region)
+                            .is_none_or(|value| value >= lsn)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the topology version of a vector token, or `None` for a simple LSN.
     pub(crate) fn topology_version(&self) -> Option<i64> {
         match self {

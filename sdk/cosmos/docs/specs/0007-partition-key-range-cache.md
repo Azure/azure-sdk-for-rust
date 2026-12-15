@@ -540,7 +540,8 @@ does not require automatic session capture. Use the same fill for both signals;
 if another caller has already replaced the observed map, check the newer map.
 The header cannot select the route. Retry once only if the refreshed map resolves
 the original request to the reported range and the original compound token
-supplies a safe barrier for that range. See the
+supplies a safe barrier for that range. Skip the retry if the original response
+token already proves that barrier was met. See the
 [retry rules](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0034-session-token-scoping.md#correcting-a-stale-scope).
 
 The cache owns an abort handle for each pending fill. Invalidating a container

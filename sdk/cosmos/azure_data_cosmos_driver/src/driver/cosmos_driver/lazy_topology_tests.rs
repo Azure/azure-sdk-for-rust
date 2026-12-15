@@ -3505,7 +3505,7 @@ fn assert_session_read(request: &Observation, v2: bool, session: Option<&str>) {
 }
 
 #[tokio::test]
-async fn compound_range_mismatch_retries_with_original_child_progress() {
+async fn compound_range_mismatch_keeps_a_caught_up_response_after_refresh() {
     for v2 in [false, true] {
         for capture in [false, true] {
             let (driver, client, read) = setup_with_session_token(
@@ -3523,28 +3523,21 @@ async fn compound_range_mismatch_retries_with_original_child_progress() {
                 .await
                 .unwrap();
             let diagnostics = response.diagnostics_ref();
-            assert_eq!(diagnostics.total_request_charge().value(), 5.0);
+            assert_eq!(diagnostics.total_request_charge().value(), 2.5);
             let attempts = diagnostics.requests();
-            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts.len(), 1);
+            assert_session_token_fallback(&attempts[0], None);
             assert_eq!(
-                attempts[1].execution_context(),
-                ExecutionContext::OperationRetry
+                cached_range_ids(&driver, read.container().unwrap()).await,
+                ["1", "2"]
             );
-            for attempt in attempts.iter() {
-                assert_session_token_fallback(attempt, None);
-            }
             let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
+            assert_eq!(requests.len(), 1);
             assert_session_read(&requests[0], v2, Some(SCOPED_TOKEN));
-            assert_session_read(&requests[1], v2, Some("1:1#200#1=20"));
             // One incremental fill: changed page, then 304. Capture shares it.
             assert_eq!(
-                requests[1].range_requests_at_send,
-                requests[0].range_requests_at_send + 2
-            );
-            assert_eq!(
                 client.range_requests.load(Ordering::SeqCst),
-                requests[1].range_requests_at_send
+                requests[0].range_requests_at_send + 2
             );
             assert_eq!(
                 driver
@@ -3554,6 +3547,87 @@ async fn compound_range_mismatch_retries_with_original_child_progress() {
                     .map(SessionToken::as_str),
                 capture.then_some("1:1#300#1=30")
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn compound_range_mismatch_uses_this_response_not_cached_progress() {
+    for v2 in [false, true] {
+        for (caller, returned, retry) in [
+            ("0:1#100,1:1#200", "1:1#150", Some("1:1#200")),
+            ("0:1#100,1:1#200", "1:1#250", None),
+            ("0:100,1:200", "1:250", None),
+            ("0:100,1:200", "1:1#250", Some("1:200")),
+        ] {
+            let (driver, client, read) = setup_with_session_token(
+                account_properties(1, v2, false),
+                Scenario::SplitOnRead,
+                PartitionTopologyCacheMode::Lazy,
+                Some("1:1#500"),
+            )
+            .await;
+            *client.response_token.lock().unwrap() = Some(returned.into());
+            driver
+                .execute_singleton_operation(read.with_session_token(caller), session_options(true))
+                .await
+                .unwrap();
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                1 + usize::from(retry.is_some()),
+                "{returned}"
+            );
+            assert_session_read(&requests[0], v2, caller.split(',').next());
+            if let Some(token) = retry {
+                assert_session_read(&requests[1], v2, Some(token));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn compound_range_mismatch_checks_the_full_corrected_barrier() {
+    for v2 in [false, true] {
+        for (returned, retry) in [
+            ("2:1#90#1=89", false),
+            ("2:1#89#1=90", true),
+            ("2:1#99#1=88", true),
+            ("2:1#99", true),
+            ("2:1#99#2=99", true),
+            ("2:1#99#1=99#2=99", true),
+            ("2:0#99#1=99", true),
+            ("2:2#99#1=88", true),
+            ("2:2#1#2=1", false),
+            ("2:99", true),
+            ("3:1#99#1=99", true),
+            ("2:bad", true),
+            ("2:1#99#1=1#1=99", true),
+            ("2:1#99##1=99", true),
+        ] {
+            let (driver, client, read, before) =
+                setup_served_range(v2, CosmosStatus::new(StatusCode::Ok), "2", "2").await;
+            *client.response_token.lock().unwrap() = Some(returned.into());
+            let response = driver
+                .execute_singleton_operation(
+                    read.with_session_token(SPLIT_PROGRESS),
+                    session_options(false),
+                )
+                .await
+                .unwrap();
+            assert_eq!(client.range_requests.load(Ordering::SeqCst), before + 2);
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1 + usize::from(retry), "{returned}");
+            assert_session_read(&requests[0], v2, Some("0:1#14#1=8"));
+            if retry {
+                assert_session_read(&requests[1], v2, Some("2:1#90#1=89"));
+                let diagnostics = response.diagnostics_ref();
+                assert_eq!(diagnostics.total_request_charge().value(), 5.0);
+                assert_eq!(
+                    diagnostics.requests()[1].execution_context(),
+                    ExecutionContext::OperationRetry
+                );
+            }
         }
     }
 }

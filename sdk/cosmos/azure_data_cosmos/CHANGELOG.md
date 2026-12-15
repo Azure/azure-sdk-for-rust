@@ -11,7 +11,7 @@
 - Send single session tokens unchanged on both gateways. For compound tokens, merge compatible duplicate target or parent progress and ignore unrelated values. Malformed or mixed selected values cause token omission without changing consistency or read strategy. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
 - Return initial partition map load errors for caller-supplied compound tokens. Later refresh failures use the last usable map. Report `session_downgraded_to_eventual` whenever session token fallback omits unsafe progress, including on batches and multi-write requests. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
 - Refresh an initialized partition map before returning a response whose session token names an unknown range. A failed refresh preserves the response and captured progress. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
-- Retry a replay-safe read once when the serving range differs from the scoped caller token and the refreshed map confirms a new scope for the original compound token. The extra read can incur a request charge. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+- Retry a replay-safe read once when the serving range differs from the scoped caller token and the refreshed map confirms a new scope for the original compound token. Skip the extra read and its charge if the response token already satisfies that scope. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
 
 ### Other Changes
 

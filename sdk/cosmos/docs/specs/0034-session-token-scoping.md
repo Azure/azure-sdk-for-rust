@@ -102,7 +102,14 @@ the original caller token; transport retries within an attempt reuse its prepare
    matching the serving ID and a valid token from the **original compound**
    scoped to that target and its parents. Do not replay without a barrier,
    substitute captured progress, or retry with an unchanged scope.
-5. Retry the read once per pipeline invocation, without a fresh hedge or
+5. Keep the first result if its session token proves the serving range already
+   meets the corrected barrier. Compare only this response, never cached or
+   merged progress. Simple LSNs must meet or exceed the required LSN. For
+   equal vector versions, require the same region set and no regression in
+   global or regional LSNs. A newer topology can change the region set and
+   global LSN, but progress in shared regions must not regress.
+6. Otherwise, including for absent, malformed, wrong-range, older, or
+   incomparable evidence, retry once per pipeline invocation without a fresh hedge or
    deadline. The corrected attempt can incur additional RUs. The same operation
    diagnostics retain both requests and their charges. Hedge diagnostics
    identify the race winner; `serving_region()` identifies the final attempt
@@ -114,6 +121,8 @@ For example, `0:1#14,3:1#40` scopes to `0:1#14` on a stale map. If range `2`
 served the read and the map now places the key in `2` with parent `0`, the
 retry sends `2:1#14`. The ID is part of the barrier; the LSN need not increase.
 If the caller also supplied `2:1#25`, the retry instead sends `2:1#25`.
+In that case, a response of `2:1#20` still needs the retry, but `2:1#25`
+or `2:1#30` avoids the extra read. Both paths repair the map.
 
 ### Omission and diagnostics
 
