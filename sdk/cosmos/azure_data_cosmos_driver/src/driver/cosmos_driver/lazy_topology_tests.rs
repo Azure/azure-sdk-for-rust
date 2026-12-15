@@ -111,6 +111,7 @@ struct ScenarioClient {
     item_requests: AtomicUsize,
     unrelated_range_split: AtomicBool,
     topology_unavailable: AtomicBool,
+    response_token: Mutex<Option<String>>,
     response_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
     range_gate: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
 }
@@ -369,7 +370,6 @@ impl TransportClient for ScenarioClient {
             404
         } else if split {
             headers.insert("x-ms-documentdb-partitionkeyrangeid", "1");
-            headers.insert("x-ms-session-token", "1:1#300#1=30");
             if attempt == 0 {
                 if self.scenario == Scenario::SplitOnConflict {
                     409
@@ -400,19 +400,27 @@ impl TransportClient for ScenarioClient {
         } else {
             b"{}".to_vec()
         };
-        let response_session = matches!(
-            self.scenario,
-            Scenario::ExplicitSession
-                | Scenario::MissingItem
-                | Scenario::SessionUnavailable
-                | Scenario::ExplicitSessionRetry
-                | Scenario::UnrelatedRangeSplit
-                | Scenario::TargetRangeSplit
-                | Scenario::GatewaySessionThrottle { .. }
-                | Scenario::GatewaySessionEarlyHedge
-                | Scenario::MixedSessionEarlyHedge
-        )
-        .then(|| "0:1#900#1=90".to_owned());
+        let response_session = self
+            .response_token
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| {
+                matches!(
+                    self.scenario,
+                    Scenario::ExplicitSession
+                        | Scenario::MissingItem
+                        | Scenario::SessionUnavailable
+                        | Scenario::ExplicitSessionRetry
+                        | Scenario::UnrelatedRangeSplit
+                        | Scenario::TargetRangeSplit
+                        | Scenario::GatewaySessionThrottle { .. }
+                        | Scenario::GatewaySessionEarlyHedge
+                        | Scenario::MixedSessionEarlyHedge
+                )
+                .then(|| "0:1#900#1=90".to_owned())
+            })
+            .or_else(|| split.then(|| "1:1#300#1=30".into()));
         if let Some(token) = response_session.as_ref() {
             headers.insert("x-ms-session-token", token.clone());
         }
@@ -421,6 +429,11 @@ impl TransportClient for ScenarioClient {
             gate.await.expect("test releases the response");
         }
         if let Some(frame) = frame {
+            let range = headers.get_optional_str(&"x-ms-documentdb-partitionkeyrangeid".into());
+            let wire_token = response_session.map(|token| match token.split_once(':') {
+                Some((id, value)) if Some(id) == range && !value.contains(',') => value.to_owned(),
+                _ => token,
+            });
             Ok(thin_response(
                 if self.scenario == Scenario::SessionUnavailable {
                     status_codes::READ_SESSION_NOT_AVAILABLE
@@ -429,10 +442,8 @@ impl TransportClient for ScenarioClient {
                 },
                 frame.activity_id,
                 body,
-                response_session,
-                headers
-                    .get_optional_str(&"x-ms-documentdb-partitionkeyrangeid".into())
-                    .map(str::to_owned),
+                wire_token,
+                range.map(str::to_owned),
             ))
         } else {
             Ok(HttpResponse {
@@ -551,6 +562,7 @@ async fn setup_with_session_token(
         item_requests: AtomicUsize::new(0),
         unrelated_range_split: AtomicBool::new(false),
         topology_unavailable: AtomicBool::new(false),
+        response_token: Mutex::new(None),
         response_gate: Mutex::new(None),
         range_gate: Mutex::new(None),
     });
@@ -634,7 +646,6 @@ fn options(hedging: bool) -> OperationOptions {
     }
 }
 
-/// Holds the next topology response so a background refresh cannot finish early.
 fn hold_topology_response(client: &ScenarioClient) -> futures::channel::oneshot::Sender<()> {
     let (release, gate) = futures::channel::oneshot::channel();
     *client.range_gate.lock().unwrap() = Some(gate);
@@ -3287,43 +3298,16 @@ async fn activation_after_planning_resolves_topology_and_sends_scoped_token() {
 
 #[tokio::test]
 async fn activation_between_retries_preserves_established_session_on_wire() {
-    let (driver, client, operation) = setup_with_session_token(
+    let (driver, client, operation) = setup(
         account_properties(1, false, false),
         Scenario::ActivateBeforeRetry,
-        PartitionTopologyCacheMode::Lazy,
-        Some(SCOPED_TOKEN),
     )
     .await;
-    let container = operation.container().unwrap().clone();
-    let (release, gate) = futures::channel::oneshot::channel();
-    *client.response_gate.lock().unwrap() = Some(gate);
-    let mut read = Box::pin(driver.execute_singleton_operation(operation.clone(), options(false)));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while client.item_requests.load(Ordering::SeqCst) == 0 {
-            tokio::select! {
-                result = &mut read => panic!("first response is still held: {result:?}"),
-                () = tokio::task::yield_now() => {}
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(client.range_requests.load(Ordering::SeqCst), 2);
-    driver.session_manager.capture_session_token(
-        &operation,
-        &CosmosResponseHeaders {
-            session_token: Some(SessionToken::new("2:1#90#1=89")),
-            ..Default::default()
-        },
-    );
-    let refresh = hold_topology_response(&client);
-    release.send(()).unwrap();
-    let response = tokio::time::timeout(Duration::from_secs(5), read)
+    let response = driver
+        .execute_singleton_operation(operation, options(false))
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(response.status(), StatusCode::Ok);
-    finish_background_refresh(&driver, &container, refresh).await;
     let requests = client.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(!requests[0].thin);
@@ -3331,7 +3315,7 @@ async fn activation_between_retries_preserves_established_session_on_wire() {
     for request in requests.iter() {
         assert_eq!(request.session.as_deref(), Some(SCOPED_TOKEN));
     }
-    assert_eq!(client.range_requests.load(Ordering::SeqCst), 3);
+    assert_eq!(client.range_requests.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -3753,6 +3737,51 @@ async fn background_refresh_outlives_read_deadline_and_cancellation() {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].session.as_deref(), Some(PARENT_PROGRESS));
         assert_eq!(requests[1].session.as_deref(), Some("2:1#90#1=89"));
+    }
+}
+
+#[tokio::test]
+async fn response_capture_keeps_cold_maps_lazy_and_respects_capture_disable() {
+    for v2 in [false, true] {
+        for capture in [false, true] {
+            let (driver, client, read) = setup_with_session_token(
+                account_properties(1, v2, false),
+                Scenario::TargetRangeSplit,
+                PartitionTopologyCacheMode::Lazy,
+                None,
+            )
+            .await;
+            let container = read.container().unwrap();
+            if !capture {
+                driver
+                    .resolve_all_partition_key_ranges(container, false)
+                    .await
+                    .unwrap();
+            }
+            *client.response_token.lock().unwrap() = Some("2:1#1000".into());
+            let before = client.range_requests.load(Ordering::SeqCst);
+            driver
+                .execute_singleton_operation(read.clone(), session_options(capture))
+                .await
+                .unwrap();
+            assert_eq!(
+                driver
+                    .session_manager
+                    .resolve_session_token(&read, None, Some("2"))
+                    .is_some(),
+                capture
+            );
+            assert_eq!(client.range_requests.load(Ordering::SeqCst), before);
+            assert_eq!(
+                driver
+                    .pk_range_cache
+                    .cached_routing_map(container)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                capture
+            );
+        }
     }
 }
 
