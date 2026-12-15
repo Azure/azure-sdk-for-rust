@@ -236,7 +236,10 @@ fn items() -> Vec<LiveItem> {
     items_with_count(ITEM_COUNT)
 }
 
-async fn build_sdk_client(connection: &ConnectionString, binary: bool) -> TestResult<CosmosClient> {
+async fn build_sdk_client(
+    connection: &ConnectionString,
+    binary: bool,
+) -> azure_data_cosmos::Result<CosmosClient> {
     let runtime = CosmosRuntime::builder()
         .with_connection_pool(
             ConnectionPoolOptions::builder()
@@ -245,7 +248,7 @@ async fn build_sdk_client(connection: &ConnectionString, binary: bool) -> TestRe
         )
         .build()
         .await?;
-    Ok(CosmosClient::builder()
+    CosmosClient::builder()
         .with_runtime(runtime)
         .with_binary_encoding_options(BinaryEncodingOptions::new().with_enabled(binary))
         .build(
@@ -255,7 +258,7 @@ async fn build_sdk_client(connection: &ConnectionString, binary: bool) -> TestRe
             ),
             RoutingStrategy::ProximityTo(Region::EAST_US),
         )
-        .await?)
+        .await
 }
 
 async fn create_container(
@@ -494,26 +497,22 @@ async fn check_driver_output(
 
 async fn run_sdk_case(
     container: &ContainerClient,
-    connection: &ConnectionString,
-    database: &str,
-    name: &str,
     case: &QueryCase,
     settings: RunSettings,
+    fresh_container: impl AsyncFn() -> azure_data_cosmos::Result<ContainerClient>,
 ) -> TestResult<Vec<Value>> {
     if case.whole_document {
-        run_sdk_typed::<LiveItem>(container, connection, database, name, case, settings).await
+        run_sdk_typed::<LiveItem>(container, case, settings, &fresh_container).await
     } else {
-        run_sdk_typed::<Value>(container, connection, database, name, case, settings).await
+        run_sdk_typed::<Value>(container, case, settings, &fresh_container).await
     }
 }
 
 async fn run_sdk_typed<T: DeserializeOwned + Serialize + Send + 'static>(
     container: &ContainerClient,
-    connection: &ConnectionString,
-    database: &str,
-    name: &str,
     case: &QueryCase,
     settings: RunSettings,
+    fresh_container: &impl AsyncFn() -> azure_data_cosmos::Result<ContainerClient>,
 ) -> TestResult<Vec<Value>> {
     let RunSettings {
         mode,
@@ -554,11 +553,7 @@ async fn run_sdk_typed<T: DeserializeOwned + Serialize + Send + 'static>(
             let token = pages.to_continuation_token()?;
             drop(pages);
             if matches!(resume, Resume::FreshRuntime) {
-                let client = build_sdk_client(connection, binary).await?;
-                container = client
-                    .database_client(database)
-                    .container_client(name, None)
-                    .await?;
+                container = fresh_container().await?;
             }
             pages = container
                 .query_items::<T>(
@@ -670,6 +665,10 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
                     let database_name = &database_name;
                     async move {
                         for &(binary, container, name) in sources {
+                            let fresh_container = async || {
+                                let client = build_sdk_client(connection, binary).await?;
+                                client.database_client(database_name).container_client(name, None).await
+                            };
                             for page_size in [1, PAGE_SIZE, 64] {
                                 let settings = RunSettings {
                                     mode,
@@ -678,7 +677,7 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
                                     resume: Resume::Never,
                                 };
                                 let expected = run_sdk_case(
-                                    container, connection, database_name, name, case, settings,
+                                    container, case, settings, &fresh_container,
                                 ).await?;
                                 let resume_page_size = if case.name.starts_with("distinct-") {
                                     1
@@ -688,8 +687,7 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
                                 if case.resume && page_size == resume_page_size {
                                     for resume in [Resume::Repeated, Resume::FreshRuntime] {
                                         let actual = run_sdk_case(
-                                            container, connection, database_name, name, case,
-                                            RunSettings { resume, ..settings },
+                                            container, case, RunSettings { resume, ..settings }, &fresh_container,
                                         ).await?;
                                         require(
                                             actual == expected,
