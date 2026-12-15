@@ -116,6 +116,13 @@ fn is_caller_timeout(error: &crate::error::CosmosError) -> bool {
         == Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT)
 }
 
+fn incomplete_refresh_error() -> crate::error::CosmosError {
+    crate::error::CosmosError::builder()
+        .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+        .with_message("partition key range refresh did not produce a complete routing map")
+        .build()
+}
+
 /// Cache that maps container RIDs to their partition key routing maps.
 ///
 /// When a partition key range ID is needed (for partition-level failover),
@@ -773,17 +780,12 @@ impl PartitionKeyRangeCache {
         &self,
         container: &ContainerReference,
     ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
-        self.cache
-            .get(container)
-            .await
-            .map(|cached| {
-                cached
-                    .as_ref()
-                    .as_ref()
-                    .map(|snapshot| Arc::clone(&snapshot.map))
-                    .map_err(Clone::clone)
-            })
-            .transpose()
+        let Some(cached) = self.cache.get(container).await else {
+            return Ok(None);
+        };
+        let snapshot = cached.as_ref().as_ref().map_err(Clone::clone)?;
+        // An empty fill can be visible briefly before lookup_inner evicts it.
+        Ok((!snapshot.map.ranges().is_empty()).then(|| Arc::clone(&snapshot.map)))
     }
 }
 
@@ -927,7 +929,9 @@ where
                 Ok(refreshed) if !refreshed.map.ranges().is_empty() => return Ok(refreshed),
                 Err(error) if is_caller_timeout(&error) => return Err(error),
                 Err(error) => refresh_error = Some(error),
-                Ok(_) => {}
+                Ok(_) => {
+                    refresh_error.get_or_insert_with(incomplete_refresh_error);
+                }
             }
             // Both the pinned and the cold attempt failed. Keep serving
             // the previously cached ranges, but drop the continuation.
@@ -997,9 +1001,14 @@ where
         ))
         .await;
         return match refreshed {
-            Ok(refreshed) if refreshed.map.ranges().is_empty() => {
-                Ok(without_orphaned_continuation(&prev).into())
-            }
+            Ok(refreshed) if refreshed.map.ranges().is_empty() => Ok(RoutingMapSnapshot {
+                map: Arc::new(without_orphaned_continuation(&prev)),
+                refresh_error: Some(
+                    refreshed
+                        .refresh_error
+                        .unwrap_or_else(incomplete_refresh_error),
+                ),
+            }),
             Ok(refreshed) => Ok(refreshed),
             Err(error) if is_caller_timeout(&error) => Err(error),
             Err(error) => Ok(RoutingMapSnapshot {
@@ -3012,7 +3021,7 @@ mod tests {
         let call_count = Arc::new(AtomicUsize::new(0));
         let count = call_count.clone();
 
-        let result = fetch_and_build_routing_map(
+        let result = super::fetch_and_build_routing_map_result(
             container,
             Some(previous),
             move |_container, continuation| {
@@ -3055,9 +3064,13 @@ mod tests {
         )
         .await?;
 
-        assert_eq!(result.ranges()[0].id, "0");
         assert_eq!(
-            result.change_feed_next_if_none_match, None,
+            result.refresh_error.unwrap().status(),
+            crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED
+        );
+        assert_eq!(result.map.ranges()[0].id, "0");
+        assert_eq!(
+            result.map.change_feed_next_if_none_match, None,
             "the cold retry released the pin, so its continuation is orphaned \
              and must be dropped with it",
         );
@@ -3174,6 +3187,24 @@ mod tests {
         assert_eq!(first_page_attempts.load(Ordering::SeqCst), 1);
         assert_eq!(second_page_attempts.load(Ordering::SeqCst), 2);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_snapshot_awaiting_eviction_is_not_initialized_topology() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        // Model a concurrent read between completion of the fill and eviction by lookup_inner.
+        cache
+            .cache
+            .get_or_insert_with(container.clone(), || async {
+                Ok(ContainerRoutingMap::empty().into())
+            })
+            .await;
+        assert!(cache
+            .cached_routing_map(&container)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test(start_paused = true)]

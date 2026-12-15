@@ -43,7 +43,8 @@ use crate::{
     },
     options::{
         ConnectionPoolOptions, DriverOptions, OperationOptions, OperationOptionsView,
-        PartitionTopologyCacheMode, PlanOptions, ResolvedThroughputControl, ThrottlingRetryOptions,
+        PartitionTopologyCacheMode, PlanOptions, ReadConsistencyStrategy,
+        ResolvedThroughputControl, ThrottlingRetryOptions,
     },
     pipeline::transport::{
         recovery::{
@@ -2726,7 +2727,7 @@ impl CosmosDriver {
     /// published, so cancellation preserves both halves of the cached state.
     fn pk_range_page_fetcher(
         &self,
-        options: OperationOptions,
+        mut options: OperationOptions,
         _absolute_deadline: Option<Instant>,
     ) -> impl Fn(
         ContainerReference,
@@ -2735,6 +2736,8 @@ impl CosmosDriver {
            + Send
            + Sync
            + 'static {
+        // The shared metadata read must not inherit a data request's read strategy.
+        options.read_consistency_strategy = Some(ReadConsistencyStrategy::Default);
         let drain_pin = Arc::new(Mutex::new(None::<PkRangeDrainPin>));
         let driver = self.self_weak.clone();
         move |container, continuation| {

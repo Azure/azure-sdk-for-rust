@@ -1209,6 +1209,41 @@ async fn batch_and_multi_write_keep_session_with_unavailable_topology_on_both_ga
 }
 
 #[tokio::test]
+async fn batch_bootstrap_ignores_read_strategy_on_cold_and_warm_maps() {
+    for v2 in [false, true] {
+        let mut properties = account_properties(1, v2, false);
+        properties["thinClientWritableLocations"] =
+            properties["thinClientReadableLocations"].clone();
+        let (driver, client, read) = setup(properties, Scenario::Success).await;
+        let batch =
+            CosmosOperation::batch(read.container().unwrap().clone(), PartitionKey::from("key"))
+                .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec())
+                .with_session_token(COMPOSITE_TOKEN);
+        let mut request_options = options(false);
+        request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::GlobalStrong);
+        for _ in 0..2 {
+            driver
+                .execute_singleton_operation(batch.clone(), request_options.clone())
+                .await
+                .unwrap();
+        }
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].range_requests_at_send > 0);
+        assert_eq!(
+            requests[1].range_requests_at_send,
+            requests[0].range_requests_at_send
+        );
+        for request in requests.iter() {
+            assert_eq!(request.thin, v2);
+            assert_eq!(request.session.as_deref(), Some(SCOPED_TOKEN));
+            assert_eq!(request.gateway_read_consistency_strategy, None);
+            assert_eq!(request.read_consistency_strategy, None);
+        }
+    }
+}
+
+#[tokio::test]
 async fn automatic_preparation_formats_only_target_lineage_progress() {
     for v2 in [false, true] {
         for target_progress in [false, true] {
