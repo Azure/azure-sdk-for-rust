@@ -145,8 +145,7 @@ pub struct HedgeDiagnostics {
     /// `Some(_)` otherwise.
     alternate_region: Option<Region>,
 
-    /// The region whose response was returned to the caller, if a leg
-    /// produced a final response.
+    /// The region whose response won the race, if a leg produced a final response.
     ///
     /// `Some(_)` only for the winning terminal states
     /// ([`HedgeTerminalState::PrimaryWonPreThreshold`],
@@ -227,8 +226,8 @@ impl HedgeDiagnostics {
     /// race"* case.
     ///
     /// Terminal state: [`HedgeTerminalState::AlternateWon`]. This is the
-    /// **only** terminal state in which the alternate hedge produced the
-    /// caller-visible response — hedge win-rate metrics should aggregate
+    /// **only** terminal state in which the alternate won the race.
+    /// Hedge win-rate metrics should aggregate
     /// over `terminal_state() == AlternateWon`.
     /// `response_region = Some(alternate_region)`.
     pub(crate) fn hedge_won(
@@ -308,8 +307,10 @@ impl HedgeDiagnostics {
         self.alternate_region.as_ref()
     }
 
-    /// The region whose response was returned to the caller, or `None`
-    /// when no leg produced a final response (terminal-error states).
+    /// Returns the region that won the race, or `None` if neither leg produced a final response.
+    ///
+    /// A subsequent retry can serve the response from a different region.
+    /// See [`CosmosResponse::serving_region()`](crate::models::CosmosResponse::serving_region).
     pub fn response_region(&self) -> Option<&Region> {
         self.response_region.as_ref()
     }

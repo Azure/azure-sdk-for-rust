@@ -178,6 +178,7 @@ fn resolve_session_token_for_attempt(
         .flatten()
 }
 
+#[derive(Clone)]
 enum AttemptSessionToken {
     Resolved(Option<SessionToken>),
     CannotScope,
@@ -347,6 +348,15 @@ fn explicit_session_target_id(
     overrides: &OperationOverrides,
 ) -> Option<String> {
     let routing_map = overrides.session_token_routing_map.as_deref()?;
+    session_target_on_map(operation, partition_key_range_id, overrides, routing_map)
+}
+
+fn session_target_on_map(
+    operation: &CosmosOperation,
+    partition_key_range_id: Option<&PartitionKeyRangeId>,
+    overrides: &OperationOverrides,
+    routing_map: &ContainerRoutingMap,
+) -> Option<String> {
     if let Some(id) = overrides.partition_key_range_id.as_deref() {
         return routing_map.range(id).map(|range| range.id.clone());
     }
@@ -1102,7 +1112,11 @@ pub(crate) async fn execute_operation_pipeline(
                     effective_consistency,
                     read_consistency_strategy,
                     session_manager,
-                    session_token_applicable: attempt_session_token_applicable,
+                    explicit_token: operation
+                        .request_headers()
+                        .session_token
+                        .as_ref()
+                        .map(|_| attempt_session_token),
                     session_token_resolution_active,
                     session_token_capture_active,
                     options,
@@ -1515,11 +1529,13 @@ pub(crate) async fn execute_operation_pipeline(
                     .await;
                 }
 
-                return build_cosmos_response(
-                    result,
-                    diagnostics,
-                    routing.routing_fallback.is_some(),
-                );
+                let response =
+                    build_cosmos_response(result, diagnostics, routing.routing_fallback.is_some())?;
+                return Ok(if retry_state.hedge_already_fired {
+                    response.with_serving_region(routing.endpoint.region().cloned())
+                } else {
+                    response
+                });
             }
             OperationAction::FailoverRetry { new_state, delay } => {
                 tracing::debug!(
@@ -1735,7 +1751,17 @@ pub(crate) async fn execute_operation_pipeline(
                     effective_consistency,
                     read_consistency_strategy,
                     session_manager,
-                    session_token_applicable: attempt_session_token_applicable,
+                    explicit_token: operation.request_headers().session_token.as_ref().map(|_| {
+                        prepare_session_token_for_attempt(
+                            session_manager,
+                            operation,
+                            primary_routing.transport_mode,
+                            retry_state.partition_key_range_id.as_ref(),
+                            &overrides,
+                            attempt_session_token_resolution_active,
+                            attempt_session_token_applicable,
+                        )
+                    }),
                     session_token_resolution_active,
                     session_token_capture_active,
                     options,
@@ -3471,7 +3497,8 @@ struct AttemptContext<'a> {
     /// rationale as `effective_consistency`.
     read_consistency_strategy: ReadConsistencyStrategy,
     session_manager: &'a SessionManager,
-    session_token_applicable: bool,
+    /// Both legs use the same explicit scope; automatic progress is resolved per leg.
+    explicit_token: Option<AttemptSessionToken>,
     /// Whether cached session-token resolution is active for this operation.
     session_token_resolution_active: bool,
     /// Whether the winning response's session token should be captured.
@@ -3868,15 +3895,17 @@ async fn perform_single_attempt(
     diagnostics: &mut DiagnosticsContextBuilder,
     session_target: &OnceLock<PartitionKeyRangeId>,
 ) -> crate::error::Result<TransportResult> {
-    let attempt_session_token = prepare_session_token_for_attempt(
-        ctx.session_manager,
-        ctx.operation,
-        routing.transport_mode,
-        ctx.partition_key_range_id.as_ref(),
-        ctx.overrides,
-        ctx.session_token_resolution_active,
-        ctx.session_token_applicable,
-    );
+    let attempt_session_token = ctx.explicit_token.clone().unwrap_or_else(|| {
+        prepare_session_token_for_attempt(
+            ctx.session_manager,
+            ctx.operation,
+            routing.transport_mode,
+            ctx.partition_key_range_id.as_ref(),
+            ctx.overrides,
+            ctx.session_token_resolution_active,
+            ctx.session_token_resolution_active,
+        )
+    });
 
     let mut transport_request = {
         let mut request_ctx = TransportRequestContext {
@@ -4021,7 +4050,7 @@ async fn capture_response_session(
         return;
     };
     if let Err(error) = driver
-        .capture_response_session_token(operation, headers, options, deadline)
+        .capture_response_session_token(operation, Some(headers), None, options, deadline)
         .await
     {
         tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");

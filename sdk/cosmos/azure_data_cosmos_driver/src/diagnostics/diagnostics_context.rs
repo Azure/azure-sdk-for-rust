@@ -1044,7 +1044,7 @@ pub enum RequestEventType {
     /// otherwise. These labels describe unenforced progress; configured consistency is unchanged.
     CompoundSessionTokenFallback,
 
-    /// A response advanced session progress, but its partition routing map could not be refreshed.
+    /// A response triggered a session routing refresh that failed or timed out.
     SessionTopologyRefreshFailed,
 }
 
