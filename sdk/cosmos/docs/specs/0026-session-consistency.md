@@ -268,16 +268,33 @@ only one range. A comma, including a trailing comma, selects compound scoping.
 
 - **Scope first:** select the target and known-parent progress, then validate
   only those values. Unrelated or unknown IDs cannot block usable progress.
-- **Refresh:** load or refresh only when the target cannot be resolved or its
+- **Blocking refresh:** load or refresh only when the target cannot be resolved or its
   lineage has no progress.
   One cold lookup or warm forced refresh is allowed per pipeline call (each page
   and fan-out partition request), shared by retries and hedges and deadline-bound.
   Later calls may try again; concurrent callers share the refresh.
+- **Background refresh:** when scoping succeeds but progress indicates an unknown
+  newer range, send the scoped token without waiting and start
+  one cache-owned incremental refresh. Single caller tokens bypass this detection.
+  A retry can detect newly captured progress
+  even after a blocking lookup. The request does not own the background refresh's
+  lifetime or deadline. It is skipped while another fill is pending or after a newer map is
+  published; failures keep the previous map. Later requests use the refreshed map.
+- **Detecting stale topology:** a range ID is unknown if the map neither lists
+  it nor marks it gone. Unknown numeric IDs trigger a background refresh only
+  above the map's highest non-offline ID. Unknown non-numeric IDs need no
+  comparison. Check explicit compound IDs while parsing each segment.
+  For cached progress, maintain the numeric maximum on capture and discard it
+  on remap. No numeric scan is needed if the maximum is at or below the map's
+  threshold or if it exceeds the threshold and is unknown. Only when a higher
+  maximum is known (offline or gone) check the other IDs above the threshold
+  for a missing child.
 - **Errors:** topology-loading failures use the fallback below, retaining usable
   cached topology. Cancellation and exhausted end-to-end deadlines still fail.
 - **Untouched automatic lineage:** after refresh, an online target with no cached
-  progress stays at Session without a token when all cached range IDs are known.
-  Unknown cached IDs remain unsafe because they may be newer target descendants.
+  progress stays at Session without a token when all cached range IDs are present.
+  Unknown IDs may be newer descendants; retired ranges may be unrecorded ancestors.
+  Both remain ambiguous and use the fallback.
 - **Unsafe values:** malformed target-lineage values, duplicate relevant IDs or
   region fields, and mixed token kinds cannot be scoped and do not themselves
   trigger a refresh. Whitespace around IDs and values is ignored.
@@ -292,8 +309,10 @@ only one range. A comma, including a trailing comma, selects compound scoping.
   attempt keep the same token, consistency, and fallback decision.
 - **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
   or updates the automatic session cache. That option still controls response capture.
-- **Stale parents:** usable old-parent progress avoids refresh even when the token
-  also names a newer child unknown to the snapshot.
+- **Stale parents:** usable old-parent progress avoids a blocking refresh even when
+  the token also names a newer child unknown to the snapshot. That child starts the
+  background refresh above, so this request and others before it completes may
+  still send parent-only progress.
 
 After refreshing for scoped tokens, send any safe target-lineage progress available;
 unrelated or still-unknown segments are never forwarded. Explicit single tokens

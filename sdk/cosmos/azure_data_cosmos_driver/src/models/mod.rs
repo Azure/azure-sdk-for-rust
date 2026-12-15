@@ -852,14 +852,16 @@ impl AsRef<str> for OperationType {
 /// Tokens require effective Session consistency and a read, batch, or multi-write request.
 /// Otherwise, they are stripped without session-related metadata loading.
 /// Caller-supplied single tokens, bare or range-prefixed, pass through unchanged on both gateways
-/// without parsing, validation, range matching, topology loading, or fallback.
+/// without parsing, validation, range matching, session-only topology loading, or fallback.
 /// Both gateways scope compound (comma-separated) tokens to the target
 /// partition and its known parents. Invalid unrelated segments do not suppress valid target progress.
 /// Whitespace around range IDs and values is ignored.
-/// The target lineage is selected before its values are validated. Topology is loaded
-/// or refreshed only when the target is unresolved or its lineage has no progress.
-/// Unrelated or unknown range IDs do not block usable progress. One lookup or refresh is allowed per page and
-/// fan-out partition request, shared by retries and hedges.
+/// The target lineage is selected before its values are validated. The request waits for
+/// topology only when the target is unresolved or its lineage has no progress. Retries
+/// and hedges share one such lookup or refresh per page and fan-out partition request.
+/// If progress indicates a missing split child, the driver sends the usable token
+/// without waiting for a background refresh. Requests may still send only the parent's
+/// progress until the updated topology is available.
 /// Unresolved or ambiguous progress, including after a topology-loading failure,
 /// is omitted with a structured fallback diagnostic, without changing the configured
 /// consistency or read strategy. The omitted progress is not enforced.

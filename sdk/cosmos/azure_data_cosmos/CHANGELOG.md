@@ -8,6 +8,8 @@
 
 ### Bugs Fixed
 
+- Send caller-supplied single session tokens unchanged, preserve configured consistency when scoped progress is unavailable, and refresh stale partition topology in the background when compound or cached progress indicates a missing split child. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+
 ### Other Changes
 
 ## 1.1.1 (2026-12-07)

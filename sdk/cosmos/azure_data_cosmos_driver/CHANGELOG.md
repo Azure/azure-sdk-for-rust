@@ -9,6 +9,7 @@
 ### Bugs Fixed
 
 - Send caller-supplied single session tokens unchanged on both gateways, preserve configured consistency and read strategy when compound or cached tokens cannot be scoped, and keep Session consistency on untouched known partition ranges. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+- Refresh stale partition topology in the background when compound or cached session progress indicates a missing split child, without delaying usable progress or treating known offline ranges and split-away parents as unknown. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
 
 ### Other Changes
 

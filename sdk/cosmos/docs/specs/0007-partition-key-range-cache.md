@@ -76,9 +76,12 @@ Both gateways scope automatic and compound (comma-separated) explicit tokens to 
 [session consistency](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0026-session-consistency.md#4-request-path--token-resolution)
 for details.
 Missing target-lineage progress allows one deadline-bound lookup or refresh per pipeline call,
-shared by retries and hedges; usable progress avoids refresh despite unrelated IDs.
+shared by retries and hedges; usable progress avoids a blocking refresh despite unrelated IDs.
+Usable compound or cached progress that indicates an unknown newer range starts a
+background refresh (§6.7); a single caller token never triggers one.
 After refresh, automatic resolution keeps Session without a token when the target is online
-and cached progress belongs only to other known ranges.
+and cached progress belongs only to other present ranges. Retired ranges without a
+recorded target lineage remain ambiguous and use the structured fallback.
 Unsafe or unavailable progress, including topology-loading failures, uses structured fallback:
 omit the token without changing requested consistency or discarding usable cached topology.
 The omitted progress is not enforced, so read-your-writes is not guaranteed for that request.
@@ -515,6 +518,17 @@ future work. HTTP 429
 retries retain the same page and honor bounded backoff; batch diagnostics are
 discarded before the next retry. Non-429 failures keep the existing bounded
 pipeline retries, cold-recovery rules, and previous-map fallback.
+
+Session-token scoping can also start a background incremental refresh when the
+map neither lists a token range nor marks it gone. Numeric IDs must also exceed
+the highest non-offline ID. A known offline maximum alone does not trigger a
+refresh or hide a lower missing child. The request sends its scoped token without
+waiting. The refresh is skipped when a fill is already pending or a
+newer map has been published; otherwise it keeps the incremental continuation.
+Plain lookups keep using the published map while it runs. A forced lookup joins
+the refresh, but retries with its original deadline if the worker skipped the
+fetch or its result was invalidated. Failures are logged and keep the previous
+map, so later requests may retry.
 
 The cache owns an abort handle for each pending fill. Invalidating a container
 aborts that fill; dropping the cache aborts all remaining fills. The external
