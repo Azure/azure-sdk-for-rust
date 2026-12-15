@@ -35,6 +35,52 @@ function Get-CargoMetadata() {
   cargo metadata --no-deps --format-version 1 --manifest-path "$RepoRoot/Cargo.toml" | ConvertFrom-Json -Depth 100 -AsHashtable
 }
 
+function Get-CargoPublishMetadata($Package) {
+  $directory = [System.IO.Path]::GetDirectoryName($Package.manifest_path)
+  $readme = if ($Package.readme) {
+    Get-Content -Raw -LiteralPath ([System.IO.Path]::Combine($directory, $Package.readme))
+  }
+
+  # Cargo metadata defaults to crates.io, but the publish API's null registry means the destination registry.
+  # Keep dependencies on their original registries when mirroring a crates.io package to the dev feed.
+  $dependencies = @(
+    foreach ($dependency in $Package.dependencies) {
+      @{
+        name = $dependency.name
+        version_req = $dependency.req
+        features = @($dependency.features)
+        optional = $dependency.optional
+        default_features = $dependency.uses_default_features
+        target = $dependency.target
+        kind = $dependency.kind ? $dependency.kind : 'normal'
+        registry = $dependency.registry ? $dependency.registry : 'https://github.com/rust-lang/crates.io-index'
+        explicit_name_in_toml = $dependency.rename
+      }
+    }
+  )
+
+  return @{
+    name = $Package.name
+    vers = $Package.version
+    deps = $dependencies
+    features = $Package.features
+    authors = @($Package.authors)
+    description = $Package.description
+    documentation = $Package.documentation
+    homepage = $Package.homepage
+    readme = $readme
+    readme_file = $Package.readme
+    keywords = @($Package.keywords)
+    categories = @($Package.categories)
+    license = $Package.license
+    license_file = $Package.license_file
+    repository = $Package.repository
+    badges = @{}
+    links = $Package.links
+    rust_version = $Package.rust_version
+  }
+}
+
 function Test-ShouldPackDependency(
   $dependency,
   $dependencyPackage
