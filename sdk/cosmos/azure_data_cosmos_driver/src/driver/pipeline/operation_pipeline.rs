@@ -224,7 +224,7 @@ fn set_session_token_header(headers: &mut Headers, token: Option<&SessionToken>)
 }
 
 struct SessionTopologyRefresh {
-    attempted: bool,
+    blocking_attempted: bool,
     deadline: Option<Instant>,
 }
 
@@ -241,10 +241,9 @@ async fn load_session_topology(
     refresh: &mut SessionTopologyRefresh,
     automatic: Option<&SessionManager>,
 ) -> crate::error::Result<()> {
-    if refresh.attempted
-        || !operation
-            .resource_type()
-            .is_partitioned(operation.operation_type())
+    if !operation
+        .resource_type()
+        .is_partitioned(operation.operation_type())
         || operation.operation_type() == OperationType::QueryPlan
     {
         return Ok(());
@@ -271,29 +270,35 @@ async fn load_session_topology(
         });
     if target_resolved {
         let scoped = if let Some(token) = explicit {
-            SessionManager::try_scope_explicit_token(
+            SessionManager::scope_explicit_token(
                 token,
                 target.as_deref(),
                 overrides.session_token_routing_map.as_deref(),
             )
         } else if let Some(manager) = automatic {
-            manager.try_resolve_gateway_session_token(
+            manager.scope_cached_session_token(
                 operation,
-                None,
                 target.as_deref(),
                 overrides.session_token_routing_map.as_deref(),
             )
         } else {
             return Ok(());
         };
-        if !matches!(scoped, Ok(None) | Err(ScopingError::UnknownProgress)) {
-            return Ok(());
+        match scoped {
+            Ok(scoped) if scoped.token.is_some() => {
+                return Ok(());
+            }
+            Ok(_) | Err(ScopingError::UnknownProgress) => {}
+            Err(_) => return Ok(()),
         }
+    }
+    if refresh.blocking_attempted {
+        return Ok(());
     }
     let Some(container) = operation.container() else {
         return Ok(());
     };
-    refresh.attempted = true;
+    refresh.blocking_attempted = true;
     let force_refresh = overrides.session_token_routing_map.is_some();
     match driver
         .load_session_token_routing_map(
@@ -906,7 +911,7 @@ pub(crate) async fn execute_operation_pipeline(
     };
 
     let mut session_topology_refresh = SessionTopologyRefresh {
-        attempted: false,
+        blocking_attempted: false,
         deadline,
     };
     loop {
@@ -6103,6 +6108,7 @@ mod tests {
             for mode in [TransportMode::Gateway, TransportMode::GatewayV2] {
                 for (token, topology, target, expected_fallback) in [
                     ("1:1#20", Some(Arc::clone(&map)), "0", false),
+                    // A retired range may be an unrecorded ancestor of the target.
                     ("0:1#20", Some(Arc::clone(&nested_split)), "3", true),
                     ("unknown:1#20", Some(Arc::clone(&map)), "0", true),
                     ("1:1#20", None, "0", true),
