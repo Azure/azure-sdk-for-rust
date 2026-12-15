@@ -425,6 +425,7 @@ pub mod diagnostics {
         TransportComplete,
         TransportFailed,
         CompoundSessionTokenFallback,
+        SessionTopologyRefreshFailed,
     }
     impl RequestEventType {
         pub fn as_str(&self) -> &str;

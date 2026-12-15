@@ -4913,6 +4913,7 @@ async fn execute_hedged(
             match classify_secondary_hedge_result(primary_result, false, false) {
                 HedgeClass::Final(tr) => {
                     // Primary won post-threshold; drop secondary.
+                    drop(secondary_remaining);
                     parent_diagnostics.set_hedge_diagnostics(
                         HedgeDiagnostics::primary_won_after_hedge(
                             strategy_config,
@@ -5093,6 +5094,7 @@ async fn execute_hedged(
                 hub_only_read,
             ) {
                 HedgeClass::Final(tr) => {
+                    drop(primary_remaining);
                     parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::hedge_won(
                         strategy_config,
                         primary_region_for_diag.clone(),

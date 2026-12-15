@@ -86,8 +86,8 @@ struct PendingRoutingMap {
     result: SharedFill,
     abort: AbortHandle,
     finished: Arc<AtomicBool>,
-    /// Started without a waiter; plain lookups keep using the published map meanwhile.
-    background: bool,
+    /// Refreshes an observed snapshot; plain lookups can still use the published map.
+    observed_refresh: bool,
 }
 
 impl std::fmt::Debug for PendingRoutingMap {
@@ -209,11 +209,11 @@ impl PartitionKeyRangeCache {
             } else {
                 self.cache.get(container).await
             };
-            let background = {
+            let observed_refresh = {
                 let mut pending = self.pending.lock().expect("pk-range fills mutex poisoned");
                 Self::discard_finished_fill(&mut pending, container);
                 let fill = pending.get(container);
-                if let Some(foreground) = fill.filter(|fill| !fill.background) {
+                if let Some(foreground) = fill.filter(|fill| !fill.observed_refresh) {
                     break foreground.result.clone();
                 }
                 if let Some(Ok(snapshot)) = cached.as_deref() {
@@ -233,7 +233,7 @@ impl PartitionKeyRangeCache {
                 fill.result.clone()
             };
             // A skipped or invalidated refresh cannot satisfy this lookup. Retry on its original deadline.
-            if let Some(snapshot) = Self::wait_for_fill(background, deadline).await? {
+            if let Some(snapshot) = Self::wait_for_fill(observed_refresh, deadline).await? {
                 if matches!(self.cache.get(container).await.as_deref(),
                     Some(Ok(current)) if Arc::ptr_eq(&current.map, &snapshot.map))
                 {
@@ -259,17 +259,13 @@ impl PartitionKeyRangeCache {
         }
     }
 
-    /// Starts a cache-owned incremental refresh without waiting for it.
-    ///
-    /// Returns `false` without fetching when a fill is already pending or `observed` is
-    /// no longer the published map. The worker rechecks `observed` atomically before
-    /// fetching, and a failed refresh keeps the previous map.
-    pub(crate) async fn start_refresh_if_current<F, Fut>(
+    /// Joins or starts the fill for this snapshot. An obsolete snapshot cannot replace a newer map.
+    async fn observed_fill<F, Fut>(
         &self,
         container: &ContainerReference,
         observed: &Arc<ContainerRoutingMap>,
         fetch_pk_ranges: F,
-    ) -> bool
+    ) -> Option<(SharedFill, bool)>
     where
         F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
@@ -280,18 +276,36 @@ impl PartitionKeyRangeCache {
         self.cache
             .get_with(container, |current| {
                 if !matches!(current.as_deref(), Some(Ok(snapshot)) if Arc::ptr_eq(&snapshot.map, observed)) {
-                    return false;
+                    return None;
                 }
                 let mut pending = self.pending.lock().expect("pk-range fills mutex poisoned");
                 Self::discard_finished_fill(&mut pending, container);
-                if pending.contains_key(container) {
-                    return false;
+                if let Some(fill) = pending.get(container) {
+                    return Some((fill.result.clone(), false));
                 }
                 let fill = self.spawn_fill(container, true, Some(Arc::clone(observed)), fetch_pk_ranges);
+                let result = fill.result.clone();
                 pending.insert(container.clone(), fill);
-                true
+                Some((result, true))
             })
             .await
+    }
+
+    pub(crate) async fn start_refresh_if_current<F, Fut>(
+        &self,
+        container: &ContainerReference,
+        observed: &Arc<ContainerRoutingMap>,
+        fetch: F,
+    ) -> bool
+    where
+        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
+            + Send
+            + 'static,
+    {
+        self.observed_fill(container, observed, fetch)
+            .await
+            .is_some_and(|(_, started)| started)
     }
 
     /// Waits for an unfinished fill, if one is pending.
@@ -334,7 +348,7 @@ impl PartitionKeyRangeCache {
     {
         let cache = Arc::clone(&self.cache);
         let container = container.clone();
-        let background = observed.is_some();
+        let observed_refresh = observed.is_some();
         let (sender, receiver) = oneshot::channel();
         let (abort, registration) = AbortHandle::new_pair();
         let finished = Arc::new(AtomicBool::new(false));
@@ -371,7 +385,7 @@ impl PartitionKeyRangeCache {
             .shared(),
             abort,
             finished,
-            background,
+            observed_refresh,
         }
     }
 

@@ -183,22 +183,22 @@ impl SessionManager {
     /// - The operation is NOT a master/metadata resource operation.
     /// - The operation targets a container (has a [`ContainerReference`]).
     /// - The response headers contain a session token.
-    pub(crate) fn capture_session_token(
+    pub(crate) fn capture_session_token<'a>(
         &self,
         operation: &CosmosOperation,
-        headers: &CosmosResponseHeaders,
-    ) {
+        headers: &'a CosmosResponseHeaders,
+    ) -> Vec<&'a str> {
         // Skip capture for master/metadata resource operations. Session tokens
         // from metadata partition replicas should not be used for data reads.
         // For DocumentCollection, only ReadFeed/Query/SqlQuery target master;
         // CRUD operations (Create/Replace/Delete/Read) should still capture.
         if is_reading_from_master(operation.resource_type(), operation.operation_type()) {
-            return;
+            return Vec::new();
         }
 
         let session_token = match &headers.session_token {
             Some(t) => t.as_str(),
-            None => return,
+            None => return Vec::new(),
         };
 
         // Require a resolved ContainerReference for capture. Operations without
@@ -206,10 +206,10 @@ impl SessionManager {
         // the is_reading_from_master check above.
         let container = match operation.container() {
             Some(c) => c,
-            None => return,
+            None => return Vec::new(),
         };
 
-        self.container.set_session_token(container, session_token);
+        self.container.capture_ranges(container, session_token)
     }
 
     /// Clears the old RID's cached tokens and moves the logical container name

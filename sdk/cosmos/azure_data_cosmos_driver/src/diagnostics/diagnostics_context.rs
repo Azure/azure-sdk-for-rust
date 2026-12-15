@@ -1043,6 +1043,9 @@ pub enum RequestEventType {
     /// Details use `session_downgraded_to_eventual` for Session reads and `consistency_unchanged`
     /// otherwise. These labels describe unenforced progress; configured consistency is unchanged.
     CompoundSessionTokenFallback,
+
+    /// A response advanced session progress, but its partition routing map could not be refreshed.
+    SessionTopologyRefreshFailed,
 }
 
 impl RequestEventType {
@@ -1051,6 +1054,7 @@ impl RequestEventType {
         match self {
             Self::RoutingFallback => "routing_fallback",
             Self::CompoundSessionTokenFallback => "compound_session_token_fallback",
+            Self::SessionTopologyRefreshFailed => "session_topology_refresh_failed",
             Self::TransportStart => "transport_start",
             Self::ResponseHeadersReceived => "response_headers_received",
             Self::TransportComplete => "transport_complete",

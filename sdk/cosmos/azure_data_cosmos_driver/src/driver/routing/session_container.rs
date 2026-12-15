@@ -438,12 +438,22 @@ impl SessionContainer {
     /// A differing existing name→RID mapping is left unchanged. Container
     /// recreation remaps names explicitly through [`Self::remap_container`], so a
     /// late response from the old container cannot restore stale session state.
+    #[cfg(test)]
     pub(crate) fn set_session_token(
         &self,
         container: &ContainerReference,
         session_token_value: &str,
     ) {
-        let _ = self.set_session_token_inner(container, session_token_value, false);
+        self.capture_ranges(container, session_token_value);
+    }
+
+    pub(crate) fn capture_ranges<'a>(
+        &self,
+        container: &ContainerReference,
+        token: &'a str,
+    ) -> Vec<&'a str> {
+        self.set_session_token_inner(container, token, false)
+            .expect("non-strict capture ignores malformed segments")
     }
 
     /// Stores or merges a session token and returns an error if any segment is malformed.
@@ -454,14 +464,15 @@ impl SessionContainer {
         session_token_value: &str,
     ) -> crate::error::Result<()> {
         self.set_session_token_inner(container, session_token_value, true)
+            .map(drop)
     }
 
-    fn set_session_token_inner(
+    fn set_session_token_inner<'a>(
         &self,
         container: &ContainerReference,
-        session_token_value: &str,
+        session_token_value: &'a str,
         strict: bool,
-    ) -> crate::error::Result<()> {
+    ) -> crate::error::Result<Vec<&'a str>> {
         let mut parsed = Vec::new();
         for segment in session_token_value.split(',') {
             let segment = segment.trim();
@@ -470,7 +481,7 @@ impl SessionContainer {
             }
             match segment.split_once(':') {
                 Some((pk_range_id, token_str)) => match SessionTokenValue::parse(token_str) {
-                    Ok(token) => parsed.push((pk_range_id.to_owned(), token)),
+                    Ok(token) => parsed.push((pk_range_id, token)),
                     Err(error) if strict => return Err(error),
                     Err(_) => continue,
                 },
@@ -497,24 +508,26 @@ impl SessionContainer {
             .get(np)
             .is_some_and(|current| current.as_str() != collection_rid)
         {
-            return Ok(());
+            return Ok(Vec::new());
         }
         guard.name_to_rid.insert(np.to_owned(), rid.clone());
 
         let progress = guard.tokens.entry(rid).or_default();
 
-        for (pk_range_id, new_token) in parsed {
-            progress.observe_range(&pk_range_id);
-            progress
-                .by_range
-                .entry(pk_range_id)
-                .and_modify(|existing| {
-                    existing.merge(&new_token);
-                })
-                .or_insert(new_token);
-        }
-
-        Ok(())
+        Ok(parsed
+            .into_iter()
+            .filter_map(|(pk_range_id, new_token)| {
+                progress.observe_range(pk_range_id);
+                progress
+                    .by_range
+                    .entry(pk_range_id.to_owned())
+                    .and_modify(|existing| {
+                        existing.merge(&new_token);
+                    })
+                    .or_insert(new_token);
+                (!pk_range_id.is_empty()).then_some(pk_range_id)
+            })
+            .collect())
     }
 
     /// Atomically moves a name-addressed container's session state to a new RID.
