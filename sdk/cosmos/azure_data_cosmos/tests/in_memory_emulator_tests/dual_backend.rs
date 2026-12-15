@@ -17,26 +17,25 @@
 use azure_core::http::{StatusCode, Url};
 use azure_data_cosmos_driver::{
     driver::CosmosDriverRuntime,
+    error::status_codes::substatus::{COLLECTION_CREATE_IN_PROGRESS, OWNER_RESOURCE_NOT_FOUND},
     in_memory_emulator::{
         ConsistencyLevel, InMemoryEmulatorHttpClient, VirtualAccountConfig, VirtualRegion,
     },
     models::{
         AccountReference, ConnectionString, ContainerReference, CosmosOperation, CosmosResponse,
-        DatabaseReference, ItemReference, PartitionKey,
+        DatabaseReference, ItemReference,
     },
     options::{
-        AvailabilityStrategy, DriverOptions, OperationOptions, OperationOptionsBuilder, Region,
+        AvailabilityStrategy, DriverOptions, ExcludedRegions, OperationOptions,
+        OperationOptionsBuilder, ReadConsistencyStrategy,
     },
     CosmosDriver,
 };
-use std::{
-    error::Error,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{error::Error, sync::Arc, time::Duration};
+use tokio::time::{timeout_at, Instant};
 use uuid::Uuid;
 
-use super::read_retry::retry_read;
+use super::read_retry::{connection_failure, retry_read};
 use super::validation::{
     compare_responses, BodyValidationSpec, HeaderValidationSpec, ResponseSnapshot,
 };
@@ -50,23 +49,6 @@ const TEST_MODE_ENV_VAR: &str = "AZURE_COSMOS_TEST_MODE";
 
 /// Gateway URL used by the in-memory emulator.
 const EMULATOR_GATEWAY_URL: &str = "https://eastus.emulator.local";
-
-/// Read regions advertised by the multi-region Gateway 2.0 CI account
-/// (`thin-client-mr-session-ci`: Central US write + East US 2 read).
-///
-/// Region-sensitive tests use [`DualBackend::wait_for_sentinel_readable_from_all_regions`]
-/// to confirm a freshly provisioned container is replicated and servable from
-/// every one of these regions before asserting per-region behavior — a region
-/// that has not yet caught up returns a plain resource 404 (no sub-status)
-/// rather than the region-specific status under test. Regions not present on
-/// the configured account are silently skipped by the driver.
-const MULTI_REGION_READ_REGIONS: &[Region] = &[Region::CENTRAL_US, Region::EAST_US_2];
-
-fn collection_create_in_progress(err: &azure_data_cosmos_driver::error::CosmosError) -> bool {
-    let status = err.status();
-    status.status_code() == StatusCode::NotFound
-        && status.sub_status().map(|s| s.value()) == Some(1013)
-}
 
 /// Holds drivers for both backends (emulator is always present, real is optional).
 pub struct DualBackend {
@@ -283,114 +265,68 @@ impl DualBackend {
         }
     }
 
-    /// Waits until an existing sentinel item is point-readable from every region
-    /// in [`MULTI_REGION_READ_REGIONS`] that the configured account actually
-    /// advertises, proving the container is replicated and servable account-wide.
-    /// No-op when the real backend is not configured.
-    ///
-    /// The caller must have already created `(pk, item_id)`. For each region this
-    /// builds a region-pinned driver with cross-region failover and hedging
-    /// disabled and point-reads the sentinel, then confirms via the response
-    /// diagnostics that the *targeted* region served the read — so a healthy
-    /// region can neither mask a lagging one nor produce a false pass. A region
-    /// the account does not advertise is served by a different region and is
-    /// silently skipped. Panics if an advertised region never catches up within
-    /// the bounded poll window.
+    /// Proves that each advertised read region can serve the seed without failover.
     pub async fn wait_for_sentinel_readable_from_all_regions(
-        &self,
-        db: &str,
-        container: &str,
-        pk: &str,
-        item_id: &str,
+        driver: &CosmosDriver,
+        item: ItemReference,
     ) -> Result<(), Box<dyn Error>> {
-        let Some(account) = self.real_account.clone() else {
-            return Ok(());
-        };
-
-        // Pin reads to a single region and forbid failover/hedging so a success
-        // served by the targeted region is unambiguous.
-        let opts = OperationOptionsBuilder::new()
-            .with_max_failover_retry_count(0)
-            .with_availability_strategy(AvailabilityStrategy::Disabled)
-            .build();
-
-        let setup_timeout = super::setup_timeout();
-
-        for region in MULTI_REGION_READ_REGIONS {
-            let runtime = CosmosDriverRuntime::builder().build().await?;
-            let driver = runtime
-                .create_driver(
-                    DriverOptions::builder(account.clone())
-                        .with_preferred_regions(vec![region.clone()])
-                        .build(),
-                )
-                .await?;
-
-            let mut proven = false; // targeted region itself served the sentinel
-            let mut absent = false; // a substitute region served it → not in this account
-            let mut last_error = None;
+        let (_, regions) = driver
+            .cached_account_regions_for_testing()
+            .await
+            .filter(|(_, readable)| !readable.is_empty())
+            .ok_or("missing readable regions for sentinel probe")?;
+        let deadline = Instant::now() + super::setup_timeout();
+        for region in &regions {
+            let excluded: ExcludedRegions =
+                regions.iter().filter(|r| *r != region).cloned().collect();
+            let opts = OperationOptionsBuilder::new()
+                .with_excluded_regions(excluded)
+                .with_read_consistency_strategy(ReadConsistencyStrategy::Eventual)
+                .with_max_failover_retry_count(0)
+                .with_max_session_retry_count(0)
+                .with_availability_strategy(AvailabilityStrategy::Disabled)
+                .build();
             let mut backoff = Duration::from_millis(250);
-            let deadline = Instant::now() + setup_timeout;
-
-            while Instant::now() < deadline {
-                match driver
-                    .resolve_container(db, container, OperationOptions::default())
+            loop {
+                let probe = driver.execute_singleton_operation(
+                    CosmosOperation::read_item(item.clone()),
+                    opts.clone(),
+                );
+                match timeout_at(deadline, probe)
                     .await
+                    .map_err(|_| format!("sentinel probe timed out in {region}"))?
                 {
-                    Ok(region_container) => {
-                        let probe = driver
-                            .execute_singleton_operation(
-                                CosmosOperation::read_item(ItemReference::from_name(
-                                    &region_container,
-                                    PartitionKey::from(pk.to_string()),
-                                    item_id.to_string(),
-                                )),
-                                opts.clone(),
+                    Ok(response) => {
+                        let served = response.serving_region();
+                        if response.status().status_code() != StatusCode::Ok
+                            || served.as_ref() != Some(region)
+                        {
+                            return Err(format!(
+                                "sentinel probe for {region} returned {} from {served:?}",
+                                response.status()
                             )
-                            .await;
-                        match probe {
-                            Ok(response) if response.status().is_success() => {
-                                // `with_preferred_regions` only reorders; a region the
-                                // account lacks is dropped and the read is served by a
-                                // different region. Success is proof only when the
-                                // targeted region served it.
-                                if response
-                                    .diagnostics_ref()
-                                    .regions_contacted()
-                                    .contains(region)
-                                {
-                                    proven = true;
-                                } else {
-                                    absent = true;
-                                }
-                                break;
-                            }
-                            Ok(response) => {
-                                last_error = Some(format!("read returned {}", response.status()));
-                            }
-                            Err(e) => {
-                                last_error = Some(e.to_string());
-                            }
+                            .into());
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        let status = e.status();
+                        let propagating = status.is_not_found()
+                            || (status.status_code() == StatusCode::NotFound
+                                && matches!(
+                                    status.sub_status(),
+                                    Some(COLLECTION_CREATE_IN_PROGRESS | OWNER_RESOURCE_NOT_FOUND)
+                                ));
+                        if !(propagating || connection_failure(&e))
+                            || Instant::now() + backoff >= deadline
+                        {
+                            return Err(e.into());
                         }
                     }
-                    Err(e) if collection_create_in_progress(&e) => {
-                        last_error = Some(e.to_string());
-                    }
-                    Err(e) => return Err(Box::new(e)),
                 }
-
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                tokio::time::sleep(backoff.min(remaining)).await;
-                backoff = (backoff + backoff).min(Duration::from_secs(5));
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
             }
-            // An advertised region must catch up; one the account lacks is skipped.
-            assert!(
-                proven || absent,
-                "Sentinel item '{item_id}' never became readable from advertised region {region:?} within {setup_timeout:?}; last error: {last_error:?}",
-            );
         }
         Ok(())
     }

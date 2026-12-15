@@ -668,16 +668,14 @@ async fn read_with_stale_session_token_returns_wrapped_503() {
         // returns a plain resource 404 (no sub-status) instead of the session
         // 404/1002 we assert below. Confirm the seed item is point-readable from
         // every advertised read region before issuing the stale read.
-        backend
-            .wait_for_sentinel_readable_from_all_regions(
-                &db_name,
-                "testcoll",
-                "pk1",
-                "seed-for-session",
-            )
-            .await
-            .expect("seed item should become readable from all regions");
-
+        let seed =
+            ItemReference::from_name(real_ctr, PartitionKey::from("pk1"), "seed-for-session");
+        if let Err(error) =
+            DualBackend::wait_for_sentinel_readable_from_all_regions(driver, seed).await
+        {
+            backend.cleanup_real_database(&db_name).await;
+            panic!("seed item should become readable from all regions: {error}");
+        }
         let item = ItemReference::from_name(real_ctr, PartitionKey::from("pk1"), "no-such-item");
         let real_err = retry_read(async || {
             driver
