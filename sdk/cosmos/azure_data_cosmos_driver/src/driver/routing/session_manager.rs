@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-use super::session_container::{ScopedSessionToken, ScopingError, SessionContainer};
+use super::session_container::{ScopingError, SessionContainer};
 
 /// Determines whether a given resource type + operation type combination targets
 /// the master partition (metadata), meaning session tokens should NOT be
@@ -72,15 +72,6 @@ impl SessionManager {
         SessionContainer::try_scope_explicit_token(token, pk_range_id, topology)
     }
 
-    /// Scopes caller-owned progress and reports whether it outpaces the routing map.
-    pub(crate) fn scope_explicit_token(
-        token: &SessionToken,
-        pk_range_id: Option<&str>,
-        topology: Option<&ContainerRoutingMap>,
-    ) -> Result<ScopedSessionToken, ScopingError> {
-        SessionContainer::scope_explicit_token(token, pk_range_id, topology)
-    }
-
     /// Resolves the session token that should be sent on the next request.
     ///
     /// Resolution order:
@@ -122,24 +113,6 @@ impl SessionManager {
         };
         self.container
             .try_resolve_session_token_for_gateway(container, pk_range_id, topology)
-    }
-
-    /// Scopes cached progress and reports whether cached ranges outpace the routing map.
-    pub(crate) fn scope_cached_session_token(
-        &self,
-        operation: &CosmosOperation,
-        pk_range_id: Option<&str>,
-        topology: Option<&ContainerRoutingMap>,
-    ) -> Result<ScopedSessionToken, ScopingError> {
-        let Some(container) = operation.container() else {
-            return Ok(ScopedSessionToken {
-                token: None,
-                progress_range_id: None,
-                topology_lagging: false,
-            });
-        };
-        self.container
-            .scope_cached_token(container, pk_range_id, topology)
     }
 
     #[cfg(test)]

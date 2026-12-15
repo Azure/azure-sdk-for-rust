@@ -270,14 +270,15 @@ async fn load_session_topology(
         });
     if target_resolved {
         let scoped = if let Some(token) = explicit {
-            SessionManager::scope_explicit_token(
+            SessionManager::try_scope_explicit_token(
                 token,
                 target.as_deref(),
                 overrides.session_token_routing_map.as_deref(),
             )
         } else if let Some(manager) = automatic {
-            manager.scope_cached_session_token(
+            manager.try_resolve_gateway_session_token(
                 operation,
+                None,
                 target.as_deref(),
                 overrides.session_token_routing_map.as_deref(),
             )
@@ -285,9 +286,7 @@ async fn load_session_topology(
             return Ok(());
         };
         match scoped {
-            Ok(scoped) if scoped.token.is_some() => {
-                return Ok(());
-            }
+            Ok(Some(_)) => return Ok(()),
             Ok(_) | Err(ScopingError::UnknownProgress) => {}
             Err(_) => return Ok(()),
         }
