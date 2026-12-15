@@ -821,6 +821,173 @@ mod tests {
     }
 
     #[test]
+    fn explicit_scoping_reports_progress_newer_than_topology() {
+        let parent = topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80"},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF","status":"offline"}
+        ]));
+        let split = topology(serde_json::json!([
+            {"id":"2","minInclusive":"","maxExclusive":"40","parents":["0"]},
+            {"id":"3","minInclusive":"40","maxExclusive":"80","parents":["0"]},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        for (original, map, target, lagging, highest) in [
+            ("0:1#14#1=8,2:1#90#1=89", &parent, "0", true, Some(2)),
+            ("0:1#14#1=8,x:1#90", &parent, "0", true, Some(0)),
+            ("0:1#14#1=8,1:1#90", &parent, "0", false, Some(1)),
+            ("0:1#14#1=8,malformed, :1#9", &parent, "0", false, Some(0)),
+            ("0:1#14#1=8,2:1#90#1=89", &split, "2", false, Some(2)),
+            ("0:1#14#1=8,x:1#90", &split, "2", true, Some(0)),
+        ] {
+            let scoped = SessionContainer::scope_explicit_token(
+                &SessionToken::new(original),
+                Some(target),
+                Some(map),
+            )
+            .unwrap();
+            assert!(scoped.token.is_some(), "{original}");
+            assert_eq!(scoped.topology_lagging, lagging, "{original}");
+            assert_eq!(scoped.progress_range_id, highest, "{original}");
+        }
+    }
+
+    #[test]
+    fn numeric_high_water_detects_lag_despite_known_offline_maximum() {
+        let map = topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80"},
+            {"id":"3","minInclusive":"80","maxExclusive":"FF","status":"offline","parents":["1"]}
+        ]));
+        assert_eq!(map.highest_non_offline_pk_range_id(), 0);
+        assert!(map.range("2").is_none());
+        assert!(!map.is_gone("2"));
+
+        for (original, highest, lagging) in [
+            ("0:1#14#1=8,2:1#90#1=89,3:1#100", 3, true),
+            ("0:1#14#1=8,3:1#100,2:1#90#1=89", 3, true),
+            ("0:1#14#1=8,1:1#90", 1, false),
+            ("0:1#14#1=8,1:1#90,3:1#100", 3, false),
+        ] {
+            let sc = SessionContainer::new();
+            let container = test_container("db1", "c1", "rid1");
+            for segment in original.split(',') {
+                sc.set_session_token(&container, segment);
+            }
+            for scoped in [
+                SessionContainer::scope_explicit_token(
+                    &SessionToken::new(original),
+                    Some("0"),
+                    Some(&map),
+                ),
+                sc.scope_cached_token(&container, Some("0"), Some(&map)),
+            ] {
+                let scoped = scoped.unwrap();
+                assert_eq!(scoped.token, Some(SessionToken::new("0:1#14#1=8")));
+                assert_eq!(scoped.progress_range_id, Some(highest));
+                assert_eq!(scoped.topology_lagging, lagging, "{original}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_numeric_high_water_checks_known_and_gone_ids_and_resets_on_remap() {
+        let map = topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80","parents":["retired"]},
+            {"id":"known","minInclusive":"80","maxExclusive":"FF","status":"offline"}
+        ]));
+        for (id, lagging) in [("known", false), ("retired", false), ("unknown", true)] {
+            let sc = SessionContainer::new();
+            let container = test_container("db1", "c1", "rid1");
+            let original = format!("0:1#14#1=8,{id}:1#90");
+            sc.set_session_token(&container, &original);
+            for scoped in [
+                SessionContainer::scope_explicit_token(
+                    &SessionToken::new(original),
+                    Some("0"),
+                    Some(&map),
+                ),
+                sc.scope_cached_token(&container, Some("0"), Some(&map)),
+            ] {
+                assert_eq!(scoped.unwrap().topology_lagging, lagging, "{id}");
+            }
+
+            let replacement = test_container("db1", "c1", "rid2");
+            assert!(sc.remap_container(&container, &replacement));
+            sc.set_session_token(&replacement, "0:1#5");
+            assert!(
+                !sc.scope_cached_token(&replacement, Some("0"), Some(&map))
+                    .unwrap()
+                    .topology_lagging
+            );
+        }
+    }
+
+    #[test]
+    fn cached_scoping_tracks_captured_range_high_water() {
+        let sc = SessionContainer::new();
+        let original = test_container("db1", "c1", "rid1");
+        let parent = topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"FF"}
+        ]));
+        let split = topology(serde_json::json!([
+            {"id":"2","minInclusive":"","maxExclusive":"80","parents":["0"]},
+            {"id":"3","minInclusive":"80","maxExclusive":"FF","parents":["0"]}
+        ]));
+        sc.set_session_token(&original, "0:1#14#1=8");
+        let scoped = sc.scope_cached_token(&original, Some("0"), Some(&parent));
+        assert!(!scoped.unwrap().topology_lagging);
+        sc.set_session_token(&original, "2:1#90#1=89");
+        let scoped = sc
+            .scope_cached_token(&original, Some("0"), Some(&parent))
+            .unwrap();
+        assert_eq!(
+            scoped.token.as_ref().map(SessionToken::as_str),
+            Some("0:1#14#1=8")
+        );
+        assert_eq!(scoped.progress_range_id, Some(2));
+        assert!(scoped.topology_lagging);
+        let scoped = sc
+            .scope_cached_token(&original, Some("2"), Some(&split))
+            .unwrap();
+        assert_eq!(
+            scoped.token.as_ref().map(SessionToken::as_str),
+            Some("2:1#90#1=89")
+        );
+        assert!(!scoped.topology_lagging);
+
+        // A remap drops the old high-water along with the old tokens.
+        let replacement = test_container("db1", "c1", "rid2");
+        assert!(sc.remap_container(&original, &replacement));
+        sc.set_session_token(&replacement, "0:1#5");
+        let scoped = sc
+            .scope_cached_token(&replacement, Some("0"), Some(&parent))
+            .unwrap();
+        assert_eq!(scoped.progress_range_id, Some(0));
+        assert!(!scoped.topology_lagging);
+    }
+
+    #[test]
+    fn cached_progress_for_retired_parent_is_ambiguous_without_lineage() {
+        let sc = SessionContainer::new();
+        let c = test_container("db1", "c1", "rid1");
+        let split = topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80"},
+            {"id":"2","minInclusive":"80","maxExclusive":"C0","parents":["1"]},
+            {"id":"3","minInclusive":"C0","maxExclusive":"FF","parents":["1"]}
+        ]));
+        sc.set_session_token(&c, "1:1#20");
+        assert_eq!(
+            sc.scope_cached_token(&c, Some("0"), Some(&split)),
+            Err(ScopingError::UnknownProgress)
+        );
+
+        sc.set_session_token(&c, "x:1#30");
+        assert_eq!(
+            sc.scope_cached_token(&c, Some("0"), Some(&split)),
+            Err(ScopingError::UnknownProgress)
+        );
+    }
+
+    #[test]
     fn token_presence_preserves_rid_name_fallback_and_remapping() {
         let sc = SessionContainer::new();
         let original = test_container("db1", "c1", "rid1");
