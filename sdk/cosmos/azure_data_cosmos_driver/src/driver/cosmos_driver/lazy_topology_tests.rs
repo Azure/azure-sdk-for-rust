@@ -3111,16 +3111,43 @@ async fn activation_after_planning_resolves_topology_and_sends_scoped_token() {
 
 #[tokio::test]
 async fn activation_between_retries_preserves_established_session_on_wire() {
-    let (driver, client, operation) = setup(
+    let (driver, client, operation) = setup_with_session_token(
         account_properties(1, false, false),
         Scenario::ActivateBeforeRetry,
+        PartitionTopologyCacheMode::Lazy,
+        Some(SCOPED_TOKEN),
     )
     .await;
-    let response = driver
-        .execute_singleton_operation(operation, options(false))
+    let container = operation.container().unwrap().clone();
+    let (release, gate) = futures::channel::oneshot::channel();
+    *client.response_gate.lock().unwrap() = Some(gate);
+    let mut read = Box::pin(driver.execute_singleton_operation(operation.clone(), options(false)));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.item_requests.load(Ordering::SeqCst) == 0 {
+            tokio::select! {
+                result = &mut read => panic!("first response is still held: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.range_requests.load(Ordering::SeqCst), 2);
+    driver.session_manager.capture_session_token(
+        &operation,
+        &CosmosResponseHeaders {
+            session_token: Some(SessionToken::new("2:1#90#1=89")),
+            ..Default::default()
+        },
+    );
+    let refresh = hold_topology_response(&client);
+    release.send(()).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), read)
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(response.status(), StatusCode::Ok);
+    finish_background_refresh(&driver, &container, refresh).await;
     let requests = client.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(!requests[0].thin);
@@ -3128,7 +3155,7 @@ async fn activation_between_retries_preserves_established_session_on_wire() {
     for request in requests.iter() {
         assert_eq!(request.session.as_deref(), Some(SCOPED_TOKEN));
     }
-    assert_eq!(client.range_requests.load(Ordering::SeqCst), 2);
+    assert_eq!(client.range_requests.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -3215,4 +3242,115 @@ async fn excluded_thin_region_scopes_classic_session_progress() {
     assert_eq!(requests[0].host, "test-east.documents.azure.com");
     assert!(!requests[0].thin);
     assert_eq!(requests[0].session.as_deref(), Some(SCOPED_TOKEN));
+}
+
+const PARENT_PROGRESS: &str = "0:1#14#1=8";
+const SPLIT_PROGRESS: &str = "0:1#14#1=8,2:1#90#1=89";
+
+/// Caches parent 0 as the whole topology while session progress already names child 2.
+async fn setup_stale_parent_topology(
+    v2: bool,
+) -> (
+    Arc<CosmosDriver>,
+    Arc<ScenarioClient>,
+    CosmosOperation,
+    ContainerReference,
+    usize,
+) {
+    let (driver, client, read) = setup_with_session_token(
+        account_properties(1, v2, false),
+        Scenario::TargetRangeSplit,
+        PartitionTopologyCacheMode::Lazy,
+        Some(SPLIT_PROGRESS),
+    )
+    .await;
+    let container = read.container().unwrap().clone();
+    driver
+        .resolve_all_partition_key_ranges(&container, false)
+        .await
+        .unwrap();
+    let fetches = client.range_requests.load(Ordering::SeqCst);
+    (driver, client, read, container, fetches)
+}
+
+fn session_options(automatic: bool) -> OperationOptions {
+    let mut request_options = options(false);
+    request_options.session_capturing_disabled = Some(!automatic);
+    request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+    request_options
+}
+
+async fn cached_range_ids(driver: &CosmosDriver, container: &ContainerReference) -> Vec<String> {
+    driver
+        .pk_range_cache
+        .cached_routing_map(container)
+        .await
+        .unwrap()
+        .unwrap()
+        .ranges()
+        .iter()
+        .map(|range| range.id.clone())
+        .collect()
+}
+
+fn assert_session_read(request: &Observation, v2: bool, session: Option<&str>) {
+    assert_eq!(request.thin, v2);
+    assert_eq!(request.session.as_deref(), session);
+    if v2 {
+        assert_eq!(request.read_consistency_strategy, Some(0x02));
+    } else {
+        assert_eq!(
+            request.gateway_read_consistency_strategy.as_deref(),
+            Some("Session")
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_parent_topology_sends_parent_progress_then_refreshes_in_background() {
+    for v2 in [false, true] {
+        for automatic in [false, true] {
+            let (driver, client, read, container, fetches) = setup_stale_parent_topology(v2).await;
+            client.unrelated_range_split.store(true, Ordering::SeqCst);
+            let read = if automatic {
+                read
+            } else {
+                read.with_session_token(SPLIT_PROGRESS)
+            };
+            let release = hold_topology_response(&client);
+            let first = tokio::time::timeout(
+                Duration::from_secs(2),
+                driver.execute_singleton_operation(read.clone(), session_options(automatic)),
+            )
+            .await
+            .expect("the read must not wait for the background refresh")
+            .unwrap();
+            assert_session_token_fallback(&first.diagnostics_ref().requests()[0], None);
+            assert!(client.range_requests.load(Ordering::SeqCst) <= fetches + 1);
+            finish_background_refresh(&driver, &container, release).await;
+            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 2);
+            assert_eq!(cached_range_ids(&driver, &container).await, ["2", "3"]);
+
+            let second = driver
+                .execute_singleton_operation(read, session_options(automatic))
+                .await
+                .unwrap();
+            assert_session_token_fallback(&second.diagnostics_ref().requests()[0], None);
+            assert!(driver.pk_range_cache.pending_fill(&container).is_none());
+            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 2);
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_session_read(&requests[0], v2, Some(PARENT_PROGRESS));
+            // Automatic capture merged the first response into the parent's progress.
+            assert_session_read(
+                &requests[1],
+                v2,
+                Some(if automatic {
+                    "2:1#900#1=90"
+                } else {
+                    "2:1#90#1=89"
+                }),
+            );
+        }
+    }
 }
