@@ -105,6 +105,7 @@ pub mod clients {
         pub fn block_blob_client(&self) -> BlockBlobClient;
         pub async fn download(&self, options: Option<BlobClientDownloadOptions<'_>>) -> Result<BlobClientDownloadResult>;
         pub async fn download_into(&self, buffer: &mut [u8], options: Option<BlobClientDownloadOptions<'_>>) -> Result<BlobClientDownloadIntoResult>;
+        pub unsafe fn download_into_raw<'a>(&self, destination: *mut u8, capacity: usize, options: Option<BlobClientDownloadOptions<'a>>) -> impl Future<Output = Result<BlobClientDownloadIntoResult>> + Send + 'a;
         pub async fn exists(&self) -> Result<bool>;
         pub fn new(blob_url: Url, credential: Option<Arc<dyn TokenCredential>>, options: Option<BlobClientOptions>) -> Result<Self>;
         pub fn page_blob_client(&self) -> PageBlobClient;

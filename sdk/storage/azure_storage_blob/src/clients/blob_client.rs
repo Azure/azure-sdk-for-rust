@@ -15,7 +15,7 @@ use crate::{
         BlobClientUploadOptions, BlobClientUploadResult, BlobDownloadProperties, HttpRange,
         LayoutAwareRouting, StorageErrorCode,
     },
-    partitioned_transfer::{self, PartitionedDownloadBehavior},
+    partitioned_transfer::{self, PartitionedDownloadBehavior, RawDestination},
     AppendBlobClient, BlockBlobClient, PageBlobClient, SessionOptions,
 };
 use async_trait::async_trait;
@@ -30,6 +30,7 @@ use azure_core::{
     tracing, Bytes, Result,
 };
 use std::{
+    future::Future,
     ops::Range,
     sync::{Arc, OnceLock},
 };
@@ -229,7 +230,7 @@ impl BlobClient {
     ///
     /// This operation performs a managed (multi-part) download, splitting the blob into
     /// parallel range requests for better performance on large blobs. The downloaded bytes are
-    /// written directly into the provided `buffer`.
+    /// written into the provided `buffer`.
     ///
     /// # Arguments
     ///
@@ -271,6 +272,101 @@ impl BlobClient {
         );
         let (_, headers, len) = partitioned_transfer::download_into(
             buffer,
+            range,
+            parallel,
+            partition_size,
+            Arc::new(behavior),
+        )
+        .await?;
+        Ok(BlobClientDownloadIntoResult {
+            len,
+            properties: BlobDownloadProperties::from_headers(&headers)?,
+            headers,
+        })
+    }
+
+    /// Downloads a blob or range into caller-owned memory.
+    ///
+    /// This is the unsafe counterpart of [`BlobClient::download_into()`]. It performs the
+    /// same managed (multi-part) download with the same options, but each of up to
+    /// `parallel` workers copies the HTTP body directly at its range offset in the
+    /// destination.
+    ///
+    /// Errors or dropping the future cancel background HTTP reads and may leave the
+    /// destination partially written, without reporting which bytes changed.
+    /// Dropping the future **can block** briefly until in-progress copies finish.
+    /// No writes occur after drop returns, even if HTTP cancellation is still pending.
+    ///
+    /// # Arguments
+    ///
+    /// * `destination` - Pointer to the first byte to write.
+    /// * `capacity` - Number of bytes available at `destination`.
+    /// * `options` - Optional configuration for the request.
+    ///
+    /// # Safety
+    ///
+    /// * `destination` must be non-null and writable for `capacity` bytes in a single
+    ///   allocation.
+    /// * Keep the allocation live and at the same address, with no other access to those
+    ///   bytes, until the returned future completes or is dropped.
+    ///
+    /// Prefer [`BlobClient::download_into()`] if you have a mutable slice.
+    ///
+    /// # Examples
+    ///
+    /// ```rust no_run
+    /// # use azure_storage_blob::BlobClient;
+    /// # async fn example(blob: &BlobClient) -> azure_core::Result<()> {
+    /// let mut buffer = vec![0u8; 64 * 1024 * 1024];
+    /// // SAFETY: `buffer` isn't moved or accessed until the download completes.
+    /// let result = unsafe {
+    ///     blob.download_into_raw(buffer.as_mut_ptr(), buffer.len(), None)
+    /// }
+    /// .await?;
+    /// assert!(result.len <= buffer.len());
+    /// # Ok(()) }
+    /// ```
+    pub unsafe fn download_into_raw<'a>(
+        &'a self,
+        destination: *mut u8,
+        capacity: usize,
+        options: Option<BlobClientDownloadOptions<'a>>,
+    ) -> impl Future<Output = Result<BlobClientDownloadIntoResult>> + Send + 'a {
+        // SAFETY: The caller upholds this method's safety contract, which matches the
+        // constructor's. Wrapping the pointer here keeps it out of the future's captured state.
+        let destination = unsafe { RawDestination::new(destination, capacity) };
+        self.download_into_raw_internal(destination, options)
+    }
+
+    #[tracing::function("Storage.Blob.Blob.download_into_raw")]
+    async fn download_into_raw_internal(
+        &self,
+        destination: RawDestination,
+        options: Option<BlobClientDownloadOptions<'_>>,
+    ) -> Result<BlobClientDownloadIntoResult> {
+        let options = options.unwrap_or_default();
+        let parallel = options
+            .parallel
+            .unwrap_or_else(crate::partitioned_transfer::defaults::default_concurrency);
+        let partition_size = options
+            .partition_size
+            .unwrap_or(crate::partitioned_transfer::defaults::DEFAULT_DOWNLOAD_PARTITION_SIZE);
+        let inner_client = GeneratedBlobClient {
+            endpoint: self.endpoint.clone(),
+            pipeline: self.pipeline.clone(),
+            version: self.version.clone(),
+            tracer: self.tracer.clone(),
+        };
+        let range = options.range.clone();
+        let layout_aware_routing = options.layout_aware_routing;
+        let behavior = BlobClientDownloadBehavior::new(
+            inner_client,
+            options.into(),
+            layout_aware_routing,
+            range.clone(),
+        );
+        let (_, headers, len) = partitioned_transfer::download_into_raw(
+            destination,
             range,
             parallel,
             partition_size,
