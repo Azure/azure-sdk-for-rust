@@ -38,8 +38,8 @@ use crate::{
     models::{
         effective_partition_key::EffectivePartitionKey, AccountEndpoint, AccountReference,
         ContainerProperties, ContainerReference, ContinuationToken, CosmosOperation,
-        DatabaseReference, FeedRange, PartitionKey, ResolvedToken, ResourceType, UserAgent,
-        UserAgentFeatureFlags,
+        CosmosResponseHeaders, DatabaseReference, FeedRange, PartitionKey, ResolvedToken,
+        ResourceType, UserAgent, UserAgentFeatureFlags,
     },
     options::{
         ConnectionPoolOptions, DriverOptions, OperationOptions, OperationOptionsView,
@@ -2717,6 +2717,53 @@ impl CosmosDriver {
                 self.pk_range_page_fetcher(operation_options, None),
             )
             .await
+    }
+
+    /// Captures the response barrier before waiting for a refresh of an already initialized map.
+    pub(crate) async fn capture_response_session_token(
+        &self,
+        operation: &CosmosOperation,
+        headers: &CosmosResponseHeaders,
+        options: &OperationOptions,
+        deadline: Option<Instant>,
+    ) -> crate::error::Result<()> {
+        let captured = self
+            .session_manager
+            .capture_session_token(operation, headers);
+        let Some(container) = operation.container().filter(|_| !captured.is_empty()) else {
+            return Ok(());
+        };
+        let metadata_deadline =
+            Instant::now().checked_add(self.transport.load().metadata_request_timeout());
+        let deadline = deadline.into_iter().chain(metadata_deadline).min();
+        let refresh = async {
+            if let Some(map) = self.pk_range_cache.cached_routing_map(container).await? {
+                if captured
+                    .iter()
+                    .any(|id| map.range(id).is_none() && !map.is_gone(id))
+                {
+                    self.pk_range_cache
+                        .refresh_if_current(
+                            container,
+                            &map,
+                            self.pk_range_page_fetcher(options.clone(), None),
+                        )
+                        .await?;
+                }
+            }
+            Ok(())
+        };
+        await_planning_or_deadline(refresh, deadline)
+            .await
+            .ok_or_else(|| {
+                crate::error::CosmosError::builder()
+                    .with_status(crate::error::CosmosStatus::from_parts(
+                        azure_core::http::StatusCode::RequestTimeout,
+                        Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
+                    ))
+                    .with_message("timed out refreshing routing from a response session token")
+                    .build()
+            })?
     }
 
     /// Builds the page-fetch closure used by the partition-key-range cache.

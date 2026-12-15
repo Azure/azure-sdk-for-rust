@@ -2116,6 +2116,16 @@ impl DiagnosticsContextBuilder {
         }
     }
 
+    pub(crate) fn record_session_refresh_failure(&mut self, status: CosmosStatus) {
+        if let Some(last) = self.requests.len().checked_sub(1) {
+            self.record_event(
+                RequestHandle(last),
+                RequestEventType::SessionTopologyRefreshFailed,
+                Some(status.to_string()),
+            );
+        }
+    }
+
     pub(crate) fn record_event(
         &mut self,
         handle: RequestHandle,

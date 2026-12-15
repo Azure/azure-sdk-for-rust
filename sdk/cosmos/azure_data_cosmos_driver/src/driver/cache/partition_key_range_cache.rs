@@ -291,6 +291,27 @@ impl PartitionKeyRangeCache {
             .await
     }
 
+    /// Waits for the response-triggered refresh. Dropping this waiter does not cancel the shared fill.
+    pub(crate) async fn refresh_if_current<F, Fut>(
+        &self,
+        container: &ContainerReference,
+        observed: &Arc<ContainerRoutingMap>,
+        fetch: F,
+    ) -> crate::error::Result<()>
+    where
+        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
+            + Send
+            + 'static,
+    {
+        if let Some((fill, _)) = self.observed_fill(container, observed, fetch).await {
+            if let Some(error) = fill.await?.and_then(|snapshot| snapshot.refresh_error) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn start_refresh_if_current<F, Fut>(
         &self,
         container: &ContainerReference,

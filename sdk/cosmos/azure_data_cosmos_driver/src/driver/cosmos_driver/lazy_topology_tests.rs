@@ -3153,10 +3153,20 @@ async fn classic_session_progress_survives_an_overlapping_failed_topology_refres
     assert!(futures::poll!(refresh.as_mut()).is_pending());
     assert!(refresh_gate.lock().unwrap().is_none());
     write_release.send(()).unwrap();
-    assert_eq!(write.await.unwrap().status(), StatusCode::Created);
+    assert!(futures::poll!(write.as_mut()).is_pending());
     refresh_release.send(()).unwrap();
-    let old_snapshot = refresh.await.unwrap().unwrap();
+    let (response, old_snapshot) = tokio::join!(write, refresh);
+    assert_eq!(response.unwrap().status(), StatusCode::Created);
+    let old_snapshot = old_snapshot.unwrap().unwrap();
     assert_eq!(old_snapshot.ranges()[0].id, "0");
+    assert_eq!(
+        driver
+            .session_manager
+            .resolve_session_token(&read, None, Some("1"))
+            .unwrap()
+            .as_str(),
+        "1:1#300#1=30"
+    );
 
     driver
         .execute_singleton_operation(read, options(false))
@@ -3256,15 +3266,13 @@ async fn classic_logical_reads_preserve_child_progress_after_stale_parent_routin
                         None
                     }
                 );
-                assert_eq!(requests[1].session.as_deref(), Some("0:1#100#1=10"));
-                assert_eq!(
-                    requests[2].session.as_deref(),
-                    Some(if scenario == Scenario::SplitTopologyUnavailable {
-                        "0:1#100#1=10"
-                    } else {
-                        "1:1#300#1=30"
-                    })
-                );
+                let expected = if scenario == Scenario::SplitTopologyUnavailable {
+                    "0:1#100#1=10"
+                } else {
+                    "1:1#300#1=30"
+                };
+                assert_eq!(requests[1].session.as_deref(), Some(expected));
+                assert_eq!(requests[2].session.as_deref(), Some(expected));
                 assert!(requests.iter().all(|request| !request.thin));
             }
         }

@@ -1126,6 +1126,8 @@ pub(crate) async fn execute_operation_pipeline(
             });
             if let Some((upgrade, _hedge_permit)) = admitted {
                 let attempt_ctx = AttemptContext {
+                    driver,
+                    operation_options,
                     operation,
                     overrides: &overrides,
                     custom_headers,
@@ -1365,14 +1367,15 @@ pub(crate) async fn execute_operation_pipeline(
         // variant does not carry headers — capturing after evaluation
         // would silently drop tokens from those responses.
         if attempt_session_token_capture_active {
-            if let Some(cosmos_headers) = result.cosmos_headers() {
-                if should_capture_session_token_from_status(
-                    cosmos_headers.substatus.as_ref(),
-                    &result.outcome,
-                ) {
-                    session_manager.capture_session_token(operation, cosmos_headers);
-                }
-            }
+            capture_response_session(
+                driver,
+                operation,
+                operation_options,
+                deadline,
+                &result,
+                &mut diagnostics,
+            )
+            .await;
         }
 
         let cold_capacity_failover =
@@ -1756,6 +1759,8 @@ pub(crate) async fn execute_operation_pipeline(
                     }
                 }
                 let attempt_ctx = AttemptContext {
+                    driver,
+                    operation_options,
                     operation,
                     overrides: &overrides,
                     custom_headers,
@@ -3478,6 +3483,8 @@ pub(crate) enum HedgeOutcome {
 /// Bundles the read-only references that every per-attempt transport
 /// invocation needs.
 struct AttemptContext<'a> {
+    driver: &'a CosmosDriver,
+    operation_options: &'a OperationOptions,
     operation: &'a CosmosOperation,
     /// Per-operation header/body overrides applied by
     /// [`build_transport_request`] (e.g., PK-range-id targeting for
@@ -4023,18 +4030,43 @@ async fn perform_single_attempt(
 /// discarded — advancing the operation's session token from a region
 /// whose response the caller never observes would leak stale state and
 /// violate read-your-writes against the winning region.
-fn capture_session_token_for_winner(ctx: &AttemptContext<'_>, result: &TransportResult) {
-    if !ctx.session_token_capture_active {
-        return;
+async fn capture_session_token_for_winner(
+    ctx: &AttemptContext<'_>,
+    result: &TransportResult,
+    diagnostics: &mut DiagnosticsContextBuilder,
+) {
+    if ctx.session_token_capture_active {
+        capture_response_session(
+            ctx.driver,
+            ctx.operation,
+            ctx.operation_options,
+            ctx.deadline,
+            result,
+            diagnostics,
+        )
+        .await;
     }
-    if let Some(cosmos_headers) = result.cosmos_headers() {
-        if should_capture_session_token_from_status(
-            cosmos_headers.substatus.as_ref(),
-            &result.outcome,
-        ) {
-            ctx.session_manager
-                .capture_session_token(ctx.operation, cosmos_headers);
-        }
+}
+
+async fn capture_response_session(
+    driver: &CosmosDriver,
+    operation: &CosmosOperation,
+    options: &OperationOptions,
+    deadline: Option<Instant>,
+    result: &TransportResult,
+    diagnostics: &mut DiagnosticsContextBuilder,
+) {
+    let Some(headers) = result.cosmos_headers().filter(|h| {
+        should_capture_session_token_from_status(h.substatus.as_ref(), &result.outcome)
+    }) else {
+        return;
+    };
+    if let Err(error) = driver
+        .capture_response_session_token(operation, headers, options, deadline)
+        .await
+    {
+        tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");
+        diagnostics.record_session_refresh_failure(error.status());
     }
 }
 
@@ -4617,7 +4649,7 @@ async fn execute_hedged(
                 );
                 // result is Ok by the `primary_was_final` guard above.
                 let tr = result.expect("Ok by primary_was_final guard");
-                capture_session_token_for_winner(ctx, &tr);
+                capture_session_token_for_winner(ctx, &tr, &mut parent_diagnostics).await;
                 return HedgedRaceResult::Terminal(finalize_hedge_attempt(
                     Box::new(tr),
                     parent_diagnostics,
@@ -4948,7 +4980,7 @@ async fn execute_hedged(
                             .or(ctx.partition_key_range_id.as_ref()),
                         primary_region.as_ref(),
                     );
-                    capture_session_token_for_winner(ctx, &tr);
+                    capture_session_token_for_winner(ctx, &tr, &mut parent_diagnostics).await;
                     HedgedRaceResult::Terminal(finalize_hedge_attempt(tr, parent_diagnostics))
                 }
                 HedgeClass::Transient => {
@@ -5028,7 +5060,8 @@ async fn execute_hedged(
                                     .or(ctx.partition_key_range_id.as_ref()),
                                 primary_region.as_ref(),
                             );
-                            capture_session_token_for_winner(ctx, &tr);
+                            capture_session_token_for_winner(ctx, &tr, &mut parent_diagnostics)
+                                .await;
                             populate_hub_region_cache_for_hedge_winner(
                                 ctx,
                                 &secondary_routing.endpoint,
@@ -5127,7 +5160,7 @@ async fn execute_hedged(
                             .or(ctx.partition_key_range_id.as_ref()),
                         primary_region.as_ref(),
                     );
-                    capture_session_token_for_winner(ctx, &tr);
+                    capture_session_token_for_winner(ctx, &tr, &mut parent_diagnostics).await;
                     populate_hub_region_cache_for_hedge_winner(
                         ctx,
                         &secondary_routing.endpoint,
@@ -5212,7 +5245,8 @@ async fn execute_hedged(
                                     .or(ctx.partition_key_range_id.as_ref()),
                                 primary_region.as_ref(),
                             );
-                            capture_session_token_for_winner(ctx, &tr);
+                            capture_session_token_for_winner(ctx, &tr, &mut parent_diagnostics)
+                                .await;
                             HedgedRaceResult::Terminal(finalize_hedge_attempt(
                                 tr,
                                 parent_diagnostics,
