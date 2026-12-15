@@ -214,9 +214,14 @@ impl PartitionKeyRangeCache {
                 let finished = Arc::new(AtomicBool::new(false));
                 let worker_finished = Arc::clone(&finished);
                 let worker = async move {
-                    let result =
-                        Self::lookup_inner(&cache, &container, force_refresh, fetch_pk_ranges)
-                            .await;
+                    let result = Self::lookup_inner(
+                        &cache,
+                        &container,
+                        force_refresh,
+                        None,
+                        fetch_pk_ranges,
+                    )
+                    .await;
                     let _ = sender.send(result);
                     worker_finished.store(true, Ordering::Release);
                 };
@@ -524,7 +529,8 @@ impl PartitionKeyRangeCache {
         Fut: std::future::Future<Output = R>,
         R: IntoPkRangeFetchOutcome,
     {
-        let lookup = Self::lookup_inner(&self.cache, container, force_refresh, fetch_pk_ranges);
+        let lookup =
+            Self::lookup_inner(&self.cache, container, force_refresh, None, fetch_pk_ranges);
         let timer = crate::driver::pipeline::operation_pipeline::deadline_signal(deadline);
         pin_mut!(lookup, timer);
         match futures::future::select(timer, lookup).await {
@@ -545,6 +551,7 @@ impl PartitionKeyRangeCache {
         cache: &AsyncCache<ContainerReference, CachedRoutingMap>,
         container: &ContainerReference,
         force_refresh: bool,
+        observed: Option<&Arc<ContainerRoutingMap>>,
         fetch_pk_ranges: F,
     ) -> RoutingMapRefresh
     where
@@ -565,10 +572,18 @@ impl PartitionKeyRangeCache {
                 .as_ref()
                 .and_then(|m| m.change_feed_next_if_none_match.clone());
 
-            cache
+            let mut fetched = false;
+            let refreshed = cache
                 .get_or_refresh_with_if(
                     key.clone(),
                     |existing| {
+                        // A refresh tied to an observed map is obsolete once another map is published.
+                        if let Some(observed) = observed {
+                            return matches!(
+                                existing,
+                                Some(Ok(existing)) if Arc::ptr_eq(&existing.map, observed)
+                            );
+                        }
                         // If there's no existing entry, we must fetch to populate the cache.
                         if existing.is_none() {
                             return true;
@@ -582,6 +597,7 @@ impl PartitionKeyRangeCache {
                         existing.map.change_feed_next_if_none_match == prev_continuation
                     },
                     |previous| {
+                        fetched = true;
                         let previous = previous
                             .as_deref()
                             .and_then(|result| result.as_ref().ok())
@@ -590,8 +606,12 @@ impl PartitionKeyRangeCache {
                     },
                     |result| !matches!(result, Err(error) if is_caller_timeout(error)),
                 )
-                .await
-                .expect("routing cache refresh requested")
+                .await;
+            // An obsolete background fill can receive an existing value without running its fetcher.
+            let Some(refreshed) = refreshed.filter(|_| observed.is_none() || fetched) else {
+                return Ok(None);
+            };
+            refreshed
         } else {
             cache
                 .get_or_insert_with_if(
@@ -628,11 +648,14 @@ impl PartitionKeyRangeCache {
     ///
     /// Call this when a partition split is detected (e.g., 410/1002 Gone response).
     pub async fn invalidate(&self, container: &ContainerReference) {
-        self.pending
-            .lock()
-            .expect("pk-range fills mutex poisoned")
-            .remove(container);
-        self.cache.invalidate(container).await;
+        self.cache
+            .invalidate_with(container, || {
+                self.pending
+                    .lock()
+                    .expect("pk-range fills mutex poisoned")
+                    .remove(container);
+            })
+            .await;
     }
 
     pub(crate) fn abort_pending_fills(&self) {
