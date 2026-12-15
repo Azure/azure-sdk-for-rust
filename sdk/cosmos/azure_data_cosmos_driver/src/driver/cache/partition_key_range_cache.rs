@@ -1862,6 +1862,141 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn invalidated_background_response_cannot_satisfy_a_cold_lookup() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let initial = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let (release, gate) = oneshot::channel::<()>();
+        let gate = gate.shared();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&started);
+        let held = move |container, continuation: Option<String>| {
+            assert_eq!(continuation.as_deref(), Some("test-etag"));
+            signal.notify_one();
+            let gate = gate.clone();
+            async move {
+                gate.await.unwrap();
+                test_fetch(container, continuation).await
+            }
+        };
+        assert!(
+            cache
+                .start_refresh_if_current(&container, &initial, held)
+                .await
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("background refresh starts");
+        // Simulate a fill registered between pending removal and map invalidation.
+        cache.cache.invalidate(&container).await;
+        let fresh = cache.try_lookup_shared(&container, false, split_fetch, None);
+        pin_mut!(fresh);
+        assert!(futures::poll!(&mut fresh).is_pending());
+        let _ = release.send(());
+        let fresh = fresh.await.unwrap().unwrap();
+        assert_eq!(fresh.highest_non_offline_pk_range_id(), 2);
+        assert!(Arc::ptr_eq(
+            &fresh,
+            &cache.cached_routing_map(&container).await.unwrap().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn obsolete_background_refresh_does_not_suppress_a_cold_lookup() {
+        for force in [false, true] {
+            let cache = PartitionKeyRangeCache::new();
+            let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+            let initial = cache
+                .try_lookup(&container, false, test_fetch)
+                .await
+                .unwrap();
+            assert!(
+                cache
+                    .start_refresh_if_current(&container, &initial, no_fetch)
+                    .await
+            );
+            // Invalidation checked pending fills before registration, then removed the map.
+            cache.cache.invalidate(&container).await;
+            let fresh = cache
+                .try_lookup_shared(&container, force, split_fetch, None)
+                .await
+                .unwrap()
+                .expect("the joining lookup must fetch the missing map");
+            assert_eq!(fresh.highest_non_offline_pk_range_id(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_background_worker_allows_another_refresh_without_a_waiter() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let initial = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let (lifetime, dropped) = oneshot::channel::<()>();
+        let held = move |_, _| {
+            let _keep_alive = &lifetime;
+            futures::future::pending()
+        };
+        assert!(
+            cache
+                .start_refresh_if_current(&container, &initial, held)
+                .await
+        );
+        cache.pending.lock().unwrap()[&container].abort.abort();
+        // Observe the worker's drop without polling its shared result.
+        assert!(dropped.await.is_err());
+        assert!(
+            cache
+                .start_refresh_if_current(&container, &initial, split_fetch)
+                .await
+        );
+        cache.pending_fill(&container).unwrap().await;
+        let fresh = cache.cached_routing_map(&container).await.unwrap().unwrap();
+        assert_eq!(fresh.highest_non_offline_pk_range_id(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_background_refresh_keeps_map_and_allows_retry() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let initial = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let fail = |_, _| async {
+            Err::<Option<PkRangeFetchResult>, _>(
+                crate::error::CosmosError::builder()
+                    .with_status(crate::error::CosmosStatus::new(
+                        azure_core::http::StatusCode::ServiceUnavailable,
+                    ))
+                    .with_message("metadata unavailable")
+                    .build(),
+            )
+        };
+        assert!(
+            cache
+                .start_refresh_if_current(&container, &initial, fail)
+                .await
+        );
+        cache.pending_fill(&container).unwrap().await;
+        let retained = cache.cached_routing_map(&container).await.unwrap().unwrap();
+        assert_eq!(retained.ranges(), initial.ranges());
+        assert!(
+            cache
+                .start_refresh_if_current(&container, &retained, split_fetch)
+                .await
+        );
+        cache.pending_fill(&container).unwrap().await;
+        let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
+        assert_eq!(refreshed.highest_non_offline_pk_range_id(), 2);
+    }
+
     fn make_range(id: String, min: &str, max: &str) -> crate::error::Result<PkRange> {
         Ok(PkRange::new(
             id,
