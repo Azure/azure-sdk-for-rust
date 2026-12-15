@@ -1428,10 +1428,7 @@ pub(crate) async fn execute_operation_pipeline(
         // Abort, or a retry action. 409/412 map to Abort, and the Abort
         // variant does not carry headers — capturing after evaluation
         // would silently drop tokens from those responses.
-        if let Some(correction) = response_session
-            .process(sent_token.as_ref(), &result, &mut diagnostics)
-            .await
-        {
+        if let Some(correction) = response_session.process(sent_token.as_ref(), &result).await {
             session_topology_refresh.correct(correction, &mut overrides, &mut retry_state);
             continue;
         }
@@ -4110,18 +4107,14 @@ async fn perform_single_attempt(
 async fn finish_hedge_winner(
     ctx: &AttemptContext<'_>,
     result: Box<TransportResult>,
-    mut diagnostics: DiagnosticsContextBuilder,
+    diagnostics: DiagnosticsContextBuilder,
     observed_session_unavailable: bool,
 ) -> HedgedRaceResult {
     let sent = match &ctx.explicit_token {
         Some(AttemptSessionToken::Resolved(token)) => token.as_ref(),
         _ => None,
     };
-    if let Some(correction) = ctx
-        .response_session
-        .process(sent, &result, &mut diagnostics)
-        .await
-    {
+    if let Some(correction) = ctx.response_session.process(sent, &result).await {
         return HedgedRaceResult::RetryScope {
             correction,
             diagnostics,
@@ -4180,7 +4173,6 @@ impl SessionResponse<'_> {
         &self,
         sent: Option<&SessionToken>,
         result: &TransportResult,
-        diagnostics: &mut DiagnosticsContextBuilder,
     ) -> Option<SessionCorrection> {
         let headers = result.cosmos_headers()?;
         let served = self.mismatch(sent, result);
@@ -4206,7 +4198,6 @@ impl SessionResponse<'_> {
             Ok(map) => map?,
             Err(error) => {
                 tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");
-                diagnostics.record_session_refresh_failure(error.status());
                 return None;
             }
         };
@@ -4232,6 +4223,7 @@ impl SessionResponse<'_> {
         let returned = headers
             .session_token
             .as_ref()
+            .filter(|_| !headers.ambiguous_session)
             .and_then(|token| token.as_str().split_once(':'));
         if let (Some((range, actual)), Some((_, required))) =
             (returned, token.as_str().split_once(':'))

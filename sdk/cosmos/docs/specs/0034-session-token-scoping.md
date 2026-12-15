@@ -69,8 +69,8 @@ regions. This avoids inventing progress from the global LSN of an older version.
    this does not prevent subsequent request-side topology resolution.
 4. Wait no longer than the remaining operation deadline or metadata timeout.
    A failed or timed-out refresh preserves the response (including a service error)
-   and captured progress. Diagnostics record `session_topology_refresh_failed`
-   without the token. Cancellation detaches that waiter, not the shared fill.
+   and captured progress. The driver logs a warning with the refresh status,
+   not the token. Cancellation detaches that waiter, not the shared fill.
    A later response can retry if the range is still unknown.
 
 Request-side metadata preparation is separate: retries and hedge arms share one

@@ -873,8 +873,9 @@ impl AsRef<str> for OperationType {
 ///
 /// If a replay-safe read with a scoped caller token reports a different serving range, the
 /// driver checks the refreshed map. When the map confirms the new target and
-/// the original compound token can be scoped to it, the driver retries the read
-/// once. This can incur an additional request charge even with capture disabled.
+/// the original compound token can be scoped to it, the driver retries once
+/// unless the response token already proves the required progress for that range.
+/// A retry can incur an additional request charge even with capture disabled.
 /// A change feed starting from `Now` keeps its first checkpoint instead of retrying.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);

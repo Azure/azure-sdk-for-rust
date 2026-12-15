@@ -675,6 +675,7 @@ async fn encode_response_audited(
         item_local_lsn: None,
         transport_request_id: header_u32(headers, "x-ms-transport-request-id"),
         session_token: header_string(headers, "x-ms-session-token"),
+        ambiguous_session: false,
         query_metrics: header_string(headers, "x-ms-documentdb-query-metrics"),
         index_utilization: header_string(headers, "x-ms-cosmos-index-utilization"),
         query_execution_info: None,

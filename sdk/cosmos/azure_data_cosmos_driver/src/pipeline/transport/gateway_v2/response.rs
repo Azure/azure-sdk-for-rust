@@ -25,6 +25,9 @@ pub(crate) fn unwrap_response_for_gateway_v2(
     }
 
     let mut headers = Headers::new();
+    if response.ambiguous_session {
+        headers.insert(response_header_names::AMBIGUOUS_SESSION, "true");
+    }
     headers.insert(
         response_header_names::ACTIVITY_ID,
         response.activity_id.to_string(),

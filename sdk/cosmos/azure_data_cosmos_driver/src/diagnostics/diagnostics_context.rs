@@ -1043,9 +1043,6 @@ pub enum RequestEventType {
     /// The detail `session_downgraded_to_eventual` means the omitted progress isn't enforced.
     /// The configured consistency and read strategy don't change.
     CompoundSessionTokenFallback,
-
-    /// A response triggered a session routing refresh that failed or timed out.
-    SessionTopologyRefreshFailed,
 }
 
 impl RequestEventType {
@@ -1054,7 +1051,6 @@ impl RequestEventType {
         match self {
             Self::RoutingFallback => "routing_fallback",
             Self::CompoundSessionTokenFallback => "compound_session_token_fallback",
-            Self::SessionTopologyRefreshFailed => "session_topology_refresh_failed",
             Self::TransportStart => "transport_start",
             Self::ResponseHeadersReceived => "response_headers_received",
             Self::TransportComplete => "transport_complete",
@@ -2113,16 +2109,6 @@ impl DiagnosticsContextBuilder {
     pub(crate) fn add_event(&mut self, handle: RequestHandle, event: RequestEvent) {
         if let Some(request) = self.requests.get_mut(handle.0) {
             request.add_event(event);
-        }
-    }
-
-    pub(crate) fn record_session_refresh_failure(&mut self, status: CosmosStatus) {
-        if let Some(last) = self.requests.len().checked_sub(1) {
-            self.record_event(
-                RequestHandle(last),
-                RequestEventType::SessionTopologyRefreshFailed,
-                Some(status.to_string()),
-            );
         }
     }
 

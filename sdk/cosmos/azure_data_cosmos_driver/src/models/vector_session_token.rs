@@ -281,8 +281,11 @@ impl SessionTokenValue {
         match (Self::parse(response), Self::parse(required)) {
             (Ok(Self::Simple(actual)), Ok(Self::Simple(required))) => actual >= required,
             (Ok(Self::Vector(actual)), Ok(Self::Vector(required))) => {
-                // The general parser skips empty fields and overwrites duplicate regions.
-                if response.split('#').skip(2).count() != actual.region_progress.len() {
+                // Capture tolerates empty fields, duplicate regions, and arbitrary negative LSNs.
+                let mut fields = response.split('#').skip(2);
+                if fields.clone().count() != actual.region_progress.len()
+                    || fields.any(|field| field.contains("=-") && !field.ends_with("=-1"))
+                {
                     return false;
                 }
                 if actual.version == required.version {

@@ -545,6 +545,7 @@ fn thin_response(
         item_local_lsn: None,
         transport_request_id: None,
         session_token,
+        ambiguous_session: false,
         query_metrics: None,
         index_utilization: None,
         query_execution_info: None,
@@ -3557,6 +3558,9 @@ async fn compound_range_mismatch_uses_this_response_not_cached_progress() {
         for (caller, returned, retry) in [
             ("0:1#100,1:1#200", "1:1#150", Some("1:1#200")),
             ("0:1#100,1:1#200", "1:1#250", None),
+            ("0:1#100,1:1#200#7=-1", "1:1#200#7=-1", None),
+            ("0:1#100,1:1#200#7=-1", "1:1#200#7=-2", Some("1:1#200#7=-1")),
+            ("0:1#100,1:1#200#7=-1", "1:2#200#7=-2", Some("1:1#200#7=-1")),
             ("0:100,1:200", "1:250", None),
             ("0:100,1:200", "1:1#250", Some("1:200")),
         ] {
@@ -3837,9 +3841,8 @@ async fn compound_range_mismatch_preserves_the_response_on_refresh_failure() {
         // A failed pinned incremental page gets one cold recovery in the same fill.
         assert_eq!(client.range_requests.load(Ordering::SeqCst), before + 2);
         assert!(err.diagnostics().unwrap().requests()[0]
-            .events()
-            .iter()
-            .any(|e| e.event_type() == &RequestEventType::SessionTopologyRefreshFailed));
+            .status()
+            .is_not_found());
     }
 }
 
@@ -4017,10 +4020,7 @@ async fn response_refresh_failure_retains_the_response_and_captured_progress() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::Ok);
-        assert!(response.diagnostics_ref().requests()[0]
-            .events()
-            .iter()
-            .any(|e| e.event_type() == &RequestEventType::SessionTopologyRefreshFailed));
+        assert_eq!(response.diagnostics_ref().requests().len(), 1);
         assert_eq!(cached_range_ids(&driver, &container).await, ["0"]);
         assert_eq!(
             driver
@@ -4107,10 +4107,7 @@ async fn response_refresh_deadline_and_cancellation_detach_only_the_waiter() {
                 .unwrap()
                 .unwrap();
             assert_eq!(response.status(), StatusCode::Ok);
-            assert!(response.diagnostics_ref().requests()[0]
-                .events()
-                .iter()
-                .any(|e| e.event_type() == &RequestEventType::SessionTopologyRefreshFailed));
+            assert_eq!(response.diagnostics_ref().requests().len(), 1);
         }
         assert_eq!(
             driver
@@ -4131,7 +4128,7 @@ async fn response_refresh_deadline_and_cancellation_detach_only_the_waiter() {
 }
 
 #[tokio::test]
-async fn error_response_with_a_new_range_preserves_service_error_and_refresh_diagnostic() {
+async fn failed_range_refresh_preserves_service_error_and_captured_progress() {
     for v2 in [false, true] {
         let (driver, client, read) =
             setup(account_properties(1, v2, false), Scenario::SplitOnConflict).await;
@@ -4153,10 +4150,7 @@ async fn error_response_with_a_new_range_preserves_service_error_and_refresh_dia
             .unwrap_err();
         assert_eq!(err.status().status_code(), StatusCode::Conflict);
         let attempts = err.response().unwrap().diagnostics_ref().requests();
-        assert!(attempts[0]
-            .events()
-            .iter()
-            .any(|e| e.event_type() == &RequestEventType::SessionTopologyRefreshFailed));
+        assert_eq!(attempts[0].status().status_code(), StatusCode::Conflict);
         assert_eq!(client.item_requests.load(Ordering::SeqCst), 1);
         assert_eq!(
             driver
