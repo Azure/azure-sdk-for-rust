@@ -6438,7 +6438,7 @@ mod tests {
         let query = CosmosOperation::query_items(test_container(), Some(FeedRange::full()));
         let mut cases = Vec::new();
         for token in [
-            "0:1#10,0:1#20",
+            "0:1#10,0:20",
             "0:1#10#1=9#1=8,1:1#20",
             "0:future-format,1:1#20",
             "0,0:1#10",

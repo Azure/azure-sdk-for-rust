@@ -21,19 +21,6 @@ pub(crate) enum ScopingError {
     UnknownProgress,
 }
 
-/// Scoped progress plus whether any progress names a range newer than the routing map.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ScopedSessionToken {
-    pub(crate) token: Option<SessionToken>,
-    /// Highest numeric range ID named by the progress.
-    pub(crate) progress_range_id: Option<i32>,
-    pub(crate) topology_lagging: bool,
-}
-
-fn unknown_range(map: &ContainerRoutingMap, id: &str) -> bool {
-    map.range(id).is_none() && !map.is_gone(id)
-}
-
 /// An in-memory cache of session tokens for Cosmos DB containers.
 ///
 /// Tokens are stored **per partition-key-range within each collection**, keyed
@@ -84,16 +71,6 @@ impl SessionContainer {
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
     ) -> Result<Option<SessionToken>, ScopingError> {
-        Self::scope_explicit_token(token, partition_key_range_id, topology)
-            .map(|scoped| scoped.token)
-    }
-
-    /// Scopes caller-owned progress and reports whether any segment outpaces `topology`.
-    pub(crate) fn scope_explicit_token(
-        token: &SessionToken,
-        partition_key_range_id: Option<&str>,
-        topology: Option<&ContainerRoutingMap>,
-    ) -> Result<ScopedSessionToken, ScopingError> {
         let map = topology.ok_or(ScopingError::UnsafeScoping)?;
         let range = partition_key_range_id
             .and_then(|id| map.range(id))
@@ -102,24 +79,13 @@ impl SessionContainer {
             return Err(ScopingError::UnsafeScoping);
         }
         let parents = range.parents.as_deref().unwrap_or(&[]);
-        let mut sources = parents.to_vec();
-        sources.push(range.id.clone());
-        let mut tokens = HashMap::new();
-        let mut progress_range_id = None;
-        let mut topology_lagging = false;
-        let high_water = map.highest_non_offline_pk_range_id();
+        let mut selected = Vec::new();
         for segment in token.as_str().split(',') {
             let (id, value) = match segment.split_once(':') {
                 Some((id, value)) => (id.trim(), Some(value)),
                 None => (segment.trim(), None),
             };
-            if value.is_some() && !id.is_empty() {
-                let numeric = id.parse::<i32>().ok();
-                progress_range_id = progress_range_id.max(numeric);
-                topology_lagging |=
-                    numeric.is_none_or(|n| n > high_water) && unknown_range(map, id);
-            }
-            if !sources.iter().any(|source| source == id) {
+            if id != range.id && !parents.iter().any(|parent| parent == id) {
                 continue;
             }
             let value = value.ok_or(ScopingError::UnsafeScoping)?.trim();
@@ -138,16 +104,31 @@ impl SessionContainer {
                 }
             }
             let value = SessionTokenValue::parse(value).map_err(|_| ScopingError::UnsafeScoping)?;
-            if tokens.insert(id.to_owned(), value).is_some() {
+            if selected.first().is_some_and(|first| {
+                std::mem::discriminant(first) != std::mem::discriminant(&value)
+            }) {
                 return Err(ScopingError::UnsafeScoping);
             }
+            selected.push(value);
         }
 
-        Ok(ScopedSessionToken {
-            token: Self::build_scoped_token(&tokens, &range.id, &sources)?,
-            progress_range_id,
-            topology_lagging,
-        })
+        let Some((newest_index, _)) = selected
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, value)| value.topology_version())
+        else {
+            return Ok(None);
+        };
+        let mut merged = selected.swap_remove(newest_index);
+        let newest = merged.topology_version();
+        // Establish every region in the newest topology before dropping older-only regions.
+        for value in selected.iter().filter(|v| v.topology_version() == newest) {
+            merged.merge(value);
+        }
+        for value in selected.iter().filter(|v| v.topology_version() != newest) {
+            merged.merge(value);
+        }
+        Ok(Some(SessionToken::new(format!("{}:{merged}", range.id))))
     }
 
     fn build_scoped_token(
@@ -564,16 +545,14 @@ mod tests {
             );
             assert_eq!(token.as_str(), original);
         }
-        for original in ["0:1#99, 0 : 1#100", "2:1#7,0 : 1#99#1=90#1=80"] {
-            assert_eq!(
-                SessionContainer::try_scope_explicit_token(
-                    &SessionToken::new(original),
-                    Some("0"),
-                    Some(&map),
-                ),
-                Err(ScopingError::UnsafeScoping),
-            );
-        }
+        assert_eq!(
+            SessionContainer::try_scope_explicit_token(
+                &SessionToken::new("0:1#100, 0 : 1#99"),
+                Some("0"),
+                Some(&map),
+            ),
+            Ok(Some(SessionToken::new("0:1#100"))),
+        );
         let map = topology(serde_json::json!([
             {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0"]}
         ]));
@@ -663,20 +642,6 @@ mod tests {
                 Err(ScopingError::UnsafeScoping)
             );
         }
-        for original in [
-            "0:1#100,0:1#200",
-            "0:1#100#1=90#1=1,1:1#200",
-            "0:1#100##1=90,1:1#200",
-            "0:future-format,1:1#200",
-            "0:1#100,0",
-        ] {
-            let token = SessionToken::new(original);
-            assert_eq!(
-                SessionContainer::try_scope_explicit_token(&token, Some("0"), Some(&map)),
-                Err(ScopingError::UnsafeScoping)
-            );
-            assert_eq!(token.as_str(), original);
-        }
         let unknown_lineage = topology(serde_json::json!([
             {"id":"2","minInclusive":"","maxExclusive":"80","parents":["1"]},
             {"id":"3","minInclusive":"80","maxExclusive":"FF","parents":["0"]}
@@ -729,17 +694,30 @@ mod tests {
         let map = topology(serde_json::json!([
             {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0","1"]}
         ]));
-        let token = SessionToken::new("unknown:bad,0:1#100#1=90,1:1#110#2=100,2:1#105#1=95");
-        assert_eq!(
-            SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
-            Ok(Some(SessionToken::new("2:1#110#1=95#2=100")))
-        );
+        for (original, expected) in [
+            ("unknown:bad,2:99,2:4,0:19,0:100", "2:100"),
+            (
+                "0:1#100#1=90,0:1#98#3=77,1:1#110#2=100,2:1#105#1=95,2:1#88#2=-1",
+                "2:1#110#1=95#2=100#3=77",
+            ),
+            ("2:1#100#1=90#2=99,2:2#15#1=8,2:2#11#1=7", "2:2#15#1=90"),
+        ] {
+            let token = SessionToken::new(original);
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
+                Ok(Some(SessionToken::new(expected))),
+                "{original}"
+            );
+            assert_eq!(token.as_str(), original);
+        }
+
         for original in [
-            "unknown:bad,2:1#99,2:1#100",
+            "unknown:bad,2:1#99,2:100",
+            "0:100,0:1#99",
             "unknown:bad,2:1#99#1=90#1=1",
+            "2:1#100##1=90,1:1#200",
             "unknown:bad,2:1#99,0:future-format",
             "unknown:bad,2:1#99,0:100",
-            "unknown:bad,2:1#99,0:1#10,0:1#20",
             "unknown:bad,2:1#99,0",
             "unknown:bad,2:future-format,0:1#99",
         ] {
@@ -752,6 +730,37 @@ mod tests {
                 Err(ScopingError::UnsafeScoping),
                 "{original}"
             );
+        }
+    }
+
+    #[test]
+    fn explicit_vectors_merge_newest_region_set_before_older_progress() {
+        let map = topology(serde_json::json!([
+            {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0","1"]}
+        ]));
+        for ids in [["2", "2", "2"], ["0", "0", "2"], ["1", "2", "0"]] {
+            let segments = [
+                format!("{}:1#100#7=9#6=99", ids[0]),
+                format!("{}:2#12#8=6", ids[1]),
+                format!("{}:2#11#7=1", ids[2]),
+            ];
+            for [a, b, c] in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let token =
+                    SessionToken::new(format!("{},{},{}", segments[a], segments[b], segments[c]));
+                assert_eq!(
+                    SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
+                    Ok(Some(SessionToken::new("2:2#12#7=9#8=6"))),
+                    "{}",
+                    token.as_str()
+                );
+            }
         }
     }
 

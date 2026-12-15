@@ -2732,6 +2732,35 @@ async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
 }
 
 #[tokio::test]
+async fn both_gateways_merge_duplicate_selected_explicit_progress() {
+    for v2 in [false, true] {
+        let (driver, client, read) =
+            setup(account_properties(1, v2, false), Scenario::TargetRangeSplit).await;
+        client.unrelated_range_split.store(true, Ordering::SeqCst);
+        for (original, expected) in [
+            ("3:bad,0:99,2:4,2:5,3:1#10", "2:99"),
+            ("0:1#18#1=8,0:1#20#2=9,2:1#15#1=13,3:bad", "2:1#20#1=13#2=9"),
+        ] {
+            let mut request_options = options(false);
+            request_options.session_capturing_disabled = Some(true);
+            let response = driver
+                .execute_singleton_operation(
+                    read.clone().with_session_token(original),
+                    request_options,
+                )
+                .await
+                .unwrap();
+            assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
+            let requests = client.requests.lock().unwrap();
+            let request = requests.last().unwrap();
+            assert_eq!(request.thin, v2);
+            assert_eq!(request.session.as_deref(), Some(expected));
+        }
+        assert_eq!(client.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn single_explicit_tokens_bypass_unavailable_topology_on_both_gateways() {
     for v2 in [false, true] {
         for capturing_disabled in [false, true] {
