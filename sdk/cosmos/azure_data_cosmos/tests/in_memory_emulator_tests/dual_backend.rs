@@ -36,6 +36,7 @@ use std::{
 };
 use uuid::Uuid;
 
+use super::read_retry::retry_read;
 use super::validation::{
     compare_responses, BodyValidationSpec, HeaderValidationSpec, ResponseSnapshot,
 };
@@ -95,10 +96,7 @@ impl DualBackend {
 
         let run_id = Uuid::new_v4().to_string()[..8].to_string();
 
-        let (real_driver, real_account, continuous_backup) = match resolve_real_account()
-            .await
-            .map_err(|e| format!("Failed to set up real account: {e}"))?
-        {
+        let (real_driver, real_account, continuous_backup) = match resolve_real_account().await? {
             Some((driver, account)) => {
                 let continuous = driver
                     .cached_continuous_backup_enabled_for_testing()
@@ -531,9 +529,18 @@ async fn resolve_real_account(
         .build()
         .await?;
 
-    let driver = runtime
-        .create_driver(DriverOptions::builder(account.clone()).build())
-        .await?;
-
+    let driver = discover_account(&runtime, &account).await?;
     Ok(Some((driver, account)))
+}
+
+async fn discover_account(
+    runtime: &Arc<CosmosDriverRuntime>,
+    account: &AccountReference,
+) -> azure_data_cosmos_driver::error::Result<Arc<CosmosDriver>> {
+    retry_read(async || {
+        runtime
+            .create_driver(DriverOptions::builder(account.clone()).build())
+            .await
+    })
+    .await
 }
