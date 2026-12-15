@@ -12,9 +12,9 @@ use crate::{
     driver::{cache::AccountProperties, CosmosDriverRuntimeBuilder},
     error::status_codes,
     models::{
-        AccountEndpoint, AccountReference, ContainerProperties, ContainerReference,
-        CosmosOperation, CosmosResponseHeaders, CosmosStatus, FeedRange, ItemReference,
-        PartitionKey, SessionToken,
+        AccountEndpoint, AccountReference, ChangeFeedStartFrom, ContainerProperties,
+        ContainerReference, CosmosOperation, CosmosResponseHeaders, CosmosStatus, FeedRange,
+        ItemReference, PartitionKey, SessionToken,
     },
     options::{
         AvailabilityStrategy, ConnectionPoolOptions, DriverOptions, EndToEndOperationLatencyPolicy,
@@ -76,7 +76,9 @@ enum Scenario {
     NoTargetProgress,
     ExplicitSessionRetry,
     ExplicitSessionMissingProgressRetry,
-    GatewaySessionThrottle { range_on_response: Option<usize> },
+    GatewaySessionThrottle {
+        range_on_response: Option<usize>,
+    },
     GatewaySessionEarlyHedge,
     MixedSessionEarlyHedge,
     TopologyUnavailable,
@@ -87,6 +89,11 @@ enum Scenario {
     SplitOnRead,
     SplitOnConflict,
     SplitTopologyUnavailable,
+    ServedRange {
+        first: CosmosStatus,
+        served: &'static str,
+        next: &'static str,
+    },
 }
 
 #[derive(Debug)]
@@ -223,7 +230,11 @@ impl TransportClient for ScenarioClient {
                     HttpResponse {
                         status: 200,
                         headers,
-                        body: if self.scenario == Scenario::TargetRangeSplit && split {
+                        body: if matches!(
+                            self.scenario,
+                            Scenario::TargetRangeSplit | Scenario::ServedRange { .. }
+                        ) && split
+                        {
                             br#"{"PartitionKeyRanges":[{"id":"2","minInclusive":"","maxExclusive":"20","parents":["0"]},{"id":"3","minInclusive":"20","maxExclusive":"FF","parents":["0"]}],"_count":2}"#.to_vec()
                         } else if self.scenario == Scenario::OfflineMaximum {
                             br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"80"},{"id":"3","minInclusive":"80","maxExclusive":"FF","status":"offline"}],"_count":2}"#.to_vec()
@@ -274,12 +285,12 @@ impl TransportClient for ScenarioClient {
         let host = request.url.host_str().unwrap().to_owned();
         let thin = host.contains("-thin");
         let frame = thin.then(|| RntbdRequestFrame::read(request.body.as_ref().unwrap()).unwrap());
-        let session = match &frame {
+        let string_token = |name, header: &'static str| match &frame {
             Some(frame) => frame.metadata.iter().find_map(|token| {
-                if RntbdRequestToken::try_from(token.id.0) == Ok(RntbdRequestToken::SessionToken) {
+                if RntbdRequestToken::try_from(token.id.0) == Ok(name) {
                     match &token.value {
                         TokenValue::String(value) => Some(value.clone()),
-                        other => panic!("unexpected session token encoding: {other:?}"),
+                        other => panic!("unexpected string token encoding: {other:?}"),
                     }
                 } else {
                     None
@@ -287,9 +298,10 @@ impl TransportClient for ScenarioClient {
             }),
             None => request
                 .headers
-                .get_optional_str(&"x-ms-session-token".into())
+                .get_optional_str(&header.into())
                 .map(str::to_owned),
         };
+        let session = string_token(RntbdRequestToken::SessionToken, "x-ms-session-token");
         let byte_token = |name| {
             frame.as_ref().and_then(|frame| {
                 frame.metadata.iter().find_map(|token| {
@@ -337,7 +349,35 @@ impl TransportClient for ScenarioClient {
                 | Scenario::SplitOnConflict
                 | Scenario::SplitTopologyUnavailable
         );
-        let status = if matches!(
+        let status = if let Scenario::ServedRange {
+            first,
+            served,
+            next,
+        } = self.scenario
+        {
+            headers.insert(
+                "x-ms-documentdb-partitionkeyrangeid",
+                if attempt == 0 { served } else { next },
+            );
+            if let Some(checkpoint) = string_token(RntbdRequestToken::Match, "if-none-match") {
+                // One write lands after the first poll. Starting again at '*' would skip it.
+                if checkpoint == "*" {
+                    headers.insert("etag", if attempt == 0 { "1" } else { "2" });
+                    304
+                } else {
+                    assert_eq!(checkpoint, "1");
+                    headers.insert("etag", "2");
+                    200
+                }
+            } else if attempt == 0 {
+                if let Some(substatus) = first.sub_status() {
+                    headers.insert("x-ms-substatus", substatus.value().to_string());
+                }
+                u16::from(first.status_code())
+            } else {
+                200
+            }
+        } else if matches!(
             self.scenario,
             Scenario::GatewaySessionThrottle { .. }
                 | Scenario::GatewaySessionEarlyHedge
@@ -395,6 +435,7 @@ impl TransportClient for ScenarioClient {
             }
             200
         };
+        headers.insert("x-ms-request-charge", "2.5");
         let body = if status == 200 {
             br#"{"id":"one","pk":"key"}"#.to_vec()
         } else {
@@ -435,15 +476,15 @@ impl TransportClient for ScenarioClient {
                 _ => token,
             });
             Ok(thin_response(
-                if self.scenario == Scenario::SessionUnavailable {
-                    status_codes::READ_SESSION_NOT_AVAILABLE
-                } else {
-                    CosmosStatus::new(StatusCode::from(status))
-                },
+                CosmosStatus::from_parts(
+                    StatusCode::from(status),
+                    CosmosResponseHeaders::from_headers(&headers).substatus,
+                ),
                 frame.activity_id,
                 body,
                 wire_token,
                 range.map(str::to_owned),
+                headers.get_optional_str(&"etag".into()).map(str::to_owned),
             ))
         } else {
             Ok(HttpResponse {
@@ -461,13 +502,14 @@ fn thin_response(
     body: Vec<u8>,
     session_token: Option<String>,
     partition_key_range_id: Option<String>,
+    etag: Option<String>,
 ) -> HttpResponse {
     let response = RntbdResponse {
         status,
         activity_id,
         body,
         continuation_token: None,
-        etag: None,
+        etag,
         retry_after_ms: None,
         last_state_change_date_time: None,
         storage_max_resource_quota: None,
@@ -475,7 +517,7 @@ fn thin_response(
         schema_version: None,
         lsn: None,
         item_count: None,
-        request_charge: None,
+        request_charge: Some(2.5),
         backend_request_duration_ms: None,
         owner_full_name: None,
         owner_id: None,
@@ -3452,6 +3494,105 @@ fn assert_session_read(request: &Observation, v2: bool, session: Option<&str>) {
     }
 }
 
+async fn setup_served_range(
+    v2: bool,
+    first: CosmosStatus,
+    served: &'static str,
+    next: &'static str,
+) -> (
+    Arc<CosmosDriver>,
+    Arc<ScenarioClient>,
+    CosmosOperation,
+    usize,
+) {
+    let (driver, client, read) = setup_with_session_token(
+        account_properties(2, v2, v2),
+        Scenario::ServedRange {
+            first,
+            served,
+            next,
+        },
+        PartitionTopologyCacheMode::Lazy,
+        None,
+    )
+    .await;
+    driver
+        .resolve_all_partition_key_ranges(read.container().unwrap(), false)
+        .await
+        .unwrap();
+    let before = client.range_requests.load(Ordering::SeqCst);
+    client.unrelated_range_split.store(true, Ordering::SeqCst);
+    (driver, client, read, before)
+}
+
+#[tokio::test]
+async fn compound_range_mismatch_relabels_parent_after_an_item_miss_only_once() {
+    for v2 in [false, true] {
+        let (driver, client, read, before) =
+            setup_served_range(v2, CosmosStatus::new(StatusCode::NotFound), "2", "3").await;
+        let mut opts = session_options(true);
+        opts.max_session_retry_count = Some(0);
+        let response = driver
+            .execute_singleton_operation(read.with_session_token("0:1#14,3:1#40"), opts)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::Ok);
+        let attempts = response.diagnostics_ref().requests();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0].status().is_not_found());
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), before + 2);
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_session_read(&requests[0], v2, Some("0:1#14"));
+        assert_session_read(&requests[1], v2, Some("2:1#14"));
+    }
+}
+
+#[tokio::test]
+async fn compound_range_mismatch_preserves_the_first_change_feed_checkpoint() {
+    for v2 in [false, true] {
+        for resume in [false, true] {
+            let (driver, client, read, before) =
+                setup_served_range(v2, CosmosStatus::new(StatusCode::Ok), "2", "2").await;
+            *client.response_token.lock().unwrap() = Some("2:1#100".into());
+            let container = read.container().unwrap().clone();
+            let key = PartitionKey::from("key");
+            let range = FeedRange::for_partition(key.clone(), container.partition_key_definition());
+            let feed = CosmosOperation::change_feed(container, Some(range))
+                .with_change_feed_start(ChangeFeedStartFrom::Now)
+                .with_session_token(SPLIT_PROGRESS);
+            let mut overrides = OperationOverrides {
+                partition_key: Some(key),
+                ..Default::default()
+            };
+            let checkpoint = if resume {
+                "1".to_owned()
+            } else {
+                let first = driver
+                    .execute_operation_direct(&feed, overrides.clone(), &session_options(true))
+                    .await
+                    .unwrap();
+                assert_eq!(first.status(), StatusCode::NotModified);
+                assert_eq!(client.range_requests.load(Ordering::SeqCst), before + 2);
+                let etag = first.headers().etag.as_ref().unwrap().to_string();
+                assert_eq!(etag, "1");
+                etag
+            };
+            overrides.continuation = Some(checkpoint);
+            let next = driver
+                .execute_operation_direct(&feed, overrides, &session_options(true))
+                .await
+                .unwrap();
+            assert_eq!(next.status(), StatusCode::Ok);
+            assert_eq!(next.headers().etag.as_ref().unwrap().to_string(), "2");
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_session_read(&requests[0], v2, Some("0:1#14#1=8"));
+            assert_session_read(&requests[1], v2, Some("2:1#90#1=89"));
+        }
+    }
+}
+
 #[tokio::test]
 async fn unknown_response_range_waits_for_one_refresh_before_returning() {
     for v2 in [false, true] {
@@ -3459,8 +3600,11 @@ async fn unknown_response_range_waits_for_one_refresh_before_returning() {
         client.unrelated_range_split.store(true, Ordering::SeqCst);
         *client.response_token.lock().unwrap() = Some("2:1#1000#1=999".into());
         let release = hold_topology_response(&client);
-        let mut first =
-            Box::pin(driver.execute_singleton_operation(read.clone(), session_options(true)));
+        // A child prefix without a served-range header repairs the cache but cannot justify replay.
+        let mut first = Box::pin(driver.execute_singleton_operation(
+            read.clone().with_session_token(SPLIT_PROGRESS),
+            session_options(true),
+        ));
         let mut second =
             Box::pin(driver.execute_singleton_operation(read.clone(), session_options(true)));
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -3568,15 +3712,19 @@ async fn hedge_winner_drops_loser_before_waiting_for_new_response_range() {
 #[tokio::test]
 async fn response_refresh_deadline_and_cancellation_detach_only_the_waiter() {
     for cancel in [false, true] {
-        let (driver, client, read, container, fetches) = setup_stale_parent_topology(false).await;
-        client.unrelated_range_split.store(true, Ordering::SeqCst);
+        let (driver, client, read, fetches) =
+            setup_served_range(false, CosmosStatus::new(StatusCode::Ok), "2", "2").await;
+        let container = read.container().unwrap().clone();
         *client.response_token.lock().unwrap() = Some("2:1#1000#1=999".into());
         let release = hold_topology_response(&client);
         let mut opts = session_options(true);
         opts.end_to_end_latency_policy = Some(EndToEndOperationLatencyPolicy::new(
             Duration::from_millis(250),
         ));
-        let mut request = Box::pin(driver.execute_singleton_operation(read.clone(), opts));
+        let mut request = Box::pin(
+            driver
+                .execute_singleton_operation(read.clone().with_session_token(SPLIT_PROGRESS), opts),
+        );
         tokio::time::timeout(Duration::from_secs(2), async {
             while client.range_requests.load(Ordering::SeqCst) == fetches {
                 assert!(futures::poll!(&mut request).is_pending());
@@ -3607,6 +3755,7 @@ async fn response_refresh_deadline_and_cancellation_detach_only_the_waiter() {
             "2:1#1000#1=999"
         );
         let completion = driver.pk_range_cache.pending_fill(&container).unwrap();
+        assert_eq!(client.item_requests.load(Ordering::SeqCst), 1);
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(2), completion)
             .await
