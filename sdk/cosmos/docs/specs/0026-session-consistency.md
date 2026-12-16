@@ -373,10 +373,10 @@ and requests are *per region*. Three interactions follow:
   range different from the scoped caller token. Even with capture disabled,
   refresh once and re-evaluate the original compound against the original
   request. Retry once only if the refreshed map confirms the reported target
-  and yields a safe barrier that the response token doesn't already satisfy.
-  Compare the serving range's returned progress, not the cache. The range
-  header never overrides routing. Both
-  signals share the same fill; transport retries preserve their prepared token.
+  and the original compound supplies a safe barrier. The response token can
+  advance the cache but never replaces or suppresses the retry. The range
+  header never overrides routing. Both signals share the same fill;
+  transport retries preserve their prepared token.
   A change feed starting at `Now` keeps its first checkpoint without replay.
   `404/1002` and `410` retain their existing recovery paths.
 - **Region progress inside the token.** V2 tokens carry per-region LSNs, so a

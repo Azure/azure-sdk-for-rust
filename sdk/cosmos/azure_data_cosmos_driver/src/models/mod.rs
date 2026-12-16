@@ -851,32 +851,18 @@ impl AsRef<str> for OperationType {
 ///
 /// Tokens require effective Session consistency and a read, batch, or multi-write request.
 /// Otherwise, they are stripped without session-related metadata loading.
-/// Caller-supplied single tokens, bare or range-prefixed, pass through unchanged on both gateways
-/// without parsing, validation, range matching, session-only topology loading, or fallback.
-/// Both gateways scope compound (comma-separated) tokens to the target
+/// Both gateways scope range-prefixed tokens, whether single or compound, to the target
 /// partition and its known parents. Invalid unrelated segments do not suppress valid target progress.
 /// Whitespace around range IDs and values is ignored.
-/// Duplicate selected ranges of the same kind are merged. If a selected value is
-/// malformed or the selection mixes simple and vector values, the driver omits
-/// the entire token without substituting cached progress.
-///
-/// If the driver can't load the initial partition map for a caller-supplied compound
-/// token, it returns an error without sending the data request. If a later refresh
-/// fails, the driver uses the last map to select valid target or parent progress.
-/// Retries and hedges share one request-side lookup or refresh per page and fan-out partition request.
-/// Automatic cached progress is always scoped, even when it contains only one range.
-/// If the driver can't safely select progress, it omits the token and records a
-/// diagnostic without changing the configured consistency or read strategy.
-///
-/// If a captured response token names an unknown range in an initialized partition map,
-/// the driver waits for a refresh before returning. Refresh failure preserves the response.
-///
-/// If a replay-safe read with a scoped caller token reports a different serving range, the
-/// driver checks the refreshed map. When the map confirms the new target and
-/// the original compound token can be scoped to it, the driver retries once
-/// unless the response token already proves the required progress for that range.
-/// A retry can incur an additional request charge even with capture disabled.
-/// A change feed starting from `Now` keeps its first checkpoint instead of retrying.
+/// The target lineage is selected before its values are validated. Topology is loaded
+/// or refreshed only when the target is unresolved or its lineage has no progress.
+/// Unrelated or unknown range IDs do not block usable progress. One lookup or refresh is allowed per page and
+/// fan-out partition request, shared by retries and hedges.
+/// Unresolved or ambiguous progress, including after a topology-loading failure,
+/// is omitted with a structured fallback diagnostic. Session reads then use Eventual.
+/// Transport retries preserve that attempt's token and consistency decision.
+/// Cancellation and exhausted end-to-end deadlines still fail the operation.
+/// Single range-local values without a range ID are passed through without loading topology.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionToken(Cow<'static, str>);
 

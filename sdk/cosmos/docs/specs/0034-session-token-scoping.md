@@ -16,13 +16,6 @@ Gateway V2. It does not change account consistency, service validation,
 or the protocol for retrying a `404/1002`. Single caller tokens are opaque:
 passing one through does not mean the service will accept it.
 
-In 1.1.1, even a single range-prefixed token could trigger a lookup. A failed
-lookup, duplicate selected ID, malformed selected value, or mix of selected
-token kinds could cause the driver to drop the token and switch a Session read
-to Eventual. The rules below distinguish invalid caller input from missing
-progress. Neither omission nor refresh failure changes the configured consistency
-or read strategy.
-
 ## Request selection and outcomes
 
 An eligible request uses effective Session consistency and is a read, a batch,
@@ -33,7 +26,7 @@ automatic capture is disabled.
 | Input on an eligible request | Preparation and wire result |
 | --- | --- |
 | Explicit, no comma | Forward unchanged. A bare value, `0:100`, `9:bad`, and a token naming another range take the same path. No parsing, session-only lookup, or fallback. V2 omits empty strings during encoding. |
-| Explicit, contains a comma | Resolve the target from an explicit physical range, a complete logical key, or a range learned on an attempt. Select target and recorded parent IDs before parsing values. |
+| Explicit, contains a comma (even a trailing comma) | Resolve the target from an explicit physical range, a complete logical key, or a range learned on an attempt. Select target and recorded parent IDs before parsing values. |
 | Explicit compound, no partition map yet (bootstrap) | Load the initial map before data dispatch. Propagate the metadata error. If the lookup finishes without a usable map after bounded recovery, return `503/20305` (`ClientTopologyResolutionFailed`). Neither failure sends a data request. |
 | Explicit compound, refresh of an existing map fails | Keep the last usable map. Send safely scoped target or parent progress if available; otherwise omit the token and record a fallback diagnostic. A retry can use a target learned from the previous response. |
 | Selected values are valid and all simple or all vector | Merge them, including repeated IDs. Emit one token labeled with the **target** ID. Parent-only progress is usable without a forced refresh. |
@@ -102,25 +95,25 @@ the original caller token; transport retries within an attempt reuse its prepare
    matching the serving ID and a valid token from the **original compound**
    scoped to that target and its parents. Do not replay without a barrier,
    substitute captured progress, or retry with an unchanged scope.
-5. Keep the first result if its session token proves the serving range already
-   meets the corrected barrier. Compare only this response, never cached or
-   merged progress. Simple LSNs must meet or exceed the required LSN. For
-   equal vector versions, require the same region set and no regression in
-   global or regional LSNs. A newer topology can change the region set and
-   global LSN, but progress in shared regions must not regress.
-6. Otherwise, including for absent, malformed, wrong-range, older, or
-   incomparable evidence, retry once per pipeline invocation without a fresh hedge or
-   deadline. The corrected attempt can incur additional RUs. The same operation
-   diagnostics retain both requests and their charges. Normal transport and
+5. Retry once with the corrected caller token, without a fresh hedge or
+   deadline. The response token is for capture and cache refresh only. It
+   neither supplies the retry value nor suppresses the retry, even if it
+   reports more progress than the caller requested. The corrected attempt
+   can incur additional RUs. The same operation diagnostics retain both
+   requests and their charges. Normal transport and
    regional recovery still apply; this correction does not consume the
    `404/1002` retry budget. A second mismatch cannot trigger another correction.
 
-For example, `0:1#14,3:1#40` scopes to `0:1#14` on a stale map. If range `2`
-served the read and the map now places the key in `2` with parent `0`, the
-retry sends `2:1#14`. The ID is part of the barrier; the LSN need not increase.
-If the caller also supplied `2:1#25`, the retry instead sends `2:1#25`.
-In that case, a response of `2:1#20` still needs the retry, but `2:1#25`
-or `2:1#30` avoids the extra read. Both paths repair the map.
+For example, the caller supplies `0:1#24,1:1#26`. The stale map places the
+key in parent `0`, so the first request sends only `0:1#24`. The response
+reports serving range `1` and token `1:1#30`. Once the refreshed map confirms
+that child `1` serves the key and has parent `0`, the driver retries once
+with `1:1#26`, not `1:1#30`. With capture enabled, the cache retains `1:1#30`
+even if the retry returns `1:1#26`. With capture disabled, the driver sends
+the same two requests without updating session progress.
+
+If the caller supplied only parent progress for that lineage, the driver
+relabels it for the child. For example, `0:1#24,3:1#40` retries with `1:1#24`.
 
 ### Omission and diagnostics
 
@@ -145,13 +138,6 @@ ID before capture. For the mismatch check, V1 reads the actual
 `x-ms-documentdb-partitionkeyrangeid` response header. V2 uses the separate
 RNTBD response range field, not the reconstructed token. Whether a service
 returns this evidence for any particular request is not guaranteed.
-
-| Aspect | Rust | [Java gateway proposal](https://github.com/Azure/azure-sdk-for-java/pull/51626) |
-| --- | --- | --- |
-| Compound input | Comma selects scoping, including a trailing comma. No comma means opaque passthrough. | Recognizes comma and semicolon separators. |
-| Parsing | Validates only selected values. Omits the token for malformed or mixed selected values and ignores malformed unrelated progress. | Validates every segment up front, even after a match. Its gateway design specifies vector parsing; do not infer a mixed-kind HTTP mapping from it. |
-| Duplicates and vector merge | Merges same-kind target and parent duplicates. Equal-version region sets can be combined. | Also merges selected duplicates, but documents an error for incompatible same-version region sets. |
-| Stale map | Usable parent progress suffices on the first attempt. Unknown response progress triggers inline capture repair. A serving-range mismatch can trigger one map-confirmed retry of an explicit compound read. | Requires an exact target match on the first pass, refreshes on a miss, then considers parents. Metadata errors and valid no-match have distinct outcomes. |
 
 Compute's explicit-token helper parses each segment, then merges only target and
 known parent segments (including duplicates). Malformed values fail parsing;
