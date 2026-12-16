@@ -5542,6 +5542,8 @@ mod tests {
         resolve_session_token_for_attempt, AttemptSessionToken, OperationOverrides,
         TransportRequestContext,
     };
+    #[cfg(feature = "fault_injection")]
+    use crate::options::Region;
     use crate::{
         diagnostics::ExecutionContext,
         driver::{
@@ -5559,7 +5561,7 @@ mod tests {
             DefaultConsistencyLevel, EffectivePartitionKey, FeedRange, ItemReference, PartitionKey,
             PartitionKeyDefinition, PartitionKeyValue, SessionToken, SystemProperties,
         },
-        options::{PriorityLevel, ReadConsistencyStrategy, Region, ResolvedThroughputControl},
+        options::{PriorityLevel, ReadConsistencyStrategy, ResolvedThroughputControl},
         pipeline::transport::{
             cosmos_transport_client::HttpRequest, types::TransportMode,
             wrap_request_for_gateway_v2, EndpointKey, GatewayV2Headers,
