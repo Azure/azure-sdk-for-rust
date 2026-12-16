@@ -25,7 +25,7 @@ impl ConfigurationClient {
     pub async fn check_snapshot(&self, name: &str, options: Option<ConfigurationClientCheckSnapshotOptions<'_>>) -> Result<Response<ConfigurationClientCheckSnapshotResult, NoFormat>>;
     pub async fn check_snapshots(&self, options: Option<ConfigurationClientCheckSnapshotsOptions<'_>>) -> Result<Response<ConfigurationClientCheckSnapshotsResult, NoFormat>>;
     pub async fn create_read_only_lock(&self, key: &str, options: Option<ConfigurationClientCreateReadOnlyLockOptions<'_>>) -> Result<Response<ConfigurationSetting>>;
-    pub async fn delete_configuration_setting(&self, key: &str, options: Option<ConfigurationClientDeleteConfigurationSettingOptions<'_>>) -> Result<Response<ConfigurationSetting>>;
+    pub async fn delete_configuration_setting(&self, key: &str, options: Option<ConfigurationClientDeleteConfigurationSettingOptions<'_>>) -> Result<ConfigurationClientDeleteConfigurationSettingResult>;
     pub async fn delete_read_only_lock(&self, key: &str, options: Option<ConfigurationClientDeleteReadOnlyLockOptions<'_>>) -> Result<Response<ConfigurationSetting>>;
     pub fn endpoint(&self) -> &Url;
     pub async fn get_configuration_setting(&self, key: &str, options: Option<ConfigurationClientGetConfigurationSettingOptions<'_>>) -> Result<Response<ConfigurationSetting>>;
@@ -61,7 +61,7 @@ pub mod clients {
         pub async fn check_snapshot(&self, name: &str, options: Option<ConfigurationClientCheckSnapshotOptions<'_>>) -> Result<Response<ConfigurationClientCheckSnapshotResult, NoFormat>>;
         pub async fn check_snapshots(&self, options: Option<ConfigurationClientCheckSnapshotsOptions<'_>>) -> Result<Response<ConfigurationClientCheckSnapshotsResult, NoFormat>>;
         pub async fn create_read_only_lock(&self, key: &str, options: Option<ConfigurationClientCreateReadOnlyLockOptions<'_>>) -> Result<Response<ConfigurationSetting>>;
-        pub async fn delete_configuration_setting(&self, key: &str, options: Option<ConfigurationClientDeleteConfigurationSettingOptions<'_>>) -> Result<Response<ConfigurationSetting>>;
+        pub async fn delete_configuration_setting(&self, key: &str, options: Option<ConfigurationClientDeleteConfigurationSettingOptions<'_>>) -> Result<ConfigurationClientDeleteConfigurationSettingResult>;
         pub async fn delete_read_only_lock(&self, key: &str, options: Option<ConfigurationClientDeleteReadOnlyLockOptions<'_>>) -> Result<Response<ConfigurationSetting>>;
         pub fn endpoint(&self) -> &Url;
         pub async fn get_configuration_setting(&self, key: &str, options: Option<ConfigurationClientGetConfigurationSettingOptions<'_>>) -> Result<Response<ConfigurationSetting>>;
@@ -484,6 +484,20 @@ pub mod models {
         type Error = Error;
         fn try_from(value: SnapshotUpdateParameters) -> Result<Self>;
     }
+    #[non_exhaustive]
+    pub enum ConfigurationClientDeleteConfigurationSettingResult {
+        NoContent(azure_core::http::Response<(), azure_core::http::NoFormat>),
+        Ok(azure_core::http::Response<super::ConfigurationSetting>),
+    }
+    impl ConfigurationClientDeleteConfigurationSettingResult {
+        pub fn headers(&self) -> &Headers;
+        pub fn status(&self) -> StatusCode;
+    }
+    impl ConfigurationClientDeleteConfigurationSettingResultHeaders for super::ConfigurationClientDeleteConfigurationSettingResult {
+        fn content_type(&self) -> Result<Option<GetKeyValueResponseContentType>>;
+        fn etag_header(&self) -> Result<Option<Etag>>;
+        fn sync_token(&self) -> Result<Option<String>>;
+    }
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub enum ConfigurationSnapshotStatus {
         Archived,
@@ -879,6 +893,11 @@ pub mod models {
         fn sync_token(&self) -> Result<Option<String>>;
     }
     pub trait ConfigurationClientCheckSnapshotsResultHeaders: private::Sealed {
+        fn sync_token(&self) -> Result<Option<String>>;
+    }
+    pub trait ConfigurationClientDeleteConfigurationSettingResultHeaders: private::Sealed {
+        fn content_type(&self) -> Result<Option<GetKeyValueResponseContentType>>;
+        fn etag_header(&self) -> Result<Option<Etag>>;
         fn sync_token(&self) -> Result<Option<String>>;
     }
     pub trait ConfigurationSettingHeaders: private::Sealed {

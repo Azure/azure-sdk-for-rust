@@ -9,10 +9,11 @@ use super::{
     ConfigurationClientCheckConfigurationSettingsResult, ConfigurationClientCheckKeysResult,
     ConfigurationClientCheckLabelsResult, ConfigurationClientCheckRevisionsResult,
     ConfigurationClientCheckSnapshotResult, ConfigurationClientCheckSnapshotsResult,
-    ConfigurationSetting, ConfigurationSettingListResult, ConfigurationSnapshot,
-    GetKeyValueResponseContentType, GetKeyValuesResponseContentType, GetKeysResponseContentType,
-    GetLabelsResponseContentType, GetSnapshotResponseContentType, GetSnapshotsResponseContentType,
-    KeyListResult, SettingLabelListResult, SnapshotListResult,
+    ConfigurationClientDeleteConfigurationSettingResult, ConfigurationSetting,
+    ConfigurationSettingListResult, ConfigurationSnapshot, GetKeyValueResponseContentType,
+    GetKeyValuesResponseContentType, GetKeysResponseContentType, GetLabelsResponseContentType,
+    GetSnapshotResponseContentType, GetSnapshotsResponseContentType, KeyListResult,
+    SettingLabelListResult, SnapshotListResult,
 };
 use azure_core::{
     http::{
@@ -336,9 +337,55 @@ impl ConfigurationClientCheckSnapshotsResultHeaders
     }
 }
 
+/// Provides access to typed response headers for [`ConfigurationClient::delete_configuration_setting()`](crate::generated::clients::ConfigurationClient::delete_configuration_setting())
+///
+/// # Examples
+///
+/// ```no_run
+/// use azure_core::{Result, http::StatusCode};
+/// use azure_data_appconfiguration::models::{ConfigurationClientDeleteConfigurationSettingResult, ConfigurationClientDeleteConfigurationSettingResultHeaders};
+/// async fn example() -> Result<()> {
+///     let response: ConfigurationClientDeleteConfigurationSettingResult = unimplemented!();
+///     // Access response headers
+///     if let Some(content_type) = response.content_type()? {
+///         println!("content-type: {:?}", content_type);
+///     }
+///     if let Some(etag_header) = response.etag_header()? {
+///         println!("etag: {:?}", etag_header);
+///     }
+///     if let Some(sync_token) = response.sync_token()? {
+///         println!("sync-token: {:?}", sync_token);
+///     }
+///     Ok(())
+/// }
+/// ```
+pub trait ConfigurationClientDeleteConfigurationSettingResultHeaders: private::Sealed {
+    fn content_type(&self) -> Result<Option<GetKeyValueResponseContentType>>;
+    fn etag_header(&self) -> Result<Option<Etag>>;
+    fn sync_token(&self) -> Result<Option<String>>;
+}
+
+impl ConfigurationClientDeleteConfigurationSettingResultHeaders
+    for ConfigurationClientDeleteConfigurationSettingResult
+{
+    /// Content-Type header
+    fn content_type(&self) -> Result<Option<GetKeyValueResponseContentType>> {
+        Headers::get_optional_as(self.headers(), &CONTENT_TYPE)
+    }
+
+    /// A value representing the current state of the resource.
+    fn etag_header(&self) -> Result<Option<Etag>> {
+        Headers::get_optional_as(self.headers(), &ETAG)
+    }
+
+    /// Used to guarantee real-time consistency between requests.
+    fn sync_token(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &SYNC_TOKEN)
+    }
+}
+
 /// Provides access to typed response headers for the following methods:
 /// * [`ConfigurationClient::create_read_only_lock()`](crate::generated::clients::ConfigurationClient::create_read_only_lock())
-/// * [`ConfigurationClient::delete_configuration_setting()`](crate::generated::clients::ConfigurationClient::delete_configuration_setting())
 /// * [`ConfigurationClient::delete_read_only_lock()`](crate::generated::clients::ConfigurationClient::delete_read_only_lock())
 /// * [`ConfigurationClient::get_configuration_setting()`](crate::generated::clients::ConfigurationClient::get_configuration_setting())
 /// * [`ConfigurationClient::set_configuration_setting()`](crate::generated::clients::ConfigurationClient::set_configuration_setting())
@@ -550,13 +597,15 @@ mod private {
         ConfigurationClientCheckConfigurationSettingsResult, ConfigurationClientCheckKeysResult,
         ConfigurationClientCheckLabelsResult, ConfigurationClientCheckRevisionsResult,
         ConfigurationClientCheckSnapshotResult, ConfigurationClientCheckSnapshotsResult,
-        ConfigurationSetting, ConfigurationSettingListResult, ConfigurationSnapshot, KeyListResult,
+        ConfigurationClientDeleteConfigurationSettingResult, ConfigurationSetting,
+        ConfigurationSettingListResult, ConfigurationSnapshot, KeyListResult,
         SettingLabelListResult, SnapshotListResult,
     };
     use azure_core::http::{NoFormat, Response};
 
     pub trait Sealed {}
 
+    impl Sealed for ConfigurationClientDeleteConfigurationSettingResult {}
     impl Sealed for Response<ConfigurationClientBeginCreateSnapshotOperationStatus> {}
     impl Sealed for Response<ConfigurationClientCheckConfigurationSettingResult, NoFormat> {}
     impl Sealed for Response<ConfigurationClientCheckConfigurationSettingsResult, NoFormat> {}

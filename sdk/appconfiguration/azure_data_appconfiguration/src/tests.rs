@@ -3,6 +3,7 @@
 
 use super::{
     models::{
+        ConfigurationClientDeleteConfigurationSettingResult,
         ConfigurationClientGetConfigurationSettingOptions,
         ConfigurationClientListConfigurationSettingsOptions,
         ConfigurationClientSetConfigurationSettingOptions, ConfigurationSetting,
@@ -73,6 +74,34 @@ fn client(handler: fn(&Request) -> Result<AsyncRawResponse>) -> Result<Configura
 
 fn response(body: &'static [u8]) -> AsyncRawResponse {
     AsyncRawResponse::from_bytes(StatusCode::Ok, Headers::new(), Bytes::from_static(body))
+}
+
+#[tokio::test]
+async fn delete_setting_response_shapes() -> Result<()> {
+    let client = client(|request| {
+        assert_eq!(request.method(), Method::Delete);
+        match request.url().path() {
+            "/kv/existing" => Ok(response(br#"{"key":"existing","value":"deleted"}"#)),
+            "/kv/missing" => Ok(AsyncRawResponse::from_bytes(
+                StatusCode::NoContent,
+                Headers::new(),
+                Bytes::new(),
+            )),
+            _ => panic!("unexpected setting key"),
+        }
+    })?;
+    let ConfigurationClientDeleteConfigurationSettingResult::Ok(response) = client
+        .delete_configuration_setting("existing", None)
+        .await?
+    else {
+        panic!("expected the deleted setting");
+    };
+    assert_eq!(response.into_model()?.value.as_deref(), Some("deleted"));
+    assert!(matches!(
+        client.delete_configuration_setting("missing", None).await?,
+        ConfigurationClientDeleteConfigurationSettingResult::NoContent(_)
+    ));
+    Ok(())
 }
 
 #[test]

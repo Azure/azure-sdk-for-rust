@@ -16,6 +16,7 @@ use crate::generated::models::{
     ConfigurationClientCheckSnapshotResult, ConfigurationClientCheckSnapshotsOptions,
     ConfigurationClientCheckSnapshotsResult, ConfigurationClientCreateReadOnlyLockOptions,
     ConfigurationClientDeleteConfigurationSettingOptions,
+    ConfigurationClientDeleteConfigurationSettingResult,
     ConfigurationClientDeleteReadOnlyLockOptions,
     ConfigurationClientGetConfigurationSettingOptions,
     ConfigurationClientGetOperationDetailsOptions, ConfigurationClientGetSnapshotOptions,
@@ -24,22 +25,19 @@ use crate::generated::models::{
     ConfigurationClientListSnapshotsOptions, ConfigurationClientSetConfigurationSettingOptions,
     ConfigurationClientUpdateSnapshotStatusOptions, ConfigurationSetting,
     ConfigurationSettingListResult, ConfigurationSnapshot, CreateSnapshotRequestContentType,
-    KeyListResult, OperationDetails, SetConfigurationSettingRequestContentType,
+    KeyListResult, OperationDetails, OperationState, SetConfigurationSettingRequestContentType,
     SettingLabelListResult, SnapshotListResult, SnapshotUpdateParameters,
     UpdateSnapshotRequestContentType,
 };
 use azure_core::{
     credentials::TokenCredential,
-    error::CheckSuccessOptions,
+    error::{CheckSuccessOptions, Error, ErrorKind},
     fmt::SafeDebug,
     http::{
         headers::{HeaderName, RETRY_AFTER, RETRY_AFTER_MS, X_MS_RETRY_AFTER_MS},
         pager::{PagerContinuation, PagerResult, PagerState},
         policies::{auth::BearerTokenAuthorizationPolicy, Policy},
-        poller::{
-            get_retry_after, PollerContinuation, PollerResult, PollerState, PollerStatus,
-            StatusMonitor,
-        },
+        poller::{get_retry_after, PollerContinuation, PollerResult, PollerState, PollerStatus},
         ClientOptions, Method, NoFormat, Pager, Pipeline, PipelineSendOptions, Poller, RawResponse,
         Request, RequestContent, Response, Url, UrlExt,
     },
@@ -55,7 +53,7 @@ pub struct ConfigurationClient {
     pub(crate) pipeline: Pipeline,
 }
 
-/// Options used when creating a [`ConfigurationClient`](ConfigurationClient)
+/// Options used when creating a [`ConfigurationClient`]
 #[derive(Clone, SafeDebug)]
 pub struct ConfigurationClientOptions {
     /// The API version to use for this operation.
@@ -65,7 +63,7 @@ pub struct ConfigurationClientOptions {
 }
 
 impl ConfigurationClient {
-    /// Creates a new ConfigurationClient, using Entra ID authentication.
+    /// Creates a new [`ConfigurationClient`], using Entra ID authentication.
     ///
     /// # Arguments
     ///
@@ -87,10 +85,10 @@ impl ConfigurationClient {
                 format!("{endpoint} must use http(s)"),
             ));
         }
-        let auth_policy: Arc<dyn Policy> = Arc::new(BearerTokenAuthorizationPolicy::new(
-            credential,
-            vec!["https://azconfig.io/.default"],
-        ));
+        let auth_policy: Arc<dyn Policy> = Arc::new(
+            BearerTokenAuthorizationPolicy::new(credential, vec!["https://azconfig.io/.default"])
+                .with_options((&options.client_options).into()),
+        );
         Ok(Self {
             endpoint,
             api_version: options.api_version,
@@ -105,7 +103,7 @@ impl ConfigurationClient {
         })
     }
 
-    /// Returns the Url associated with this client.
+    /// Returns the [`Url`] associated with this client.
     pub fn endpoint(&self) -> &Url {
         &self.endpoint
     }
@@ -162,6 +160,11 @@ impl ConfigurationClient {
         options: Option<ConfigurationClientBeginCreateSnapshotOptions<'_>>,
     ) -> Result<Poller<ConfigurationClientBeginCreateSnapshotOperationStatus>> {
         let options = options.unwrap_or_default().into_owned();
+        // Reads operation status without decoding unrelated response fields.
+        #[derive(serde::Deserialize)]
+        struct ConfigurationClientBeginCreateSnapshotMonitor {
+            status: Option<OperationState>,
+        }
         let pipeline = self.pipeline.clone();
         let mut url = self.endpoint.clone();
         let mut path = String::from("/snapshots/{name}");
@@ -173,6 +176,7 @@ impl ConfigurationClient {
         let api_version = self.api_version.clone();
         Ok(Poller::new(
             move |poller_state: PollerState, poller_options| {
+                let is_initial = matches!(&poller_state, PollerState::Initial);
                 let (mut request, continuation) = match poller_state {
                     PollerState::More(continuation) => {
                         let (mut next_link, final_link) = match continuation {
@@ -236,9 +240,46 @@ impl ConfigurationClient {
                         )
                         .await?;
                     let (status, headers, body) = rsp.deconstruct();
-                    let continuation = if let Some(operation_location) =
-                        headers.get_optional_string(&HeaderName::from_static("operation-location"))
-                    {
+                    let retry_after = get_retry_after(
+                        &headers,
+                        &[X_MS_RETRY_AFTER_MS, RETRY_AFTER_MS, RETRY_AFTER],
+                        &poller_options,
+                    );
+                    let poller_status = {
+                        if is_initial {
+                            if status == azure_core::http::StatusCode::Accepted
+                                || headers
+                                    .get_optional_string(&HeaderName::from_static(
+                                        "operation-location",
+                                    ))
+                                    .is_some()
+                            {
+                                PollerStatus::InProgress
+                            } else {
+                                PollerStatus::Succeeded
+                            }
+                        } else {
+                            let res: ConfigurationClientBeginCreateSnapshotMonitor =
+                                body.json().map_err(|error| {
+                                    Error::with_error(
+                                        ErrorKind::DataConversion,
+                                        error,
+                                        "invalid long-running operation status monitor",
+                                    )
+                                })?;
+                            match &res.status { Some(v) => PollerStatus::from(v.as_ref()), None => return Err(Error::with_message(ErrorKind::DataConversion, "long-running operation status monitor is missing an operation status")) }
+                        }
+                    };
+                    let continuation = if let Some(operation_location) = headers
+                        .get_optional_string(&HeaderName::from_static("operation-location"))
+                        .filter(|_| {
+                            !matches!(
+                                &poller_status,
+                                PollerStatus::Succeeded
+                                    | PollerStatus::Failed
+                                    | PollerStatus::Canceled
+                            )
+                        }) {
                         let next_link = Url::parse(&operation_location)?;
                         match continuation {
                             PollerContinuation::Links { final_link, .. } => {
@@ -254,20 +295,8 @@ impl ConfigurationClient {
                     } else {
                         continuation
                     };
-                    let retry_after = get_retry_after(
-                        &headers,
-                        &[X_MS_RETRY_AFTER_MS, RETRY_AFTER_MS, RETRY_AFTER],
-                        &poller_options,
-                    );
-                    let res: ConfigurationClientBeginCreateSnapshotOperationStatus =
-                        json::from_json(&body)?;
                     let rsp = RawResponse::from_bytes(status, headers, body).into();
-                    Ok(match res.status() {
-                        PollerStatus::InProgress => PollerResult::InProgress {
-                            response: rsp,
-                            retry_after,
-                            continuation,
-                        },
+                    Ok(match poller_status {
                         PollerStatus::Succeeded => PollerResult::Succeeded {
                             response: rsp,
                             target: Box::new(move || {
@@ -282,7 +311,14 @@ impl ConfigurationClient {
                                 })
                             }),
                         },
-                        _ => PollerResult::Done { response: rsp },
+                        PollerStatus::Failed | PollerStatus::Canceled => {
+                            PollerResult::Done { response: rsp }
+                        }
+                        _ => PollerResult::InProgress {
+                            response: rsp,
+                            retry_after,
+                            continuation,
+                        },
                     })
                 })
             },
@@ -995,14 +1031,14 @@ impl ConfigurationClient {
     ///
     /// ## Response Headers
     ///
-    /// The returned [`Response`](azure_core::http::Response) implements the [`ConfigurationSettingHeaders`] trait, which provides
+    /// The returned [`ConfigurationClientDeleteConfigurationSettingResult`](crate::generated::models::ConfigurationClientDeleteConfigurationSettingResult) implements the [`ConfigurationClientDeleteConfigurationSettingResultHeaders`] trait, which provides
     /// access to response headers. For example:
     ///
     /// ```no_run
-    /// use azure_core::{Result, http::Response};
-    /// use azure_data_appconfiguration::models::{ConfigurationSetting, ConfigurationSettingHeaders};
+    /// use azure_core::{Result, http::StatusCode};
+    /// use azure_data_appconfiguration::models::{ConfigurationClientDeleteConfigurationSettingResult, ConfigurationClientDeleteConfigurationSettingResultHeaders};
     /// async fn example() -> Result<()> {
-    ///     let response: Response<ConfigurationSetting> = unimplemented!();
+    ///     let response: ConfigurationClientDeleteConfigurationSettingResult = unimplemented!();
     ///     // Access response headers
     ///     if let Some(content_type) = response.content_type()? {
     ///         println!("content-type: {:?}", content_type);
@@ -1018,17 +1054,17 @@ impl ConfigurationClient {
     /// ```
     ///
     /// ### Available headers
-    /// * [`content_type`()](crate::generated::models::ConfigurationSettingHeaders::content_type) - content-type
-    /// * [`etag_header`()](crate::generated::models::ConfigurationSettingHeaders::etag_header) - etag
-    /// * [`sync_token`()](crate::generated::models::ConfigurationSettingHeaders::sync_token) - sync-token
+    /// * [`content_type`()](crate::generated::models::ConfigurationClientDeleteConfigurationSettingResultHeaders::content_type) - content-type
+    /// * [`etag_header`()](crate::generated::models::ConfigurationClientDeleteConfigurationSettingResultHeaders::etag_header) - etag
+    /// * [`sync_token`()](crate::generated::models::ConfigurationClientDeleteConfigurationSettingResultHeaders::sync_token) - sync-token
     ///
-    /// [`ConfigurationSettingHeaders`]: crate::generated::models::ConfigurationSettingHeaders
+    /// [`ConfigurationClientDeleteConfigurationSettingResultHeaders`]: crate::generated::models::ConfigurationClientDeleteConfigurationSettingResultHeaders
     #[tracing::function("AzureAppConfiguration.deleteKeyValue")]
     pub async fn delete_configuration_setting(
         &self,
         key: &str,
         options: Option<ConfigurationClientDeleteConfigurationSettingOptions<'_>>,
-    ) -> Result<Response<ConfigurationSetting>> {
+    ) -> Result<ConfigurationClientDeleteConfigurationSettingResult> {
         if key.is_empty() {
             return Err(azure_core::Error::with_message(
                 azure_core::error::ErrorKind::Other,
@@ -1071,7 +1107,11 @@ impl ConfigurationClient {
                 }),
             )
             .await?;
-        Ok(rsp.into())
+        Ok(match u16::from(rsp.status()) {
+            204 => ConfigurationClientDeleteConfigurationSettingResult::NoContent(rsp.into()),
+            200 => ConfigurationClientDeleteConfigurationSettingResult::Ok(rsp.into()),
+            _ => unreachable!("pipeline accepted a success status not described by the operation"),
+        })
     }
 
     /// Unlocks a key-value.

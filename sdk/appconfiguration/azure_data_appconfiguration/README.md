@@ -89,8 +89,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   operation option for consistency across requests. The client doesn't
   automatically track sync tokens.
 - Snapshots preserve an immutable set of settings selected by filters.
-  Snapshot creation currently has a generated poller limitation; see the crate's
-  [snapshot testing limitation](CONTRIBUTING.md#snapshot-testing-limitation).
 
 The default API version is `2026-04-01`. Set
 `ConfigurationClientOptions::api_version` to override it.

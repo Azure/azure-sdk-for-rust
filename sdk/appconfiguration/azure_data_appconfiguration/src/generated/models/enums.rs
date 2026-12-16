@@ -18,7 +18,7 @@ pub enum ConfigurationSnapshotStatus {
     /// Ready
     Ready,
 
-    /// Any other value not defined in `ConfigurationSnapshotStatus`.
+    /// Any other value not defined in [`ConfigurationSnapshotStatus`].
     UnknownValue(String),
 }
 
@@ -89,7 +89,7 @@ pub enum OperationState {
     /// The operation has completed successfully.
     Succeeded,
 
-    /// Any other value not defined in `OperationState`.
+    /// Any other value not defined in [`OperationState`].
     UnknownValue(String),
 }
 
@@ -145,7 +145,7 @@ pub enum SettingFields {
     /// Value field.
     Value,
 
-    /// Any other value not defined in `SettingFields`.
+    /// Any other value not defined in [`SettingFields`].
     UnknownValue(String),
 }
 
@@ -155,7 +155,7 @@ pub enum SettingLabelFields {
     /// Name field.
     Name,
 
-    /// Any other value not defined in `SettingLabelFields`.
+    /// Any other value not defined in [`SettingLabelFields`].
     UnknownValue(String),
 }
 
@@ -168,7 +168,7 @@ pub enum SnapshotComposition {
     /// The 'key_label' composition type.
     KeyLabel,
 
-    /// Any other value not defined in `SnapshotComposition`.
+    /// Any other value not defined in [`SnapshotComposition`].
     UnknownValue(String),
 }
 
@@ -211,7 +211,7 @@ pub enum SnapshotFields {
     /// Tags field.
     Tags,
 
-    /// Any other value not defined in `SnapshotFields`.
+    /// Any other value not defined in [`SnapshotFields`].
     UnknownValue(String),
 }
 

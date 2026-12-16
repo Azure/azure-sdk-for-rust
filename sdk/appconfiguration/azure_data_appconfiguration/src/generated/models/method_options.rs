@@ -23,7 +23,7 @@ pub struct ConfigurationClientBeginCreateSnapshotOptions<'a> {
 }
 
 impl ConfigurationClientBeginCreateSnapshotOptions<'_> {
-    /// Transforms this [`ConfigurationClientBeginCreateSnapshotOptions`] into a new `ConfigurationClientBeginCreateSnapshotOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`ConfigurationClientBeginCreateSnapshotOptions`] into a new [`ConfigurationClientBeginCreateSnapshotOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> ConfigurationClientBeginCreateSnapshotOptions<'static> {
         ConfigurationClientBeginCreateSnapshotOptions {
             method_options: PollerOptions {
@@ -387,7 +387,7 @@ pub struct ConfigurationClientListConfigurationSettingsOptions<'a> {
 }
 
 impl ConfigurationClientListConfigurationSettingsOptions<'_> {
-    /// Transforms this [`ConfigurationClientListConfigurationSettingsOptions`] into a new `ConfigurationClientListConfigurationSettingsOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`ConfigurationClientListConfigurationSettingsOptions`] into a new [`ConfigurationClientListConfigurationSettingsOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> ConfigurationClientListConfigurationSettingsOptions<'static> {
         ConfigurationClientListConfigurationSettingsOptions {
             accept_datetime: self.accept_datetime,
@@ -430,7 +430,7 @@ pub struct ConfigurationClientListKeysOptions<'a> {
 }
 
 impl ConfigurationClientListKeysOptions<'_> {
-    /// Transforms this [`ConfigurationClientListKeysOptions`] into a new `ConfigurationClientListKeysOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`ConfigurationClientListKeysOptions`] into a new [`ConfigurationClientListKeysOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> ConfigurationClientListKeysOptions<'static> {
         ConfigurationClientListKeysOptions {
             accept_datetime: self.accept_datetime,
@@ -470,7 +470,7 @@ pub struct ConfigurationClientListLabelsOptions<'a> {
 }
 
 impl ConfigurationClientListLabelsOptions<'_> {
-    /// Transforms this [`ConfigurationClientListLabelsOptions`] into a new `ConfigurationClientListLabelsOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`ConfigurationClientListLabelsOptions`] into a new [`ConfigurationClientListLabelsOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> ConfigurationClientListLabelsOptions<'static> {
         ConfigurationClientListLabelsOptions {
             accept_datetime: self.accept_datetime,
@@ -520,7 +520,7 @@ pub struct ConfigurationClientListRevisionsOptions<'a> {
 }
 
 impl ConfigurationClientListRevisionsOptions<'_> {
-    /// Transforms this [`ConfigurationClientListRevisionsOptions`] into a new `ConfigurationClientListRevisionsOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`ConfigurationClientListRevisionsOptions`] into a new [`ConfigurationClientListRevisionsOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> ConfigurationClientListRevisionsOptions<'static> {
         ConfigurationClientListRevisionsOptions {
             accept_datetime: self.accept_datetime,
@@ -562,7 +562,7 @@ pub struct ConfigurationClientListSnapshotsOptions<'a> {
 }
 
 impl ConfigurationClientListSnapshotsOptions<'_> {
-    /// Transforms this [`ConfigurationClientListSnapshotsOptions`] into a new `ConfigurationClientListSnapshotsOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`ConfigurationClientListSnapshotsOptions`] into a new [`ConfigurationClientListSnapshotsOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> ConfigurationClientListSnapshotsOptions<'static> {
         ConfigurationClientListSnapshotsOptions {
             after: self.after,

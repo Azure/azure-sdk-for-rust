@@ -6,6 +6,7 @@ use azure_core_test::{recorded, TestContext, SANITIZE_BODY_NAME};
 use azure_data_appconfiguration::{
     models::{
         ConfigurationClientDeleteConfigurationSettingOptions,
+        ConfigurationClientDeleteConfigurationSettingResult,
         ConfigurationClientGetConfigurationSettingOptions,
         ConfigurationClientListConfigurationSettingsOptions, ConfigurationClientListKeysOptions,
         ConfigurationClientListLabelsOptions, ConfigurationClientListRevisionsOptions,
@@ -115,7 +116,10 @@ async fn key_value_roundtrip(ctx: TestContext) -> Result<()> {
         )
         .await;
     let (created, fetched, updated) = result?;
-    let deleted = deleted?.into_model()?;
+    let ConfigurationClientDeleteConfigurationSettingResult::Ok(deleted) = deleted? else {
+        panic!("deleting an existing setting must return its value");
+    };
+    let deleted = deleted.into_model()?;
     assert_eq!(created.key.as_deref(), Some(key.as_str()));
     assert_eq!(fetched.value.as_deref(), Some("first"));
     assert_eq!(fetched.label.as_deref(), Some(label.as_str()));

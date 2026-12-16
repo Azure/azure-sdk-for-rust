@@ -79,6 +79,24 @@ in total and deletes only its own settings. It doesn't create Azure resources or
 modify role assignments. Use a dedicated test store; normal service charges and
 revision retention still apply.
 
+### Provision live-test resources
+
+`sdk/appconfiguration/test-resources.bicep` provisions one Standard App
+Configuration store with local authentication disabled and grants the test
+identity the App Configuration Data Owner role on that store. It outputs
+`AZURE_APPCONFIG_ENDPOINT` for the existing tests. No Key Vault resources are
+needed for the current scenarios.
+
+Use the repository's [test-resource provisioning workflow](https://github.com/Azure/azure-sdk-for-rust/blob/main/CONTRIBUTING.md)
+with service directory `appconfiguration`. Provisioning incurs service charges;
+allow role assignments to propagate before running tests.
+
+`sdk/appconfiguration/ci.yml` uses the shared Rust build, test, and release
+templates. Live tests are opt-in through `RunLiveTests` or a scheduled run and
+execute only in the internal Azure DevOps project. SDK engineering must register
+the service pipeline and configure its test subscription and identity before
+hosted live testing or releases can run.
+
 ### Record against an existing store
 
 Sign in with `az login`, then run from the SDK repository root:
@@ -113,19 +131,17 @@ test-proxy push -a sdk/appconfiguration/assets.json
 Commit the updated `assets.json` pointer with the tests. Recording files live in
 the SDK assets repository, not in this crate's source tree.
 
-### Snapshot testing limitation
+### Snapshot testing
 
-Snapshot lifecycle tests are blocked by the generated `begin_create_snapshot`
-poller. The service initially returns HTTP `201` with a snapshot whose status is
-`provisioning` and an `Operation-Location` header. The generated code interprets
-that initial body as an operation-status response and stops before defining its
-final result. Awaiting the poller fails instead of following the operation URL.
+`tests/snapshot_polling.rs` verifies that `begin_create_snapshot` follows the
+`Operation-Location` header when the initial snapshot status is `provisioning`,
+polls until the operation succeeds, and retrieves the final snapshot. These
+tests use an in-memory HTTP transport and don't require Azure resources or
+Test Proxy.
 
-The emitter needs to distinguish the initial resource response from subsequent
-operation-status responses before snapshot lifecycle coverage can be added.
-Don't edit `src/generated` to work around this limitation. Exploratory snapshot
-tests must archive their snapshots after provisioning completes; App
-Configuration doesn't support immediately deleting snapshots.
+Live snapshot lifecycle coverage isn't recorded yet. Live tests must archive
+their snapshots after provisioning completes; App Configuration doesn't support
+immediately deleting snapshots.
 
 ## Troubleshooting
 
