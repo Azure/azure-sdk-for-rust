@@ -3130,11 +3130,13 @@ async fn classic_session_progress_survives_an_overlapping_failed_topology_refres
     assert!(futures::poll!(refresh.as_mut()).is_pending());
     assert!(refresh_gate.lock().unwrap().is_none());
     write_release.send(()).unwrap();
-    assert!(futures::poll!(write.as_mut()).is_pending());
+    let response = tokio::time::timeout(Duration::from_secs(2), write)
+        .await
+        .expect("an ongoing metadata lookup must not hold the write")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::Created);
     refresh_release.send(()).unwrap();
-    let (response, old_snapshot) = tokio::join!(write, refresh);
-    assert_eq!(response.unwrap().status(), StatusCode::Created);
-    let old_snapshot = old_snapshot.unwrap().unwrap();
+    let old_snapshot = refresh.await.unwrap().unwrap();
     assert_eq!(old_snapshot.ranges()[0].id, "0");
     assert_eq!(
         driver
@@ -3208,6 +3210,14 @@ async fn classic_logical_reads_preserve_child_progress_after_stale_parent_routin
                         }
                     );
                 }
+                let repair = driver
+                    .pk_range_cache
+                    .wait_for_response_refresh(&container)
+                    .await;
+                assert_eq!(
+                    repair.is_err(),
+                    scenario == Scenario::SplitTopologyUnavailable
+                );
                 driver
                     .execute_plan(&mut retained_plan, Some(container.clone()), options.clone())
                     .await
@@ -3477,12 +3487,19 @@ async fn split_response_repairs_only_future_reads_when_capture_is_enabled() {
                 response.headers().session_token.as_ref().unwrap().as_str(),
                 "1:1#25"
             );
-            let ranges = cached_range_ids(&driver, read.container().unwrap()).await;
             if capture {
-                assert_eq!(ranges, ["1", "2"]);
+                driver
+                    .pk_range_cache
+                    .wait_for_response_refresh(read.container().unwrap())
+                    .await
+                    .unwrap();
             } else {
-                assert_eq!(ranges, ["0"]);
+                assert!(!driver
+                    .pk_range_cache
+                    .has_response_refresh(read.container().unwrap()));
             }
+            let ranges = cached_range_ids(&driver, read.container().unwrap()).await;
+            assert_eq!(ranges, if capture { vec!["1", "2"] } else { vec!["0"] });
 
             driver
                 .execute_singleton_operation(read, session_options(capture))
@@ -3563,6 +3580,12 @@ async fn response_refresh_failure_retains_the_response_and_captured_progress() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::Ok);
         assert_eq!(response.diagnostics_ref().requests().len(), 1);
+        let error = driver
+            .pk_range_cache
+            .wait_for_response_refresh(&container)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status().status_code(), StatusCode::BadRequest);
         assert_eq!(cached_range_ids(&driver, &container).await, ["0"]);
         assert_eq!(
             driver
@@ -3578,13 +3601,18 @@ async fn response_refresh_failure_retains_the_response_and_captured_progress() {
             .execute_singleton_operation(read, session_options(true))
             .await
             .unwrap();
+        driver
+            .pk_range_cache
+            .wait_for_response_refresh(&container)
+            .await
+            .unwrap();
         assert_eq!(cached_range_ids(&driver, &container).await, ["2", "3"]);
         assert_eq!(client.item_requests.load(Ordering::SeqCst), 2);
     }
 }
 
 #[tokio::test]
-async fn hedge_winner_drops_loser_before_waiting_for_new_response_range() {
+async fn hedge_winner_drops_loser_and_returns_before_routing_repair() {
     let (driver, client, read) = setup_with_session_token(
         account_properties(2, false, false),
         Scenario::TargetRangeSplit,
@@ -3737,6 +3765,7 @@ async fn response_capture_keeps_cold_maps_lazy_and_respects_capture_disable() {
                 capture
             );
             assert_eq!(client.range_requests.load(Ordering::SeqCst), before);
+            assert!(!driver.pk_range_cache.has_response_refresh(container));
             assert_eq!(
                 driver
                     .pk_range_cache
@@ -3767,12 +3796,18 @@ async fn known_offline_and_malformed_response_ranges_do_not_refresh() {
                 .execute_singleton_operation(read.clone(), session_options(true))
                 .await
                 .unwrap();
+            assert!(!driver.pk_range_cache.has_response_refresh(&container));
         }
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
         // Unknown 2 is below the known offline 3; membership, not a numeric maximum, controls refresh.
         *client.response_token.lock().unwrap() = Some("2:1#9".into());
         driver
             .execute_singleton_operation(read, session_options(true))
+            .await
+            .unwrap();
+        driver
+            .pk_range_cache
+            .wait_for_response_refresh(&container)
             .await
             .unwrap();
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);

@@ -248,6 +248,34 @@ impl PartitionKeyRangeCache {
         })
     }
 
+    /// Observe the scheduled repair in tests without starting a new lookup.
+    #[cfg(test)]
+    pub(crate) fn has_response_refresh(&self, container: &ContainerReference) -> bool {
+        self.pending_fills()
+            .get(container)
+            .is_some_and(|fill| fill.response_map.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_response_refresh(
+        &self,
+        container: &ContainerReference,
+    ) -> crate::error::Result<()> {
+        let result = {
+            let pending = self.pending_fills();
+            let fill = &pending[container];
+            assert!(fill.response_map.is_some(), "expected a response repair");
+            fill.result.clone()
+        };
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(2), result)
+            .await
+            .expect("response repair must complete")?;
+        match snapshot.and_then(|snapshot| snapshot.refresh_error) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     async fn lookup_shared<F, Fut>(
         &self,
         container: &ContainerReference,
@@ -1725,6 +1753,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_repair_takes_over_an_abandoned_refresh() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let previous = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let mut refresh = Box::pin(cache.try_lookup_result(&container, true, |_, _| {
+            futures::future::pending::<crate::error::Result<Option<PkRangeFetchResult>>>()
+        }));
+        assert!(futures::poll!(&mut refresh).is_pending());
+        drop(refresh);
+
+        cache
+            .schedule_refresh_if_current(&container, &previous, |container, token| {
+                assert_eq!(token.as_deref(), Some("test-etag"));
+                test_fetch(container, token)
+            })
+            .await;
+        assert!(cache.has_response_refresh(&container));
+        cache.wait_for_response_refresh(&container).await.unwrap();
+        let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&previous, &refreshed));
+    }
+
+    #[tokio::test]
     async fn obsolete_response_cannot_replace_a_newer_map_or_consume_a_forced_lookup() {
         let cache = PartitionKeyRangeCache::new();
         let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
@@ -1732,37 +1786,35 @@ mod tests {
             .try_lookup(&container, false, test_fetch)
             .await
             .unwrap();
-        let repair = cache.refresh_if_current(&container, &initial, |_, _| async {
-            panic!("an obsolete response must not fetch")
-        });
-        pin_mut!(repair);
-        assert!(futures::poll!(&mut repair).is_pending());
+        cache
+            .schedule_refresh_if_current(&container, &initial, |_, _| async {
+                panic!("an obsolete response must not fetch")
+            })
+            .await;
+        let repair = cache.pending.lock().unwrap()[&container].result.clone();
         // Publish a different map with the same continuation before the worker runs.
         let newer = cache
             .try_lookup(&container, true, test_fetch)
             .await
             .unwrap();
-        let current_repair = cache.refresh_if_current(&container, &newer, test_fetch);
+        cache
+            .schedule_refresh_if_current(&container, &newer, test_fetch)
+            .await;
         let forced = cache.try_lookup_shared(&container, true, test_fetch, None);
-        pin_mut!(current_repair, forced);
-        assert!(futures::poll!(&mut current_repair).is_pending());
+        pin_mut!(forced);
         assert!(futures::poll!(&mut forced).is_pending());
-        repair.await.unwrap();
-        assert!(Arc::ptr_eq(
-            &newer,
-            &cache.cached_routing_map(&container).await.unwrap().unwrap()
-        ));
-        current_repair.await.unwrap();
+        assert!(repair.await.unwrap().is_none());
+        cache.wait_for_response_refresh(&container).await.unwrap();
         let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
         assert!(!Arc::ptr_eq(&newer, &refreshed));
-        assert!(forced.await.unwrap().is_some());
+        assert!(Arc::ptr_eq(&forced.await.unwrap().unwrap(), &refreshed));
         cache.invalidate(&container).await;
         cache
-            .refresh_if_current(&container, &refreshed, |_, _| async {
+            .schedule_refresh_if_current(&container, &refreshed, |_, _| async {
                 panic!("a response must not populate a cold map")
             })
-            .await
-            .unwrap();
+            .await;
+        assert!(!cache.has_response_refresh(&container));
         assert!(cache
             .cached_routing_map(&container)
             .await
@@ -1774,24 +1826,32 @@ mod tests {
     async fn response_refresh_shares_work_with_forced_lookups_but_not_cached_reads() {
         let cache = PartitionKeyRangeCache::new();
         let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
-        let initial = cache
+        let stale = cache
             .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let initial = cache
+            .try_lookup(&container, true, test_fetch)
             .await
             .unwrap();
         let (release, gate) = oneshot::channel::<()>();
         let gate = gate.shared();
-        let repair = cache.refresh_if_current(&container, &initial, move |container, token| {
-            let gate = gate.clone();
-            async move {
-                assert_eq!(token.as_deref(), Some("test-etag"));
-                gate.await.unwrap();
-                test_fetch(container, token).await
-            }
-        });
+        cache
+            .schedule_refresh_if_current(&container, &initial, move |container, token| {
+                let gate = gate.clone();
+                async move {
+                    assert_eq!(token.as_deref(), Some("test-etag"));
+                    gate.await.unwrap();
+                    test_fetch(container, token).await
+                }
+            })
+            .await;
         let no_fetch = |_, _| async { panic!("a joined lookup must not fetch") };
+        cache
+            .schedule_refresh_if_current(&container, &stale, no_fetch)
+            .await;
         let forced = cache.try_lookup_shared(&container, true, no_fetch, None);
-        pin_mut!(repair, forced);
-        assert!(futures::poll!(&mut repair).is_pending());
+        pin_mut!(forced);
         assert!(futures::poll!(&mut forced).is_pending());
         let cached = cache
             .try_lookup_shared(&container, false, no_fetch, None)
@@ -1800,7 +1860,6 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&cached, &initial));
         release.send(()).unwrap();
-        repair.await.unwrap();
         let refreshed = forced.await.unwrap().unwrap();
         assert!(!Arc::ptr_eq(&initial, &refreshed));
         assert!(Arc::ptr_eq(
