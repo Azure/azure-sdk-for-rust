@@ -29,7 +29,7 @@ Describe 'Test-only package validation commands' {
         $manifest = [System.IO.Path]::Combine($directory, 'Cargo.toml')
         Set-Content $manifest ''
         @{
-          name = $name; manifest_path = $manifest
+          name = $name; manifest_path = $manifest; version = '1.2.0-beta.3'
           publish = if ($name -eq 'spec') { ,@() } else { $null }
         }
       }
@@ -95,6 +95,94 @@ Describe 'Test-only package validation commands' {
   It 'does not install or run SemVer tools for a test-only selection' {
     & ([System.IO.Path]::Combine($scripts, 'Test-Semver.ps1')) -PackageInfoDirectory $info
     Should -Invoke Invoke-LoggedCommand -Times 0 -Exactly
+  }
+
+  It 'compares the latest eligible stable version without materializing a Git baseline' {
+    $commands = [System.Collections.Generic.List[string]]::new()
+    Mock Invoke-LoggedCommand {
+      $global:LASTEXITCODE = 0
+      $commands.Add($Command)
+      if ($Command -like 'git tag -l *') {
+        'azure_core@1.0.0', 'azure_core@1.0.2', 'azure_core@1.2.0-beta.2', 'azure_core@2.0.0', 'azure_core@invalid'
+      }
+    }
+
+    & ([System.IO.Path]::Combine($scripts, 'Test-Semver.ps1'))
+
+    Should -Invoke Invoke-LoggedCommand -Times 1 -Exactly -ParameterFilter {
+      $Command -like "*semver-checks --manifest-path*--baseline-version '1.0.2'"
+    }
+    $prefetch = @($commands | Where-Object { $_ -like "* info 'azure_core@1.0.2' --registry crates-io" })
+    $comparison = @($commands | Where-Object { $_ -like '*semver-checks --manifest-path*' })
+    $prefetch.Count | Should -Be 1
+    $commands.IndexOf($prefetch[0]) | Should -BeLessThan $commands.IndexOf($comparison[0])
+    Should -Invoke Invoke-LoggedCommand -Times 0 -Exactly -ParameterFilter {
+      $Command -like '*--baseline-rev*' -or $Command -like 'git archive *' -or $Command -like 'git rev-parse *'
+    }
+  }
+
+  It 'uses the latest eligible preview when no stable version exists' {
+    Mock Invoke-LoggedCommand {
+      $global:LASTEXITCODE = 0
+      if ($Command -like 'git tag -l *') {
+        'azure_core@1.2.0-beta.1', 'azure_core@1.2.0-beta.2', 'azure_core@1.2.0-beta.4'
+      }
+    }
+
+    & ([System.IO.Path]::Combine($scripts, 'Test-Semver.ps1'))
+
+    Should -Invoke Invoke-LoggedCommand -Times 1 -Exactly -ParameterFilter {
+      $Command -like "*semver-checks --manifest-path*--baseline-version '1.2.0-beta.2'"
+    }
+  }
+
+  It 'reports a failed baseline fetch while continuing other comparisons' {
+    $workspacePackages += @{
+      name = 'azure_identity'; version = '1.1.0'; publish = $null
+      manifest_path = ([System.IO.Path]::Combine($RepoRoot, 'identity', 'Cargo.toml'))
+    }
+    Mock LogError { throw 'Baseline fetch failure was reported' }
+    Mock Invoke-LoggedCommand {
+      $global:LASTEXITCODE = 0
+      if ($Command -like "git tag -l 'azure_core@*'") {
+        return 'azure_core@1.0.0'
+      }
+      if ($Command -like "git tag -l 'azure_identity@*'") {
+        return 'azure_identity@1.0.0'
+      }
+      if ($Command -like "* info 'azure_core@1.0.0' --registry crates-io") {
+        $global:LASTEXITCODE = 23
+      }
+    }
+
+    { & ([System.IO.Path]::Combine($scripts, 'Test-Semver.ps1')) } |
+      Should -Throw 'Baseline fetch failure was reported'
+    Should -Invoke Invoke-LoggedCommand -Times 1 -Exactly -ParameterFilter {
+      $Command -like '*semver-checks --manifest-path*identity?Cargo.toml*'
+    }
+    Should -Invoke Invoke-LoggedCommand -Times 0 -Exactly -ParameterFilter {
+      $Command -like '*semver-checks --manifest-path*azure_core?Cargo.toml*'
+    }
+  }
+
+  It 'checks published sources for <Package> instead of skipping historical symlinks' -ForEach @(
+    @{ Package = 'azure_security_keyvault_certificates' }
+    @{ Package = 'azure_security_keyvault_secrets' }
+  ) {
+    $workspacePackages[1].name = $Package
+    $baselineTag = "$Package@1.0.0"
+    Mock Invoke-LoggedCommand {
+      $global:LASTEXITCODE = 0
+      if ($Command -like 'git tag -l *') {
+        $baselineTag
+      }
+    }
+
+    & ([System.IO.Path]::Combine($scripts, 'Test-Semver.ps1'))
+
+    Should -Invoke Invoke-LoggedCommand -Times 1 -Exactly -ParameterFilter {
+      $Command -like "*semver-checks --manifest-path*--baseline-version '1.0.0'"
+    }
   }
 }
 
