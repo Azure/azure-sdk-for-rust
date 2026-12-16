@@ -101,10 +101,10 @@
 ###########
 /eng/                    @Azure/azure-sdk-eng @heaths @danieljurek
 /eng/common/             @Azure/azure-sdk-eng @Azure/azure-sdk-sync-approvers
-/.github/workflows/      @heaths @xirzec @Azure/azure-sdk-eng
-/.github/CODEOWNERS      @xirzec @RickWinter @Azure/azure-sdk-eng
+/.github/workflows/      @heaths @Azure/azure-sdk-eng
+/.github/CODEOWNERS      @heaths @Azure/azure-sdk-eng
 /.config/1espt/          @Azure/azure-sdk-eng
 /sdk/canary/             @Azure/azure-sdk-eng
 
 # Add owners for notifications for specific pipelines
-/eng/common/pipelines/codeowners-linter.yml       @xirzec @rickwinter
+/eng/common/pipelines/codeowners-linter.yml       @danieljurek
