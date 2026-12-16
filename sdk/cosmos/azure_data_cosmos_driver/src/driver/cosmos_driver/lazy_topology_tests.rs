@@ -1740,19 +1740,8 @@ async fn only_compound_explicit_tokens_load_topology_and_scope() {
                 );
                 let requests = client.requests.lock().unwrap();
                 assert_eq!(requests.len(), 1);
-                assert_eq!(requests[0].thin, v2);
-                assert_eq!(requests[0].session.as_deref(), Some(expected));
                 assert_eq!(requests[0].range_requests_at_send, expected_fetches);
-                if v2 {
-                    assert_eq!(requests[0].read_consistency_strategy, Some(0x02));
-                    assert_eq!(requests[0].consistency_level, None);
-                } else {
-                    assert_eq!(
-                        requests[0].gateway_read_consistency_strategy.as_deref(),
-                        Some("Session")
-                    );
-                    assert_eq!(requests[0].gateway_consistency_level, None);
-                }
+                assert_session_read(&requests[0], v2, Some(expected));
             }
         }
     }
@@ -1855,6 +1844,14 @@ async fn eventual_explicit_tokens_skip_session_processing_across_retries_and_hed
     }
 }
 
+fn session_header(token: &'static str) -> std::collections::HashMap<HeaderName, HeaderValue> {
+    [(
+        HeaderName::from_static(crate::models::request_header_names::SESSION_TOKEN),
+        HeaderValue::from_static(token),
+    )]
+    .into()
+}
+
 #[tokio::test]
 async fn operation_token_wins_but_only_an_ordinary_404_advances_the_cache() {
     for v2 in [false, true] {
@@ -1865,14 +1862,7 @@ async fn operation_token_wins_but_only_an_ordinary_404_advances_the_cache() {
             let (driver, client, read) = setup(account_properties(1, v2, false), scenario).await;
             let mut request_options = options(false);
             request_options.max_session_retry_count = Some(0);
-            request_options.custom_headers = Some(
-                [(
-                    HeaderName::from_static(crate::models::request_header_names::SESSION_TOKEN),
-                    HeaderValue::from_static("0:1#55"),
-                )]
-                .into_iter()
-                .collect(),
-            );
+            request_options.custom_headers = Some(session_header("0:1#55"));
             let error = driver
                 .execute_singleton_operation(
                     read.clone().with_session_token("0:1#10,1:1#20"),
@@ -2688,73 +2678,50 @@ async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
 #[tokio::test]
 async fn single_explicit_tokens_bypass_unavailable_topology_on_both_gateways() {
     for v2 in [false, true] {
-        for capturing_disabled in [false, true] {
-            for custom_header in [false, true] {
-                for token in [
-                    "0:1#10#1=9",
-                    "1:1#20#1=19",
-                    "0:not-a-token",
-                    "1#10#1=9",
-                    "100",
-                    "0:100",
-                    "",
+        let (driver, client, read) = setup(
+            account_properties(1, v2, false),
+            Scenario::TopologyUnavailable,
+        )
+        .await;
+        for token in [
+            "0:1#10#1=9",
+            "1:1#20#1=19",
+            "0:not-a-token",
+            "1#10#1=9",
+            "100",
+            "0:100",
+            "",
+        ] {
+            for capture in [false, true] {
+                let mut custom = session_options(capture);
+                custom.custom_headers = Some(session_header(token));
+                for (operation, options) in [
+                    (
+                        read.clone().with_session_token(token),
+                        session_options(capture),
+                    ),
+                    (read.clone(), custom),
                 ] {
-                    let (driver, client, read) = setup(
-                        account_properties(1, v2, false),
-                        Scenario::TopologyUnavailable,
-                    )
-                    .await;
-                    let mut request_options = options(false);
-                    request_options.session_capturing_disabled = Some(capturing_disabled);
-                    request_options.read_consistency_strategy =
-                        Some(ReadConsistencyStrategy::Session);
-                    let read = if custom_header {
-                        request_options.custom_headers = Some(
-                            [(
-                                HeaderName::from_static(
-                                    crate::models::request_header_names::SESSION_TOKEN,
-                                ),
-                                HeaderValue::from(token),
-                            )]
-                            .into_iter()
-                            .collect(),
-                        );
-                        read
-                    } else {
-                        read.with_session_token(token)
-                    };
                     let response = driver
-                        .execute_singleton_operation(read, request_options)
+                        .execute_singleton_operation(operation, options)
                         .await
                         .unwrap();
                     assert_eq!(response.status(), StatusCode::Ok);
                     let attempts = response.diagnostics_ref().requests();
                     assert_eq!(attempts.len(), 1);
                     assert_session_token_fallback(&attempts[0], None);
-                    assert_eq!(client.range_requests.load(Ordering::SeqCst), 0);
-                    let requests = client.requests.lock().unwrap();
+                    let mut requests = client.requests.lock().unwrap();
                     assert_eq!(requests.len(), 1);
-                    let request = &requests[0];
-                    assert_eq!(request.thin, v2);
                     // Gateway V2 skips empty strings when encoding the session field.
-                    assert_eq!(
-                        request.session.as_deref(),
-                        (!v2 || !token.is_empty()).then_some(token)
+                    assert_session_read(
+                        &requests.pop().unwrap(),
+                        v2,
+                        (!v2 || !token.is_empty()).then_some(token),
                     );
-                    assert_eq!(request.range_requests_at_send, 0);
-                    if v2 {
-                        assert_eq!(request.read_consistency_strategy, Some(0x02));
-                        assert_eq!(request.consistency_level, None);
-                    } else {
-                        assert_eq!(
-                            request.gateway_read_consistency_strategy.as_deref(),
-                            Some("Session")
-                        );
-                        assert_eq!(request.gateway_consistency_level, None);
-                    }
                 }
             }
         }
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -3391,6 +3358,8 @@ async fn cached_range_ids(driver: &CosmosDriver, container: &ContainerReference)
 fn assert_session_read(request: &Observation, v2: bool, session: Option<&str>) {
     assert_eq!(request.thin, v2);
     assert_eq!(request.session.as_deref(), session);
+    assert_eq!(request.consistency_level, None);
+    assert_eq!(request.gateway_consistency_level, None);
     if v2 {
         assert_eq!(request.read_consistency_strategy, Some(0x02));
     } else {
