@@ -7,9 +7,6 @@ A request routed to one physical partition may need progress from that range
 and its parents, but not from unrelated ranges. After a split, a service
 response can supply a child barrier before the client's routing map lists the
 child. The next read should be able to use that barrier when routing is available.
-The current read may also have sent a parent token while a child served it.
-Detect that mismatch from the response instead of checking every outgoing range
-ID against the routing map on every request.
 
 This design covers request preparation and response capture on Gateway V1 and
 Gateway V2. It does not change account consistency, service validation,
@@ -55,8 +52,8 @@ regions. This avoids inventing progress from the global LSN of an older version.
 2. Merge parseable response segments into that container generation's session
    state. If an initialized map neither lists an accepted range ID nor marks it
    gone, await one incremental routing refresh. Capture uses the ID **inside the
-   response token**, independently of the scope check below. Known
-   offline IDs, retired IDs, and malformed values do not trigger this lookup.
+   response token**. Known offline IDs, retired IDs, and malformed values
+   do not trigger this lookup.
 3. Concurrent responses for the same snapshot join a cache-owned fill. A newer
    map cannot be replaced by an older observation. A cold lazy map stays cold;
    this does not prevent subsequent request-side topology resolution.
@@ -72,48 +69,8 @@ read strategy, not a caller override intended for the data operation. An empty
 snapshot awaiting eviction is not an initialized map. New attempts can re-scope
 the original caller token; transport retries within an attempt reuse its prepared token.
 
-### Correcting a stale scope
-
-1. Check a successful, replay-safe partitioned read or an ordinary item `404`
-   (absent or zero substatus) that actually sent a scoped explicit compound.
-   For a hedge, check only the winner. Exclude writes, batches, internal PATCH
-   operations, single tokens, cached-only progress, and omitted tokens.
-   Never replay a change feed from `Now` (`If-None-Match: *`): preserve the
-   first checkpoint so a second poll cannot skip intervening writes. A concrete
-   continuation replaces `*` and fixes the starting position.
-   `404/1002`, `410`, and other service errors keep their existing handlers.
-2. Compare the range prefix **sent on this attempt** with the serving range
-   reported in the response. A missing or matching ID needs no correction.
-   Neither a response token prefix, a request routing hint, nor an ID learned
-   on a previous attempt is evidence of which range served this response.
-3. On mismatch, check the latest partition map. Refresh the observed snapshot
-   if still current, sharing the same fill as automatic capture. This works
-   with capture disabled and without a response token. Keep the first response
-   on refresh error, timeout, or if the map cannot confirm the new scope.
-4. Resolve the original key or physical constraint on the refreshed map. Never
-   route by the header or change a pinned range. Require an online target
-   matching the serving ID and a valid token from the **original compound**
-   scoped to that target and its parents. Do not replay without a barrier,
-   substitute captured progress, or retry with an unchanged scope.
-5. Retry once with the corrected caller token, without a fresh hedge or
-   deadline. The response token is for capture and cache refresh only. It
-   neither supplies the retry value nor suppresses the retry, even if it
-   reports more progress than the caller requested. The corrected attempt
-   can incur additional RUs. The same operation diagnostics retain both
-   requests and their charges. Normal transport and
-   regional recovery still apply; this correction does not consume the
-   `404/1002` retry budget. A second mismatch cannot trigger another correction.
-
-For example, the caller supplies `0:1#24,1:1#26`. The stale map places the
-key in parent `0`, so the first request sends only `0:1#24`. The response
-reports serving range `1` and token `1:1#30`. Once the refreshed map confirms
-that child `1` serves the key and has parent `0`, the driver retries once
-with `1:1#26`, not `1:1#30`. With capture enabled, the cache retains `1:1#30`
-even if the retry returns `1:1#26`. With capture disabled, the driver sends
-the same two requests without updating session progress.
-
-If the caller supplied only parent progress for that lineage, the driver
-relabels it for the child. For example, `0:1#24,3:1#40` retries with `1:1#24`.
+Response capture repairs routing for future requests. It does not replay
+the request that returned the token.
 
 ### Omission and diagnostics
 
@@ -134,10 +91,7 @@ bare value, a simple `range:lsn`, or several values separated by commas or
 semicolons can be rejected by the service. Ineligible requests strip the token;
 the backend can validate a supplied token even when Session is not requested.
 On responses, the thin transport pairs a bare vector with its response range
-ID before capture. For the mismatch check, V1 reads the actual
-`x-ms-documentdb-partitionkeyrangeid` response header. V2 uses the separate
-RNTBD response range field, not the reconstructed token. Whether a service
-returns this evidence for any particular request is not guaranteed.
+ID before capture.
 
 Compute's explicit-token helper parses each segment, then merges only target and
 known parent segments (including duplicates). Malformed values fail parsing;

@@ -78,8 +78,7 @@ for details.
 Missing target-lineage progress allows one deadline-bound lookup or refresh per pipeline call,
 shared by retries and hedges; usable progress avoids a blocking refresh despite unrelated IDs.
 Outgoing token IDs alone do not trigger a refresh when usable progress exists.
-A new range in a captured response session token or a mismatch between a read's
-scoped caller token and its serving range can trigger an inline refresh (§6.7).
+A new range in a captured response session token can trigger an inline refresh (§6.7).
 After refresh, automatic resolution keeps Session without a token when the target is online
 and cached progress belongs only to other present ranges. Retired ranges without a
 recorded target lineage remain ambiguous and use the structured fallback.
@@ -530,18 +529,9 @@ initialized snapshot. An ID that is neither listed nor gone triggers one increme
 refresh before returning the response. Membership, not numeric order, matters.
 Concurrent callers share the pending fill. If a newer map was published in the
 meantime, the old snapshot cannot overwrite it. A metadata error or caller timeout
-does not undo capture, replace the data response, or replay a write. Plain lookups
+does not undo capture or replace the data response. Plain lookups
 can still use the published snapshot. A later unknown response can trigger another
 refresh. A cold lazy map is not populated solely to inspect a response.
-
-For a read that sent a scoped caller-supplied compound token, a different range
-ID in the actual response header also signals a potentially stale map. This check
-does not require automatic session capture. Use the same fill for both signals;
-if another caller has already replaced the observed map, check the newer map.
-The header cannot select the route. Retry once only if the refreshed map resolves
-the original request to the reported range and the original compound token
-supplies a safe barrier for that range. See the
-[retry rules](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0034-session-token-scoping.md#correcting-a-stale-scope).
 
 The cache owns an abort handle for each pending fill. Invalidating a container
 aborts that fill; dropping the cache aborts all remaining fills. The external

@@ -3452,6 +3452,56 @@ fn assert_session_read(request: &Observation, v2: bool, session: Option<&str>) {
 }
 
 #[tokio::test]
+async fn split_response_repairs_only_future_reads_when_capture_is_enabled() {
+    for v2 in [false, true] {
+        for capture in [false, true] {
+            let (driver, client, read) = setup_with_session_token(
+                account_properties(1, v2, false),
+                Scenario::SplitOnRead,
+                PartitionTopologyCacheMode::Lazy,
+                None,
+            )
+            .await;
+            *client.response_token.lock().unwrap() = Some("1:1#25".into());
+            let read = read.with_session_token("0:1#24,1:1#26");
+            let response = driver
+                .execute_singleton_operation(read.clone(), session_options(capture))
+                .await
+                .unwrap();
+            assert_eq!(response.diagnostics_ref().requests().len(), 1);
+            assert_eq!(
+                response.headers().session_token.as_ref().unwrap().as_str(),
+                "1:1#25"
+            );
+            let ranges = cached_range_ids(&driver, read.container().unwrap()).await;
+            if capture {
+                assert_eq!(ranges, ["1", "2"]);
+            } else {
+                assert_eq!(ranges, ["0"]);
+            }
+
+            driver
+                .execute_singleton_operation(read, session_options(capture))
+                .await
+                .unwrap();
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_session_read(&requests[0], v2, Some("0:1#24"));
+            assert_session_read(
+                &requests[1],
+                v2,
+                Some(if capture { "1:1#26" } else { "0:1#24" }),
+            );
+            // Only capture requests the changed page and its terminal 304.
+            assert_eq!(
+                client.range_requests.load(Ordering::SeqCst),
+                requests[0].range_requests_at_send + if capture { 2 } else { 0 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn unknown_response_range_waits_for_one_refresh_before_returning() {
     for v2 in [false, true] {
         let (driver, client, read, container, fetches) = setup_stale_parent_topology(v2).await;

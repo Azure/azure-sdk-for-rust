@@ -368,16 +368,8 @@ and requests are *per region*. Three interactions follow:
 - **Partition scoping.** For automatic and compound explicit tokens, both
   gateways resolve the target from its logical key or physical range and the
   routing map (§4). Explicit single tokens bypass scoping on both gateways.
-  Unknown IDs in a captured response token trigger cache repair (§5).
-  Separately, a successful replay-safe read or ordinary item `404` can report a serving
-  range different from the scoped caller token. Even with capture disabled,
-  refresh once and re-evaluate the original compound against the original
-  request. Retry once only if the refreshed map confirms the reported target
-  and the original compound supplies a safe barrier. The response token can
-  advance the cache but never replaces or suppresses the retry. The range
-  header never overrides routing. Both signals share the same fill;
-  transport retries preserve their prepared token.
-  A change feed starting at `Now` keeps its first checkpoint without replay.
+  Unknown IDs in a captured response token trigger cache repair for future
+  requests (§5). Transport retries preserve their prepared token.
   `404/1002` and `410` retain their existing recovery paths.
 - **Region progress inside the token.** V2 tokens carry per-region LSNs, so a
   token gathered in one region is meaningful in another. Failing over to a
