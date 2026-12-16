@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::Instant,
 };
@@ -86,8 +86,7 @@ struct PendingRoutingMap {
     result: SharedFill,
     abort: AbortHandle,
     finished: Arc<AtomicBool>,
-    /// Refreshes an observed snapshot; plain lookups can still use the published map.
-    observed_refresh: bool,
+    response_map: Option<Weak<ContainerRoutingMap>>,
 }
 
 impl std::fmt::Debug for PendingRoutingMap {
@@ -102,7 +101,7 @@ impl Drop for PendingRoutingMap {
     }
 }
 
-// A background fill may have no waiter to notice that the runtime dropped the worker.
+// A cancelled waiter may not notice that the runtime dropped the worker.
 struct FillCompletion(Arc<AtomicBool>);
 
 impl Drop for FillCompletion {
@@ -244,118 +243,7 @@ impl PartitionKeyRangeCache {
         Self::wait_for_fill(lookup, deadline).await
     }
 
-    async fn wait_for_fill(lookup: SharedFill, deadline: Option<Instant>) -> RoutingMapRefresh {
-        let timer = crate::driver::pipeline::operation_pipeline::deadline_signal(deadline);
-        pin_mut!(lookup, timer);
-        match futures::future::select(timer, lookup).await {
-            Either::Left(((), _)) => Err(crate::error::CosmosError::builder()
-                .with_status(crate::error::CosmosStatus::from_parts(
-                    azure_core::http::StatusCode::RequestTimeout,
-                    Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
-                ))
-                .with_message("partition key range lookup exceeded the caller's deadline")
-                .build()),
-            Either::Right((result, _)) => result,
-        }
-    }
-
-    /// Joins or starts the fill for this snapshot. An obsolete snapshot cannot replace a newer map.
-    async fn observed_fill<F, Fut>(
-        &self,
-        container: &ContainerReference,
-        observed: &Arc<ContainerRoutingMap>,
-        fetch_pk_ranges: F,
-    ) -> Option<(SharedFill, bool)>
-    where
-        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
-            + Send
-            + 'static,
-    {
-        // Registration and invalidation both lock the map before the pending fills.
-        self.cache
-            .get_with(container, |current| {
-                if !matches!(current.as_deref(), Some(Ok(snapshot)) if Arc::ptr_eq(&snapshot.map, observed)) {
-                    return None;
-                }
-                let mut pending = self.pending.lock().expect("pk-range fills mutex poisoned");
-                Self::discard_finished_fill(&mut pending, container);
-                if let Some(fill) = pending.get(container) {
-                    return Some((fill.result.clone(), false));
-                }
-                let fill = self.spawn_fill(container, true, Some(Arc::clone(observed)), fetch_pk_ranges);
-                let result = fill.result.clone();
-                pending.insert(container.clone(), fill);
-                Some((result, true))
-            })
-            .await
-    }
-
-    /// Waits for the response-triggered refresh. Dropping this waiter does not cancel the shared fill.
-    pub(crate) async fn refresh_if_current<F, Fut>(
-        &self,
-        container: &ContainerReference,
-        observed: &Arc<ContainerRoutingMap>,
-        fetch: F,
-    ) -> crate::error::Result<()>
-    where
-        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
-            + Send
-            + 'static,
-    {
-        if let Some((fill, _)) = self.observed_fill(container, observed, fetch).await {
-            if let Some(error) = fill.await?.and_then(|snapshot| snapshot.refresh_error) {
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    async fn start_refresh_if_current<F, Fut>(
-        &self,
-        container: &ContainerReference,
-        observed: &Arc<ContainerRoutingMap>,
-        fetch: F,
-    ) -> bool
-    where
-        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
-            + Send
-            + 'static,
-    {
-        self.observed_fill(container, observed, fetch)
-            .await
-            .is_some_and(|(_, started)| started)
-    }
-
-    /// Waits for an unfinished fill, if one is pending.
-    #[cfg(test)]
-    pub(crate) fn pending_fill(
-        &self,
-        container: &ContainerReference,
-    ) -> Option<impl std::future::Future<Output = ()>> {
-        let pending = self.pending.lock().expect("pk-range fills mutex poisoned");
-        let fill = pending
-            .get(container)
-            .filter(|fill| !fill.finished.load(Ordering::Acquire))?;
-        Some(fill.result.clone().map(drop))
-    }
-
-    fn discard_finished_fill(
-        pending: &mut HashMap<ContainerReference, PendingRoutingMap>,
-        container: &ContainerReference,
-    ) {
-        if pending.get(container).is_some_and(|fill| {
-            fill.finished.load(Ordering::Acquire) || fill.result.peek().is_some()
-        }) {
-            pending.remove(container);
-        }
-    }
-
-    /// Spawns one cache-owned fill; `observed` limits a refresh to that published map.
-    fn spawn_fill<F, Fut>(
+    fn start_fill<F, Fut>(
         &self,
         container: &ContainerReference,
         force_refresh: bool,

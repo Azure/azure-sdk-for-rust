@@ -105,13 +105,8 @@ where
     ///
     /// Returns `None` if the key doesn't exist or initialization hasn't completed.
     pub(crate) async fn get(&self, key: &K) -> Option<Arc<V>> {
-        self.get_with(key, std::convert::identity).await
-    }
-
-    /// Reads the value and runs `action` under the map read lock. Do not re-enter the cache.
-    pub(crate) async fn get_with<R>(&self, key: &K, action: impl FnOnce(Option<Arc<V>>) -> R) -> R {
         let read_guard = self.map.read().await;
-        action(read_guard.get(key).and_then(|lazy| lazy.try_get()))
+        read_guard.get(key).and_then(|lazy| lazy.try_get())
     }
 
     /// Applies `action` only while `observed` is still the current value.
