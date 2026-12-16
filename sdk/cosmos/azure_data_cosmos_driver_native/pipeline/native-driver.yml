@@ -18,6 +18,12 @@
 trigger: none
 pr: none
 
+parameters:
+  - name: CompareCargoSbom
+    displayName: Compare default and Cargo-scoped 1ES SPDX scans (internal manual branch runs only)
+    type: boolean
+    default: false
+
 variables:
   - name: crateDir
     value: sdk/cosmos/azure_data_cosmos_driver_native
@@ -212,3 +218,65 @@ extends:
                   AuthToken: $(GH_TOKEN)
                   WorkingDirectory: $(Pipeline.Workspace)/azure-cosmos-driver
                   ScriptDirectory: $(Build.SourcesDirectory)/eng/common/scripts
+
+      # Separate from the release build: neither test artifact is an input to Go packaging.
+      - ${{ if and(parameters.CompareCargoSbom, eq(variables['System.TeamProject'], 'internal'), eq(variables['Build.Reason'], 'Manual'), startsWith(variables['Build.SourceBranch'], 'refs/heads/')) }}:
+        - stage: compare_sbom
+          displayName: Compare Linux AMD64 SPDX inventories
+          dependsOn: []
+          jobs:
+            - job: compare
+              pool:
+                name: azsdk-pool
+                image: ubuntu-22.04
+                os: linux
+              steps:
+                - template: /eng/pipelines/templates/steps/use-rust.yml@self
+                  parameters:
+                    Toolchain: nightly
+                    WorkingDirectory: $(Build.SourcesDirectory)/eng/tools
+                    SetDefault: false
+                    ConfigureRegistry: false
+                - bash: |
+                    set -euo pipefail
+                    cargo_path=$(rustup which cargo)
+                    echo "##vso[task.setvariable variable=SbomCargo]$cargo_path"
+                  workingDirectory: $(Build.SourcesDirectory)/eng/tools
+                  displayName: Locate the repository's pinned nightly Cargo
+                - template: /eng/pipelines/templates/steps/use-ms-rust.yml@self
+                  parameters:
+                    TargetTriple: x86_64-unknown-linux-gnu
+                - bash: |
+                    set -euo pipefail
+                    export RUSTC="$RUST_BIN_PATH/rustc"
+                    "$RUSTC" -Vv
+                    "$SBOMCARGO" -V
+                    "$SBOMCARGO" -Z sbom build --release --locked -p azure_data_cosmos_driver_native \
+                      --target x86_64-unknown-linux-gnu --config 'profile.release.opt-level="z"' \
+                      --config 'profile.release.lto="fat"' --config 'profile.release.codegen-units=1' \
+                      --config 'profile.release.strip="symbols"'
+                    archive="$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/libazurecosmosdriver.a"
+                    test -s "$archive.cargo-sbom.json"
+                    mkdir "$AGENT_TEMPDIRECTORY/precursor" "$BUILD_ARTIFACTSTAGINGDIRECTORY/control" "$BUILD_ARTIFACTSTAGINGDIRECTORY/scoped"
+                    cp "$archive.cargo-sbom.json" "$AGENT_TEMPDIRECTORY/precursor/"
+                    echo "##vso[task.uploadfile]$archive.cargo-sbom.json"
+                    cp "$archive" "$BUILD_ARTIFACTSTAGINGDIRECTORY/control/"
+                    cp "$archive" "$BUILD_ARTIFACTSTAGINGDIRECTORY/scoped/"
+                    sha256sum "$BUILD_ARTIFACTSTAGINGDIRECTORY"/{control,scoped}/libazurecosmosdriver.a
+                  displayName: Build one archive and retain its unmodified Cargo precursor
+                  env:
+                    CARGO_BUILD_SBOM: 'true'
+                    CARGO_TARGET_DIR: $(Agent.TempDirectory)/sbom-target
+                - task: 1ES.PublishPipelineArtifact@1
+                  displayName: Publish control with default component discovery
+                  inputs:
+                    artifactName: spdx-control
+                    targetPath: $(Build.ArtifactStagingDirectory)/control
+                    sbomEnabled: true
+                - task: 1ES.PublishPipelineArtifact@1
+                  displayName: Publish with only the static library's Cargo precursor
+                  inputs:
+                    artifactName: spdx-scoped
+                    targetPath: $(Build.ArtifactStagingDirectory)/scoped
+                    sbomEnabled: true
+                    sbomBuildComponentPath: $(Agent.TempDirectory)/precursor
