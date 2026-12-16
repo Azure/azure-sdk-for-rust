@@ -78,6 +78,9 @@ impl KeyVaultAuthorizer {
                     let value_start = i + 2;
                     if let Some(end) = challenge[value_start..].find('"') {
                         let value = &challenge[value_start..value_start + end];
+                        if value.is_empty() {
+                            break;
+                        }
                         return Ok(if sub.ends_with("scope") {
                             value.to_string()
                         } else {
@@ -276,6 +279,17 @@ mod tests {
                     "no more mock tokens",
                 )
             })
+        }
+    }
+
+    #[test]
+    fn empty_challenge_values_are_rejected() {
+        for challenge in [
+            r#"Bearer authorization="https://login.microsoftonline.com/tenant", scope="""#,
+            r#"Bearer authorization="https://login.microsoftonline.com/tenant", resource="""#,
+            r#"Bearer authorization="https://login.microsoftonline.com/tenant", scope="", resource="https://a.b""#,
+        ] {
+            assert!(KeyVaultAuthorizer::parse_scope_from_challenge(challenge).is_err());
         }
     }
 
@@ -529,20 +543,33 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_challenges_cannot_replace_the_cached_origin() {
-        let authorizer = KeyVaultAuthorizer::new(true);
-        let url = Url::parse("https://vault.a.b/").unwrap();
-        authorizer
-            .cache_challenge(&url, "first".into())
-            .await
-            .unwrap();
-        for other in ["https://other.a.b/", "http://vault.a.b/"] {
+        for verify_resource in [true, false] {
+            let authorizer = KeyVaultAuthorizer::new(verify_resource);
+            let url = Url::parse("https://vault.a.b/").unwrap();
             authorizer
-                .cache_challenge(&Url::parse(other).unwrap(), "other".into())
+                .cache_challenge(&url, "first".into())
                 .await
-                .expect_err("a different origin must not replace the cached challenge");
+                .unwrap();
+            for other in [
+                "https://other.a.b/",
+                "http://vault.a.b/",
+                "https://vault.a.b:8443/",
+            ] {
+                authorizer
+                    .cache_challenge(&Url::parse(other).unwrap(), "other".into())
+                    .await
+                    .expect_err("a different origin must not replace the cached challenge");
+            }
+            authorizer
+                .cache_challenge(
+                    &Url::parse("https://VAULT.a.b:0443/keys?version=2").unwrap(),
+                    "updated".into(),
+                )
+                .await
+                .unwrap();
+            let challenge = authorizer.challenge.read().await;
+            assert_eq!(challenge.as_ref().unwrap().scope.as_ref(), "updated");
         }
-        let challenge = authorizer.challenge.read().await;
-        assert_eq!(challenge.as_ref().unwrap().scope.as_ref(), "first");
     }
 
     #[tokio::test]
