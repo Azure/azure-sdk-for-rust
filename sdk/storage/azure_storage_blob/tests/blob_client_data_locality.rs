@@ -1194,7 +1194,7 @@ async fn create_live_container(
 }
 
 /// Records where each attempt was sent and how it was authenticated. Clients copy their
-/// policies into their session provider, so this also sees Create Session.
+/// policies into their session cache, so this also sees Create Session.
 #[derive(Debug)]
 struct RoutingObserver {
     seen: Arc<Mutex<Vec<RoutedRequest>>>,
