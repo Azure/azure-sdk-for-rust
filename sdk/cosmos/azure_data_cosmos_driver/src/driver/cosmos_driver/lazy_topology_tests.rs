@@ -13,8 +13,8 @@ use crate::{
     error::status_codes,
     models::{
         AccountEndpoint, AccountReference, ChangeFeedStartFrom, ContainerProperties,
-        ContainerReference, CosmosOperation, CosmosResponseHeaders, CosmosStatus, FeedRange,
-        ItemReference, PartitionKey, SessionToken,
+        ContainerReference, CosmosOperation, CosmosRequestHeaders, CosmosResponseHeaders,
+        CosmosStatus, FeedRange, ItemReference, PartitionKey, Precondition, SessionToken,
     },
     options::{
         AvailabilityStrategy, ConnectionPoolOptions, DriverOptions, EndToEndOperationLatencyPolicy,
@@ -3685,6 +3685,39 @@ async fn compound_range_mismatch_requires_a_confirmed_usable_scope() {
                 "{served}, {token}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn header_driven_change_feed_preserves_the_first_checkpoint() {
+    for v2 in [false, true] {
+        let (driver, client, read, _) =
+            setup_served_range(v2, CosmosStatus::new(StatusCode::Ok), "2", "2").await;
+        *client.response_token.lock().unwrap() = Some("2:1#100".into());
+        let key = PartitionKey::from("key");
+        let feed = CosmosOperation::read_all_items(read.container().unwrap().clone(), key.clone())
+            .with_request_headers(CosmosRequestHeaders {
+                incremental_feed: true,
+                ..Default::default()
+            })
+            .with_precondition(Precondition::if_none_match("*"))
+            .with_session_token(SPLIT_PROGRESS);
+        let response = driver
+            .execute_operation_direct(
+                &feed,
+                OperationOverrides {
+                    partition_key: Some(key),
+                    ..Default::default()
+                },
+                &session_options(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NotModified);
+        assert_eq!(response.headers().etag.as_ref().unwrap().to_string(), "1");
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_session_read(&requests[0], v2, Some("0:1#14#1=8"));
     }
 }
 

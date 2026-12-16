@@ -259,7 +259,14 @@ impl SessionTopologyRefresh {
             options,
             deadline: self.deadline,
             capture,
-            can_correct: matches!(self.scope_retry, ScopeRetry::Available),
+            original_compound: operation
+                .request_headers()
+                .session_token
+                .as_ref()
+                .filter(|token| {
+                    matches!(self.scope_retry, ScopeRetry::Available)
+                        && explicit_session_token_needs_scoping(token)
+                }),
         }
     }
 }
@@ -1288,7 +1295,7 @@ pub(crate) async fn execute_operation_pipeline(
         } else {
             compute_execution_context(&retry_state)
         };
-        let mut response_session = session_topology_refresh.response(
+        let response_session = session_topology_refresh.response(
             driver,
             operation,
             &overrides,
@@ -1296,7 +1303,7 @@ pub(crate) async fn execute_operation_pipeline(
             session_token_capture_active,
         );
 
-        let (mut transport_request, sent_token) = {
+        let mut transport_request = {
             let mut ctx = TransportRequestContext {
                 routing: &routing,
                 activity_id,
@@ -1312,15 +1319,14 @@ pub(crate) async fn execute_operation_pipeline(
                 throughput_control,
             };
             let session_token_fallback = attempt_session_token.apply(&mut ctx);
-            let request = build_transport_request_with_fault_injection(
+            build_transport_request_with_fault_injection(
                 operation,
                 &overrides,
                 custom_headers,
                 &ctx,
                 session_token_fallback,
                 fault_injection_enabled,
-            )?;
-            (request, ctx.resolved_session_token)
+            )?
         };
 
         // Spec 0010, Hub-region processing header, §3 / public spec §3.4:
@@ -1339,17 +1345,7 @@ pub(crate) async fn execute_operation_pipeline(
 
         apply_optional_request_headers(&mut transport_request, operation, options);
 
-        // Replaying a change feed from "now" would move its checkpoint past intervening writes.
-        if operation.is_change_feed()
-            && transport_request
-                .headers
-                .get_optional_str(&HeaderName::from_static(
-                    request_header_names::IF_NONE_MATCH,
-                ))
-                == Some("*")
-        {
-            response_session.can_correct = false;
-        }
+        let replay_scope = response_session.replay_scope(&transport_request);
 
         tracing::trace!(
             method = ?transport_request.method,
@@ -1427,7 +1423,7 @@ pub(crate) async fn execute_operation_pipeline(
         // Abort, or a retry action. 409/412 map to Abort, and the Abort
         // variant does not carry headers — capturing after evaluation
         // would silently drop tokens from those responses.
-        if let Some(correction) = response_session.process(sent_token.as_ref(), &result).await {
+        if let Some(correction) = response_session.process(replay_scope, &result).await {
             session_topology_refresh.correct(correction, &mut overrides, &mut retry_state);
             continue;
         }
@@ -3966,8 +3962,8 @@ fn maybe_upgrade_to_hedge<'a>(
     }
 }
 
-/// Runs a single transport attempt against `routing` and returns the raw
-/// [`TransportResult`]. Mirrors STAGE 3 + STAGE 4 + STAGE 4b of the main
+/// Runs a single transport attempt against `routing` and returns the result
+/// with its replay scope. Mirrors STAGE 3 + STAGE 4 + STAGE 4b of the main
 /// operation loop, but operates on a pre-built routing so the call site
 /// (`execute_hedged`) can use the same code path for both primary and
 /// secondary hedge attempts.
@@ -3991,7 +3987,7 @@ async fn perform_single_attempt(
     sent_hub_region_header: Option<&AtomicBool>,
     diagnostics: &mut DiagnosticsContextBuilder,
     session_target: &OnceLock<PartitionKeyRangeId>,
-) -> crate::error::Result<TransportResult> {
+) -> crate::error::Result<(TransportResult, Option<PartitionKeyRangeId>)> {
     let attempt_session_token = ctx.explicit_token.clone().unwrap_or_else(|| {
         prepare_session_token_for_attempt(
             ctx.session_manager,
@@ -4037,6 +4033,7 @@ async fn perform_single_attempt(
         }
     }
     apply_optional_request_headers(&mut transport_request, ctx.operation, ctx.options);
+    let replay_scope = ctx.response_session.replay_scope(&transport_request);
 
     let selected_transport = match ctx.pipeline_type {
         PipelineKind::DataPlane => ctx
@@ -4098,20 +4095,17 @@ async fn perform_single_attempt(
     .await;
 
     // Only the winner can advance session state or trigger a scope correction.
-    Ok(result)
+    Ok((result, replay_scope))
 }
 
 async fn finish_hedge_winner(
     ctx: &AttemptContext<'_>,
     result: Box<TransportResult>,
+    replay_scope: Option<PartitionKeyRangeId>,
     diagnostics: DiagnosticsContextBuilder,
     observed_session_unavailable: bool,
 ) -> HedgedRaceResult {
-    let sent = match &ctx.explicit_token {
-        Some(AttemptSessionToken::Resolved(token)) => token.as_ref(),
-        _ => None,
-    };
-    if let Some(correction) = ctx.response_session.process(sent, &result).await {
+    if let Some(correction) = ctx.response_session.process(replay_scope, &result).await {
         return HedgedRaceResult::RetryScope {
             correction,
             diagnostics,
@@ -4128,18 +4122,13 @@ struct SessionResponse<'a> {
     options: &'a OperationOptions,
     deadline: Option<Instant>,
     capture: bool,
-    can_correct: bool,
+    original_compound: Option<&'a SessionToken>,
 }
 
 impl SessionResponse<'_> {
-    fn mismatch<'a>(
-        &self,
-        sent: Option<&SessionToken>,
-        result: &'a TransportResult,
-    ) -> Option<&'a str> {
-        let sent = sent?;
-        if !self.can_correct
-            || !self.operation.is_read_only()
+    fn replay_scope(&self, request: &TransportRequest) -> Option<PartitionKeyRangeId> {
+        self.original_compound?;
+        if !self.operation.is_read_only()
             || !self.operation.is_idempotent()
             || self.operation.is_patch_sub_operation()
             || !self
@@ -4149,6 +4138,30 @@ impl SessionResponse<'_> {
         {
             return None;
         }
+        // A concrete continuation replaces '*'. Replaying '*' would skip intervening writes.
+        if request.headers.get_optional_str(&HeaderName::from_static(
+            request_header_names::IF_NONE_MATCH,
+        )) == Some("*")
+            && request
+                .headers
+                .get_optional_str(&HeaderName::from_static(request_header_names::A_IM))
+                .is_some_and(|mode| !mode.is_empty())
+        {
+            return None;
+        }
+        let token = request.headers.get_optional_str(&HeaderName::from_static(
+            request_header_names::SESSION_TOKEN,
+        ))?;
+        let (range, _) = token.split_once(':')?;
+        Some(range.to_owned().into())
+    }
+
+    fn mismatch<'a>(
+        &self,
+        replay_scope: Option<PartitionKeyRangeId>,
+        result: &'a TransportResult,
+    ) -> Option<&'a str> {
+        let scoped = replay_scope?;
         match &result.outcome {
             TransportOutcome::Success { .. } => {}
             TransportOutcome::HttpError { status, .. }
@@ -4157,22 +4170,17 @@ impl SessionResponse<'_> {
                     && self.operation.operation_type() == OperationType::Read => {}
             _ => return None,
         }
-        let original = self.operation.request_headers().session_token.as_ref()?;
-        if !explicit_session_token_needs_scoping(original) {
-            return None;
-        }
         let served = result.cosmos_headers()?.partition_key_range_id.as_deref()?;
-        let (scoped, _) = sent.as_str().split_once(':')?;
-        (!served.trim().is_empty() && served != scoped).then_some(served)
+        (!served.trim().is_empty() && served != scoped.as_str()).then_some(served)
     }
 
     async fn process(
         &self,
-        sent: Option<&SessionToken>,
+        replay_scope: Option<PartitionKeyRangeId>,
         result: &TransportResult,
     ) -> Option<SessionCorrection> {
         let headers = result.cosmos_headers()?;
-        let served = self.mismatch(sent, result);
+        let served = self.mismatch(replay_scope, result);
         let capture = self.capture
             && should_capture_session_token_from_status(
                 headers.substatus.as_ref(),
@@ -4207,7 +4215,7 @@ impl SessionResponse<'_> {
             );
             return None;
         };
-        let original = self.operation.request_headers().session_token.as_ref()?;
+        let original = self.original_compound?;
         let Ok(Some(token)) =
             SessionManager::try_scope_explicit_token(original, Some(&target), Some(&map))
         else {
