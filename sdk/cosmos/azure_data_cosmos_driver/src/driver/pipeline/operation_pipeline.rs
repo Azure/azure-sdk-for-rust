@@ -206,44 +206,10 @@ fn set_session_token_header(headers: &mut Headers, token: Option<&SessionToken>)
 
 struct SessionTopologyRefresh {
     blocking_attempted: bool,
-    scope_retry: ScopeRetry,
     deadline: Option<Instant>,
 }
 
-enum ScopeRetry {
-    Available,
-    Corrected { pending: Option<SessionToken> },
-}
-
-#[derive(Debug)]
-pub(crate) struct SessionCorrection {
-    map: Arc<ContainerRoutingMap>,
-    target: PartitionKeyRangeId,
-    token: SessionToken,
-}
-
 impl SessionTopologyRefresh {
-    fn correct(
-        &mut self,
-        correction: SessionCorrection,
-        overrides: &mut OperationOverrides,
-        retry_state: &mut OperationRetryState,
-    ) {
-        self.scope_retry = ScopeRetry::Corrected {
-            pending: Some(correction.token),
-        };
-        self.blocking_attempted = true;
-        overrides.session_token_routing_map = Some(correction.map);
-        retry_state.partition_key_range_id = Some(correction.target);
-    }
-
-    fn take_correction(&mut self) -> Option<SessionToken> {
-        match &mut self.scope_retry {
-            ScopeRetry::Available => None,
-            ScopeRetry::Corrected { pending } => pending.take(),
-        }
-    }
-
     fn response<'a>(
         &self,
         driver: &'a CosmosDriver,
@@ -263,10 +229,7 @@ impl SessionTopologyRefresh {
                 .request_headers()
                 .session_token
                 .as_ref()
-                .filter(|token| {
-                    matches!(self.scope_retry, ScopeRetry::Available)
-                        && explicit_session_token_needs_scoping(token)
-                }),
+                .filter(|token| explicit_session_token_needs_scoping(token)),
         }
     }
 }
@@ -390,15 +353,6 @@ fn explicit_session_target_id(
     overrides: &OperationOverrides,
 ) -> Option<String> {
     let routing_map = overrides.session_token_routing_map.as_deref()?;
-    session_target_on_map(operation, partition_key_range_id, overrides, routing_map)
-}
-
-fn session_target_on_map(
-    operation: &CosmosOperation,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    overrides: &OperationOverrides,
-    routing_map: &ContainerRoutingMap,
-) -> Option<String> {
     if let Some(id) = overrides.partition_key_range_id.as_deref() {
         return routing_map.range(id).map(|range| range.id.clone());
     }
@@ -990,7 +944,6 @@ pub(crate) async fn execute_operation_pipeline(
 
     let mut session_topology_refresh = SessionTopologyRefresh {
         blocking_attempted: false,
-        scope_retry: ScopeRetry::Available,
         deadline,
     };
     loop {
@@ -1038,9 +991,7 @@ pub(crate) async fn execute_operation_pipeline(
             .is_session_effective(account_default_consistency);
         let attempt_session_token_resolution_active =
             !session_capturing_disabled && attempt_session_token_applicable;
-        let correction = session_topology_refresh.take_correction();
-        let correcting_scope = correction.is_some();
-        if attempt_session_token_applicable && !correcting_scope {
+        if attempt_session_token_applicable {
             if let Err(error) = load_session_topology(
                 driver,
                 operation,
@@ -1055,19 +1006,15 @@ pub(crate) async fn execute_operation_pipeline(
                 return Err(with_session_preparation_diagnostics(error, diagnostics));
             }
         }
-        let attempt_session_token = if let Some(token) = correction {
-            AttemptSessionToken::Resolved(Some(token))
-        } else {
-            prepare_session_token_for_attempt(
-                session_manager,
-                operation,
-                routing.transport_mode,
-                retry_state.partition_key_range_id.as_ref(),
-                &overrides,
-                attempt_session_token_resolution_active,
-                attempt_session_token_applicable,
-            )
-        };
+        let attempt_session_token = prepare_session_token_for_attempt(
+            session_manager,
+            operation,
+            routing.transport_mode,
+            retry_state.partition_key_range_id.as_ref(),
+            &overrides,
+            attempt_session_token_resolution_active,
+            attempt_session_token_applicable,
+        );
 
         // Emit one structured debug record per attempt with the chosen
         // routing decision. Tests and SREs filter on this to verify which
@@ -1116,9 +1063,7 @@ pub(crate) async fn execute_operation_pipeline(
         //   The permit is held for the lifetime of the race and released when it
         //   ends, so a refusal here means the client already has as many hedge
         //   races open as it is allowed.
-        if !correcting_scope
-            && !retry_state.hedge_already_fired
-            && retry_state.failover_retry_count == 0
+        if retry_state.failover_retry_count == 0
             && retry_state.session_token_retry_count == 0
             && !hedging_suppressed_for_attempt(operation, &overrides)
         {
@@ -1269,11 +1214,7 @@ pub(crate) async fn execute_operation_pipeline(
         }
 
         // ── STAGE 3: Build transport request ───────────────────────────
-        let execution_context = if correcting_scope {
-            ExecutionContext::OperationRetry
-        } else {
-            compute_execution_context(&retry_state)
-        };
+        let execution_context = compute_execution_context(&retry_state);
         let response_session = session_topology_refresh.response(
             driver,
             operation,
@@ -1402,10 +1343,7 @@ pub(crate) async fn execute_operation_pipeline(
         // Abort, or a retry action. 409/412 map to Abort, and the Abort
         // variant does not carry headers — capturing after evaluation
         // would silently drop tokens from those responses.
-        if let Some(correction) = response_session.process(replay_scope, &result).await {
-            session_topology_refresh.correct(correction, &mut overrides, &mut retry_state);
-            continue;
-        }
+        response_session.process(replay_scope, &result).await;
 
         let cold_capacity_failover =
             overrides.region_pin.is_none() && is_capacity_throttle(&result);
@@ -4149,12 +4087,10 @@ impl SessionResponse<'_> {
         (!served.trim().is_empty() && served != scoped.as_str()).then_some(served)
     }
 
-    async fn process(
-        &self,
-        replay_scope: Option<PartitionKeyRangeId>,
-        result: &TransportResult,
-    ) -> Option<SessionCorrection> {
-        let headers = result.cosmos_headers()?;
+    async fn process(&self, replay_scope: Option<PartitionKeyRangeId>, result: &TransportResult) {
+        let Some(headers) = result.cosmos_headers() else {
+            return;
+        };
         let served = self.mismatch(replay_scope, result);
         let capture = self.capture
             && should_capture_session_token_from_status(
@@ -4162,9 +4098,9 @@ impl SessionResponse<'_> {
                 &result.outcome,
             );
         if !capture && served.is_none() {
-            return None;
+            return;
         }
-        let map = match self
+        if let Err(error) = self
             .driver
             .capture_response_session_token(
                 self.operation,
@@ -4175,37 +4111,8 @@ impl SessionResponse<'_> {
             )
             .await
         {
-            Ok(map) => map?,
-            Err(error) => {
-                tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");
-                return None;
-            }
-        };
-        // The header is evidence, never a route. Recompute from the original request.
-        let Some(target) = session_target_on_map(self.operation, None, self.overrides, &map)
-            .filter(|target| Some(target.as_str()) == served)
-        else {
-            tracing::debug!(
-                "refreshed routing does not confirm the served range; keeping the response"
-            );
-            return None;
-        };
-        let original = self.original_compound?;
-        let Ok(Some(token)) =
-            SessionManager::try_scope_explicit_token(original, Some(&target), Some(&map))
-        else {
-            tracing::debug!("no safe corrected session token; keeping the response");
-            return None;
-        };
-        if deadline_elapsed(self.deadline) {
-            return None;
+            tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");
         }
-        tracing::debug!("retrying read with a corrected session token scope");
-        Some(SessionCorrection {
-            map,
-            target: target.into(),
-            token,
-        })
     }
 }
 
