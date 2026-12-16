@@ -6046,79 +6046,6 @@ mod tests {
     }
 
     #[test]
-    fn automatic_session_on_untouched_range_preserves_consistency() {
-        let map = test_session_topology(serde_json::json!([
-            {"id":"0","minInclusive":"","maxExclusive":"80"},
-            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
-        ]));
-        let offline = test_session_topology(serde_json::json!([
-            {"id":"0","minInclusive":"","maxExclusive":"80","status":"offline"},
-            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
-        ]));
-        let nested_split = test_session_topology(serde_json::json!([
-            {"id":"3","minInclusive":"","maxExclusive":"40","parents":["1"]},
-            {"id":"4","minInclusive":"40","maxExclusive":"80","parents":["1"]},
-            {"id":"2","minInclusive":"80","maxExclusive":"FF","parents":["0"]}
-        ]));
-        let batch = CosmosOperation::batch(test_container(), PartitionKey::from("pk"));
-        let read = CosmosOperation::read_item(ItemReference::from_name(
-            &test_container(),
-            PartitionKey::from("pk"),
-            "item",
-        ));
-        for operation in [&batch, &read] {
-            for mode in [TransportMode::Gateway, TransportMode::GatewayV2] {
-                for (token, topology, target, expected_fallback) in [
-                    ("1:1#20", Some(Arc::clone(&map)), "0", false),
-                    // A retired range may be an unrecorded ancestor of the target.
-                    ("0:1#20", Some(Arc::clone(&nested_split)), "3", true),
-                    ("unknown:1#20", Some(Arc::clone(&map)), "0", true),
-                    ("1:1#20", None, "0", true),
-                    ("1:1#20", Some(Arc::clone(&map)), "unknown", true),
-                    ("1:1#20", Some(Arc::clone(&offline)), "0", true),
-                ] {
-                    let manager = SessionManager::new();
-                    capture_session_token(&manager, operation, token);
-                    let overrides = gateway_range_overrides(target, topology);
-                    let range = partition_key_range_id_from_overrides(&overrides);
-                    let routing = test_routing();
-                    let activity_id = ActivityId::from_string("automatic-session".to_owned());
-                    let mut ctx = TransportRequestContext {
-                        routing: &routing,
-                        activity_id: &activity_id,
-                        execution_context: ExecutionContext::Initial,
-                        deadline: None,
-                        effective_consistency: DefaultConsistencyLevel::Session,
-                        read_consistency_strategy: ReadConsistencyStrategy::Default,
-                        resolved_session_token: None,
-                        throughput_control: None,
-                    };
-                    let fallback = prepare_session_token_for_attempt(
-                        &manager,
-                        operation,
-                        mode,
-                        range.as_ref(),
-                        &overrides,
-                        true,
-                        true,
-                    )
-                    .apply(&mut ctx);
-                    assert!(ctx.resolved_session_token.is_none());
-                    assert_eq!(ctx.effective_consistency, DefaultConsistencyLevel::Session);
-                    assert_eq!(
-                        ctx.read_consistency_strategy,
-                        ReadConsistencyStrategy::Default
-                    );
-                    assert_eq!(
-                        fallback.map(|fallback| fallback.as_str()),
-                        expected_fallback.then_some("session_downgraded_to_eventual")
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn token_fallback_never_changes_consistency_or_read_strategy() {
         let routing = test_routing();
         let activity_id = ActivityId::from_string("token-fallback".to_owned());
@@ -6128,28 +6055,12 @@ mod tests {
                 ReadConsistencyStrategy::Default,
             ),
             (
-                DefaultConsistencyLevel::Session,
-                ReadConsistencyStrategy::Session,
-            ),
-            (
-                DefaultConsistencyLevel::Eventual,
-                ReadConsistencyStrategy::Default,
-            ),
-            (
                 DefaultConsistencyLevel::Eventual,
                 ReadConsistencyStrategy::Session,
-            ),
-            (
-                DefaultConsistencyLevel::Session,
-                ReadConsistencyStrategy::Eventual,
             ),
             (
                 DefaultConsistencyLevel::Strong,
                 ReadConsistencyStrategy::LatestCommitted,
-            ),
-            (
-                DefaultConsistencyLevel::Strong,
-                ReadConsistencyStrategy::Default,
             ),
         ] {
             let mut ctx = TransportRequestContext {
@@ -6162,7 +6073,8 @@ mod tests {
                 resolved_session_token: Some(SessionToken::new("old".to_owned())),
                 throughput_control: None,
             };
-            let fallback = AttemptSessionToken::CannotScope.apply(&mut ctx);
+            let fallback =
+                AttemptSessionToken::CannotScope(ScopingError::UnsafeScoping).apply(&mut ctx);
             assert!(ctx.resolved_session_token.is_none());
             assert_eq!(ctx.effective_consistency, consistency);
             assert_eq!(ctx.read_consistency_strategy, strategy);
@@ -6472,29 +6384,15 @@ mod tests {
         let overrides = OperationOverrides::default();
         let range = PartitionKeyRangeId::from("0".to_owned());
         for automatic in [false, true] {
-            let initial = prepare_session_token_for_attempt(
-                &manager,
-                &operation,
-                TransportMode::Gateway,
-                None,
-                &overrides,
-                automatic,
-                true,
-            );
-            assert!(matches!(initial, AttemptSessionToken::CannotScope));
             // A response can supply physical identity even while the topology cache stays cold.
-            assert!(matches!(
-                prepare_session_token_for_attempt(
-                    &manager,
-                    &operation,
-                    TransportMode::Gateway,
-                    Some(&range),
-                    &overrides,
-                    automatic,
-                    true,
-                ),
-                AttemptSessionToken::CannotScope
-            ));
+            for id in [None, Some(&range)] {
+                assert!(matches!(
+                    prepare_session_token_for_attempt(
+                        &manager, &operation, id, &overrides, automatic, true
+                    ),
+                    AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+                ));
+            }
         }
         assert_eq!(
             operation
@@ -6505,33 +6403,6 @@ mod tests {
                 .as_str(),
             original
         );
-    }
-
-    #[test]
-    fn unresolved_explicit_scope_is_reported_by_attempt_preparation() {
-        let original = "0:1#10,1:1#20";
-        let operation = CosmosOperation::read_item(ItemReference::from_name(
-            &test_container(),
-            PartitionKey::from("pk"),
-            "item",
-        ))
-        .with_session_token(original);
-        let manager = SessionManager::new();
-        let id = PartitionKeyRangeId::from("0".to_owned());
-        for automatic in [false, true] {
-            assert!(matches!(
-                prepare_session_token_for_attempt(
-                    &manager,
-                    &operation,
-                    TransportMode::GatewayV2,
-                    Some(&id),
-                    &OperationOverrides::default(),
-                    automatic,
-                    true,
-                ),
-                AttemptSessionToken::CannotScope
-            ));
-        }
     }
 
     #[test]

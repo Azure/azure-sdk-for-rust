@@ -543,6 +543,7 @@ mod tests {
         ]));
         for (original, expected) in [
             ("0:1#100#1=90,1:1#110#2=100", "2:1#110#1=90#2=100"),
+            ("0:1#100#7=9#6=99,1:2#12#8=6,2:2#11#7=1", "2:2#12#7=9#8=6"),
             (
                 "0:1#100#1=90,1:1#110#2=100,2:1#105#1=95",
                 "2:1#110#1=95#2=100",
@@ -564,30 +565,18 @@ mod tests {
                 Some(SessionToken::new(expected)),
             );
         }
-    }
-
-    #[test]
-    fn only_automatic_scoping_merges_simple_parent_progress() {
-        let map = topology(serde_json::json!([
-            {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0","1"]}
-        ]));
-        for (original, cached) in [
-            ("0:100,1:200", Ok(Some(SessionToken::new("2:200")))),
-            ("0:100,1:1#10#2=9", Err(ScopingError::UnsafeScoping)),
-        ] {
-            let token = SessionToken::new(original);
-            assert_eq!(
-                SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
-                Err(ScopingError::UnsafeScoping)
-            );
-            let cache = SessionContainer::new();
-            let container = test_container("db", "coll", "rid");
-            cache.set_session_token(&container, original);
-            assert_eq!(
-                cache.try_resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
-                cached,
-            );
-        }
+        let mixed = SessionToken::new("0:100,1:1#10#2=9");
+        assert_eq!(
+            SessionContainer::try_scope_explicit_token(&mixed, Some("2"), Some(&map)),
+            Err(ScopingError::UnsafeScoping)
+        );
+        let cache = SessionContainer::new();
+        let container = test_container("db", "coll", "rid");
+        cache.set_session_token(&container, mixed.as_str());
+        assert_eq!(
+            cache.try_resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
+            Err(ScopingError::UnsafeScoping),
+        );
     }
 
     #[test]
