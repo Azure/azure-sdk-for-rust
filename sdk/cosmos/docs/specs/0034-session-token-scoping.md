@@ -26,9 +26,9 @@ automatic capture is disabled.
 | Explicit, contains a comma (even a trailing comma) | Resolve the target from an explicit physical range, a complete logical key, or a range learned on an attempt. Select target and recorded parent IDs before parsing values. |
 | Explicit compound, no partition map yet (bootstrap) | Load the initial map before data dispatch. Propagate the metadata error. If the lookup finishes without a usable map after bounded recovery, return `503/20305` (`ClientTopologyResolutionFailed`). Neither failure sends a data request. |
 | Explicit compound, refresh of an existing map fails | Keep the last usable map. Send safely scoped target or parent progress if available; otherwise omit the token and record a fallback diagnostic. A retry can use a target learned from the previous response. |
-| Selected values are valid and all simple or all vector | Merge them, including repeated IDs. Emit one token labeled with the **target** ID. Parent-only progress is usable without a forced refresh. |
-| Malformed selected value, repeated region in a value, or selected simple and vector values mixed | Send the request without a token and record a fallback diagnostic. Never send a partial merge or substitute cached progress. Invalid input alone does not cause a client error, refresh, or retry. |
-| Unrelated value malformed, duplicated, or of another kind | Ignore it. Example: target `2`, parent `0`, token `3:bad,0:99,2:4,2:5` sends `2:99`. |
+| Explicit compound, all selected values are valid vectors | Merge them, including repeated IDs. Emit one token labeled with the **target** ID. Parent-only progress is usable without a forced refresh. |
+| Explicit compound, any selected value is a simple LSN or malformed vector (including repeated region fields) | Send the request without a token and record a fallback diagnostic. Never send a partial merge or substitute cached progress. Invalid input alone does not cause a client error, refresh, or retry. |
+| Unrelated value malformed, duplicated, or a simple LSN | Ignore it. Example: target `2`, parent `0`, token `3:bad,0:1#18,2:1#4,2:1#20,3:99` sends `2:1#20`. |
 | Loaded map, target missing or offline, or no matching progress | Allow at most one lookup or forced refresh per pipeline call. Re-evaluate the original token. Omit it if there is still no usable target progress. This is not a bootstrap error. |
 | Automatic cache empty or disabled | Do not attach cached progress. No session-only metadata fetch. |
 | Automatic cache contains progress | Scope even a single cached range. An online untouched range stays at Session without a token when other cached IDs are known present. Unknown or possibly ancestral retired IDs make the result ambiguous. |
@@ -38,7 +38,7 @@ automatic capture is disabled.
 Cancellation or an exhausted operation deadline before dispatch still stops the
 request. Mandatory routing for the operation itself is separate from session scoping.
 
-Same-kind merge is version-aware: simple values use the higher LSN. Equal-version
+Only automatic scoping merges simple values, using the higher LSN. Equal-version
 vectors take the maximum global and per-region progress; a newer vector version
 supplies the global LSN and region set, retaining higher progress in overlapping
 regions. This avoids inventing progress from the global LSN of an older version.
@@ -75,7 +75,8 @@ the request that returned the token.
 ### Omission and diagnostics
 
 Omitting a token does **not** enforce its barrier. For example, if range `2` has
-parent `0`, neither `2:1#10,0:bad` nor `2:1#10,0:5` sends a token. The
+parent `0`, `2:1#10,0:bad`, `2:1#10,0:5`, and `0:99,2:4` all omit the token.
+The single token `2:5` passes through, but `2:5,` is compound and is omitted. The
 `compound_session_token_fallback` diagnostic records `session_downgraded_to_eventual`
 for every fallback, including batches and writes on multi-write accounts. This
 label describes the loss of the barrier, not a change to wire consistency or read strategy.
@@ -86,7 +87,7 @@ Both Rust gateways make the same selection and error decision. V1 sends the
 value in `x-ms-session-token`; V2 uses RNTBD request token `0x0005`. A missing
 barrier means absence on the wire, not an empty token.
 
-V2 expects one range-prefixed vector for the current API version. A forwarded
+V2 expects one range-prefixed vector for API version `2020-07-15`. A forwarded
 bare value, a simple `range:lsn`, or several values separated by commas or
 semicolons can be rejected by the service. Ineligible requests strip the token;
 the backend can validate a supplied token even when Session is not requested.
@@ -98,7 +99,7 @@ known parent segments (including duplicates). Malformed values fail parsing;
 opposite selected kinds fail during merge. The HTTP mapping for a mixed-kind
 merge is not verified. Compute's vector merge rejects incompatible equal-version
 region sets; Rust keeps their union. Unlike Compute, Rust ignores malformed unrelated
-values and continues without a token for invalid or mixed selected progress.
+values and continues without a token for any selected non-vector or invalid vector.
 Server-side item routing must find a backend target independently
 of the token; an unrelated ID present only in a token cannot select a route.
 A successfully routed read can omit a token with no matching progress. This is

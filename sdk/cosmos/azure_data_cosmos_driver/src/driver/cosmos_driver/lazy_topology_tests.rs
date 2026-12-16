@@ -2697,6 +2697,10 @@ async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
             "2:1#10,0:not-a-token",
             "2:1#10,2:1#20#1=9#1=8",
             "2:1#10,0",
+            "2:5,",
+            "0:99,2:4",
+            "3:1#10,0:99",
+            "3:bad,0:99,2:4,2:5,3:1#10",
             "0:5,2:1#100",
             "2:1#100,2:5",
         ] {
@@ -2737,7 +2741,7 @@ async fn both_gateways_merge_duplicate_selected_explicit_progress() {
             setup(account_properties(1, v2, false), Scenario::TargetRangeSplit).await;
         client.unrelated_range_split.store(true, Ordering::SeqCst);
         for (original, expected) in [
-            ("3:bad,0:99,2:4,2:5,3:1#10", "2:99"),
+            ("3:bad,0:1#18,2:1#4,2:1#20,3:99", "2:1#20"),
             ("0:1#18#1=8,0:1#20#2=9,2:1#15#1=13,3:bad", "2:1#20#1=13#2=9"),
         ] {
             let mut request_options = options(false);

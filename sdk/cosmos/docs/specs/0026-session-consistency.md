@@ -118,7 +118,7 @@ The value is one of:
   "no progress yet" sentinel.
 - **V1 simple** — a bare integer LSN, accepted for older account configurations.
 
-Parsing tries V2 first and falls back to V1
+The shared parser tries V2 first and falls back to V1
 (`azure_data_cosmos_driver/src/models/vector_session_token.rs`,
 `SessionTokenValue::parse`). The parsed form round-trips verbatim, including
 `-1` sentinels, because merged tokens are sent back to the service.
@@ -256,11 +256,12 @@ hedged requests:
    pass through unchanged on both gateways, without parsing, validation, range
    matching, session-only topology loading, or a fallback diagnostic. Only
    compound (comma-separated) explicit tokens are scoped: both gateways merge
-   progress for the target and its known parents, ignoring unrelated segments.
+   vectors for the target and its known parents, ignoring unrelated segments.
    The original token is retained for
    retries, hedges, and pages; cached progress is never substituted.
-2. **Automatic progress** uses the same target and known-parent merge rules on
-   both gateways. Never send the full cached composite as a fallback.
+2. **Automatic progress** uses the same target and known-parent selection on
+   both gateways and still supports simple LSNs. Never send the full cached
+   composite as a fallback.
 
 The scoping rules below cover automatic cached progress and compound explicit
 tokens only. Automatic progress remains scoped even when the cache contains
@@ -287,10 +288,10 @@ only one range. A comma, including a trailing comma, selects compound scoping.
   progress stays at Session without a token when all cached range IDs are present.
   Unknown IDs may be newer descendants; retired ranges may be unrecorded ancestors.
   Both remain ambiguous and use the fallback.
-- **Explicit progress:** merge repeated target and parent IDs of the same kind.
-  Ignore whitespace around range IDs and values. If a selected value is malformed
-  (including repeated region fields), or selected values mix simple and vector
-  formats, omit the entire token. Do not send a partial merge, substitute cached
+- **Explicit compound progress:** merge only vectors, including repeated target
+  and parent IDs. Ignore whitespace around range IDs and values. If any selected
+  value is a simple LSN or a malformed vector (including repeated region fields),
+  omit the entire token. Do not send a partial merge, substitute cached
   progress, refresh the map, or retry because of invalid input.
 - **Fallback:** automatic scoping also omits unsafe progress, including mixed simple
   and vector values. Explicit scoping omits missing progress after loading a map.

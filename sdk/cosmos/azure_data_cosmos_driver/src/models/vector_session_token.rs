@@ -127,6 +127,11 @@ impl VectorSessionToken {
         })
     }
 
+    /// Returns the partition topology version.
+    pub(crate) fn topology_version(&self) -> i64 {
+        self.version
+    }
+
     /// Returns the global logical sequence number.
     pub(crate) fn global_lsn(&self) -> u64 {
         self.global_lsn
@@ -276,14 +281,6 @@ pub(crate) enum SessionTokenValue {
 }
 
 impl SessionTokenValue {
-    /// Returns the topology version of a vector token, or `None` for a simple LSN.
-    pub(crate) fn topology_version(&self) -> Option<i64> {
-        match self {
-            Self::Simple(_) => None,
-            Self::Vector(token) => Some(token.version),
-        }
-    }
-
     /// Returns the global logical sequence number.
     pub(crate) fn global_lsn(&self) -> u64 {
         match self {

@@ -6,8 +6,10 @@
 use crate::{
     driver::cache::ContainerRoutingMap,
     models::{
-        partition_key_range::PartitionKeyRangeStatus, resource_id::ResourceId,
-        vector_session_token::SessionTokenValue, ContainerReference, SessionToken,
+        partition_key_range::PartitionKeyRangeStatus,
+        resource_id::ResourceId,
+        vector_session_token::{SessionTokenValue, VectorSessionToken},
+        ContainerReference, SessionToken,
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -63,7 +65,7 @@ impl SessionContainer {
         }
     }
 
-    /// Scopes caller-owned progress without consulting or updating the session cache.
+    /// Scopes vectors from a caller-supplied compound token without using the session cache.
     ///
     /// Returns `Ok(None)` when the target lineage has no progress, or an error when scoping is unsafe.
     pub(crate) fn try_scope_explicit_token(
@@ -103,13 +105,8 @@ impl SessionContainer {
                     return Err(ScopingError::UnsafeScoping);
                 }
             }
-            let value = SessionTokenValue::parse(value).map_err(|_| ScopingError::UnsafeScoping)?;
-            if selected.first().is_some_and(|first| {
-                std::mem::discriminant(first) != std::mem::discriminant(&value)
-            }) {
-                return Err(ScopingError::UnsafeScoping);
-            }
-            selected.push(value);
+            selected
+                .push(VectorSessionToken::parse(value).map_err(|_| ScopingError::UnsafeScoping)?);
         }
 
         let Some((newest_index, _)) = selected
@@ -577,7 +574,6 @@ mod tests {
                 "0:1#100#1=90,1:1#110#2=100,2:1#105#1=95",
                 "2:1#110#1=95#2=100",
             ),
-            ("0:100,1:200", "2:200"),
         ] {
             let token = SessionToken::new(original);
             assert_eq!(
@@ -595,18 +591,30 @@ mod tests {
                 Some(SessionToken::new(expected)),
             );
         }
-        let mixed = SessionToken::new("0:100,1:1#10#2=9");
-        assert_eq!(
-            SessionContainer::try_scope_explicit_token(&mixed, Some("2"), Some(&map)),
-            Err(ScopingError::UnsafeScoping)
-        );
-        let cache = SessionContainer::new();
-        let container = test_container("db", "coll", "rid");
-        cache.set_session_token(&container, mixed.as_str());
-        assert_eq!(
-            cache.try_resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
-            Err(ScopingError::UnsafeScoping),
-        );
+    }
+
+    #[test]
+    fn only_automatic_scoping_merges_simple_parent_progress() {
+        let map = topology(serde_json::json!([
+            {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0","1"]}
+        ]));
+        for (original, cached) in [
+            ("0:100,1:200", Ok(Some(SessionToken::new("2:200")))),
+            ("0:100,1:1#10#2=9", Err(ScopingError::UnsafeScoping)),
+        ] {
+            let token = SessionToken::new(original);
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
+                Err(ScopingError::UnsafeScoping)
+            );
+            let cache = SessionContainer::new();
+            let container = test_container("db", "coll", "rid");
+            cache.set_session_token(&container, original);
+            assert_eq!(
+                cache.try_resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
+                cached,
+            );
+        }
     }
 
     #[test]
@@ -670,6 +678,7 @@ mod tests {
         ]));
         for unrelated in [
             "2:1#7",
+            "1:100",
             "1:future-format",
             "1:1#10#1=9#1=8",
             "1:1#10,1:1#20",
@@ -695,7 +704,6 @@ mod tests {
             {"id":"2","minInclusive":"","maxExclusive":"FF","parents":["0","1"]}
         ]));
         for (original, expected) in [
-            ("unknown:bad,2:99,2:4,0:19,0:100", "2:100"),
             (
                 "0:1#100#1=90,0:1#98#3=77,1:1#110#2=100,2:1#105#1=95,2:1#88#2=-1",
                 "2:1#110#1=95#2=100#3=77",
@@ -712,6 +720,7 @@ mod tests {
         }
 
         for original in [
+            "unknown:bad,2:99,2:4,0:19,0:100",
             "unknown:bad,2:1#99,2:100",
             "0:100,0:1#99",
             "unknown:bad,2:1#99#1=90#1=1",

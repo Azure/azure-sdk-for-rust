@@ -82,8 +82,9 @@ A new range in a captured response session token can trigger an inline refresh (
 After refresh, automatic resolution keeps Session without a token when the target is online
 and cached progress belongs only to other present ranges. Retired ranges without a
 recorded target lineage remain ambiguous and use the structured fallback.
-Malformed or mixed simple and vector values in the selected ranges cause token
-omission, not a refresh, a retry, or a client-side error.
+Explicit compound tokens require valid vectors for all selected ranges. A selected
+simple LSN or malformed vector causes token omission, not a refresh, a retry, or
+a client-side error. Automatic scoping still accepts simple LSNs but omits mixed formats.
 An explicit compound token requires an initial map. Propagate lookup errors before data
 dispatch, or return `503/20305` if bounded recovery produces no map.
 If a later refresh fails, use the previous map to scope explicit progress when possible.
