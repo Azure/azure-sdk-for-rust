@@ -1111,6 +1111,35 @@ async fn automatic_topology_failures_use_structured_fallback() {
     }
 }
 
+fn writable_account(v2: bool) -> serde_json::Value {
+    let mut properties = account_properties(1, v2, false);
+    properties["thinClientWritableLocations"] = properties["thinClientReadableLocations"].clone();
+    properties
+}
+
+fn read_batch(container: &ContainerReference, key: impl Into<PartitionKey>) -> CosmosOperation {
+    CosmosOperation::batch(container.clone(), key.into())
+        .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec())
+}
+
+fn create_item(container: &ContainerReference) -> CosmosOperation {
+    CosmosOperation::create_item(ItemReference::from_name(
+        container,
+        PartitionKey::from("key"),
+        "one",
+    ))
+    .with_body(br#"{"id":"one","pk":"key"}"#.to_vec())
+}
+
+fn assert_default_session(request: &Observation, v2: bool, token: Option<&str>) {
+    assert_eq!(request.thin, v2);
+    assert_eq!(request.session.as_deref(), token);
+    assert_eq!(request.consistency_level, v2.then_some(0x02));
+    assert_eq!(request.read_consistency_strategy, None);
+    assert_eq!(request.gateway_consistency_level, None);
+    assert_eq!(request.gateway_read_consistency_strategy, None);
+}
+
 #[tokio::test]
 async fn batch_and_multi_write_require_bootstrap_only_for_explicit_compounds() {
     let compound = "unknown:1#20,2:1#30";
@@ -1122,10 +1151,8 @@ async fn batch_and_multi_write_require_bootstrap_only_for_explicit_compounds() {
             (Some(single), Some(single)),
         ] {
             for (batch, multi_write) in [(true, false), (true, true), (false, true)] {
-                let mut properties = account_properties(1, v2, false);
+                let mut properties = writable_account(v2);
                 properties["enableMultipleWriteLocations"] = multi_write.into();
-                properties["thinClientWritableLocations"] =
-                    properties["thinClientReadableLocations"].clone();
                 let (driver, client, read) = setup_with_session_token(
                     properties,
                     Scenario::TopologyUnavailable,
@@ -1133,17 +1160,11 @@ async fn batch_and_multi_write_require_bootstrap_only_for_explicit_compounds() {
                     Some(compound),
                 )
                 .await;
-                let container = read.container().unwrap().clone();
+                let container = read.container().unwrap();
                 let operation = if batch {
-                    CosmosOperation::batch(container, PartitionKey::from("key"))
-                        .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec())
+                    read_batch(container, "key")
                 } else {
-                    CosmosOperation::create_item(ItemReference::from_name(
-                        &container,
-                        PartitionKey::from("key"),
-                        "one",
-                    ))
-                    .with_body(br#"{"id":"one","pk":"key"}"#.to_vec())
+                    create_item(container)
                 };
                 let operation = if let Some(token) = explicit {
                     operation.with_session_token(token)
@@ -1175,16 +1196,7 @@ async fn batch_and_multi_write_require_bootstrap_only_for_explicit_compounds() {
                 );
                 let requests = client.requests.lock().unwrap();
                 assert_eq!(requests.len(), 1);
-                let request = &requests[0];
-                assert_eq!(request.thin, v2);
-                assert_eq!(request.session.as_deref(), expected);
-                if v2 {
-                    assert_eq!(request.read_consistency_strategy, None);
-                    assert_eq!(request.consistency_level, Some(0x02));
-                } else {
-                    assert_eq!(request.gateway_read_consistency_strategy, None);
-                    assert_eq!(request.gateway_consistency_level, None);
-                }
+                assert_default_session(&requests[0], v2, expected);
             }
         }
     }
@@ -1193,14 +1205,9 @@ async fn batch_and_multi_write_require_bootstrap_only_for_explicit_compounds() {
 #[tokio::test]
 async fn batch_bootstrap_ignores_read_strategy_on_cold_and_warm_maps() {
     for v2 in [false, true] {
-        let mut properties = account_properties(1, v2, false);
-        properties["thinClientWritableLocations"] =
-            properties["thinClientReadableLocations"].clone();
-        let (driver, client, read) = setup(properties, Scenario::Success).await;
+        let (driver, client, read) = setup(writable_account(v2), Scenario::Success).await;
         let batch =
-            CosmosOperation::batch(read.container().unwrap().clone(), PartitionKey::from("key"))
-                .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec())
-                .with_session_token(COMPOSITE_TOKEN);
+            read_batch(read.container().unwrap(), "key").with_session_token(COMPOSITE_TOKEN);
         let mut request_options = options(false);
         request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::GlobalStrong);
         for _ in 0..2 {
@@ -1217,10 +1224,7 @@ async fn batch_bootstrap_ignores_read_strategy_on_cold_and_warm_maps() {
             requests[0].range_requests_at_send
         );
         for request in requests.iter() {
-            assert_eq!(request.thin, v2);
-            assert_eq!(request.session.as_deref(), Some(SCOPED_TOKEN));
-            assert_eq!(request.gateway_read_consistency_strategy, None);
-            assert_eq!(request.read_consistency_strategy, None);
+            assert_default_session(request, v2, Some(SCOPED_TOKEN));
         }
     }
 }
@@ -1924,20 +1928,8 @@ async fn query_without_logical_key_scopes_progress_by_physical_target_on_both_ga
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
             let request = &requests[0];
-            assert_eq!(request.thin, v2);
-            assert_eq!(
-                request.session.as_deref(),
-                expected,
-                "target={target:?}, explicit={explicit:?}, v2={v2}"
-            );
+            assert_default_session(request, v2, expected);
             assert_eq!(request.range_requests_at_send, fetches + refreshes);
-            if v2 {
-                assert_eq!(request.consistency_level, Some(0x02));
-                assert_eq!(request.read_consistency_strategy, None);
-            } else {
-                assert_eq!(request.gateway_consistency_level, None);
-                assert_eq!(request.gateway_read_consistency_strategy, None);
-            }
         }
     }
 }
@@ -2689,10 +2681,7 @@ async fn invalid_explicit_progress_is_omitted_when_a_retry_learns_the_target() {
 #[tokio::test]
 async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
     for v2 in [false, true] {
-        let mut properties = account_properties(1, v2, false);
-        properties["thinClientWritableLocations"] =
-            properties["thinClientReadableLocations"].clone();
-        let (driver, client, read) = setup(properties, Scenario::TargetRangeSplit).await;
+        let (driver, client, read) = setup(writable_account(v2), Scenario::TargetRangeSplit).await;
         client.unrelated_range_split.store(true, Ordering::SeqCst);
         let container = read.container().unwrap();
         driver
@@ -2700,8 +2689,7 @@ async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
             .await
             .unwrap();
         let fetches = client.range_requests.load(Ordering::SeqCst);
-        let batch = CosmosOperation::batch(container.clone(), PartitionKey::from("key"))
-            .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec());
+        let batch = read_batch(container, "key");
         for token in [
             "2:not-a-token,0:1#20",
             "2:1#10,0:not-a-token",
@@ -2733,10 +2721,7 @@ async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
                 if operation.is_read_only() {
                     assert_session_read(request, v2, None);
                 } else {
-                    assert_eq!(request.thin, v2);
-                    assert_eq!(request.session, None);
-                    assert_eq!(request.consistency_level, v2.then_some(0x02));
-                    assert_eq!(request.gateway_consistency_level, None);
+                    assert_default_session(request, v2, None);
                 }
             }
         }
@@ -3693,20 +3678,14 @@ async fn invalidation_and_driver_drop_cancel_background_response_refresh() {
 #[tokio::test]
 async fn failed_range_refresh_preserves_service_error_and_captured_progress() {
     for v2 in [false, true] {
-        let (driver, client, read) =
-            setup(account_properties(1, v2, false), Scenario::SplitOnConflict).await;
+        let (driver, client, read) = setup(writable_account(v2), Scenario::SplitOnConflict).await;
         let container = read.container().unwrap().clone();
         driver
             .resolve_all_partition_key_ranges(&container, false)
             .await
             .unwrap();
         client.topology_unavailable.store(true, Ordering::SeqCst);
-        let write = CosmosOperation::create_item(ItemReference::from_name(
-            &container,
-            PartitionKey::from("key"),
-            "one",
-        ))
-        .with_body(br#"{"id":"one","pk":"key"}"#.to_vec());
+        let write = create_item(&container);
         let release = hold_topology_response(&client);
         let err = tokio::time::timeout(
             Duration::from_secs(2),
@@ -3719,6 +3698,7 @@ async fn failed_range_refresh_preserves_service_error_and_captured_progress() {
         let attempts = err.response().unwrap().diagnostics_ref().requests();
         assert_eq!(attempts[0].status().status_code(), StatusCode::Conflict);
         assert_eq!(client.item_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(client.requests.lock().unwrap()[0].thin, v2);
         assert_eq!(
             driver
                 .session_manager
