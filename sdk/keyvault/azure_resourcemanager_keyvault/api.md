@@ -124,7 +124,7 @@ pub mod clients {
         pub fn begin_update(&self, resource_group_name: &str, name: &str, parameters: RequestContent<ManagedHsm>, options: Option<KeyVaultManagedHsmsClientBeginUpdateOptions<'_>>) -> Result<Poller<KeyVaultManagedHsmsClientBeginUpdateOperationStatus>>;
         pub async fn check_mhsm_name_availability(&self, mhsm_name: RequestContent<CheckMhsmNameAvailabilityParameters>, options: Option<KeyVaultManagedHsmsClientCheckMhsmNameAvailabilityOptions<'_>>) -> Result<Response<CheckMhsmNameAvailabilityResult>>;
         pub fn endpoint(&self) -> &Url;
-        pub async fn get(&self, resource_group_name: &str, name: &str, options: Option<KeyVaultManagedHsmsClientGetOptions<'_>>) -> Result<Response<ManagedHsm>>;
+        pub async fn get(&self, resource_group_name: &str, name: &str, options: Option<KeyVaultManagedHsmsClientGetOptions<'_>>) -> Result<KeyVaultManagedHsmsClientGetResult>;
         pub async fn get_deleted(&self, location: &str, name: &str, options: Option<KeyVaultManagedHsmsClientGetDeletedOptions<'_>>) -> Result<Response<DeletedManagedHsm>>;
         pub fn list_by_resource_group(&self, resource_group_name: &str, options: Option<KeyVaultManagedHsmsClientListByResourceGroupOptions<'_>>) -> Result<Pager<ManagedHsmListResult>>;
         pub fn list_by_subscription(&self, options: Option<KeyVaultManagedHsmsClientListBySubscriptionOptions<'_>>) -> Result<Pager<ManagedHsmListResult>>;
@@ -149,7 +149,7 @@ pub mod clients {
     impl KeyVaultPrivateEndpointConnectionsClient {
         pub fn begin_delete(&self, resource_group_name: &str, vault_name: &str, private_endpoint_connection_name: &str, options: Option<KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions<'_>>) -> Result<Poller<KeyVaultPrivateEndpointConnectionsClientBeginDeleteOperationStatus>>;
         pub fn endpoint(&self) -> &Url;
-        pub async fn get(&self, resource_group_name: &str, vault_name: &str, private_endpoint_connection_name: &str, options: Option<KeyVaultPrivateEndpointConnectionsClientGetOptions<'_>>) -> Result<Response<PrivateEndpointConnection>>;
+        pub async fn get(&self, resource_group_name: &str, vault_name: &str, private_endpoint_connection_name: &str, options: Option<KeyVaultPrivateEndpointConnectionsClientGetOptions<'_>>) -> Result<KeyVaultPrivateEndpointConnectionsClientGetResult>;
         pub fn list_by_resource(&self, resource_group_name: &str, vault_name: &str, options: Option<KeyVaultPrivateEndpointConnectionsClientListByResourceOptions<'_>>) -> Result<Pager<PrivateEndpointConnectionListResult>>;
         pub async fn put(&self, resource_group_name: &str, vault_name: &str, private_endpoint_connection_name: &str, properties: RequestContent<PrivateEndpointConnection>, options: Option<KeyVaultPrivateEndpointConnectionsClientPutOptions<'_>>) -> Result<Response<PrivateEndpointConnection>>;
     }
@@ -259,7 +259,19 @@ pub mod clients {
             async fn list(&self, resource_group_name: &str, vault_name: &str, state: PagerState, options: Option<models::KeyVaultSecretsClientListOptions<'_>>) -> Result<AsyncRawResponse>;
             async fn update(&self, resource_group_name: &str, vault_name: &str, secret_name: &str, parameters: RequestContent<models::SecretPatchParameters>, options: Option<models::KeyVaultSecretsClientUpdateOptions<'_>>) -> Result<AsyncRawResponse>;
         }
-        pub trait KeyVaultServer: Send + Sync + crate::clients::fake::KeyVaultKeysServer + crate::clients::fake::KeyVaultManagedHsmKeysServer + crate::clients::fake::KeyVaultManagedHsmsServer + crate::clients::fake::KeyVaultMHSMPrivateEndpointConnectionsServer + crate::clients::fake::KeyVaultMHSMPrivateLinkResourcesServer + crate::clients::fake::KeyVaultMHSMRegionsServer + crate::clients::fake::KeyVaultNetworkSecurityPerimeterConfigurationsServer + crate::clients::fake::KeyVaultOperationsServer + crate::clients::fake::KeyVaultPrivateEndpointConnectionsServer + crate::clients::fake::KeyVaultPrivateLinkResourcesServer + crate::clients::fake::KeyVaultSecretsServer + crate::clients::fake::KeyVaultVaultsServer {
+        pub trait KeyVaultServer: Send + Sync {
+            fn as_key_vault_keys(&self) -> &dyn crate::clients::fake::KeyVaultKeysServer;
+            fn as_key_vault_managed_hsm_keys(&self) -> &dyn crate::clients::fake::KeyVaultManagedHsmKeysServer;
+            fn as_key_vault_managed_hsms(&self) -> &dyn crate::clients::fake::KeyVaultManagedHsmsServer;
+            fn as_key_vault_mhsm_private_endpoint_connections(&self) -> &dyn crate::clients::fake::KeyVaultMHSMPrivateEndpointConnectionsServer;
+            fn as_key_vault_mhsm_private_link_resources(&self) -> &dyn crate::clients::fake::KeyVaultMHSMPrivateLinkResourcesServer;
+            fn as_key_vault_mhsm_regions(&self) -> &dyn crate::clients::fake::KeyVaultMHSMRegionsServer;
+            fn as_key_vault_network_security_perimeter_configurations(&self) -> &dyn crate::clients::fake::KeyVaultNetworkSecurityPerimeterConfigurationsServer;
+            fn as_key_vault_operations(&self) -> &dyn crate::clients::fake::KeyVaultOperationsServer;
+            fn as_key_vault_private_endpoint_connections(&self) -> &dyn crate::clients::fake::KeyVaultPrivateEndpointConnectionsServer;
+            fn as_key_vault_private_link_resources(&self) -> &dyn crate::clients::fake::KeyVaultPrivateLinkResourcesServer;
+            fn as_key_vault_secrets(&self) -> &dyn crate::clients::fake::KeyVaultSecretsServer;
+            fn as_key_vault_vaults(&self) -> &dyn crate::clients::fake::KeyVaultVaultsServer;
         }
         #[async_trait]
         pub trait KeyVaultVaultsServer: Send + Sync {
@@ -2562,6 +2574,24 @@ pub mod models {
     }
     impl<'de> Deserialize<'de> for super::KeyRotationPolicyActionType {
         fn deserialize<D>(deserializer: D) -> ::core::result::Result<Self, <D as >::Error> where D: Deserializer<'de>;
+    }
+    #[non_exhaustive]
+    pub enum KeyVaultManagedHsmsClientGetResult {
+        NoContent(azure_core::http::Response<(), azure_core::http::NoFormat>),
+        Ok(azure_core::http::Response<super::ManagedHsm>),
+    }
+    impl KeyVaultManagedHsmsClientGetResult {
+        pub fn headers(&self) -> &Headers;
+        pub fn status(&self) -> StatusCode;
+    }
+    #[non_exhaustive]
+    pub enum KeyVaultPrivateEndpointConnectionsClientGetResult {
+        NoContent(azure_core::http::Response<(), azure_core::http::NoFormat>),
+        Ok(azure_core::http::Response<super::PrivateEndpointConnection>),
+    }
+    impl KeyVaultPrivateEndpointConnectionsClientGetResult {
+        pub fn headers(&self) -> &Headers;
+        pub fn status(&self) -> StatusCode;
     }
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub enum ManagedHsmSkuFamily {

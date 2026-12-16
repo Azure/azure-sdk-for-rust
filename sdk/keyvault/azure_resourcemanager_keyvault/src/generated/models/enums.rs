@@ -21,7 +21,7 @@ pub enum AccessRuleDirection {
     /// Applies to outbound network traffic from the secured resources
     Outbound,
 
-    /// Any other value not defined in `AccessRuleDirection`.
+    /// Any other value not defined in [`AccessRuleDirection`].
     UnknownValue(String),
 }
 
@@ -30,7 +30,7 @@ pub enum AccessRuleDirection {
 pub enum ActionsRequired {
     None,
 
-    /// Any other value not defined in `ActionsRequired`.
+    /// Any other value not defined in [`ActionsRequired`].
     UnknownValue(String),
 }
 
@@ -49,7 +49,7 @@ pub enum ActivationStatus {
     /// An unknown error occurred while activating managed hsm.
     Unknown,
 
-    /// Any other value not defined in `ActivationStatus`.
+    /// Any other value not defined in [`ActivationStatus`].
     UnknownValue(String),
 }
 
@@ -89,7 +89,7 @@ pub enum CertificatePermissions {
 
     Update,
 
-    /// Any other value not defined in `CertificatePermissions`.
+    /// Any other value not defined in [`CertificatePermissions`].
     UnknownValue(String),
 }
 
@@ -116,7 +116,7 @@ pub enum CreatedByType {
     /// The entity was created by a user.
     User,
 
-    /// Any other value not defined in `CreatedByType`.
+    /// Any other value not defined in [`CreatedByType`].
     UnknownValue(String),
 }
 
@@ -132,7 +132,7 @@ pub enum DeletionRecoveryLevel {
 
     RecoverablePurgeable,
 
-    /// Any other value not defined in `DeletionRecoveryLevel`.
+    /// Any other value not defined in [`DeletionRecoveryLevel`].
     UnknownValue(String),
 }
 
@@ -151,7 +151,7 @@ pub enum GeoReplicationRegionProvisioningState {
 
     Succeeded,
 
-    /// Any other value not defined in `GeoReplicationRegionProvisioningState`.
+    /// Any other value not defined in [`GeoReplicationRegionProvisioningState`].
     UnknownValue(String),
 }
 
@@ -173,7 +173,7 @@ pub enum IssueType {
     /// Unknown issue type
     Unknown,
 
-    /// Any other value not defined in `IssueType`.
+    /// Any other value not defined in [`IssueType`].
     UnknownValue(String),
 }
 
@@ -188,7 +188,7 @@ pub enum JsonWebKeyCurveName {
 
     P521,
 
-    /// Any other value not defined in `JsonWebKeyCurveName`.
+    /// Any other value not defined in [`JsonWebKeyCurveName`].
     UnknownValue(String),
 }
 
@@ -211,7 +211,7 @@ pub enum JsonWebKeyOperation {
 
     WrapKey,
 
-    /// Any other value not defined in `JsonWebKeyOperation`.
+    /// Any other value not defined in [`JsonWebKeyOperation`].
     UnknownValue(String),
 }
 
@@ -228,7 +228,7 @@ pub enum JsonWebKeyType {
 
     RsaHsm,
 
-    /// Any other value not defined in `JsonWebKeyType`.
+    /// Any other value not defined in [`JsonWebKeyType`].
     UnknownValue(String),
 }
 
@@ -276,7 +276,7 @@ pub enum KeyPermissions {
 
     WrapKey,
 
-    /// Any other value not defined in `KeyPermissions`.
+    /// Any other value not defined in [`KeyPermissions`].
     UnknownValue(String),
 }
 
@@ -297,7 +297,7 @@ pub enum ManagedHsmSkuFamily {
 
     C,
 
-    /// Any other value not defined in `ManagedHsmSkuFamily`.
+    /// Any other value not defined in [`ManagedHsmSkuFamily`].
     UnknownValue(String),
 }
 
@@ -334,7 +334,7 @@ pub enum ManagedHsmSkuNameV2 {
     /// Standard_B5v2 SKU
     StandardB5V2,
 
-    /// Any other value not defined in `ManagedHsmSkuNameV2`.
+    /// Any other value not defined in [`ManagedHsmSkuNameV2`].
     UnknownValue(String),
 }
 
@@ -353,7 +353,7 @@ pub enum ManagedServiceIdentityType {
     /// User assigned managed identity.
     UserAssigned,
 
-    /// Any other value not defined in `ManagedServiceIdentityType`.
+    /// Any other value not defined in [`ManagedServiceIdentityType`].
     UnknownValue(String),
 }
 
@@ -365,7 +365,7 @@ pub enum NetworkRuleAction {
 
     Deny,
 
-    /// Any other value not defined in `NetworkRuleAction`.
+    /// Any other value not defined in [`NetworkRuleAction`].
     UnknownValue(String),
 }
 
@@ -376,7 +376,7 @@ pub enum NetworkRuleBypassOptions {
 
     None,
 
-    /// Any other value not defined in `NetworkRuleBypassOptions`.
+    /// Any other value not defined in [`NetworkRuleBypassOptions`].
     UnknownValue(String),
 }
 
@@ -404,7 +404,7 @@ pub enum NetworkSecurityPerimeterConfigurationProvisioningState {
     /// The configuration is being updated.
     Updating,
 
-    /// Any other value not defined in `NetworkSecurityPerimeterConfigurationProvisioningState`.
+    /// Any other value not defined in [`NetworkSecurityPerimeterConfigurationProvisioningState`].
     UnknownValue(String),
 }
 
@@ -423,7 +423,7 @@ pub enum PrivateEndpointConnectionProvisioningState {
 
     Updating,
 
-    /// Any other value not defined in `PrivateEndpointConnectionProvisioningState`.
+    /// Any other value not defined in [`PrivateEndpointConnectionProvisioningState`].
     UnknownValue(String),
 }
 
@@ -438,7 +438,7 @@ pub enum PrivateEndpointServiceConnectionStatus {
 
     Rejected,
 
-    /// Any other value not defined in `PrivateEndpointServiceConnectionStatus`.
+    /// Any other value not defined in [`PrivateEndpointServiceConnectionStatus`].
     UnknownValue(String),
 }
 
@@ -469,7 +469,7 @@ pub enum ProvisioningState {
     /// The managed HSM Pool is currently being updated.
     Updating,
 
-    /// Any other value not defined in `ProvisioningState`.
+    /// Any other value not defined in [`ProvisioningState`].
     UnknownValue(String),
 }
 
@@ -480,7 +480,7 @@ pub enum PublicNetworkAccess {
 
     Enabled,
 
-    /// Any other value not defined in `PublicNetworkAccess`.
+    /// Any other value not defined in [`PublicNetworkAccess`].
     UnknownValue(String),
 }
 
@@ -491,7 +491,7 @@ pub enum Reason {
 
     AlreadyExists,
 
-    /// Any other value not defined in `Reason`.
+    /// Any other value not defined in [`Reason`].
     UnknownValue(String),
 }
 
@@ -507,7 +507,7 @@ pub enum ResourceAssociationAccessMode {
     /// Learning access mode - traffic to the resource is enabled for analysis but not blocked
     Learning,
 
-    /// Any other value not defined in `ResourceAssociationAccessMode`.
+    /// Any other value not defined in [`ResourceAssociationAccessMode`].
     UnknownValue(String),
 }
 
@@ -523,7 +523,7 @@ pub enum ResourceProvisioningState {
     /// Resource has been created.
     Succeeded,
 
-    /// Any other value not defined in `ResourceProvisioningState`.
+    /// Any other value not defined in [`ResourceProvisioningState`].
     UnknownValue(String),
 }
 
@@ -547,7 +547,7 @@ pub enum SecretPermissions {
 
     Set,
 
-    /// Any other value not defined in `SecretPermissions`.
+    /// Any other value not defined in [`SecretPermissions`].
     UnknownValue(String),
 }
 
@@ -560,7 +560,7 @@ pub enum Severity {
     /// The issue is a warning and does not prevent the configuration from being applied.
     Warning,
 
-    /// Any other value not defined in `Severity`.
+    /// Any other value not defined in [`Severity`].
     UnknownValue(String),
 }
 
@@ -569,7 +569,7 @@ pub enum Severity {
 pub enum SkuFamily {
     A,
 
-    /// Any other value not defined in `SkuFamily`.
+    /// Any other value not defined in [`SkuFamily`].
     UnknownValue(String),
 }
 
@@ -613,7 +613,7 @@ pub enum StoragePermissions {
 
     Update,
 
-    /// Any other value not defined in `StoragePermissions`.
+    /// Any other value not defined in [`StoragePermissions`].
     UnknownValue(String),
 }
 
@@ -626,7 +626,7 @@ pub enum TokenBindingMode {
     /// Token binding is not enforced for the vault. Bounded tokens will be rejected.
     NotEnforced,
 
-    /// Any other value not defined in `TokenBindingMode`.
+    /// Any other value not defined in [`TokenBindingMode`].
     UnknownValue(String),
 }
 
@@ -648,7 +648,7 @@ pub enum TokenBindingStrength {
     /// No attestation proof is required for the bounded token.
     Unattested,
 
-    /// Any other value not defined in `TokenBindingStrength`.
+    /// Any other value not defined in [`TokenBindingStrength`].
     UnknownValue(String),
 }
 
@@ -659,6 +659,6 @@ pub enum VaultProvisioningState {
 
     Succeeded,
 
-    /// Any other value not defined in `VaultProvisioningState`.
+    /// Any other value not defined in [`VaultProvisioningState`].
     UnknownValue(String),
 }

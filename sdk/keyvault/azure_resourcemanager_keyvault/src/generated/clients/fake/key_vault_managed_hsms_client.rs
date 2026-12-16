@@ -132,10 +132,10 @@ pub(crate) fn capture_key_vault_managed_hsms_client_list_by_subscription(
 }
 /// Fake server for [`KeyVaultManagedHsmsClient`](crate::clients::KeyVaultManagedHsmsClient).
 ///
-/// Implement the operations used by your test. Implement unused child server traits with an empty `impl`.
+/// Implement the operations and child server accessors used by your test.
 ///
 /// # Panics
-/// Default operation implementations call [`unimplemented!()`].
+/// Default operation and accessor implementations call [`unimplemented!()`].
 #[async_trait]
 pub trait KeyVaultManagedHsmsServer: Send + Sync {
     /// Handles [`KeyVaultManagedHsmsClient::begin_create_or_update()`](crate::clients::KeyVaultManagedHsmsClient::begin_create_or_update).

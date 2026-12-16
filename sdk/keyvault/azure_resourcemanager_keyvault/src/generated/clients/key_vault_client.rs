@@ -33,7 +33,7 @@ pub struct KeyVaultClient {
     pub(crate) subscription_id: String,
 }
 
-/// Options used when creating a [`KeyVaultClient`](KeyVaultClient)
+/// Options used when creating a [`KeyVaultClient`]
 #[derive(Clone, SafeDebug)]
 pub struct KeyVaultClientOptions {
     /// The API version to use for this operation.
@@ -43,7 +43,7 @@ pub struct KeyVaultClientOptions {
 }
 
 impl KeyVaultClient {
-    /// Creates a new KeyVaultClient, using Entra ID authentication.
+    /// Creates a new [`KeyVaultClient`], using Entra ID authentication.
     ///
     /// Public cloud is used when no cloud configuration is supplied. For a custom cloud,
     /// set [`CustomConfiguration::endpoint`](azure_core::cloud::CustomConfiguration::endpoint)
@@ -94,12 +94,12 @@ impl KeyVaultClient {
         })
     }
 
-    /// Returns the Url associated with this client.
+    /// Returns the [`Url`] associated with this client.
     pub fn endpoint(&self) -> &Url {
         &self.endpoint
     }
 
-    /// Returns a new instance of KeyVaultKeysClient.
+    /// Returns a new instance of [`KeyVaultKeysClient`].
     #[tracing::subclient]
     pub fn get_key_vault_keys_client(&self) -> KeyVaultKeysClient {
         KeyVaultKeysClient {
@@ -110,7 +110,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultManagedHsmKeysClient.
+    /// Returns a new instance of [`KeyVaultManagedHsmKeysClient`].
     #[tracing::subclient]
     pub fn get_key_vault_managed_hsm_keys_client(&self) -> KeyVaultManagedHsmKeysClient {
         KeyVaultManagedHsmKeysClient {
@@ -121,7 +121,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultManagedHsmsClient.
+    /// Returns a new instance of [`KeyVaultManagedHsmsClient`].
     #[tracing::subclient]
     pub fn get_key_vault_managed_hsms_client(&self) -> KeyVaultManagedHsmsClient {
         KeyVaultManagedHsmsClient {
@@ -132,7 +132,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultMHSMPrivateEndpointConnectionsClient.
+    /// Returns a new instance of [`KeyVaultMHSMPrivateEndpointConnectionsClient`].
     #[tracing::subclient]
     pub fn get_key_vault_mhsm_private_endpoint_connections_client(
         &self,
@@ -145,7 +145,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultMHSMPrivateLinkResourcesClient.
+    /// Returns a new instance of [`KeyVaultMHSMPrivateLinkResourcesClient`].
     #[tracing::subclient]
     pub fn get_key_vault_mhsm_private_link_resources_client(
         &self,
@@ -158,7 +158,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultMHSMRegionsClient.
+    /// Returns a new instance of [`KeyVaultMHSMRegionsClient`].
     #[tracing::subclient]
     pub fn get_key_vault_mhsm_regions_client(&self) -> KeyVaultMHSMRegionsClient {
         KeyVaultMHSMRegionsClient {
@@ -169,7 +169,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultNetworkSecurityPerimeterConfigurationsClient.
+    /// Returns a new instance of [`KeyVaultNetworkSecurityPerimeterConfigurationsClient`].
     #[tracing::subclient]
     pub fn get_key_vault_network_security_perimeter_configurations_client(
         &self,
@@ -182,7 +182,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultOperationsClient.
+    /// Returns a new instance of [`KeyVaultOperationsClient`].
     #[tracing::subclient]
     pub fn get_key_vault_operations_client(&self) -> KeyVaultOperationsClient {
         KeyVaultOperationsClient {
@@ -192,7 +192,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultPrivateEndpointConnectionsClient.
+    /// Returns a new instance of [`KeyVaultPrivateEndpointConnectionsClient`].
     #[tracing::subclient]
     pub fn get_key_vault_private_endpoint_connections_client(
         &self,
@@ -205,7 +205,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultPrivateLinkResourcesClient.
+    /// Returns a new instance of [`KeyVaultPrivateLinkResourcesClient`].
     #[tracing::subclient]
     pub fn get_key_vault_private_link_resources_client(
         &self,
@@ -218,7 +218,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultSecretsClient.
+    /// Returns a new instance of [`KeyVaultSecretsClient`].
     #[tracing::subclient]
     pub fn get_key_vault_secrets_client(&self) -> KeyVaultSecretsClient {
         KeyVaultSecretsClient {
@@ -229,7 +229,7 @@ impl KeyVaultClient {
         }
     }
 
-    /// Returns a new instance of KeyVaultVaultsClient.
+    /// Returns a new instance of [`KeyVaultVaultsClient`].
     #[tracing::subclient]
     pub fn get_key_vault_vaults_client(&self) -> KeyVaultVaultsClient {
         KeyVaultVaultsClient {

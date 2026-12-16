@@ -262,7 +262,7 @@ pub struct PeekedMessages {
     pub items: Option<Vec<PeekedMessage>>,
 }
 
-/// Contains results for `QueueClient::get_properties()`
+/// Contains results for [`QueueClient::get_properties()`](crate::generated::clients::QueueClient::get_properties())
 #[derive(SafeDebug)]
 pub struct QueueClientGetPropertiesResult;
 
