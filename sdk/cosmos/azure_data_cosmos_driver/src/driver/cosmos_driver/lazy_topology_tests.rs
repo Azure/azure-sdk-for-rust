@@ -512,7 +512,7 @@ fn thin_response(
 }
 
 #[derive(Debug)]
-struct ScenarioFactory(Arc<ScenarioClient>);
+struct ScenarioFactory(Arc<dyn TransportClient>);
 
 impl HttpClientFactory for ScenarioFactory {
     fn build(
@@ -2414,14 +2414,34 @@ async fn session_topology_refresh_budget_is_shared_across_service_unavailable_re
     }
 }
 
+async fn sibling_keys(driver: &CosmosDriver, container: &ContainerReference) -> [String; 2] {
+    let mut keys = std::collections::BTreeMap::new();
+    for candidate in 0..100 {
+        let key = format!("key-{candidate}");
+        let ranges = driver
+            .resolve_partition_key_ranges_for_key(
+                container,
+                &PartitionKey::from(key.clone()),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        keys.entry(ranges[0].id.clone()).or_insert(key);
+        if keys.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(keys.len(), 2);
+    let mut keys = keys.into_values();
+    [keys.next().unwrap(), keys.next().unwrap()]
+}
+
 #[tokio::test]
 async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
     for v2 in [false, true] {
-        let mut properties = account_properties(1, v2, false);
-        properties["thinClientWritableLocations"] =
-            properties["thinClientReadableLocations"].clone();
         let (driver, client, read) = setup_with_session_token(
-            properties,
+            writable_account(v2),
             Scenario::UnrelatedRangeSplit,
             PartitionTopologyCacheMode::Lazy,
             None,
@@ -2432,27 +2452,7 @@ async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
             .resolve_all_partition_key_ranges(&container, true)
             .await
             .unwrap();
-        let mut keys = [None, None];
-        for candidate in 0..100 {
-            let key = format!("key-{candidate}");
-            let ranges = driver
-                .resolve_partition_key_ranges_for_key(
-                    &container,
-                    &PartitionKey::from(key.clone()),
-                    false,
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let index: usize = ranges[0].id.parse().unwrap();
-            keys[index].get_or_insert(key);
-            if keys.iter().all(Option::is_some) {
-                break;
-            }
-        }
-        let [Some(first), Some(second)] = keys else {
-            panic!("test topology must resolve keys in both ranges");
-        };
+        let [first, second] = sibling_keys(&driver, &container).await;
         let first = CosmosOperation::read_item(ItemReference::from_name(
             &container,
             PartitionKey::from(first),
@@ -2464,32 +2464,27 @@ async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
             .unwrap();
         assert!(driver.session_manager.has_session_token(&read));
         let fetches = client.range_requests.load(Ordering::SeqCst);
-        let batch = CosmosOperation::batch(container, PartitionKey::from(second))
-            .with_body(br#"[{"operationType":"Read","id":"one"}]"#.to_vec());
+        let batch = read_batch(&container, second);
         let response = driver
             .execute_singleton_operation(batch, options(false))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::Ok);
-        assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
+        assert_session_token_fallback(
+            &response.diagnostics_ref().requests()[0],
+            Some("session_downgraded_to_eventual"),
+        );
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].thin, v2);
-        assert_eq!(requests[1].session, None);
+        assert_default_session(&requests[1], v2, None);
         assert_eq!(requests[1].range_requests_at_send, fetches + 1);
-        if v2 {
-            assert_eq!(requests[1].consistency_level, Some(0x02));
-        } else {
-            assert_eq!(requests[1].gateway_consistency_level, None);
-            assert_eq!(requests[1].gateway_read_consistency_strategy, None);
-        }
     }
 }
 
 #[cfg(feature = "__internal_in_memory_emulator")]
 #[derive(Debug)]
 struct GatewayEmulatorTransport {
-    emulator: Arc<crate::in_memory_emulator::InMemoryEmulatorHttpClient>,
+    emulator: InMemoryEmulatorHttpClient,
     batch_frames: Mutex<Vec<RntbdRequestFrame>>,
 }
 
@@ -2546,32 +2541,17 @@ impl TransportClient for GatewayEmulatorTransport {
 }
 
 #[cfg(feature = "__internal_in_memory_emulator")]
-#[derive(Debug)]
-struct GatewayEmulatorFactory(Arc<GatewayEmulatorTransport>);
-
-#[cfg(feature = "__internal_in_memory_emulator")]
-impl HttpClientFactory for GatewayEmulatorFactory {
-    fn build(
-        &self,
-        _: &ConnectionPoolOptions,
-        _: HttpClientConfig,
-    ) -> crate::error::Result<Arc<dyn TransportClient>> {
-        Ok(self.0.clone())
-    }
-}
-
-#[cfg(feature = "__internal_in_memory_emulator")]
 #[tokio::test]
 async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
     let gateway = Url::parse("https://east.emulator.local/").unwrap();
     let thin = Url::parse("https://east-thin.emulator.local/").unwrap();
-    let emulator = Arc::new(InMemoryEmulatorHttpClient::new(
+    let emulator = InMemoryEmulatorHttpClient::new(
         VirtualAccountConfig::new(vec![
             VirtualRegion::new("East US", gateway.clone()).with_gateway_v2_url(thin)
         ])
         .unwrap()
         .with_consistency(ConsistencyLevel::Session),
-    ));
+    );
     emulator.store().create_database("db");
     emulator.store().create_container_with_config(
         "db",
@@ -2588,7 +2568,7 @@ async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
         batch_frames: Mutex::new(Vec::new()),
     });
     let runtime = CosmosDriverRuntimeBuilder::new()
-        .with_http_client_factory(Arc::new(GatewayEmulatorFactory(transport.clone())))
+        .with_http_client_factory(Arc::new(ScenarioFactory(transport.clone())))
         .with_connection_pool(
             ConnectionPoolOptions::builder()
                 .with_is_http2_allowed(true)
@@ -2612,28 +2592,10 @@ async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
         .resolve_container("db", "items", OperationOptions::default())
         .await
         .unwrap();
-    let mut keys = std::collections::BTreeMap::new();
-    for candidate in 0..100 {
-        let key = format!("key-{candidate}");
-        let ranges = driver
-            .resolve_partition_key_ranges_for_key(
-                &container,
-                &PartitionKey::from(key.clone()),
-                false,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        keys.entry(ranges[0].id.clone()).or_insert(key);
-        if keys.len() == 2 {
-            break;
-        }
-    }
-    assert_eq!(keys.len(), 2);
-    let mut keys = keys.into_values();
+    let [first, key] = sibling_keys(&driver, &container).await;
     let first = CosmosOperation::read_item(ItemReference::from_name(
         &container,
-        PartitionKey::from(keys.next().unwrap()),
+        PartitionKey::from(first),
         "missing",
     ));
     let error = driver
@@ -2642,7 +2604,6 @@ async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
         .unwrap_err();
     assert_eq!(error.status().status_code(), StatusCode::NotFound);
     assert!(driver.session_manager.has_session_token(&first));
-    let key = keys.next().unwrap();
     let batch = CosmosOperation::batch(container, PartitionKey::from(key.clone())).with_body(
         serde_json::to_vec(&serde_json::json!([
             {"operationType":"Create","resourceBody":{"id":"created","pk":key}},
@@ -2655,7 +2616,10 @@ async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::Ok);
-    assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
+    assert_session_token_fallback(
+        &response.diagnostics_ref().requests()[0],
+        Some("session_downgraded_to_eventual"),
+    );
     let frames = transport.batch_frames.lock().unwrap();
     assert_eq!(frames.len(), 1);
     assert!(!frames[0]
