@@ -109,6 +109,13 @@ where
         read_guard.get(key).and_then(|lazy| lazy.try_get())
     }
 
+    /// Inspects the entry under the map lock, including any retained value after cancellation.
+    pub(crate) async fn with_entry(&self, key: &K, action: impl FnOnce(&AsyncLazy<V>)) {
+        if let Some(entry) = self.map.read().await.get(key) {
+            action(entry);
+        }
+    }
+
     /// Applies `action` only while `observed` is still the current value.
     ///
     /// The cache read lock remains held for the synchronous action, so a

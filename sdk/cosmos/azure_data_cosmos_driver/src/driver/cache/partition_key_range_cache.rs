@@ -95,6 +95,12 @@ impl std::fmt::Debug for PendingRoutingMap {
     }
 }
 
+impl PendingRoutingMap {
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire) || self.result.peek().is_some()
+    }
+}
+
 impl Drop for PendingRoutingMap {
     fn drop(&mut self) {
         self.abort.abort();
@@ -161,7 +167,7 @@ impl PartitionKeyRangeCache {
             + Send
             + 'static,
     {
-        self.lookup_shared(container, force_refresh, None, fetch_pk_ranges, deadline)
+        self.lookup_shared(container, force_refresh, fetch_pk_ranges, deadline)
             .await
             .map(|snapshot| snapshot.map(|snapshot| snapshot.map))
     }
@@ -180,7 +186,7 @@ impl PartitionKeyRangeCache {
             + Send
             + 'static,
     {
-        self.lookup_shared(container, force_refresh, None, fetch_pk_ranges, deadline)
+        self.lookup_shared(container, force_refresh, fetch_pk_ranges, deadline)
             .await?
             .map(|snapshot| match snapshot.refresh_error {
                 Some(error) => Err(error),
@@ -189,33 +195,63 @@ impl PartitionKeyRangeCache {
             .transpose()
     }
 
-    /// Use the shared forced lookup only if this response still describes the published map.
-    pub(crate) async fn refresh_if_current<F, Fut>(
+    /// Register a cache-owned repair without adding a waiter for each response.
+    pub(crate) async fn schedule_refresh_if_current<F, Fut>(
         &self,
         container: &ContainerReference,
         observed: &Arc<ContainerRoutingMap>,
         fetch_pk_ranges: F,
-    ) -> crate::error::Result<()>
-    where
+    ) where
         F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
             + Send
             + 'static,
     {
-        let refreshed = self
-            .lookup_shared(container, true, Some(observed), fetch_pk_ranges, None)
-            .await?;
-        if let Some(error) = refreshed.and_then(|snapshot| snapshot.refresh_error) {
-            return Err(error);
-        }
-        Ok(())
+        self.cache
+            .with_entry(container, |entry| {
+                let mut pending = self.pending_fills();
+                // Check under both locks: a cancelled refresh can leave only the retained map.
+                if !matches!(
+                    entry.try_get().as_deref(),
+                    Some(Ok(snapshot)) if Arc::ptr_eq(&snapshot.map, observed)
+                ) {
+                    return;
+                }
+                if pending.get(container).is_some_and(|fill| {
+                    !fill.is_finished()
+                        && fill
+                            .response_map
+                            .as_ref()
+                            .is_none_or(|map| Weak::ptr_eq(map, &Arc::downgrade(observed)))
+                }) {
+                    return;
+                }
+                let previous = pending.remove(container).filter(|fill| !fill.is_finished());
+                let fill = self.start_fill(
+                    container,
+                    true,
+                    Some(Arc::clone(observed)),
+                    fetch_pk_ranges,
+                    previous,
+                );
+                pending.insert(container.clone(), fill);
+            })
+            .await;
+    }
+
+    fn pending_fills(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<ContainerReference, PendingRoutingMap>> {
+        self.pending.lock().unwrap_or_else(|error| {
+            tracing::error!("partition key range fills mutex poisoned");
+            error.into_inner()
+        })
     }
 
     async fn lookup_shared<F, Fut>(
         &self,
         container: &ContainerReference,
         force_refresh: bool,
-        observed: Option<&Arc<ContainerRoutingMap>>,
         fetch_pk_ranges: F,
         deadline: Option<Instant>,
     ) -> RoutingMapRefresh
@@ -232,18 +268,16 @@ impl PartitionKeyRangeCache {
                 self.cache.get(container).await
             };
             let repair = {
-                let mut pending = self.pending.lock().expect("pk-range fills mutex poisoned");
-                if pending.get(container).is_some_and(|fill| {
-                    fill.finished.load(Ordering::Acquire) || fill.result.peek().is_some()
-                }) {
+                let mut pending = self.pending_fills();
+                if pending
+                    .get(container)
+                    .is_some_and(PendingRoutingMap::is_finished)
+                {
                     pending.remove(container);
                 }
                 let fill = pending.get(container);
                 if let Some(fill) = fill {
-                    if fill.response_map.as_ref().is_none_or(|map| {
-                        observed
-                            .is_some_and(|observed| Weak::ptr_eq(map, &Arc::downgrade(observed)))
-                    }) {
+                    if fill.response_map.is_none() {
                         break fill.result.clone();
                     }
                 }
@@ -258,25 +292,17 @@ impl PartitionKeyRangeCache {
                 if let Some(fill) = fill {
                     fill.result.clone()
                 } else {
-                    let fill = self.start_fill(
-                        container,
-                        force_refresh,
-                        observed.cloned(),
-                        fetch_pk_ranges,
-                    );
+                    let fill =
+                        self.start_fill(container, force_refresh, None, fetch_pk_ranges, None);
                     let result = fill.result.clone();
                     pending.insert(container.clone(), fill);
                     break result;
                 }
             };
-            // Only a repair for the same snapshot can satisfy another response.
+            // A skipped or superseded repair cannot satisfy a required lookup.
             let repaired = Self::wait_for_fill(repair, deadline).await?;
             let current = self.cached_routing_map(container).await?;
-            if let Some(observed) = observed {
-                if !current.is_some_and(|map| Arc::ptr_eq(&map, observed)) {
-                    return Ok(None);
-                }
-            } else if let (Some(snapshot), Some(current)) = (repaired, current) {
+            if let (Some(snapshot), Some(current)) = (repaired, current) {
                 if Arc::ptr_eq(&current, &snapshot.map) {
                     return Ok(Some(snapshot));
                 }
@@ -291,6 +317,7 @@ impl PartitionKeyRangeCache {
         force_refresh: bool,
         observed: Option<Arc<ContainerRoutingMap>>,
         fetch_pk_ranges: F,
+        previous: Option<PendingRoutingMap>,
     ) -> PendingRoutingMap
     where
         F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
@@ -306,6 +333,10 @@ impl PartitionKeyRangeCache {
         let finished = Arc::new(AtomicBool::new(false));
         let worker_finished = FillCompletion(Arc::clone(&finished));
         let worker = async move {
+            // A new snapshot can be published before the preceding repair signals its waiters.
+            if let Some(previous) = previous {
+                let _ = previous.result.clone().await;
+            }
             let result = Self::lookup_inner(
                 &cache,
                 &container,
@@ -314,6 +345,16 @@ impl PartitionKeyRangeCache {
                 fetch_pk_ranges,
             )
             .await;
+            if force_refresh {
+                let error = match &result {
+                    Err(error) => Some(error),
+                    Ok(Some(snapshot)) => snapshot.refresh_error.as_ref(),
+                    Ok(None) => None,
+                };
+                if let Some(error) = error {
+                    tracing::warn!(status = %error.status(), "shared partition key range refresh failed");
+                }
+            }
             let _ = sender.send(result);
             drop(worker_finished);
         };
@@ -726,19 +767,13 @@ impl PartitionKeyRangeCache {
     pub async fn invalidate(&self, container: &ContainerReference) {
         self.cache
             .invalidate_with(container, || {
-                self.pending
-                    .lock()
-                    .expect("pk-range fills mutex poisoned")
-                    .remove(container);
+                self.pending_fills().remove(container);
             })
             .await;
     }
 
     pub(crate) fn abort_pending_fills(&self) {
-        self.pending
-            .lock()
-            .expect("pk-range fills mutex poisoned")
-            .clear();
+        self.pending_fills().clear();
     }
 
     /// Reads initialized topology without fetching or waiting for a pending refresh.

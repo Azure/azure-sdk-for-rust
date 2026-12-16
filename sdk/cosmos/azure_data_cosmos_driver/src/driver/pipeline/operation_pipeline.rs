@@ -1310,7 +1310,7 @@ pub(crate) async fn execute_operation_pipeline(
         // variant does not carry headers — capturing after evaluation
         // would silently drop tokens from those responses.
         if session_token_capture_active {
-            capture_response_session(driver, operation, operation_options, deadline, &result).await;
+            capture_response_session(driver, operation, operation_options, &result).await;
         }
 
         let cold_capacity_failover =
@@ -3965,14 +3965,7 @@ async fn perform_single_attempt(
 
 async fn capture_session_token_for_winner(ctx: &AttemptContext<'_>, result: &TransportResult) {
     if ctx.session_token_capture_active {
-        capture_response_session(
-            ctx.driver,
-            ctx.operation,
-            ctx.operation_options,
-            ctx.deadline,
-            result,
-        )
-        .await;
+        capture_response_session(ctx.driver, ctx.operation, ctx.operation_options, result).await;
     }
 }
 
@@ -3980,7 +3973,6 @@ async fn capture_response_session(
     driver: &CosmosDriver,
     operation: &CosmosOperation,
     options: &OperationOptions,
-    deadline: Option<Instant>,
     result: &TransportResult,
 ) {
     let Some(headers) = result.cosmos_headers().filter(|h| {
@@ -3989,10 +3981,10 @@ async fn capture_response_session(
         return;
     };
     if let Err(error) = driver
-        .capture_response_session_token(operation, headers, options, deadline)
+        .capture_response_session_token(operation, headers, options)
         .await
     {
-        tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");
+        tracing::warn!(status = %error.status(), "could not inspect cached topology for response session progress");
     }
 }
 
