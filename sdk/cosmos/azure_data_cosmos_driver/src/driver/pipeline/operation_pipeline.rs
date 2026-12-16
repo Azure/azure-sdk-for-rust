@@ -4290,23 +4290,38 @@ pub(crate) fn deadline_signal(
     }
 }
 
+struct HedgeAttempt {
+    result: crate::error::Result<TransportResult>,
+    diagnostics: DiagnosticsContextBuilder,
+    replay_scope: Option<PartitionKeyRangeId>,
+}
+
+impl HedgeAttempt {
+    fn new(
+        attempt: crate::error::Result<(TransportResult, Option<PartitionKeyRangeId>)>,
+        diagnostics: DiagnosticsContextBuilder,
+    ) -> Self {
+        let (result, replay_scope) = match attempt {
+            Ok((result, scope)) => (Ok(result), scope),
+            Err(error) => (Err(error), None),
+        };
+        Self {
+            result,
+            diagnostics,
+            replay_scope,
+        }
+    }
+}
+
 // A throttled page gives its partner a bounded chance to succeed before the
 // page loop retries; a stuck partner must not retain this batch indefinitely.
 async fn await_pk_range_hedge_partner<F>(
     partner: F,
     deadline: Option<Instant>,
     request_timeout: Duration,
-) -> Option<(
-    crate::error::Result<TransportResult>,
-    DiagnosticsContextBuilder,
-)>
+) -> Option<HedgeAttempt>
 where
-    F: Future<
-            Output = (
-                crate::error::Result<TransportResult>,
-                DiagnosticsContextBuilder,
-            ),
-        > + Unpin,
+    F: Future<Output = HedgeAttempt> + Unpin,
 {
     let batch_deadline = Instant::now() + request_timeout;
     let deadline = deadline.map_or(batch_deadline, |deadline| deadline.min(batch_deadline));
@@ -4328,21 +4343,15 @@ async fn harvest_remaining_attempt<F>(
     parent: &mut DiagnosticsContextBuilder,
     harvest_window: Duration,
 ) where
-    F: Future<
-            Output = (
-                crate::error::Result<TransportResult>,
-                DiagnosticsContextBuilder,
-            ),
-        > + Unpin
-        + Send,
+    F: Future<Output = HedgeAttempt> + Unpin + Send,
 {
     let window = match azure_core::time::Duration::try_from(harvest_window) {
         Ok(d) => d,
         Err(_) => return,
     };
     let timer = Box::pin(azure_core::sleep(window));
-    if let Either::Left(((_result, diag), _timer)) = select(attempt, timer).await {
-        parent.merge_hedge_attempt(diag);
+    if let Either::Left((attempt, _timer)) = select(attempt, timer).await {
+        parent.merge_hedge_attempt(attempt.diagnostics);
     }
     // Timer arm: harvest window exceeded; loser future is dropped and its
     // Drop chain cancels the in-flight transport.
@@ -4395,18 +4404,9 @@ async fn await_attempt_or_deadline_harvest<F>(
     deadline: Option<Instant>,
     parent: &mut DiagnosticsContextBuilder,
     harvest_window: Duration,
-) -> Option<(
-    crate::error::Result<TransportResult>,
-    DiagnosticsContextBuilder,
-)>
+) -> Option<HedgeAttempt>
 where
-    F: Future<
-            Output = (
-                crate::error::Result<TransportResult>,
-                DiagnosticsContextBuilder,
-            ),
-        > + Unpin
-        + Send,
+    F: Future<Output = HedgeAttempt> + Unpin + Send,
 {
     if deadline_elapsed(deadline) {
         harvest_remaining_attempt(attempt, parent, harvest_window).await;
@@ -4428,8 +4428,7 @@ where
         }
         result = attempt => {
             if deadline_elapsed(deadline) {
-                let (_result, diagnostics) = result;
-                parent.merge_hedge_attempt(diagnostics);
+                parent.merge_hedge_attempt(result.diagnostics);
                 None
             } else {
                 Some(result)
@@ -5797,8 +5796,6 @@ mod tests {
         resolve_session_token_for_attempt, AttemptSessionToken, OperationOverrides,
         TransportRequestContext,
     };
-    #[cfg(feature = "fault_injection")]
-    use crate::options::Region;
     use crate::{
         diagnostics::ExecutionContext,
         driver::{
@@ -5816,7 +5813,7 @@ mod tests {
             DefaultConsistencyLevel, EffectivePartitionKey, FeedRange, ItemReference, PartitionKey,
             PartitionKeyDefinition, PartitionKeyValue, SessionToken, SystemProperties,
         },
-        options::{PriorityLevel, ReadConsistencyStrategy, ResolvedThroughputControl},
+        options::{PriorityLevel, ReadConsistencyStrategy, Region, ResolvedThroughputControl},
         pipeline::transport::{
             cosmos_transport_client::HttpRequest, types::TransportMode,
             wrap_request_for_gateway_v2, EndpointKey, GatewayV2Headers,
@@ -13701,12 +13698,10 @@ mod tests {
     async fn awaiting_hedge_partner_prioritizes_elapsed_operation_deadline() {
         let mut parent = test_diagnostics();
         let attempt = Box::pin(async {
-            (
-                Err::<super::TransportResult, _>(
-                    crate::error::CosmosError::builder()
-                        .with_message("simultaneous attempt timeout")
-                        .build(),
-                ),
+            super::HedgeAttempt::new(
+                Err(crate::error::CosmosError::builder()
+                    .with_message("simultaneous attempt timeout")
+                    .build()),
                 test_diagnostics(),
             )
         });
@@ -13748,12 +13743,10 @@ mod tests {
 
         // The "attempt" completes immediately (well within HARVEST_WINDOW).
         let attempt = Box::pin(async move {
-            (
-                Err::<super::TransportResult, _>(
-                    crate::error::CosmosError::builder()
-                        .with_message("synthetic transport error")
-                        .build(),
-                ),
+            super::HedgeAttempt::new(
+                Err(crate::error::CosmosError::builder()
+                    .with_message("synthetic transport error")
+                    .build()),
                 child,
             )
         });
@@ -13788,12 +13781,10 @@ mod tests {
                 azure_core::time::Duration::try_from(Duration::from_secs(60)).unwrap(),
             )
             .await;
-            (
-                Err::<super::TransportResult, _>(
-                    crate::error::CosmosError::builder()
-                        .with_message("should not reach here")
-                        .build(),
-                ),
+            super::HedgeAttempt::new(
+                Err(crate::error::CosmosError::builder()
+                    .with_message("should not reach here")
+                    .build()),
                 child,
             )
         });
