@@ -2368,6 +2368,53 @@ async fn unknown_caller_range_without_target_progress_refreshes_once_on_both_gat
 }
 
 #[tokio::test]
+async fn session_topology_refresh_budget_is_shared_across_service_unavailable_retries() {
+    for v2 in [false, true] {
+        for automatic in [false, true] {
+            let token = "unknown:1#20,2:1#30";
+            let (driver, client, read) = setup_with_session_token(
+                account_properties(2, v2, v2),
+                Scenario::ExplicitSessionMissingProgressRetry,
+                PartitionTopologyCacheMode::Lazy,
+                Some(token),
+            )
+            .await;
+            driver
+                .resolve_all_partition_key_ranges(read.container().unwrap(), false)
+                .await
+                .unwrap();
+            let fetches = client.range_requests.load(Ordering::SeqCst);
+            let mut request_options = options(false);
+            request_options.session_capturing_disabled = Some(!automatic);
+            request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
+            let read = if automatic {
+                read
+            } else {
+                read.with_session_token(token)
+            };
+            let response = driver
+                .execute_singleton_operation(read, request_options)
+                .await
+                .unwrap();
+
+            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
+            let attempts = response.diagnostics_ref().requests();
+            assert_eq!(attempts.len(), 2);
+            for attempt in attempts.iter() {
+                assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
+            }
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            for request in requests.iter() {
+                assert_eq!(request.thin, v2);
+                assert_eq!(request.session, None);
+                assert_eq!(request.range_requests_at_send, fetches + 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
     for v2 in [false, true] {
         let mut properties = account_properties(1, v2, false);
@@ -2621,53 +2668,6 @@ async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
     let results: serde_json::Value = response.into_body().into_single().unwrap();
     assert_eq!(results[0]["statusCode"], 201);
     assert_eq!(results[1]["statusCode"], 200);
-}
-
-#[tokio::test]
-async fn session_topology_refresh_budget_is_shared_across_service_unavailable_retries() {
-    for v2 in [false, true] {
-        for automatic in [false, true] {
-            let token = "unknown:1#20,2:1#30";
-            let (driver, client, read) = setup_with_session_token(
-                account_properties(2, v2, v2),
-                Scenario::ExplicitSessionMissingProgressRetry,
-                PartitionTopologyCacheMode::Lazy,
-                Some(token),
-            )
-            .await;
-            driver
-                .resolve_all_partition_key_ranges(read.container().unwrap(), false)
-                .await
-                .unwrap();
-            let fetches = client.range_requests.load(Ordering::SeqCst);
-            let mut request_options = options(false);
-            request_options.session_capturing_disabled = Some(!automatic);
-            request_options.read_consistency_strategy = Some(ReadConsistencyStrategy::Session);
-            let read = if automatic {
-                read
-            } else {
-                read.with_session_token(token)
-            };
-            let response = driver
-                .execute_singleton_operation(read, request_options)
-                .await
-                .unwrap();
-
-            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
-            let attempts = response.diagnostics_ref().requests();
-            assert_eq!(attempts.len(), 2);
-            for attempt in attempts.iter() {
-                assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
-            }
-            let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            for request in requests.iter() {
-                assert_eq!(request.thin, v2);
-                assert_eq!(request.session, None);
-                assert_eq!(request.range_requests_at_send, fetches + 1);
-            }
-        }
-    }
 }
 
 #[tokio::test]
@@ -3339,46 +3339,46 @@ async fn activation_before_retry_hedge_preserves_session_on_both_legs() {
 
 #[tokio::test]
 async fn activation_before_retry_hedge_loads_topology_for_explicit_compound_tokens() {
-    for (token, expected) in [
-        (COMPOSITE_TOKEN, Some(SCOPED_TOKEN)),
-        ("0:bad,1:1#20", None),
-    ] {
-        let (driver, client, operation) = setup(
-            account_properties(1, false, false),
-            Scenario::ActivateBeforeHedge,
-        )
-        .await;
-        let operation = operation.with_session_token(token);
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            driver.execute_singleton_operation(operation, options(true)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::Ok);
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
-        assert!(requests[2].thin && requests[3].thin);
-        assert_ne!(
-            requests[2].host, requests[3].host,
-            "both hedge regions must dispatch after retry advancement"
-        );
-        assert!(!requests[0].thin);
-        for request in requests.iter() {
-            assert_eq!(request.session.as_deref(), expected);
-            assert_ne!(request.read_consistency_strategy, Some(0x01));
-        }
-        for attempt in response.diagnostics_ref().requests().iter() {
-            assert_session_token_fallback(
-                attempt,
-                expected
-                    .is_none()
-                    .then_some("session_downgraded_to_eventual"),
-            );
-        }
-        assert!(client.range_requests.load(Ordering::SeqCst) > 0);
+    assert_retry_hedge_session(COMPOSITE_TOKEN, Some(SCOPED_TOKEN)).await;
+    assert_retry_hedge_session("0:bad,1:1#20", None).await;
+}
+
+async fn assert_retry_hedge_session(token: &'static str, expected: Option<&str>) {
+    let (driver, client, operation) = setup(
+        account_properties(1, false, false),
+        Scenario::ActivateBeforeHedge,
+    )
+    .await;
+    let operation = operation.with_session_token(token);
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        driver.execute_singleton_operation(operation, options(true)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::Ok);
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].thin && requests[3].thin);
+    assert_ne!(
+        requests[2].host, requests[3].host,
+        "both hedge regions must dispatch after retry advancement"
+    );
+    assert!(!requests[0].thin);
+    for request in requests.iter() {
+        assert_eq!(request.session.as_deref(), expected);
+        assert_ne!(request.read_consistency_strategy, Some(0x01));
     }
+    for attempt in response.diagnostics_ref().requests().iter() {
+        assert_session_token_fallback(
+            attempt,
+            expected
+                .is_none()
+                .then_some("session_downgraded_to_eventual"),
+        );
+    }
+    assert!(client.range_requests.load(Ordering::SeqCst) > 0);
 }
 
 #[tokio::test]
@@ -3404,6 +3404,7 @@ const SPLIT_PROGRESS: &str = "0:1#14#1=8,2:1#90#1=89";
 
 /// Caches parent 0 as the whole topology while session progress already names child 2.
 async fn setup_stale_parent_topology(
+    regions: usize,
     v2: bool,
 ) -> (
     Arc<CosmosDriver>,
@@ -3413,7 +3414,7 @@ async fn setup_stale_parent_topology(
     usize,
 ) {
     let (driver, client, read) = setup_with_session_token(
-        account_properties(1, v2, false),
+        account_properties(regions, v2, false),
         Scenario::TargetRangeSplit,
         PartitionTopologyCacheMode::Lazy,
         Some(SPLIT_PROGRESS),
@@ -3522,7 +3523,7 @@ async fn split_response_repairs_only_future_reads_when_capture_is_enabled() {
 #[tokio::test]
 async fn unknown_response_ranges_return_before_one_shared_refresh_finishes() {
     for v2 in [false, true] {
-        let (driver, client, read, container, fetches) = setup_stale_parent_topology(v2).await;
+        let (driver, client, read, container, fetches) = setup_stale_parent_topology(1, v2).await;
         client.unrelated_range_split.store(true, Ordering::SeqCst);
         *client.response_token.lock().unwrap() = Some("2:1#1000#1=999".into());
         let release = hold_topology_response(&client);
@@ -3562,6 +3563,10 @@ async fn unknown_response_ranges_return_before_one_shared_refresh_finishes() {
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 2);
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].range_requests_at_send, fetches);
+        for request in &requests[..2] {
+            assert_session_read(request, v2, Some("0:1#14#1=8"));
+        }
         assert_session_read(&requests[2], v2, Some("2:1#1000#1=999"));
     }
 }
@@ -3569,7 +3574,7 @@ async fn unknown_response_ranges_return_before_one_shared_refresh_finishes() {
 #[tokio::test]
 async fn response_refresh_failure_retains_the_response_and_captured_progress() {
     for v2 in [false, true] {
-        let (driver, client, read, container, _) = setup_stale_parent_topology(v2).await;
+        let (driver, client, read, container, _) = setup_stale_parent_topology(1, v2).await;
         *client.response_token.lock().unwrap() = Some("2:1#1000#1=999".into());
         client.topology_unavailable.store(true, Ordering::SeqCst);
         let response = driver
@@ -3611,18 +3616,7 @@ async fn response_refresh_failure_retains_the_response_and_captured_progress() {
 
 #[tokio::test]
 async fn hedge_winner_drops_loser_and_returns_before_routing_repair() {
-    let (driver, client, read) = setup_with_session_token(
-        account_properties(2, false, false),
-        Scenario::TargetRangeSplit,
-        PartitionTopologyCacheMode::Lazy,
-        Some(SPLIT_PROGRESS),
-    )
-    .await;
-    driver
-        .resolve_all_partition_key_ranges(read.container().unwrap(), false)
-        .await
-        .unwrap();
-    let fetches = client.range_requests.load(Ordering::SeqCst);
+    let (driver, client, read, _, fetches) = setup_stale_parent_topology(2, false).await;
     client.unrelated_range_split.store(true, Ordering::SeqCst);
     *client.response_token.lock().unwrap() = Some("2:1#1000".into());
     let (loser, gate) = futures::channel::oneshot::channel();
@@ -3646,7 +3640,8 @@ async fn hedge_winner_drops_loser_and_returns_before_routing_repair() {
 #[tokio::test]
 async fn invalidation_and_driver_drop_cancel_background_response_refresh() {
     for invalidate in [false, true] {
-        let (driver, client, read, container, fetches) = setup_stale_parent_topology(false).await;
+        let (driver, client, read, container, fetches) =
+            setup_stale_parent_topology(1, false).await;
         client.unrelated_range_split.store(true, Ordering::SeqCst);
         *client.response_token.lock().unwrap() = Some("2:1#1000#1=999".into());
         let mut release = hold_topology_response(&client);
