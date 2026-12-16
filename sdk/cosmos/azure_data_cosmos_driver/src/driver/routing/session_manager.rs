@@ -182,7 +182,7 @@ impl SessionManager {
             None => return Vec::new(),
         };
 
-        self.container.capture_ranges(container, session_token)
+        self.container.set_session_token(container, session_token)
     }
 
     /// Clears the old RID's cached tokens and moves the logical container name

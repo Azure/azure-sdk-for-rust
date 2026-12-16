@@ -118,7 +118,7 @@ The value is one of:
   "no progress yet" sentinel.
 - **V1 simple** — a bare integer LSN, accepted for older account configurations.
 
-The shared parser tries V2 first and falls back to V1
+Parsing tries V2 first and falls back to V1
 (`azure_data_cosmos_driver/src/models/vector_session_token.rs`,
 `SessionTokenValue::parse`). The parsed form round-trips verbatim, including
 `-1` sentinels, because merged tokens are sent back to the service.
@@ -342,23 +342,20 @@ Capture rules:
   `1002`. A `404/1002` is never captured — it is the trigger for session retry.
 - **Requires a resolved container reference**; the cache is keyed by collection.
 
-The session container splits the header into segments, parses
+`SessionContainer::set_session_token` splits the header into segments, parses
 each value, and merges it into `collection_rid → (pk_range_id → value)` using the
 version-aware merge from §2.3. Malformed segments are skipped silently on the
 normal path; the strict variant (`set_session_token_checked`) is used only by
 distributed transactions (§9).
 
-When an accepted response token names a range absent from an initialized routing
-map (neither listed nor gone), the driver captures the progress and schedules a
-shared incremental refresh without waiting for metadata. A subsequent request
-can still see the old map until the new one is published. Known offline IDs do
-not trigger a refresh. A cold lazy map stays cold. A failed refresh does not
-undo capture, change the data response, or replay the operation.
+An unknown range in accepted progress schedules a shared background refresh of
+an initialized map for future requests. The operation does not wait or replay.
 See the [session token scoping design](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0034-session-token-scoping.md).
 
 A secondary `dbs/{db}/colls/{coll}` → RID index supports name-based lookup and
 **container-recreation detection**: if the name now maps to a different RID, the
 old RID's tokens are dropped, because a recreated container's LSNs are unrelated.
+Gateway scoping uses only the routing map's container RID, never a replacement's progress.
 
 ---
 

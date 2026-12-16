@@ -298,19 +298,12 @@ impl SessionContainer {
         topology: Option<&ContainerRoutingMap>,
     ) -> Result<Option<SessionToken>, ScopingError> {
         let guard = self.inner.read().unwrap_or_else(|error| error.into_inner());
-        let rid = if guard
+        // A retained routing map belongs to this RID, never to a replacement with the same name.
+        let Some(tokens) = guard
             .tokens
             .get(container.rid())
-            .is_some_and(|tokens| !tokens.is_empty())
-        {
-            container.rid()
-        } else {
-            let Some(rid) = guard.name_to_rid.get(index_path(container)) else {
-                return Ok(None);
-            };
-            rid.as_str()
-        };
-        let Some(tokens) = guard.tokens.get(rid) else {
+            .filter(|tokens| !tokens.is_empty())
+        else {
             return Ok(None);
         };
         let map = topology.ok_or(ScopingError::UnsafeScoping)?;
@@ -339,7 +332,7 @@ impl SessionContainer {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Stores (or merges) a session token for a given container.
+    /// Stores or merges a session token and returns the accepted range IDs.
     ///
     /// The `session_token_value` is the raw `x-ms-session-token` header value
     /// which may contain multiple comma-separated `<pkRangeId>:<vector>` segments.
@@ -347,22 +340,16 @@ impl SessionContainer {
     /// A differing existing name→RID mapping is left unchanged. Container
     /// recreation remaps names explicitly through [`Self::remap_container`], so a
     /// late response from the old container cannot restore stale session state.
-    #[cfg(test)]
-    pub(crate) fn set_session_token(
+    pub(crate) fn set_session_token<'a>(
         &self,
         container: &ContainerReference,
-        session_token_value: &str,
-    ) {
-        self.capture_ranges(container, session_token_value);
-    }
-
-    pub(crate) fn capture_ranges<'a>(
-        &self,
-        container: &ContainerReference,
-        token: &'a str,
+        session_token_value: &'a str,
     ) -> Vec<&'a str> {
-        self.set_session_token_inner(container, token, false)
-            .expect("non-strict capture ignores malformed segments")
+        self.set_session_token_inner(container, session_token_value, false)
+            .unwrap_or_else(|error| {
+                tracing::warn!(status = %error.status(), "failed to capture session progress");
+                Vec::new()
+            })
     }
 
     /// Stores or merges a session token and returns an error if any segment is malformed.
@@ -964,6 +951,14 @@ mod tests {
         let old_token = sc.resolve_session_token(&c_old).unwrap();
         assert_eq!(old_token.as_str(), "0:1#50#1=5");
         assert!(sc.resolve_session_token(&c_new).is_some());
+
+        let old_map = topology(serde_json::json!([
+            {"id":"1","minInclusive":"","maxExclusive":"FF","parents":["0"]}
+        ]));
+        assert_eq!(
+            sc.try_resolve_session_token_for_gateway(&c_old, Some("1"), Some(&old_map)),
+            Ok(None)
+        );
 
         let c_different_name = test_container("db1", "other", "rid_old");
         assert!(sc.resolve_session_token(&c_different_name).is_none());

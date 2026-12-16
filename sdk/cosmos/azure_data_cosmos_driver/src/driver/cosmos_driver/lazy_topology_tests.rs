@@ -3482,6 +3482,7 @@ async fn split_response_repairs_only_future_reads_when_capture_is_enabled() {
                 response.headers().session_token.as_ref().unwrap().as_str(),
                 "1:1#25"
             );
+            assert_eq!(driver.session_manager.has_session_token(&read), capture);
             if capture {
                 driver
                     .pk_range_cache
@@ -3719,48 +3720,33 @@ async fn failed_range_refresh_preserves_service_error_and_captured_progress() {
 }
 
 #[tokio::test]
-async fn response_capture_keeps_cold_maps_lazy_and_respects_capture_disable() {
+async fn response_capture_keeps_cold_maps_lazy() {
     for v2 in [false, true] {
-        for capture in [false, true] {
-            let (driver, client, read) = setup_with_session_token(
-                account_properties(1, v2, false),
-                Scenario::TargetRangeSplit,
-                PartitionTopologyCacheMode::Lazy,
-                None,
-            )
-            .await;
-            let container = read.container().unwrap();
-            if !capture {
-                driver
-                    .resolve_all_partition_key_ranges(container, false)
-                    .await
-                    .unwrap();
-            }
-            *client.response_token.lock().unwrap() = Some("2:1#1000".into());
-            let before = client.range_requests.load(Ordering::SeqCst);
-            driver
-                .execute_singleton_operation(read.clone(), session_options(capture))
-                .await
-                .unwrap();
-            assert_eq!(
-                driver
-                    .session_manager
-                    .resolve_session_token(&read, None, Some("2"))
-                    .is_some(),
-                capture
-            );
-            assert_eq!(client.range_requests.load(Ordering::SeqCst), before);
-            assert!(!driver.pk_range_cache.has_response_refresh(container));
-            assert_eq!(
-                driver
-                    .pk_range_cache
-                    .cached_routing_map(container)
-                    .await
-                    .unwrap()
-                    .is_none(),
-                capture
-            );
-        }
+        let (driver, client, read) = setup_with_session_token(
+            account_properties(1, v2, false),
+            Scenario::TargetRangeSplit,
+            PartitionTopologyCacheMode::Lazy,
+            None,
+        )
+        .await;
+        *client.response_token.lock().unwrap() = Some("2:1#1000".into());
+        driver
+            .execute_singleton_operation(read.clone(), session_options(true))
+            .await
+            .unwrap();
+        assert!(driver
+            .session_manager
+            .resolve_session_token(&read, None, Some("2"))
+            .is_some());
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), 0);
+        let container = read.container().unwrap();
+        assert!(!driver.pk_range_cache.has_response_refresh(container));
+        assert!(driver
+            .pk_range_cache
+            .cached_routing_map(container)
+            .await
+            .unwrap()
+            .is_none());
     }
 }
 

@@ -525,14 +525,11 @@ retries retain the same page and honor bounded backoff; batch diagnostics are
 discarded before the next retry. Non-429 failures keep the existing bounded
 pipeline retries, cold-recovery rules, and previous-map fallback.
 
-After capturing a data response, compare the accepted token IDs with the current
-initialized snapshot. An ID that is neither listed nor gone schedules an incremental
-refresh in the background. Membership, not numeric order, matters. Concurrent
-responses for that snapshot share the fill without waiting for it. A forced lookup
-can join the repair; ordinary reads can use the published map until repair completes.
-A stale observation cannot overwrite a newer map. Failure does not undo capture or
-replace the data response. A later unknown response can trigger another refresh.
-A cold lazy map is not populated solely to inspect a response.
+An accepted response token ID neither listed nor marked gone in an initialized map
+schedules a background incremental refresh. Concurrent responses for the same
+snapshot share one fill without waiting. Forced lookups can join it; ordinary reads
+can use the published map. A stale observation cannot replace a newer snapshot,
+and inspecting a response never populates a cold lazy map.
 
 The cache owns an abort handle for each pending fill. Invalidating a container
 aborts that fill; dropping the cache aborts all remaining fills. The external
