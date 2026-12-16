@@ -1611,13 +1611,11 @@ pub(crate) async fn execute_operation_pipeline(
                     .await;
                 }
 
-                let response =
-                    build_cosmos_response(result, diagnostics, routing.routing_fallback.is_some())?;
-                return Ok(if retry_state.hedge_already_fired {
-                    response.with_serving_region(routing.endpoint.region().cloned())
-                } else {
-                    response
-                });
+                return build_cosmos_response(
+                    result,
+                    diagnostics,
+                    routing.routing_fallback.is_some(),
+                );
             }
             OperationAction::FailoverRetry { new_state, delay } => {
                 tracing::debug!(

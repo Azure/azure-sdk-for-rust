@@ -111,9 +111,7 @@ the original caller token; transport retries within an attempt reuse its prepare
 6. Otherwise, including for absent, malformed, wrong-range, older, or
    incomparable evidence, retry once per pipeline invocation without a fresh hedge or
    deadline. The corrected attempt can incur additional RUs. The same operation
-   diagnostics retain both requests and their charges. Hedge diagnostics
-   identify the race winner; `serving_region()` identifies the final attempt
-   if a subsequent retry produced the response. Normal transport and
+   diagnostics retain both requests and their charges. Normal transport and
    regional recovery still apply; this correction does not consume the
    `404/1002` retry budget. A second mismatch cannot trigger another correction.
 

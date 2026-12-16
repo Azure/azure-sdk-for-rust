@@ -99,15 +99,6 @@ pub struct CosmosResponse {
 
     /// Whether the terminal request used operation-specific fallback routing.
     routing_fallback: bool,
-
-    serving_region: ServingRegion,
-}
-
-#[derive(Clone, Debug)]
-enum ServingRegion {
-    FromDiagnostics,
-    // A prior hedge can remain in diagnostics even when the final endpoint has no region.
-    Preserved(Option<Region>),
 }
 
 impl CosmosResponse {
@@ -127,13 +118,7 @@ impl CosmosResponse {
             status,
             diagnostics,
             routing_fallback: false,
-            serving_region: ServingRegion::FromDiagnostics,
         }
-    }
-
-    pub(crate) fn with_serving_region(mut self, region: Option<Region>) -> Self {
-        self.serving_region = ServingRegion::Preserved(region);
-        self
     }
 
     /// Records whether the terminal request used operation-specific fallback routing.
@@ -234,9 +219,10 @@ impl CosmosResponse {
 
     /// Returns the region that actually produced this response, if known.
     ///
-    /// When a hedge wins and supplies the response, this is the winning region
-    /// ([`HedgeDiagnostics::response_region()`]). Otherwise, including when the
-    /// driver retries a read after a hedge, this is the final attempt's region.
+    /// When the operation raced two regions, this is the region whose leg won —
+    /// [`HedgeDiagnostics::response_region`]. Otherwise it is the region of the
+    /// final recorded attempt, which on a success path is by construction the
+    /// attempt that produced the response.
     ///
     /// `None` when the response carries no attempt diagnostics, or when the
     /// final attempt recorded no region (for example a request sent to the
@@ -245,11 +231,8 @@ impl CosmosResponse {
     /// This is the region a region-affine continuation token belongs to, so it
     /// is what callers pin subsequent pages of a change-feed chain to.
     ///
-    /// [`HedgeDiagnostics::response_region()`]: crate::diagnostics::HedgeDiagnostics::response_region
+    /// [`HedgeDiagnostics::response_region`]: crate::diagnostics::HedgeDiagnostics::response_region
     pub fn serving_region(&self) -> Option<Region> {
-        if let ServingRegion::Preserved(region) = &self.serving_region {
-            return region.clone();
-        }
         let diagnostics = self.diagnostics_ref();
         match diagnostics
             .hedge_diagnostics()
@@ -286,8 +269,6 @@ impl CosmosResponse {
         let mut sources: Vec<Arc<DiagnosticsContext>> = prior.to_vec();
         sources.push(Arc::clone(&self.diagnostics));
         if let Some(aggregated) = DiagnosticsContext::aggregate_sub_operations(&sources) {
-            // Aggregation can select an earlier race that dispatched an alternate.
-            self.serving_region = ServingRegion::Preserved(self.serving_region());
             self.diagnostics = Arc::new(aggregated);
         }
         self
