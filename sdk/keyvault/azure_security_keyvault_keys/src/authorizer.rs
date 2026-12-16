@@ -28,7 +28,7 @@ pub(crate) struct KeyVaultAuthorizer {
 #[derive(Debug)]
 struct CachedChallenge {
     origin: String,
-    scope: Arc<str>,
+    scope: String,
 }
 
 impl CachedChallenge {
@@ -51,7 +51,7 @@ impl KeyVaultAuthorizer {
         })
     }
 
-    async fn cache_challenge(&self, url: &Url, scope: Arc<str>) -> Result<()> {
+    async fn cache_challenge(&self, url: &Url, scope: String) -> Result<()> {
         let mut challenge = self.challenge.write().await;
         // Two initial requests can be challenged before either response is cached.
         if let Some(cached) = challenge.as_mut() {
@@ -119,7 +119,7 @@ impl OnRequest for KeyVaultAuthorizer {
             let challenge = self.challenge.read().await;
             if let Some(cached) = challenge.as_ref() {
                 cached.verify_origin(request.url())?;
-                Some(Arc::clone(&cached.scope))
+                Some(cached.scope.clone())
             } else {
                 None
             }
@@ -128,7 +128,7 @@ impl OnRequest for KeyVaultAuthorizer {
             authorizer
                 .authorize(
                     request,
-                    &[scope.as_ref()],
+                    &[scope.as_str()],
                     TokenRequestOptions {
                         method_options: azure_core::http::ClientMethodOptions {
                             context: ctx.to_owned(),
@@ -193,9 +193,7 @@ impl OnChallenge for KeyVaultAuthorizer {
                 )));
             }
         }
-        let scope: Arc<str> = scope.into();
-        self.cache_challenge(request.url(), Arc::clone(&scope))
-            .await?;
+        self.cache_challenge(request.url(), scope.clone()).await?;
         if let Some(saved_body) = context.value::<Body>() {
             request.set_body(saved_body);
             request.insert_header(
@@ -213,7 +211,7 @@ impl OnChallenge for KeyVaultAuthorizer {
             },
         };
         authorizer
-            .authorize(request, &[scope.as_ref()], options)
+            .authorize(request, &[scope.as_str()], options)
             .await
     }
 }
@@ -568,7 +566,7 @@ mod tests {
                 .await
                 .unwrap();
             let challenge = authorizer.challenge.read().await;
-            assert_eq!(challenge.as_ref().unwrap().scope.as_ref(), "updated");
+            assert_eq!(challenge.as_ref().unwrap().scope, "updated");
         }
     }
 
