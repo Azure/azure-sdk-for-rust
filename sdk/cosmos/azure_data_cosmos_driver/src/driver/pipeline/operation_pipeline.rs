@@ -4052,22 +4052,10 @@ pub(crate) fn deadline_signal(
     }
 }
 
-struct HedgeAttempt {
-    result: crate::error::Result<TransportResult>,
-    diagnostics: DiagnosticsContextBuilder,
-}
-
-impl HedgeAttempt {
-    fn new(
-        result: crate::error::Result<TransportResult>,
-        diagnostics: DiagnosticsContextBuilder,
-    ) -> Self {
-        Self {
-            result,
-            diagnostics,
-        }
-    }
-}
+type HedgeAttempt = (
+    crate::error::Result<TransportResult>,
+    DiagnosticsContextBuilder,
+);
 
 // A throttled page gives its partner a bounded chance to succeed before the
 // page loop retries; a stuck partner must not retain this batch indefinitely.
@@ -4075,9 +4063,17 @@ async fn await_pk_range_hedge_partner<F>(
     partner: F,
     deadline: Option<Instant>,
     request_timeout: Duration,
-) -> Option<HedgeAttempt>
+) -> Option<(
+    crate::error::Result<TransportResult>,
+    DiagnosticsContextBuilder,
+)>
 where
-    F: Future<Output = HedgeAttempt> + Unpin,
+    F: Future<
+            Output = (
+                crate::error::Result<TransportResult>,
+                DiagnosticsContextBuilder,
+            ),
+        > + Unpin,
 {
     let batch_deadline = Instant::now() + request_timeout;
     let deadline = deadline.map_or(batch_deadline, |deadline| deadline.min(batch_deadline));
@@ -4106,8 +4102,8 @@ async fn harvest_remaining_attempt<F>(
         Err(_) => return,
     };
     let timer = Box::pin(azure_core::sleep(window));
-    if let Either::Left((attempt, _timer)) = select(attempt, timer).await {
-        parent.merge_hedge_attempt(attempt.diagnostics);
+    if let Either::Left(((_result, diag), _timer)) = select(attempt, timer).await {
+        parent.merge_hedge_attempt(diag);
     }
     // Timer arm: harvest window exceeded; loser future is dropped and its
     // Drop chain cancels the in-flight transport.
@@ -4184,7 +4180,8 @@ where
         }
         result = attempt => {
             if deadline_elapsed(deadline) {
-                parent.merge_hedge_attempt(result.diagnostics);
+                let (_result, diagnostics) = result;
+                parent.merge_hedge_attempt(diagnostics);
                 None
             } else {
                 Some(result)
@@ -4449,7 +4446,7 @@ async fn execute_hedged(
             session_target,
         )
         .await;
-        HedgeAttempt::new(result, diag)
+        (result, diag)
     });
 
     // ── Stage 2: Threshold race (zero-overhead happy path) ────────────
@@ -4495,10 +4492,20 @@ async fn execute_hedged(
     // consume. We unify the three possible future types (still-pending
     // primary, pre-resolved transient primary, deadline branch returns
     // early) by erasing to a boxed `dyn Future` trait object.
-    type PrimaryAttemptFuture<'fut> = Pin<Box<dyn Future<Output = HedgeAttempt> + Send + 'fut>>;
+    type PrimaryAttemptFuture<'fut> = Pin<
+        Box<
+            dyn Future<
+                    Output = (
+                        crate::error::Result<TransportResult>,
+                        DiagnosticsContextBuilder,
+                    ),
+                > + Send
+                + 'fut,
+        >,
+    >;
     let primary_attempt: PrimaryAttemptFuture<'_> = match select(primary_attempt, timer_event).await
     {
-        Either::Left((attempt, _timer)) => {
+        Either::Left(((result, diag), _timer)) => {
             // Primary resolved before either timer. Short-circuiting
             // the secondary launch is only safe when the primary's
             // outcome is **final** (HTTP success or application-classified
@@ -4510,13 +4517,13 @@ async fn execute_hedged(
             // cross-region failover the operation pipeline would have
             // performed without the hedge upgrade.
             let primary_was_final = matches!(
-                &attempt.result,
+                &result,
                 Ok(tr) if result_is_final(tr),
             );
             if primary_was_final {
                 // Zero-overhead happy path — no secondary attempt is
                 // ever constructed.
-                parent_diagnostics.merge_hedge_attempt(attempt.diagnostics);
+                parent_diagnostics.merge_hedge_attempt(diag);
                 parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::primary_only(
                     strategy_config,
                     primary_region_for_diag.clone(),
@@ -4548,8 +4555,8 @@ async fn execute_hedged(
                 // the first attempt of an operation the snapshot is
                 // `None`, so PPCB feedback would otherwise no-op even
                 // though the response now carries the resolved range.
-                let pk_range_id_for_feedback = pk_range_id_from_result(&attempt.result)
-                    .or_else(|| ctx.partition_key_range_id.clone());
+                let pk_range_id_for_feedback =
+                    pk_range_id_from_result(&result).or_else(|| ctx.partition_key_range_id.clone());
                 record_hedge_outcome(
                     ctx.location_state_store,
                     HedgeOutcome::PrimaryWin,
@@ -4557,7 +4564,7 @@ async fn execute_hedged(
                     primary_region.as_ref(),
                 );
                 // result is Ok by the `primary_was_final` guard above.
-                let tr = attempt.result.expect("Ok by primary_was_final guard");
+                let tr = result.expect("Ok by primary_was_final guard");
                 capture_session_token_for_winner(ctx, &tr).await;
                 return HedgedRaceResult::Terminal(finalize_hedge_attempt(
                     Box::new(tr),
@@ -4573,7 +4580,7 @@ async fn execute_hedged(
                 activity_id = %ctx.activity_id,
                 "execute_hedged: primary completed pre-threshold transient; launching secondary",
             );
-            Box::pin(futures::future::ready(attempt))
+            Box::pin(futures::future::ready((result, diag)))
         }
         Either::Right((TimerEvent::ThresholdElapsed, remaining_primary)) => remaining_primary,
         Either::Right((TimerEvent::DeadlineFired, remaining_primary)) => {
@@ -4652,7 +4659,7 @@ async fn execute_hedged(
             session_target,
         )
         .await;
-        HedgeAttempt::new(result, diag)
+        (result, diag)
     });
 
     tracing::debug!(
@@ -4686,6 +4693,7 @@ async fn execute_hedged(
     // Per-leg signals threaded into `BothTransient` so the failover-loop
     // fallback can rehydrate `retry_state` with what the race observed
     // — see `pk_range_id_from_result` and `apply_hedge_leg_effects`.
+    let mut captured_pk_range_id: Option<PartitionKeyRangeId> = None;
     let mut race_observed_session_unavailable = false;
     let (completed, remaining, primary_first) =
         match select(primary_attempt, secondary_attempt).await {
@@ -4693,13 +4701,11 @@ async fn execute_hedged(
             Either::Right((completed, remaining)) => (completed, remaining, false),
         };
     let (completed, remaining, primary_first, leg_effects_applied) = match completed {
-        HedgeAttempt {
-            result,
-            diagnostics: diag,
-        } if result.as_ref().is_ok_and(|throttle| {
-            is_pk_range_throttle(ctx.operation, throttle)
-                && (!result_is_final(throttle) || !primary_first)
-        }) =>
+        (result, diag)
+            if result.as_ref().is_ok_and(|throttle| {
+                is_pk_range_throttle(ctx.operation, throttle)
+                    && (!result_is_final(throttle) || !primary_first)
+            }) =>
         {
             apply_hedge_leg_effects(
                 ctx,
@@ -4724,7 +4730,7 @@ async fn execute_hedged(
                 ctx.transport.metadata_request_timeout(),
             )
             .await;
-            if let Some(partner) = &partner {
+            if let Some((result, _)) = &partner {
                 apply_hedge_leg_effects(
                     ctx,
                     retry_state_snapshot,
@@ -4733,7 +4739,7 @@ async fn execute_hedged(
                     } else {
                         &primary_routing.endpoint
                     },
-                    &partner.result,
+                    result,
                     shared_hub_region_latch.as_ref(),
                     primary_first
                         && ctx.operation.is_read_only()
@@ -4742,17 +4748,13 @@ async fn execute_hedged(
                 )
                 .await;
             }
-            if partner.as_ref().is_some_and(|partner| {
-                partner.result.as_ref().is_ok_and(|result| {
+            if partner.as_ref().is_some_and(|(result, _)| {
+                result.as_ref().is_ok_and(|result| {
                     is_pk_range_throttle(ctx.operation, result)
                         && (result_is_final(&throttle) || result_is_final(result))
                 })
             }) {
-                let HedgeAttempt {
-                    result: Ok(partner),
-                    diagnostics: partner_diag,
-                    ..
-                } = partner.expect("throttled partner completed")
+                let (Ok(partner), partner_diag) = partner.expect("throttled partner completed")
                 else {
                     unreachable!("throttled partner is an HTTP result");
                 };
@@ -4774,18 +4776,13 @@ async fn execute_hedged(
                     )
                 });
             }
-            if partner.as_ref().is_none_or(|partner| {
-                partner.result.as_ref().is_ok_and(|result| {
+            if partner.as_ref().is_none_or(|(result, _)| {
+                result.as_ref().is_ok_and(|result| {
                     is_pk_range_throttle(ctx.operation, result) && !result_is_final(result)
                 })
             }) {
                 parent_diagnostics.merge_hedge_attempt(diag);
-                if let Some(HedgeAttempt {
-                    result: Ok(result),
-                    diagnostics: diag,
-                    ..
-                }) = partner
-                {
+                if let Some((Ok(result), diag)) = partner {
                     parent_diagnostics.merge_hedge_attempt(diag);
                     if is_capacity_throttle(&result) {
                         throttle = result;
@@ -4831,26 +4828,24 @@ async fn execute_hedged(
             // Replaying the buffered throttle must not apply them again.
             (
                 partner.expect("non-throttled partner completed"),
-                Box::pin(futures::future::ready(HedgeAttempt::new(
-                    Ok(throttle),
-                    diag,
-                ))) as PrimaryAttemptFuture<'_>,
+                Box::pin(futures::future::ready((Ok(throttle), diag))) as PrimaryAttemptFuture<'_>,
                 !primary_first,
                 true,
             )
         }
         completed => (completed, remaining, primary_first, false),
     };
-    let HedgeAttempt {
-        result,
-        diagnostics,
-    } = completed;
-    parent_diagnostics.merge_hedge_attempt(diagnostics);
-    let mut captured_pk_range_id =
-        pk_range_id_from_result(&result).or_else(|| session_target.get().cloned());
-    let race = (primary_first, result, remaining);
+    let race = if primary_first {
+        Either::Left((completed, remaining))
+    } else {
+        Either::Right((completed, remaining))
+    };
     match race {
-        (true, primary_result, secondary_remaining) => {
+        Either::Left(((primary_result, primary_diag), secondary_remaining)) => {
+            parent_diagnostics.merge_hedge_attempt(primary_diag);
+            captured_pk_range_id = captured_pk_range_id
+                .or_else(|| pk_range_id_from_result(&primary_result))
+                .or_else(|| session_target.get().cloned());
             if !leg_effects_applied {
                 apply_hedge_leg_effects(
                     ctx,
@@ -4906,16 +4901,14 @@ async fn execute_hedged(
                 }
                 HedgeClass::Transient => {
                     // Primary transient — wait for secondary (observing deadline).
-                    let Some(HedgeAttempt {
-                        result: secondary_result,
-                        diagnostics,
-                    }) = await_attempt_or_deadline_harvest(
-                        secondary_remaining,
-                        ctx.deadline,
-                        &mut parent_diagnostics,
-                        effective_harvest_window(ctx.configured_request_timeout),
-                    )
-                    .await
+                    let Some((secondary_result, secondary_diag)) =
+                        await_attempt_or_deadline_harvest(
+                            secondary_remaining,
+                            ctx.deadline,
+                            &mut parent_diagnostics,
+                            effective_harvest_window(ctx.configured_request_timeout),
+                        )
+                        .await
                     else {
                         tracing::debug!(
                             activity_id = %ctx.activity_id,
@@ -4936,7 +4929,7 @@ async fn execute_hedged(
                             parent_diagnostics,
                         )));
                     };
-                    parent_diagnostics.merge_hedge_attempt(diagnostics);
+                    parent_diagnostics.merge_hedge_attempt(secondary_diag);
                     captured_pk_range_id = captured_pk_range_id
                         .or_else(|| pk_range_id_from_result(&secondary_result))
                         .or_else(|| session_target.get().cloned());
@@ -5024,7 +5017,11 @@ async fn execute_hedged(
                 }
             }
         }
-        (false, secondary_result, primary_remaining) => {
+        Either::Right(((secondary_result, secondary_diag), primary_remaining)) => {
+            parent_diagnostics.merge_hedge_attempt(secondary_diag);
+            captured_pk_range_id = captured_pk_range_id
+                .or_else(|| pk_range_id_from_result(&secondary_result))
+                .or_else(|| session_target.get().cloned());
             let hub_only_read = ctx.operation.is_read_only()
                 && secondary_sent_hub_region_header.load(Ordering::Relaxed);
             if !leg_effects_applied {
@@ -5093,10 +5090,7 @@ async fn execute_hedged(
                 }
                 HedgeClass::Transient => {
                     // Secondary transient — wait for primary (observing deadline).
-                    let Some(HedgeAttempt {
-                        result: primary_result,
-                        diagnostics,
-                    }) = await_attempt_or_deadline_harvest(
+                    let Some((primary_result, primary_diag)) = await_attempt_or_deadline_harvest(
                         primary_remaining,
                         ctx.deadline,
                         &mut parent_diagnostics,
@@ -5123,7 +5117,7 @@ async fn execute_hedged(
                             parent_diagnostics,
                         )));
                     };
-                    parent_diagnostics.merge_hedge_attempt(diagnostics);
+                    parent_diagnostics.merge_hedge_attempt(primary_diag);
                     captured_pk_range_id = captured_pk_range_id
                         .or_else(|| pk_range_id_from_result(&primary_result))
                         .or_else(|| session_target.get().cloned());
@@ -5174,7 +5168,7 @@ async fn execute_hedged(
                         }
                         HedgeClass::Transient => {
                             // Both legs transient. Same loop-fallback
-                            // semantics as the symmetric primary-first arm
+                            // semantics as the symmetric Either::Left arm
                             // — see [`finalize_both_transient`].
                             finalize_both_transient(
                                 ctx.activity_id,
@@ -13440,7 +13434,7 @@ mod tests {
     async fn awaiting_hedge_partner_prioritizes_elapsed_operation_deadline() {
         let mut parent = test_diagnostics();
         let attempt = Box::pin(async {
-            super::HedgeAttempt::new(
+            (
                 Err(crate::error::CosmosError::builder()
                     .with_message("simultaneous attempt timeout")
                     .build()),
@@ -13485,7 +13479,7 @@ mod tests {
 
         // The "attempt" completes immediately (well within HARVEST_WINDOW).
         let attempt = Box::pin(async move {
-            super::HedgeAttempt::new(
+            (
                 Err(crate::error::CosmosError::builder()
                     .with_message("synthetic transport error")
                     .build()),
@@ -13523,7 +13517,7 @@ mod tests {
                 azure_core::time::Duration::try_from(Duration::from_secs(60)).unwrap(),
             )
             .await;
-            super::HedgeAttempt::new(
+            (
                 Err(crate::error::CosmosError::builder()
                     .with_message("should not reach here")
                     .build()),
