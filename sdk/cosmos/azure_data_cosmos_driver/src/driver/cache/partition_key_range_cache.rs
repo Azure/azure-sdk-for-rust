@@ -1689,155 +1689,54 @@ mod tests {
         ));
     }
 
-    async fn split_fetch(
-        _container: ContainerReference,
-        continuation: Option<String>,
-    ) -> crate::error::Result<Option<PkRangeFetchResult>> {
-        if continuation.as_deref() == Some("split-etag") {
-            return Ok(Some(PkRangeFetchResult {
-                ranges: vec![],
-                continuation,
-                not_modified: true,
-            }));
-        }
-        let mut ranges = vec![
-            make_range("1".into(), "", "80")?,
-            make_range("2".into(), "80", "FF")?,
-        ];
-        for child in &mut ranges {
-            child.parents = Some(vec!["0".to_string()]);
-        }
-        Ok(Some(PkRangeFetchResult {
-            ranges,
-            continuation: Some("split-etag".to_string()),
-            not_modified: false,
-        }))
-    }
-
-    async fn no_fetch(
-        _container: ContainerReference,
-        _continuation: Option<String>,
-    ) -> crate::error::Result<Option<PkRangeFetchResult>> {
-        panic!("this lookup must not fetch");
-    }
-
     #[tokio::test]
-    async fn background_refresh_returns_immediately_and_deduplicates() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
+    async fn obsolete_response_cannot_replace_a_newer_map_or_consume_a_forced_lookup() {
         let cache = PartitionKeyRangeCache::new();
         let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
         let initial = cache
             .try_lookup(&container, false, test_fetch)
             .await
             .unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (release, gate) = oneshot::channel::<()>();
-        let gate = gate.shared();
-        let count = Arc::clone(&calls);
-        let held_split = move |container, continuation: Option<String>| {
-            count.fetch_add(1, Ordering::SeqCst);
-            let gate = gate.clone();
-            async move {
-                gate.await.unwrap();
-                split_fetch(container, continuation).await
-            }
-        };
-
-        assert!(
-            cache
-                .start_refresh_if_current(&container, &initial, held_split.clone())
-                .await
-        );
-        let refresh = cache.pending_fill(&container).unwrap();
-        assert!(
-            !cache
-                .start_refresh_if_current(&container, &initial, held_split)
-                .await
-        );
-        let plain = cache
-            .try_lookup_shared(&container, false, no_fetch, None)
+        let repair = cache.refresh_if_current(&container, &initial, |_, _| async {
+            panic!("an obsolete response must not fetch")
+        });
+        pin_mut!(repair);
+        assert!(futures::poll!(&mut repair).is_pending());
+        // Publish a different map with the same continuation before the worker runs.
+        let newer = cache
+            .try_lookup(&container, true, test_fetch)
             .await
-            .unwrap()
             .unwrap();
-        assert!(Arc::ptr_eq(&plain, &initial));
-        let forced = cache.try_lookup_shared(&container, true, no_fetch, None);
-        pin_mut!(forced);
+        let current_repair = cache.refresh_if_current(&container, &newer, test_fetch);
+        let forced = cache.try_lookup_shared(&container, true, test_fetch, None);
+        pin_mut!(current_repair, forced);
+        assert!(futures::poll!(&mut current_repair).is_pending());
         assert!(futures::poll!(&mut forced).is_pending());
-
-        release.send(()).unwrap();
-        let forced = forced.await.unwrap().unwrap();
-        refresh.await;
-        // The incremental page plus the terminal 304.
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(forced.highest_non_offline_pk_range_id(), 2);
+        repair.await.unwrap();
         assert!(Arc::ptr_eq(
-            &forced,
+            &newer,
             &cache.cached_routing_map(&container).await.unwrap().unwrap()
         ));
-        assert!(
-            !cache
-                .start_refresh_if_current(&container, &initial, no_fetch)
-                .await
-        );
-        assert!(cache.pending_fill(&container).is_none());
-    }
-
-    #[tokio::test]
-    async fn background_refresh_skips_map_published_before_it_runs() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let cache = PartitionKeyRangeCache::new();
-        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
-        let initial = cache
-            .try_lookup(&container, false, test_fetch)
-            .await
-            .unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&calls);
-        let counted = move |container, continuation| {
-            count.fetch_add(1, Ordering::SeqCst);
-            split_fetch(container, continuation)
-        };
-        // The current-thread runtime does not run the worker until this test yields.
-        assert!(
-            cache
-                .start_refresh_if_current(&container, &initial, counted)
-                .await
-        );
-        let refresh = cache.pending_fill(&container).unwrap();
+        current_repair.await.unwrap();
+        let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&newer, &refreshed));
+        assert!(forced.await.unwrap().is_some());
+        cache.invalidate(&container).await;
         cache
-            .try_lookup(&container, true, split_fetch)
+            .refresh_if_current(&container, &refreshed, |_, _| async {
+                panic!("a response must not populate a cold map")
+            })
             .await
             .unwrap();
-        // A forced lookup joins the scheduled worker before it can see the replacement.
-        let forced_calls = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&forced_calls);
-        let forced = cache
-            .try_lookup_shared(
-                &container,
-                true,
-                move |container, continuation| {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(continuation.as_deref(), Some("split-etag"));
-                    test_fetch(container, continuation)
-                },
-                None,
-            )
+        assert!(cache
+            .cached_routing_map(&container)
             .await
             .unwrap()
-            .unwrap();
-        refresh.await;
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(forced_calls.load(Ordering::SeqCst), 1);
-        assert!(Arc::ptr_eq(
-            &forced,
-            &cache.cached_routing_map(&container).await.unwrap().unwrap()
-        ));
+            .is_none());
     }
 
     #[tokio::test]
-    async fn invalidated_background_response_cannot_satisfy_a_cold_lookup() {
+    async fn response_refresh_shares_work_with_forced_lookups_but_not_cached_reads() {
         let cache = PartitionKeyRangeCache::new();
         let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
         let initial = cache
