@@ -20,8 +20,7 @@ use azure_core::{
     time::{Duration, OffsetDateTime},
     Bytes,
 };
-use azure_core_test::{credentials::MockCredential, http::MockHttpClient, recorded};
-use azure_identity::DeveloperToolsCredential;
+use azure_core_test::{credentials::MockCredential, http::MockHttpClient, recorded, TestContext};
 use azure_storage_blob::{
     models::{BlobClientDownloadOptions, EncryptionAlgorithmType, LayoutAwareRouting},
     BlobClient, BlobClientOptions, BlobContainerClient, BlobContainerClientOptions, SessionMode,
@@ -1238,14 +1237,14 @@ impl Policy for RoutingObserver {
 }
 
 #[recorded::test(live)]
-async fn test_download_layout_aware_routing() -> Result<(), Box<dyn Error>> {
+async fn test_download_layout_aware_routing(ctx: TestContext) -> Result<(), Box<dyn Error>> {
     let Some(url) = live_layout_blob_url("routing-test-blob") else {
         eprintln!(
             "skipping test_download_layout_aware_routing: set AZURE_STORAGE_ACCOUNT_NAME to run it"
         );
         return Ok(());
     };
-    let credential: Arc<dyn TokenCredential> = DeveloperToolsCredential::new(None)?;
+    let credential = ctx.recording().credential();
     let account_host = url.host_str().unwrap_or_default().to_owned();
     let observed = Arc::new(Mutex::new(Vec::<RoutedRequest>::new()));
     let observer: Arc<dyn Policy> = Arc::new(RoutingObserver {
@@ -1325,7 +1324,9 @@ async fn test_download_layout_aware_routing() -> Result<(), Box<dyn Error>> {
 /// different addresses the service may reject chunks that open new connections; those fall
 /// back to bearer and still succeed.
 #[recorded::test(live)]
-async fn test_download_session_with_layout_aware_routing() -> Result<(), Box<dyn Error>> {
+async fn test_download_session_with_layout_aware_routing(
+    ctx: TestContext,
+) -> Result<(), Box<dyn Error>> {
     const BLOB_SIZE: usize = 64 * 1024 * 1024;
     const PARTITION_SIZE: usize = 8 * 1024 * 1024;
 
@@ -1335,7 +1336,7 @@ async fn test_download_session_with_layout_aware_routing() -> Result<(), Box<dyn
         );
         return Ok(());
     };
-    let credential: Arc<dyn TokenCredential> = DeveloperToolsCredential::new(None)?;
+    let credential = ctx.recording().credential();
 
     create_live_container(&url, credential.clone()).await?;
     let data: Vec<u8> = (0..BLOB_SIZE).map(|index| (index % 251) as u8).collect();

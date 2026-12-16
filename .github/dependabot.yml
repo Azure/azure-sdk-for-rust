@@ -13,6 +13,16 @@ updates:
     # crates.io releases before Dependabot updates land in CI.
     versioning-strategy: "lockfile-only"
     open-pull-requests-limit: 10
+    ignore:
+      # uuid 1.27 and later require a newer Rust version than the workspace MSRV.
+      - dependency-name: "uuid"
+        versions: [">=1.27.0"]
+      # zip 9.8 and later require a newer Rust version than the workspace MSRV.
+      - dependency-name: "zip"
+        versions: [">=9.8.0"]
+      # tokio-util 0.7.20 breaks fe2o3-amqp 0.14's codec type inference.
+      - dependency-name: "tokio-util"
+        versions: ["0.7.20"]
     groups:
       cargo:
         patterns:

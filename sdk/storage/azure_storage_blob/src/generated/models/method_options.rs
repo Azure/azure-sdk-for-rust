@@ -17,7 +17,7 @@ use azure_core::{
 };
 use std::collections::HashMap;
 
-/// Options to be passed to `AppendBlobClient::append_block_from_url()`
+/// Options to be passed to [`AppendBlobClient::append_block_from_url()`](crate::generated::clients::AppendBlobClient::append_block_from_url())
 #[derive(Clone, Default, SafeDebug)]
 pub struct AppendBlobClientAppendBlockFromUrlOptions<'a> {
     /// A byte offset where the operation will only succeed if the append position is equal. If not, the request will fail with
@@ -104,7 +104,7 @@ pub struct AppendBlobClientAppendBlockFromUrlOptions<'a> {
     pub transactional_content_md5: Option<Vec<u8>>,
 }
 
-/// Options to be passed to `AppendBlobClient::append_block()`
+/// Options to be passed to [`AppendBlobClient::append_block()`](crate::generated::clients::AppendBlobClient::append_block())
 #[derive(Clone, Default, SafeDebug)]
 pub struct AppendBlobClientAppendBlockOptions<'a> {
     /// A byte offset where the operation will only succeed if the append position is equal. If not, the request will fail with
@@ -158,7 +158,7 @@ pub struct AppendBlobClientAppendBlockOptions<'a> {
     pub transactional_content_md5: Option<Vec<u8>>,
 }
 
-/// Options to be passed to `AppendBlobClient::create()`
+/// Options to be passed to [`AppendBlobClient::create()`](crate::generated::clients::AppendBlobClient::create())
 #[derive(Clone, Default, SafeDebug)]
 pub struct AppendBlobClientCreateOptions<'a> {
     /// Specifies the blob's Cache-Control. If specified, this property is stored with the blob and returned with a read request.
@@ -232,7 +232,7 @@ pub struct AppendBlobClientCreateOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `AppendBlobClient::seal()`
+/// Options to be passed to [`AppendBlobClient::seal()`](crate::generated::clients::AppendBlobClient::seal())
 #[derive(Clone, Default, SafeDebug)]
 pub struct AppendBlobClientSealOptions<'a> {
     /// A byte offset where the operation will only succeed if the append position is equal. If not, the request will fail with
@@ -261,7 +261,7 @@ pub struct AppendBlobClientSealOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::abort_copy()`
+/// Options to be passed to [`BlobClient::abort_copy()`](crate::generated::clients::BlobClient::abort_copy())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientAbortCopyOptions<'a> {
     /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
@@ -274,7 +274,7 @@ pub struct BlobClientAbortCopyOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::acquire_lease()`
+/// Options to be passed to [`BlobClient::acquire_lease()`](crate::generated::clients::BlobClient::acquire_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientAcquireLeaseOptions<'a> {
     /// Specify this value to operate only on a blob with a matching Etag value.
@@ -302,7 +302,7 @@ pub struct BlobClientAcquireLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::break_lease()`
+/// Options to be passed to [`BlobClient::break_lease()`](crate::generated::clients::BlobClient::break_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientBreakLeaseOptions<'a> {
     /// Proposed duration the lease should continue before it is broken, in seconds, between 0 and 60. This break period is only
@@ -331,7 +331,7 @@ pub struct BlobClientBreakLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::change_lease()`
+/// Options to be passed to [`BlobClient::change_lease()`](crate::generated::clients::BlobClient::change_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientChangeLeaseOptions<'a> {
     /// Specify this value to operate only on a blob with a matching Etag value.
@@ -356,7 +356,7 @@ pub struct BlobClientChangeLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::create_snapshot()`
+/// Options to be passed to [`BlobClient::create_snapshot()`](crate::generated::clients::BlobClient::create_snapshot())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientCreateSnapshotOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
@@ -399,7 +399,7 @@ pub struct BlobClientCreateSnapshotOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::delete_immutability_policy()`
+/// Options to be passed to [`BlobClient::delete_immutability_policy()`](crate::generated::clients::BlobClient::delete_immutability_policy())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientDeleteImmutabilityPolicyOptions<'a> {
     /// Allows customization of the method call.
@@ -415,7 +415,7 @@ pub struct BlobClientDeleteImmutabilityPolicyOptions<'a> {
     pub version_id: Option<String>,
 }
 
-/// Options to be passed to `BlobClient::delete()`
+/// Options to be passed to [`BlobClient::delete()`](crate::generated::clients::BlobClient::delete())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientDeleteOptions<'a> {
     /// Specify this header value to operate only on a blob if the access-tier has been modified since the specified date-time.
@@ -461,7 +461,7 @@ pub struct BlobClientDeleteOptions<'a> {
     pub version_id: Option<String>,
 }
 
-/// Options to be passed to `BlobClient::download_internal()`
+/// Options to be passed to [`BlobClient::download_internal()`](crate::generated::clients::BlobClient::download_internal())
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobClientDownloadInternalOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
@@ -519,7 +519,7 @@ pub(crate) struct BlobClientDownloadInternalOptions<'a> {
     pub(crate) version_id: Option<String>,
 }
 
-/// Options to be passed to `BlobClient::get_account_info()`
+/// Options to be passed to [`BlobClient::get_account_info()`](crate::generated::clients::BlobClient::get_account_info())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientGetAccountInfoOptions<'a> {
     /// Allows customization of the method call.
@@ -529,7 +529,7 @@ pub struct BlobClientGetAccountInfoOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::get_layout()`
+/// Options to be passed to [`BlobClient::get_layout()`](crate::generated::clients::BlobClient::get_layout())
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobClientGetLayoutOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
@@ -583,7 +583,7 @@ pub(crate) struct BlobClientGetLayoutOptions<'a> {
 }
 
 impl BlobClientGetLayoutOptions<'_> {
-    /// Transforms this [`BlobClientGetLayoutOptions`] into a new `BlobClientGetLayoutOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`BlobClientGetLayoutOptions`] into a new [`BlobClientGetLayoutOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobClientGetLayoutOptions<'static> {
         BlobClientGetLayoutOptions {
             encryption_algorithm: self.encryption_algorithm,
@@ -609,7 +609,7 @@ impl BlobClientGetLayoutOptions<'_> {
     }
 }
 
-/// Options to be passed to `BlobClient::get_properties()`
+/// Options to be passed to [`BlobClient::get_properties()`](crate::generated::clients::BlobClient::get_properties())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientGetPropertiesOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
@@ -652,7 +652,7 @@ pub struct BlobClientGetPropertiesOptions<'a> {
     pub version_id: Option<String>,
 }
 
-/// Options to be passed to `BlobClient::get_tags()`
+/// Options to be passed to [`BlobClient::get_tags()`](crate::generated::clients::BlobClient::get_tags())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientGetTagsOptions<'a> {
     /// Specify this value to operate only on a blob with a matching Etag value.
@@ -686,7 +686,7 @@ pub struct BlobClientGetTagsOptions<'a> {
     pub version_id: Option<String>,
 }
 
-/// Options to be passed to `BlobClient::release_lease()`
+/// Options to be passed to [`BlobClient::release_lease()`](crate::generated::clients::BlobClient::release_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientReleaseLeaseOptions<'a> {
     /// Specify this value to operate only on a blob with a matching Etag value.
@@ -711,7 +711,7 @@ pub struct BlobClientReleaseLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::renew_lease()`
+/// Options to be passed to [`BlobClient::renew_lease()`](crate::generated::clients::BlobClient::renew_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientRenewLeaseOptions<'a> {
     /// Specify this value to operate only on a blob with a matching Etag value.
@@ -736,7 +736,7 @@ pub struct BlobClientRenewLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::set_immutability_policy()`
+/// Options to be passed to [`BlobClient::set_immutability_policy()`](crate::generated::clients::BlobClient::set_immutability_policy())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetImmutabilityPolicyOptions<'a> {
     /// Specify this value to operate only on a blob if it has not been modified since the specified date-time.
@@ -758,7 +758,7 @@ pub struct BlobClientSetImmutabilityPolicyOptions<'a> {
     pub version_id: Option<String>,
 }
 
-/// Options to be passed to `BlobClient::set_legal_hold()`
+/// Options to be passed to [`BlobClient::set_legal_hold()`](crate::generated::clients::BlobClient::set_legal_hold())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetLegalHoldOptions<'a> {
     /// Allows customization of the method call.
@@ -774,7 +774,7 @@ pub struct BlobClientSetLegalHoldOptions<'a> {
     pub version_id: Option<String>,
 }
 
-/// Options to be passed to `BlobClient::set_metadata()`
+/// Options to be passed to [`BlobClient::set_metadata()`](crate::generated::clients::BlobClient::set_metadata())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetMetadataOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
@@ -814,7 +814,7 @@ pub struct BlobClientSetMetadataOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::set_properties()`
+/// Options to be passed to [`BlobClient::set_properties()`](crate::generated::clients::BlobClient::set_properties())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetPropertiesOptions<'a> {
     /// Specifies the blob's Cache-Control. If specified, this property is stored with the blob and returned with a read request.
@@ -861,7 +861,7 @@ pub struct BlobClientSetPropertiesOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::set_tags()`
+/// Options to be passed to [`BlobClient::set_tags()`](crate::generated::clients::BlobClient::set_tags())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetTagsOptions<'a> {
     /// Specify this value to operate only on a blob with a matching Etag value.
@@ -898,7 +898,7 @@ pub struct BlobClientSetTagsOptions<'a> {
     pub version_id: Option<String>,
 }
 
-/// Options to be passed to `BlobClient::set_tier()`
+/// Options to be passed to [`BlobClient::set_tier()`](crate::generated::clients::BlobClient::set_tier())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientSetTierOptions<'a> {
     /// Specifies a SQL-like where clause on blob tags to operate only on a blob with matching tags.
@@ -923,7 +923,7 @@ pub struct BlobClientSetTierOptions<'a> {
     pub version_id: Option<String>,
 }
 
-/// Options to be passed to `BlobClient::start_copy_from_url()`
+/// Options to be passed to [`BlobClient::start_copy_from_url()`](crate::generated::clients::BlobClient::start_copy_from_url())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientStartCopyFromUrlOptions<'a> {
     /// The blob tags.
@@ -990,7 +990,7 @@ pub struct BlobClientStartCopyFromUrlOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobClient::undelete()`
+/// Options to be passed to [`BlobClient::undelete()`](crate::generated::clients::BlobClient::undelete())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobClientUndeleteOptions<'a> {
     /// Allows customization of the method call.
@@ -1000,7 +1000,7 @@ pub struct BlobClientUndeleteOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::acquire_lease()`
+/// Options to be passed to [`BlobContainerClient::acquire_lease()`](crate::generated::clients::BlobContainerClient::acquire_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientAcquireLeaseOptions<'a> {
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
@@ -1019,7 +1019,7 @@ pub struct BlobContainerClientAcquireLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::break_lease()`
+/// Options to be passed to [`BlobContainerClient::break_lease()`](crate::generated::clients::BlobContainerClient::break_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientBreakLeaseOptions<'a> {
     /// Proposed duration the lease should continue before it is broken, in seconds, between 0 and 60. This break period is only
@@ -1039,7 +1039,7 @@ pub struct BlobContainerClientBreakLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::change_lease()`
+/// Options to be passed to [`BlobContainerClient::change_lease()`](crate::generated::clients::BlobContainerClient::change_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientChangeLeaseOptions<'a> {
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
@@ -1055,7 +1055,7 @@ pub struct BlobContainerClientChangeLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::create()`
+/// Options to be passed to [`BlobContainerClient::create()`](crate::generated::clients::BlobContainerClient::create())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientCreateOptions<'a> {
     /// The public access setting for the container.
@@ -1077,7 +1077,7 @@ pub struct BlobContainerClientCreateOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::create_session()`
+/// Options to be passed to [`BlobContainerClient::create_session()`](crate::generated::clients::BlobContainerClient::create_session())
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientCreateSessionOptions<'a> {
     /// Allows customization of the method call.
@@ -1087,7 +1087,7 @@ pub(crate) struct BlobContainerClientCreateSessionOptions<'a> {
     pub(crate) timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::delete()`
+/// Options to be passed to [`BlobContainerClient::delete()`](crate::generated::clients::BlobContainerClient::delete())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientDeleteOptions<'a> {
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
@@ -1106,7 +1106,7 @@ pub struct BlobContainerClientDeleteOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::find_blobs_by_tags()`
+/// Options to be passed to [`BlobContainerClient::find_blobs_by_tags()`](crate::generated::clients::BlobContainerClient::find_blobs_by_tags())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientFindBlobsByTagsOptions<'a> {
     /// Specify to include additional, optional information.
@@ -1127,7 +1127,7 @@ pub struct BlobContainerClientFindBlobsByTagsOptions<'a> {
 }
 
 impl BlobContainerClientFindBlobsByTagsOptions<'_> {
-    /// Transforms this [`BlobContainerClientFindBlobsByTagsOptions`] into a new `BlobContainerClientFindBlobsByTagsOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`BlobContainerClientFindBlobsByTagsOptions`] into a new [`BlobContainerClientFindBlobsByTagsOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobContainerClientFindBlobsByTagsOptions<'static> {
         BlobContainerClientFindBlobsByTagsOptions {
             include: self.include,
@@ -1142,7 +1142,7 @@ impl BlobContainerClientFindBlobsByTagsOptions<'_> {
     }
 }
 
-/// Options to be passed to `BlobContainerClient::get_access_policy()`
+/// Options to be passed to [`BlobContainerClient::get_access_policy()`](crate::generated::clients::BlobContainerClient::get_access_policy())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientGetAccessPolicyOptions<'a> {
     /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
@@ -1155,7 +1155,7 @@ pub struct BlobContainerClientGetAccessPolicyOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::get_account_info()`
+/// Options to be passed to [`BlobContainerClient::get_account_info()`](crate::generated::clients::BlobContainerClient::get_account_info())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientGetAccountInfoOptions<'a> {
     /// Allows customization of the method call.
@@ -1165,7 +1165,7 @@ pub struct BlobContainerClientGetAccountInfoOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::get_properties()`
+/// Options to be passed to [`BlobContainerClient::get_properties()`](crate::generated::clients::BlobContainerClient::get_properties())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientGetPropertiesOptions<'a> {
     /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
@@ -1178,7 +1178,7 @@ pub struct BlobContainerClientGetPropertiesOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::list_blobs_hierarchical_internal()`
+/// Options to be passed to [`BlobContainerClient::list_blobs_hierarchical_internal()`](crate::generated::clients::BlobContainerClient::list_blobs_hierarchical_internal())
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsHierarchicalInternalOptions<'a> {
     /// Filters the results to return only names that are ordered before this value. Currently only applies to Apache Arrow scenario.
@@ -1208,7 +1208,7 @@ pub(crate) struct BlobContainerClientListBlobsHierarchicalInternalOptions<'a> {
     pub(crate) timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::list_blobs_hierarchical_xml()`
+/// Options to be passed to [`BlobContainerClient::list_blobs_hierarchical_xml()`](crate::generated::clients::BlobContainerClient::list_blobs_hierarchical_xml())
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsHierarchicalXmlOptions<'a> {
     /// Specify to include additional, optional information.
@@ -1236,7 +1236,7 @@ pub(crate) struct BlobContainerClientListBlobsHierarchicalXmlOptions<'a> {
 }
 
 impl BlobContainerClientListBlobsHierarchicalXmlOptions<'_> {
-    /// Transforms this [`BlobContainerClientListBlobsHierarchicalXmlOptions`] into a new `BlobContainerClientListBlobsHierarchicalXmlOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`BlobContainerClientListBlobsHierarchicalXmlOptions`] into a new [`BlobContainerClientListBlobsHierarchicalXmlOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobContainerClientListBlobsHierarchicalXmlOptions<'static> {
         BlobContainerClientListBlobsHierarchicalXmlOptions {
             include: self.include,
@@ -1253,7 +1253,7 @@ impl BlobContainerClientListBlobsHierarchicalXmlOptions<'_> {
     }
 }
 
-/// Options to be passed to `BlobContainerClient::list_blobs_internal()`
+/// Options to be passed to [`BlobContainerClient::list_blobs_internal()`](crate::generated::clients::BlobContainerClient::list_blobs_internal())
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsInternalOptions<'a> {
     /// Filters the results to return only names that are ordered before this value. Currently only applies to Apache Arrow scenario.
@@ -1283,7 +1283,7 @@ pub(crate) struct BlobContainerClientListBlobsInternalOptions<'a> {
     pub(crate) timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::list_blobs_xml()`
+/// Options to be passed to [`BlobContainerClient::list_blobs_xml()`](crate::generated::clients::BlobContainerClient::list_blobs_xml())
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsXmlOptions<'a> {
     /// Specify to include additional, optional information.
@@ -1311,7 +1311,7 @@ pub(crate) struct BlobContainerClientListBlobsXmlOptions<'a> {
 }
 
 impl BlobContainerClientListBlobsXmlOptions<'_> {
-    /// Transforms this [`BlobContainerClientListBlobsXmlOptions`] into a new `BlobContainerClientListBlobsXmlOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`BlobContainerClientListBlobsXmlOptions`] into a new [`BlobContainerClientListBlobsXmlOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobContainerClientListBlobsXmlOptions<'static> {
         BlobContainerClientListBlobsXmlOptions {
             include: self.include,
@@ -1328,7 +1328,7 @@ impl BlobContainerClientListBlobsXmlOptions<'_> {
     }
 }
 
-/// Options to be passed to `BlobContainerClient::release_lease()`
+/// Options to be passed to [`BlobContainerClient::release_lease()`](crate::generated::clients::BlobContainerClient::release_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientReleaseLeaseOptions<'a> {
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
@@ -1344,7 +1344,7 @@ pub struct BlobContainerClientReleaseLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::renew_lease()`
+/// Options to be passed to [`BlobContainerClient::renew_lease()`](crate::generated::clients::BlobContainerClient::renew_lease())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientRenewLeaseOptions<'a> {
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
@@ -1360,7 +1360,7 @@ pub struct BlobContainerClientRenewLeaseOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::set_access_policy()`
+/// Options to be passed to [`BlobContainerClient::set_access_policy()`](crate::generated::clients::BlobContainerClient::set_access_policy())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientSetAccessPolicyOptions<'a> {
     /// The public access setting for the container.
@@ -1382,7 +1382,7 @@ pub struct BlobContainerClientSetAccessPolicyOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobContainerClient::set_metadata()`
+/// Options to be passed to [`BlobContainerClient::set_metadata()`](crate::generated::clients::BlobContainerClient::set_metadata())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobContainerClientSetMetadataOptions<'a> {
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
@@ -1398,7 +1398,7 @@ pub struct BlobContainerClientSetMetadataOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobServiceClient::find_blobs_by_tags()`
+/// Options to be passed to [`BlobServiceClient::find_blobs_by_tags()`](crate::generated::clients::BlobServiceClient::find_blobs_by_tags())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientFindBlobsByTagsOptions<'a> {
     /// Specify to include additional, optional information.
@@ -1419,7 +1419,7 @@ pub struct BlobServiceClientFindBlobsByTagsOptions<'a> {
 }
 
 impl BlobServiceClientFindBlobsByTagsOptions<'_> {
-    /// Transforms this [`BlobServiceClientFindBlobsByTagsOptions`] into a new `BlobServiceClientFindBlobsByTagsOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`BlobServiceClientFindBlobsByTagsOptions`] into a new [`BlobServiceClientFindBlobsByTagsOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobServiceClientFindBlobsByTagsOptions<'static> {
         BlobServiceClientFindBlobsByTagsOptions {
             include: self.include,
@@ -1434,7 +1434,7 @@ impl BlobServiceClientFindBlobsByTagsOptions<'_> {
     }
 }
 
-/// Options to be passed to `BlobServiceClient::get_account_info()`
+/// Options to be passed to [`BlobServiceClient::get_account_info()`](crate::generated::clients::BlobServiceClient::get_account_info())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientGetAccountInfoOptions<'a> {
     /// Allows customization of the method call.
@@ -1444,7 +1444,7 @@ pub struct BlobServiceClientGetAccountInfoOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobServiceClient::get_properties()`
+/// Options to be passed to [`BlobServiceClient::get_properties()`](crate::generated::clients::BlobServiceClient::get_properties())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientGetPropertiesOptions<'a> {
     /// Allows customization of the method call.
@@ -1454,7 +1454,7 @@ pub struct BlobServiceClientGetPropertiesOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobServiceClient::get_statistics()`
+/// Options to be passed to [`BlobServiceClient::get_statistics()`](crate::generated::clients::BlobServiceClient::get_statistics())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientGetStatisticsOptions<'a> {
     /// Allows customization of the method call.
@@ -1464,7 +1464,7 @@ pub struct BlobServiceClientGetStatisticsOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobServiceClient::get_user_delegation_key()`
+/// Options to be passed to [`BlobServiceClient::get_user_delegation_key()`](crate::generated::clients::BlobServiceClient::get_user_delegation_key())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientGetUserDelegationKeyOptions<'a> {
     /// Allows customization of the method call.
@@ -1474,7 +1474,7 @@ pub struct BlobServiceClientGetUserDelegationKeyOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlobServiceClient::list_containers()`
+/// Options to be passed to [`BlobServiceClient::list_containers()`](crate::generated::clients::BlobServiceClient::list_containers())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientListContainersOptions<'a> {
     /// Specify to include additional, optional information.
@@ -1498,7 +1498,7 @@ pub struct BlobServiceClientListContainersOptions<'a> {
 }
 
 impl BlobServiceClientListContainersOptions<'_> {
-    /// Transforms this [`BlobServiceClientListContainersOptions`] into a new `BlobServiceClientListContainersOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`BlobServiceClientListContainersOptions`] into a new [`BlobServiceClientListContainersOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> BlobServiceClientListContainersOptions<'static> {
         BlobServiceClientListContainersOptions {
             include: self.include,
@@ -1514,7 +1514,7 @@ impl BlobServiceClientListContainersOptions<'_> {
     }
 }
 
-/// Options to be passed to `BlobServiceClient::set_properties()`
+/// Options to be passed to [`BlobServiceClient::set_properties()`](crate::generated::clients::BlobServiceClient::set_properties())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlobServiceClientSetPropertiesOptions<'a> {
     /// Allows customization of the method call.
@@ -1524,7 +1524,7 @@ pub struct BlobServiceClientSetPropertiesOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlockBlobClient::commit_block_list()`
+/// Options to be passed to [`BlockBlobClient::commit_block_list()`](crate::generated::clients::BlockBlobClient::commit_block_list())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlockBlobClientCommitBlockListOptions<'a> {
     /// Specifies the blob's Cache-Control. If specified, this property is stored with the blob and returned with a read request.
@@ -1607,7 +1607,7 @@ pub struct BlockBlobClientCommitBlockListOptions<'a> {
     pub transactional_content_md5: Option<Vec<u8>>,
 }
 
-/// Options to be passed to `BlockBlobClient::get_block_list()`
+/// Options to be passed to [`BlockBlobClient::get_block_list()`](crate::generated::clients::BlockBlobClient::get_block_list())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlockBlobClientGetBlockListOptions<'a> {
     /// Specifies a SQL-like where clause on blob tags to operate only on a blob with matching tags.
@@ -1626,7 +1626,7 @@ pub struct BlockBlobClientGetBlockListOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlockBlobClient::stage_block_from_url()`
+/// Options to be passed to [`BlockBlobClient::stage_block_from_url()`](crate::generated::clients::BlockBlobClient::stage_block_from_url())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlockBlobClientStageBlockFromUrlOptions<'a> {
     /// Only the Bearer authorization scheme is supported, and the value must be a valid OAuth access token for the copy source.
@@ -1687,7 +1687,7 @@ pub struct BlockBlobClientStageBlockFromUrlOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `BlockBlobClient::stage_block()`
+/// Options to be passed to [`BlockBlobClient::stage_block()`](crate::generated::clients::BlockBlobClient::stage_block())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlockBlobClientStageBlockOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
@@ -1718,7 +1718,7 @@ pub struct BlockBlobClientStageBlockOptions<'a> {
     pub transactional_content_md5: Option<Vec<u8>>,
 }
 
-/// Options to be passed to `BlockBlobClient::upload_blob_from_url()`
+/// Options to be passed to [`BlockBlobClient::upload_blob_from_url()`](crate::generated::clients::BlockBlobClient::upload_blob_from_url())
 #[derive(Clone, Default, SafeDebug)]
 pub struct BlockBlobClientUploadBlobFromUrlOptions<'a> {
     /// Specifies the blob's Cache-Control. If specified, this property is stored with the blob and returned with a read request.
@@ -1828,7 +1828,7 @@ pub struct BlockBlobClientUploadBlobFromUrlOptions<'a> {
     pub transactional_content_md5: Option<Vec<u8>>,
 }
 
-/// Options to be passed to `BlockBlobClient::upload_internal()`
+/// Options to be passed to [`BlockBlobClient::upload_internal()`](crate::generated::clients::BlockBlobClient::upload_internal())
 #[derive(Clone, Default, SafeDebug)]
 pub(crate) struct BlockBlobClientUploadInternalOptions<'a> {
     /// Specifies the blob's Cache-Control. If specified, this property is stored with the blob and returned with a read request.
@@ -1918,7 +1918,7 @@ pub(crate) struct BlockBlobClientUploadInternalOptions<'a> {
     pub(crate) transactional_content_md5: Option<Vec<u8>>,
 }
 
-/// Options to be passed to `PageBlobClient::clear_pages()`
+/// Options to be passed to [`PageBlobClient::clear_pages()`](crate::generated::clients::PageBlobClient::clear_pages())
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientClearPagesOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
@@ -1967,7 +1967,7 @@ pub struct PageBlobClientClearPagesOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `PageBlobClient::create()`
+/// Options to be passed to [`PageBlobClient::create()`](crate::generated::clients::PageBlobClient::create())
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientCreateOptions<'a> {
     /// Specifies the blob's Cache-Control. If specified, this property is stored with the blob and returned with a read request.
@@ -2047,7 +2047,7 @@ pub struct PageBlobClientCreateOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `PageBlobClient::list_page_ranges()`
+/// Options to be passed to [`PageBlobClient::list_page_ranges()`](crate::generated::clients::PageBlobClient::list_page_ranges())
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientListPageRangesOptions<'a> {
     /// Specify this value to operate only on a blob with a matching Etag value.
@@ -2089,7 +2089,7 @@ pub struct PageBlobClientListPageRangesOptions<'a> {
 }
 
 impl PageBlobClientListPageRangesOptions<'_> {
-    /// Transforms this [`PageBlobClientListPageRangesOptions`] into a new `PageBlobClientListPageRangesOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`PageBlobClientListPageRangesOptions`] into a new [`PageBlobClientListPageRangesOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> PageBlobClientListPageRangesOptions<'static> {
         PageBlobClientListPageRangesOptions {
             if_match: self.if_match,
@@ -2111,7 +2111,7 @@ impl PageBlobClientListPageRangesOptions<'_> {
     }
 }
 
-/// Options to be passed to `PageBlobClient::resize()`
+/// Options to be passed to [`PageBlobClient::resize()`](crate::generated::clients::PageBlobClient::resize())
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientResizeOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
@@ -2151,7 +2151,7 @@ pub struct PageBlobClientResizeOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `PageBlobClient::set_sequence_number()`
+/// Options to be passed to [`PageBlobClient::set_sequence_number()`](crate::generated::clients::PageBlobClient::set_sequence_number())
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientSetSequenceNumberOptions<'a> {
     /// A value that can be used to track the request. The value of the sequence number must be between 0 and 2^63 - 1.
@@ -2182,7 +2182,7 @@ pub struct PageBlobClientSetSequenceNumberOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `PageBlobClient::upload_pages_from_url()`
+/// Options to be passed to [`PageBlobClient::upload_pages_from_url()`](crate::generated::clients::PageBlobClient::upload_pages_from_url())
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientUploadPagesFromUrlOptions<'a> {
     /// Only the Bearer authorization scheme is supported, and the value must be a valid OAuth access token for the copy source.
@@ -2264,7 +2264,7 @@ pub struct PageBlobClientUploadPagesFromUrlOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `PageBlobClient::upload_pages()`
+/// Options to be passed to [`PageBlobClient::upload_pages()`](crate::generated::clients::PageBlobClient::upload_pages())
 #[derive(Clone, Default, SafeDebug)]
 pub struct PageBlobClientUploadPagesOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.

@@ -17,27 +17,113 @@ use std::sync::Arc;
 
 /// Fake server for [`KeyVaultClient`](crate::clients::KeyVaultClient).
 ///
-/// Implement the operations used by your test. Implement unused child server traits with an empty `impl`.
+/// Implement the operations and child server accessors used by your test.
 ///
 /// # Panics
-/// Default operation implementations call [`unimplemented!()`].
-#[async_trait]
-pub trait KeyVaultServer:
-    Send
-    + Sync
-    + crate::clients::fake::KeyVaultKeysServer
-    + crate::clients::fake::KeyVaultManagedHsmKeysServer
-    + crate::clients::fake::KeyVaultManagedHsmsServer
-    + crate::clients::fake::KeyVaultMHSMPrivateEndpointConnectionsServer
-    + crate::clients::fake::KeyVaultMHSMPrivateLinkResourcesServer
-    + crate::clients::fake::KeyVaultMHSMRegionsServer
-    + crate::clients::fake::KeyVaultNetworkSecurityPerimeterConfigurationsServer
-    + crate::clients::fake::KeyVaultOperationsServer
-    + crate::clients::fake::KeyVaultPrivateEndpointConnectionsServer
-    + crate::clients::fake::KeyVaultPrivateLinkResourcesServer
-    + crate::clients::fake::KeyVaultSecretsServer
-    + crate::clients::fake::KeyVaultVaultsServer
-{
+/// Default operation and accessor implementations call [`unimplemented!()`].
+pub trait KeyVaultServer: Send + Sync {
+    /// Returns the fake server for [`KeyVaultKeysClient`](crate::clients::KeyVaultKeysClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_keys(&self) -> &dyn crate::clients::fake::KeyVaultKeysServer {
+        unimplemented!("KeyVaultServer::as_key_vault_keys is not implemented")
+    }
+    /// Returns the fake server for [`KeyVaultManagedHsmKeysClient`](crate::clients::KeyVaultManagedHsmKeysClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_managed_hsm_keys(
+        &self,
+    ) -> &dyn crate::clients::fake::KeyVaultManagedHsmKeysServer {
+        unimplemented!("KeyVaultServer::as_key_vault_managed_hsm_keys is not implemented")
+    }
+    /// Returns the fake server for [`KeyVaultManagedHsmsClient`](crate::clients::KeyVaultManagedHsmsClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_managed_hsms(&self) -> &dyn crate::clients::fake::KeyVaultManagedHsmsServer {
+        unimplemented!("KeyVaultServer::as_key_vault_managed_hsms is not implemented")
+    }
+    /// Returns the fake server for [`KeyVaultMHSMPrivateEndpointConnectionsClient`](crate::clients::KeyVaultMHSMPrivateEndpointConnectionsClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_mhsm_private_endpoint_connections(
+        &self,
+    ) -> &dyn crate::clients::fake::KeyVaultMHSMPrivateEndpointConnectionsServer {
+        unimplemented!(
+            "KeyVaultServer::as_key_vault_mhsm_private_endpoint_connections is not implemented"
+        )
+    }
+    /// Returns the fake server for [`KeyVaultMHSMPrivateLinkResourcesClient`](crate::clients::KeyVaultMHSMPrivateLinkResourcesClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_mhsm_private_link_resources(
+        &self,
+    ) -> &dyn crate::clients::fake::KeyVaultMHSMPrivateLinkResourcesServer {
+        unimplemented!(
+            "KeyVaultServer::as_key_vault_mhsm_private_link_resources is not implemented"
+        )
+    }
+    /// Returns the fake server for [`KeyVaultMHSMRegionsClient`](crate::clients::KeyVaultMHSMRegionsClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_mhsm_regions(&self) -> &dyn crate::clients::fake::KeyVaultMHSMRegionsServer {
+        unimplemented!("KeyVaultServer::as_key_vault_mhsm_regions is not implemented")
+    }
+    /// Returns the fake server for [`KeyVaultNetworkSecurityPerimeterConfigurationsClient`](crate::clients::KeyVaultNetworkSecurityPerimeterConfigurationsClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_network_security_perimeter_configurations(
+        &self,
+    ) -> &dyn crate::clients::fake::KeyVaultNetworkSecurityPerimeterConfigurationsServer {
+        unimplemented!("KeyVaultServer::as_key_vault_network_security_perimeter_configurations is not implemented")
+    }
+    /// Returns the fake server for [`KeyVaultOperationsClient`](crate::clients::KeyVaultOperationsClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_operations(&self) -> &dyn crate::clients::fake::KeyVaultOperationsServer {
+        unimplemented!("KeyVaultServer::as_key_vault_operations is not implemented")
+    }
+    /// Returns the fake server for [`KeyVaultPrivateEndpointConnectionsClient`](crate::clients::KeyVaultPrivateEndpointConnectionsClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_private_endpoint_connections(
+        &self,
+    ) -> &dyn crate::clients::fake::KeyVaultPrivateEndpointConnectionsServer {
+        unimplemented!(
+            "KeyVaultServer::as_key_vault_private_endpoint_connections is not implemented"
+        )
+    }
+    /// Returns the fake server for [`KeyVaultPrivateLinkResourcesClient`](crate::clients::KeyVaultPrivateLinkResourcesClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_private_link_resources(
+        &self,
+    ) -> &dyn crate::clients::fake::KeyVaultPrivateLinkResourcesServer {
+        unimplemented!("KeyVaultServer::as_key_vault_private_link_resources is not implemented")
+    }
+    /// Returns the fake server for [`KeyVaultSecretsClient`](crate::clients::KeyVaultSecretsClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_secrets(&self) -> &dyn crate::clients::fake::KeyVaultSecretsServer {
+        unimplemented!("KeyVaultServer::as_key_vault_secrets is not implemented")
+    }
+    /// Returns the fake server for [`KeyVaultVaultsClient`](crate::clients::KeyVaultVaultsClient).
+    ///
+    /// # Panics
+    /// Panics unless overridden.
+    fn as_key_vault_vaults(&self) -> &dyn crate::clients::fake::KeyVaultVaultsServer {
+        unimplemented!("KeyVaultServer::as_key_vault_vaults is not implemented")
+    }
 }
 struct KeyVaultClientTransport<T: KeyVaultServer + ?Sized> {
     server: Arc<T>,
@@ -62,157 +148,157 @@ impl<T: KeyVaultServer + ?Sized> Policy for KeyVaultClientTransport<T> {
         let _ = &request;
         match api_name {
 "Microsoft.KeyVault.Keys.createIfNotExist" => {
-crate::clients::fake::key_vault_keys_client::dispatch_create_if_not_exist(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_keys_client::dispatch_create_if_not_exist(self.server.as_key_vault_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Keys.get" => {
-crate::clients::fake::key_vault_keys_client::dispatch_get(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_keys_client::dispatch_get(self.server.as_key_vault_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.KeyOperationGroup.getVersion" => {
-crate::clients::fake::key_vault_keys_client::dispatch_get_version(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_keys_client::dispatch_get_version(self.server.as_key_vault_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Keys.list" => {
-crate::clients::fake::key_vault_keys_client::dispatch_list(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_keys_client::dispatch_list(self.server.as_key_vault_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.KeyOperationGroup.listVersions" => {
-crate::clients::fake::key_vault_keys_client::dispatch_list_versions(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_keys_client::dispatch_list_versions(self.server.as_key_vault_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsmKeys.createIfNotExist" => {
-crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_create_if_not_exist(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_create_if_not_exist(self.server.as_key_vault_managed_hsm_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsmKeys.get" => {
-crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_get(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_get(self.server.as_key_vault_managed_hsm_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsmKeyOperationGroup.getVersion" => {
-crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_get_version(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_get_version(self.server.as_key_vault_managed_hsm_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsmKeys.list" => {
-crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_list(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_list(self.server.as_key_vault_managed_hsm_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsmKeyOperationGroup.listVersions" => {
-crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_list_versions(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsm_keys_client::dispatch_list_versions(self.server.as_key_vault_managed_hsm_keys(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsms.createOrUpdate" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_begin_create_or_update(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_begin_create_or_update(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsms.delete" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_begin_delete(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_begin_delete(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.DeletedManagedHsms.purgeDeleted" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_begin_purge_deleted(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_begin_purge_deleted(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsms.update" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_begin_update(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_begin_update(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsmsOperationGroup.checkMhsmNameAvailability" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_check_mhsm_name_availability(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_check_mhsm_name_availability(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsms.get" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_get(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_get(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.DeletedManagedHsms.getDeleted" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_get_deleted(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_get_deleted(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsms.listByResourceGroup" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_list_by_resource_group(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_list_by_resource_group(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsms.listBySubscription" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_list_by_subscription(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_list_by_subscription(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsmsOperationGroup.listDeleted" => {
-crate::clients::fake::key_vault_managed_hsms_client::dispatch_list_deleted(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_managed_hsms_client::dispatch_list_deleted(self.server.as_key_vault_managed_hsms(), context, request, api_name).await
 },
 "Microsoft.KeyVault.MhsmPrivateEndpointConnections.delete" => {
-crate::clients::fake::key_vault_mhsm_private_endpoint_connections_client::dispatch_begin_delete(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_mhsm_private_endpoint_connections_client::dispatch_begin_delete(self.server.as_key_vault_mhsm_private_endpoint_connections(), context, request, api_name).await
 },
 "Microsoft.KeyVault.MhsmPrivateEndpointConnections.get" => {
-crate::clients::fake::key_vault_mhsm_private_endpoint_connections_client::dispatch_get(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_mhsm_private_endpoint_connections_client::dispatch_get(self.server.as_key_vault_mhsm_private_endpoint_connections(), context, request, api_name).await
 },
 "Microsoft.KeyVault.MhsmPrivateEndpointConnections.listByResource" => {
-crate::clients::fake::key_vault_mhsm_private_endpoint_connections_client::dispatch_list_by_resource(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_mhsm_private_endpoint_connections_client::dispatch_list_by_resource(self.server.as_key_vault_mhsm_private_endpoint_connections(), context, request, api_name).await
 },
 "Microsoft.KeyVault.MhsmPrivateEndpointConnections.put" => {
-crate::clients::fake::key_vault_mhsm_private_endpoint_connections_client::dispatch_put(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_mhsm_private_endpoint_connections_client::dispatch_put(self.server.as_key_vault_mhsm_private_endpoint_connections(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsms.listByMHSMResource" => {
-crate::clients::fake::key_vault_mhsm_private_link_resources_client::dispatch_list_by_mhsm_resource(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_mhsm_private_link_resources_client::dispatch_list_by_mhsm_resource(self.server.as_key_vault_mhsm_private_link_resources(), context, request, api_name).await
 },
 "Microsoft.KeyVault.ManagedHsms.listByResource" => {
-crate::clients::fake::key_vault_mhsm_regions_client::dispatch_list_by_resource(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_mhsm_regions_client::dispatch_list_by_resource(self.server.as_key_vault_mhsm_regions(), context, request, api_name).await
 },
 "Microsoft.KeyVault.NetworkSecurityPerimeterConfigurations.getConfiguration" => {
-crate::clients::fake::key_vault_network_security_perimeter_configurations_client::dispatch_get_configuration(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_network_security_perimeter_configurations_client::dispatch_get_configuration(self.server.as_key_vault_network_security_perimeter_configurations(), context, request, api_name).await
 },
 "Microsoft.KeyVault.NetworkSecurityPerimeterConfigurations.listConfigurations" => {
-crate::clients::fake::key_vault_network_security_perimeter_configurations_client::dispatch_list_configurations(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_network_security_perimeter_configurations_client::dispatch_list_configurations(self.server.as_key_vault_network_security_perimeter_configurations(), context, request, api_name).await
 },
 "Microsoft.KeyVault.NetworkSecurityPerimeterConfigurations.reconcileConfiguration" => {
-crate::clients::fake::key_vault_network_security_perimeter_configurations_client::dispatch_reconcile_configuration(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_network_security_perimeter_configurations_client::dispatch_reconcile_configuration(self.server.as_key_vault_network_security_perimeter_configurations(), context, request, api_name).await
 },
 "Azure.ResourceManager.Legacy.Operations.list" => {
-crate::clients::fake::key_vault_operations_client::dispatch_list(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_operations_client::dispatch_list(self.server.as_key_vault_operations(), context, request, api_name).await
 },
 "Microsoft.KeyVault.PrivateEndpointConnections.delete" => {
-crate::clients::fake::key_vault_private_endpoint_connections_client::dispatch_begin_delete(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_private_endpoint_connections_client::dispatch_begin_delete(self.server.as_key_vault_private_endpoint_connections(), context, request, api_name).await
 },
 "Microsoft.KeyVault.PrivateEndpointConnections.get" => {
-crate::clients::fake::key_vault_private_endpoint_connections_client::dispatch_get(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_private_endpoint_connections_client::dispatch_get(self.server.as_key_vault_private_endpoint_connections(), context, request, api_name).await
 },
 "Microsoft.KeyVault.PrivateEndpointConnections.listByResource" => {
-crate::clients::fake::key_vault_private_endpoint_connections_client::dispatch_list_by_resource(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_private_endpoint_connections_client::dispatch_list_by_resource(self.server.as_key_vault_private_endpoint_connections(), context, request, api_name).await
 },
 "Microsoft.KeyVault.PrivateEndpointConnections.put" => {
-crate::clients::fake::key_vault_private_endpoint_connections_client::dispatch_put(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_private_endpoint_connections_client::dispatch_put(self.server.as_key_vault_private_endpoint_connections(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Vaults.listByVault" => {
-crate::clients::fake::key_vault_private_link_resources_client::dispatch_list_by_vault(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_private_link_resources_client::dispatch_list_by_vault(self.server.as_key_vault_private_link_resources(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Secrets.createOrUpdate" => {
-crate::clients::fake::key_vault_secrets_client::dispatch_create_or_update(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_secrets_client::dispatch_create_or_update(self.server.as_key_vault_secrets(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Secrets.get" => {
-crate::clients::fake::key_vault_secrets_client::dispatch_get(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_secrets_client::dispatch_get(self.server.as_key_vault_secrets(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Secrets.list" => {
-crate::clients::fake::key_vault_secrets_client::dispatch_list(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_secrets_client::dispatch_list(self.server.as_key_vault_secrets(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Secrets.update" => {
-crate::clients::fake::key_vault_secrets_client::dispatch_update(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_secrets_client::dispatch_update(self.server.as_key_vault_secrets(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Vaults.createOrUpdate" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_begin_create_or_update(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_begin_create_or_update(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.DeletedVaults.purgeDeleted" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_begin_purge_deleted(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_begin_purge_deleted(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.VaultsOperationGroup.checkNameAvailability" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_check_name_availability(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_check_name_availability(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Vaults.delete" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_delete(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_delete(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Vaults.get" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_get(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_get(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.DeletedVaults.getDeleted" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_get_deleted(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_get_deleted(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.VaultsOperationGroup.list" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_list(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_list(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Vaults.listByResourceGroup" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_list_by_resource_group(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_list_by_resource_group(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Vaults.listBySubscription" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_list_by_subscription(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_list_by_subscription(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.VaultsOperationGroup.listDeleted" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_list_deleted(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_list_deleted(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Vaults.update" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_update(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_update(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 "Microsoft.KeyVault.Vaults.updateAccessPolicy" => {
-crate::clients::fake::key_vault_vaults_client::dispatch_update_access_policy(&*self.server, context, request, api_name).await
+crate::clients::fake::key_vault_vaults_client::dispatch_update_access_policy(self.server.as_key_vault_vaults(), context, request, api_name).await
 },
 _ => Err(Error::with_message(ErrorKind::Other, format!("unknown API name '{api_name}' in request context"))),
 }

@@ -17,7 +17,7 @@ const APPROXIMATE_MESSAGES_COUNT: HeaderName =
     HeaderName::from_static("x-ms-approximate-messages-count");
 const META: &str = "x-ms-meta-";
 
-/// Provides access to typed response headers for `QueueClient::get_properties()`
+/// Provides access to typed response headers for [`QueueClient::get_properties()`](crate::generated::clients::QueueClient::get_properties())
 ///
 /// # Examples
 ///

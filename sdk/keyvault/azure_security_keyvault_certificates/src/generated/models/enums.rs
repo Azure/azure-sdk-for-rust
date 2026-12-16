@@ -28,7 +28,7 @@ pub enum CurveName {
     /// The NIST P-521 elliptic curve, AKA SECG curve SECP521R1.
     P521,
 
-    /// Any other value not defined in `CurveName`.
+    /// Any other value not defined in [`CurveName`].
     UnknownValue(String),
 }
 
@@ -74,7 +74,7 @@ pub enum DeletionRecoveryLevel {
     /// recovered
     RecoverablePurgeable,
 
-    /// Any other value not defined in `DeletionRecoveryLevel`.
+    /// Any other value not defined in [`DeletionRecoveryLevel`].
     UnknownValue(String),
 }
 
@@ -99,7 +99,7 @@ pub enum KeyType {
     /// RSA with a private key which is not exportable from the HSM.
     RsaHsm,
 
-    /// Any other value not defined in `KeyType`.
+    /// Any other value not defined in [`KeyType`].
     UnknownValue(String),
 }
 
@@ -134,6 +134,6 @@ pub enum KeyUsageType {
     /// Indicates that the certificate key can be used for authentication.
     NonRepudiation,
 
-    /// Any other value not defined in `KeyUsageType`.
+    /// Any other value not defined in [`KeyUsageType`].
     UnknownValue(String),
 }

@@ -309,10 +309,10 @@ pub(crate) fn capture_key_client_wrap_key(
 }
 /// Fake server for [`KeyClient`](crate::clients::KeyClient).
 ///
-/// Implement the operations used by your test. Implement unused child server traits with an empty `impl`.
+/// Implement the operations and child server accessors used by your test.
 ///
 /// # Panics
-/// Default operation implementations call [`unimplemented!()`].
+/// Default operation and accessor implementations call [`unimplemented!()`].
 #[async_trait]
 pub trait KeyServer: Send + Sync {
     /// Handles [`KeyClient::backup_key()`](crate::clients::KeyClient::backup_key).

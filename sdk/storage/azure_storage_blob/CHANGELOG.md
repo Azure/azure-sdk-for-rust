@@ -15,6 +15,8 @@
 
 ### Bugs Fixed
 
+- Layout-aware downloads fall back to normal routing when the service returns HTTP 204 instead of a blob layout.
+
 ### Other Changes
 
 ## 1.2.0-beta.1 (2026-11-09)

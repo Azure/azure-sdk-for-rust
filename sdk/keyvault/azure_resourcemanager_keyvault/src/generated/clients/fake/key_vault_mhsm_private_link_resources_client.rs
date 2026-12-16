@@ -28,10 +28,10 @@ pub(crate) fn capture_key_vault_mhsm_private_link_resources_client_list_by_mhsm_
 }
 /// Fake server for [`KeyVaultMHSMPrivateLinkResourcesClient`](crate::clients::KeyVaultMHSMPrivateLinkResourcesClient).
 ///
-/// Implement the operations used by your test. Implement unused child server traits with an empty `impl`.
+/// Implement the operations and child server accessors used by your test.
 ///
 /// # Panics
-/// Default operation implementations call [`unimplemented!()`].
+/// Default operation and accessor implementations call [`unimplemented!()`].
 #[async_trait]
 pub trait KeyVaultMHSMPrivateLinkResourcesServer: Send + Sync {
     /// Handles [`KeyVaultMHSMPrivateLinkResourcesClient::list_by_mhsm_resource()`](crate::clients::KeyVaultMHSMPrivateLinkResourcesClient::list_by_mhsm_resource).

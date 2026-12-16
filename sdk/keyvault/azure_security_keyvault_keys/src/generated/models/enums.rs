@@ -15,7 +15,7 @@ pub enum AkpAlgorithm {
     /// ML-DSA-87, as defined by FIPS 204 and draft-ietf-cose-dilithium.
     MlDsa87,
 
-    /// Any other value not defined in `AkpAlgorithm`.
+    /// Any other value not defined in [`AkpAlgorithm`].
     UnknownValue(String),
 }
 
@@ -34,7 +34,7 @@ pub enum CurveName {
     /// The NIST P-521 elliptic curve, AKA SECG curve SECP521R1.
     P521,
 
-    /// Any other value not defined in `CurveName`.
+    /// Any other value not defined in [`CurveName`].
     UnknownValue(String),
 }
 
@@ -80,7 +80,7 @@ pub enum DeletionRecoveryLevel {
     /// recovered
     RecoverablePurgeable,
 
-    /// Any other value not defined in `DeletionRecoveryLevel`.
+    /// Any other value not defined in [`DeletionRecoveryLevel`].
     UnknownValue(String),
 }
 
@@ -146,7 +146,7 @@ pub enum EncryptionAlgorithm {
     /// with SHA-256.
     RsaOaep256,
 
-    /// Any other value not defined in `EncryptionAlgorithm`.
+    /// Any other value not defined in [`EncryptionAlgorithm`].
     UnknownValue(String),
 }
 
@@ -181,7 +181,7 @@ pub enum JsonWebKeyWrapAlgorithm {
     /// with SHA-256.
     RsaOaep256,
 
-    /// Any other value not defined in `JsonWebKeyWrapAlgorithm`.
+    /// Any other value not defined in [`JsonWebKeyWrapAlgorithm`].
     UnknownValue(String),
 }
 
@@ -197,7 +197,7 @@ pub enum KeyEncryptionAlgorithm {
     /// The RSA_AES_KEY_WRAP_384 key wrap mechanism.
     RsaAesKeyWrap384,
 
-    /// Any other value not defined in `KeyEncryptionAlgorithm`.
+    /// Any other value not defined in [`KeyEncryptionAlgorithm`].
     UnknownValue(String),
 }
 
@@ -234,7 +234,7 @@ pub enum KeyOperation {
     /// Indicates that the key can be used to wrap another key.
     WrapKey,
 
-    /// Any other value not defined in `KeyOperation`.
+    /// Any other value not defined in [`KeyOperation`].
     UnknownValue(String),
 }
 
@@ -275,7 +275,7 @@ pub enum KeyType {
     /// RSA with a private key which is stored in the HSM.
     RsaHsm,
 
-    /// Any other value not defined in `KeyType`.
+    /// Any other value not defined in [`KeyType`].
     UnknownValue(String),
 }
 
@@ -324,6 +324,6 @@ pub enum SignatureAlgorithm {
     /// Reserved
     Rsnull,
 
-    /// Any other value not defined in `SignatureAlgorithm`.
+    /// Any other value not defined in [`SignatureAlgorithm`].
     UnknownValue(String),
 }
