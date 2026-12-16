@@ -466,7 +466,7 @@ dependencies = [
  "async-lock",
  "async-trait",
  "azure_core_examples",
- "azure_core_macros 1.0.1",
+ "azure_core_macros 1.1.0-beta.1",
  "azure_core_test 0.2.0",
  "bytes",
  "clap",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "azure_core_macros"
-version = "1.0.1"
+version = "1.1.0-beta.1"
 dependencies = [
  "proc-macro2",
  "quote",
