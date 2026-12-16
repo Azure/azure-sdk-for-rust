@@ -5441,8 +5441,7 @@ mod tests {
     use super::{
         build_transport_request, container_recreation_retry_eligible,
         partition_key_range_id_from_overrides, prepare_session_token_for_attempt,
-        resolve_session_token_for_attempt, AttemptSessionToken, OperationOverrides,
-        TransportRequestContext,
+        AttemptSessionToken, OperationOverrides, ScopingError, TransportRequestContext,
     };
     #[cfg(feature = "fault_injection")]
     use crate::options::Region;
@@ -5817,22 +5816,25 @@ mod tests {
         let range = partition_key_range_id_from_overrides(&overrides);
         let routing = test_routing();
         let activity_id = ActivityId::from_string("session-scoping".to_owned());
-        let ctx = TransportRequestContext {
+        let mut ctx = TransportRequestContext {
             routing: &routing,
             activity_id: &activity_id,
             execution_context: ExecutionContext::Initial,
             deadline: None,
             effective_consistency: DefaultConsistencyLevel::Session,
             read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
-            resolved_session_token: resolve_session_token_for_attempt(
-                &manager,
-                &operation,
-                routing.transport_mode,
-                range.as_ref(),
-                &overrides,
-            ),
+            resolved_session_token: None,
             throughput_control: None,
         };
+        prepare_session_token_for_attempt(
+            &manager,
+            &operation,
+            range.as_ref(),
+            &overrides,
+            true,
+            true,
+        )
+        .apply(&mut ctx);
         let request = build_transport_request(&operation, &overrides, None, &ctx).unwrap();
         assert_eq!(
             request.headers.get_optional_str(&HeaderName::from_static(
@@ -5876,17 +5878,11 @@ mod tests {
             ..Default::default()
         };
         for automatic in [false, true] {
-            for (mode, id, expected) in [
-                (TransportMode::Gateway, "0", "0:1#10#1=9"),
-                (TransportMode::GatewayV2, "0", "0:1#10#1=9"),
-                (TransportMode::GatewayV2, "1", "0:1#10#1=9"),
-                (TransportMode::Gateway, "1", "0:1#10#1=9"),
-            ] {
+            for id in ["0", "1"] {
                 let id = PartitionKeyRangeId::from(id.to_owned());
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
                     &manager,
                     &operation,
-                    mode,
                     Some(&id),
                     &overrides,
                     automatic,
@@ -5894,7 +5890,7 @@ mod tests {
                 ) else {
                     panic!("trusted explicit progress must resolve");
                 };
-                assert_eq!(token.as_str(), expected);
+                assert_eq!(token.as_str(), "0:1#10#1=9");
                 assert_eq!(
                     operation
                         .request_headers()
@@ -5928,7 +5924,6 @@ mod tests {
             prepare_session_token_for_attempt(
                 &manager,
                 &operation,
-                TransportMode::GatewayV2,
                 None,
                 &OperationOverrides::default(),
                 false,
@@ -5946,16 +5941,12 @@ mod tests {
         };
         for original in ["1#120", "opaque", ""] {
             let operation = operation.clone().with_session_token(original);
-            for (mode, range, overrides) in [
-                (
-                    TransportMode::GatewayV2,
-                    None,
-                    &OperationOverrides::default(),
-                ),
-                (TransportMode::Gateway, Some(&range), &gateway_overrides),
+            for (range, overrides) in [
+                (None, &OperationOverrides::default()),
+                (Some(&range), &gateway_overrides),
             ] {
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
-                    &manager, &operation, mode, range, overrides, false, true,
+                    &manager, &operation, range, overrides, false, true,
                 ) else {
                     panic!("range-local explicit tokens must keep existing passthrough behavior");
                 };
@@ -5964,7 +5955,25 @@ mod tests {
         }
     }
 
-    /// Prepares, applies, and builds one Gateway attempt, returning its session header.
+    fn resolve_session_token_for_attempt(
+        manager: &SessionManager,
+        operation: &CosmosOperation,
+        mode: TransportMode,
+        range: Option<&PartitionKeyRangeId>,
+        overrides: &OperationOverrides,
+    ) -> Option<String> {
+        let token =
+            prepare_session_token_for_attempt(manager, operation, range, overrides, true, true);
+        attempt_session_header(
+            operation,
+            overrides,
+            mode,
+            token,
+            DefaultConsistencyLevel::Session,
+            ReadConsistencyStrategy::Default,
+        )
+    }
+
     fn gateway_attempt_session_header(
         manager: &SessionManager,
         operation: &CosmosOperation,
@@ -5974,7 +5983,34 @@ mod tests {
         expected_strategy: ReadConsistencyStrategy,
     ) -> Option<String> {
         let range = partition_key_range_id_from_overrides(overrides);
-        let routing = test_routing();
+        let token = prepare_session_token_for_attempt(
+            manager,
+            operation,
+            range.as_ref(),
+            overrides,
+            automatic,
+            true,
+        );
+        attempt_session_header(
+            operation,
+            overrides,
+            TransportMode::Gateway,
+            token,
+            expected_consistency,
+            expected_strategy,
+        )
+    }
+
+    fn attempt_session_header(
+        operation: &CosmosOperation,
+        overrides: &OperationOverrides,
+        mode: TransportMode,
+        token: AttemptSessionToken,
+        expected_consistency: DefaultConsistencyLevel,
+        expected_strategy: ReadConsistencyStrategy,
+    ) -> Option<String> {
+        let mut routing = test_routing();
+        routing.transport_mode = mode;
         let activity_id = ActivityId::from_string("gateway-explicit-session".to_owned());
         let mut ctx = TransportRequestContext {
             routing: &routing,
@@ -5986,16 +6022,7 @@ mod tests {
             resolved_session_token: None,
             throughput_control: None,
         };
-        prepare_session_token_for_attempt(
-            manager,
-            operation,
-            TransportMode::Gateway,
-            range.as_ref(),
-            overrides,
-            automatic,
-            true,
-        )
-        .apply(&mut ctx);
+        token.apply(&mut ctx);
         assert_eq!(ctx.effective_consistency, expected_consistency);
         assert_eq!(ctx.read_consistency_strategy, expected_strategy);
         build_transport_request(operation, overrides, None, &ctx)
@@ -6243,7 +6270,6 @@ mod tests {
             prepare_session_token_for_attempt(
                 &manager,
                 &retired,
-                TransportMode::GatewayV2,
                 range.as_ref(),
                 &sibling,
                 false,
@@ -6292,6 +6318,7 @@ mod tests {
             cases.push((
                 query.clone().with_session_token(token),
                 gateway_range_overrides("0", Some(Arc::clone(&map))),
+                ScopingError::UnsafeScoping,
             ));
         }
         let valid = query.with_session_token("0:1#10,1:1#20");
@@ -6305,22 +6332,21 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            cases.push((valid.clone(), overrides));
+            cases.push((valid.clone(), overrides, ScopingError::NeedsTopology));
         }
-        for (operation, overrides) in &cases {
+        for (operation, overrides, expected) in &cases {
             for automatic in [false, true] {
                 let range = partition_key_range_id_from_overrides(overrides);
                 assert!(matches!(
                     prepare_session_token_for_attempt(
                         &manager,
                         operation,
-                        TransportMode::Gateway,
                         range.as_ref(),
                         overrides,
                         automatic,
                         true,
                     ),
-                    AttemptSessionToken::CannotScope
+                    AttemptSessionToken::CannotScope(reason) if &reason == expected
                 ));
                 assert_eq!(
                     gateway_attempt_session_header(
@@ -6392,13 +6418,12 @@ mod tests {
             prepare_session_token_for_attempt(
                 &manager,
                 &operation,
-                TransportMode::Gateway,
                 range.as_ref(),
                 &overrides,
                 false,
                 true,
             ),
-            AttemptSessionToken::CannotScope
+            AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
         ));
         assert_eq!(
             gateway_attempt_session_header(
@@ -6560,13 +6585,12 @@ mod tests {
                 prepare_session_token_for_attempt(
                     &manager,
                     &operation,
-                    mode,
                     partition_key_range_id_from_overrides(&logical).as_ref(),
                     &logical,
                     false,
                     true,
                 ),
-                AttemptSessionToken::CannotScope
+                AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
             ));
             for execution_context in [ExecutionContext::Initial, ExecutionContext::OperationRetry] {
                 let mut routing = test_routing();
@@ -6584,7 +6608,6 @@ mod tests {
                 let fallback = prepare_session_token_for_attempt(
                     &manager,
                     &operation,
-                    mode,
                     partition_key_range_id_from_overrides(&overrides).as_ref(),
                     &overrides,
                     false,
@@ -6719,8 +6742,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_attempt_resolver_preserves_explicit_tokens() {
-        let caller_token = "1:1#300#1=30,0:1#400#1=40";
+    fn shared_attempt_resolver_preserves_explicit_single_tokens() {
+        let caller_token = "1:1#300#1=30";
         let operation = CosmosOperation::read_item(ItemReference::from_name(
             &test_container(),
             PartitionKey::from("pk"),
@@ -6798,7 +6821,7 @@ mod tests {
                 Some(&different),
                 &different_overrides,
             );
-            assert_eq!(token.as_ref().map(SessionToken::as_str), None,);
+            assert!(token.is_none());
         }
     }
 
