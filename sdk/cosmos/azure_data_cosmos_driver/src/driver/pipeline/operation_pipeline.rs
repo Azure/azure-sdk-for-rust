@@ -36,10 +36,9 @@ use crate::{
         cosmos_headers::{PATCH_CONTENT_TYPE, QUERY_CONTENT_TYPE},
         effective_partition_key::EffectivePartitionKey,
         partition_key_range::PartitionKeyRangeStatus,
-        request_header_names,
-        vector_session_token::SessionTokenValue,
-        AccountEndpoint, ActivityId, CosmosOperation, CosmosResponse, Credential,
-        DefaultConsistencyLevel, OperationType, ResourceType, SessionToken, SubStatusCode,
+        request_header_names, AccountEndpoint, ActivityId, CosmosOperation, CosmosResponse,
+        Credential, DefaultConsistencyLevel, OperationType, ResourceType, SessionToken,
+        SubStatusCode,
     },
     options::{
         resolve_effective_consistency, HedgeThreshold, OperationOptions, OperationOptionsView,
@@ -4217,18 +4216,6 @@ impl SessionResponse<'_> {
         };
         if deadline_elapsed(self.deadline) {
             return None;
-        }
-        let returned = headers
-            .session_token
-            .as_ref()
-            .filter(|_| !headers.ambiguous_session)
-            .and_then(|token| token.as_str().split_once(':'));
-        if let (Some((range, actual)), Some((_, required))) =
-            (returned, token.as_str().split_once(':'))
-        {
-            if range == target && SessionTokenValue::response_satisfies(actual, required) {
-                return None;
-            }
         }
         tracing::debug!("retrying read with a corrected session token scope");
         Some(SessionCorrection {

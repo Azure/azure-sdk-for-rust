@@ -11,7 +11,7 @@
 use azure_core::http::headers::{HeaderName, HeaderValue, Headers};
 
 use crate::diagnostics::RequestSentStatus;
-use crate::models::{cosmos_headers::response_header_names, CosmosStatus};
+use crate::models::CosmosStatus;
 
 use super::cosmos_transport_client::{HttpRequest, HttpResponse, TransportClient, TransportError};
 
@@ -157,20 +157,7 @@ fn refine_status_from_source_chain(
 /// Copies response headers into the SDK header map, omitting values that cannot be read as text.
 fn to_driver_headers(reqwest_headers: &reqwest::header::HeaderMap) -> Headers {
     let mut headers = Headers::new();
-    let mut token_seen = false;
-    let mut range_seen = false;
     for (name, value) in reqwest_headers.iter() {
-        let repeated = match name.as_str() {
-            response_header_names::AMBIGUOUS_SESSION => continue,
-            response_header_names::SESSION_TOKEN => std::mem::replace(&mut token_seen, true),
-            response_header_names::PARTITION_KEY_RANGE_ID => {
-                std::mem::replace(&mut range_seen, true)
-            }
-            _ => false,
-        };
-        if repeated {
-            headers.insert(response_header_names::AMBIGUOUS_SESSION, "true");
-        }
         if let Ok(val) = value.to_str() {
             headers.insert(
                 HeaderName::from(name.as_str().to_owned()),
@@ -184,30 +171,6 @@ fn to_driver_headers(reqwest_headers: &reqwest::header::HeaderMap) -> Headers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::CosmosResponseHeaders;
-
-    #[test]
-    fn repeated_session_evidence_cannot_prove_progress() {
-        for (name, first) in [
-            (response_header_names::SESSION_TOKEN, "1:1#150"),
-            (response_header_names::PARTITION_KEY_RANGE_ID, "0"),
-        ] {
-            let mut raw = reqwest::header::HeaderMap::new();
-            raw.append(name, first.parse().unwrap());
-            raw.append(
-                response_header_names::SESSION_TOKEN,
-                "1:1#250".parse().unwrap(),
-            );
-            raw.append(
-                response_header_names::PARTITION_KEY_RANGE_ID,
-                "1".parse().unwrap(),
-            );
-            let headers = CosmosResponseHeaders::from_headers(&to_driver_headers(&raw));
-            assert!(headers.ambiguous_session);
-            assert_eq!(headers.session_token.unwrap().as_str(), "1:1#250");
-            assert_eq!(headers.partition_key_range_id.as_deref(), Some("1"));
-        }
-    }
 
     #[test]
     fn method_conversion_roundtrip() {

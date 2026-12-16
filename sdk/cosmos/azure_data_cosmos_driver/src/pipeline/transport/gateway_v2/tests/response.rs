@@ -7,7 +7,6 @@ use super::{
     write_u32_token, write_u64_token, ErrorKind, HeaderName, Headers, HttpResponse, Uuid,
     ACTIVITY_ID, X_MS_ACTIVITY_ID, X_MS_GLOBAL_COMMITTED_LSN, X_MS_LSN,
 };
-use crate::models::CosmosResponseHeaders;
 
 #[test]
 fn unwrap_maps_response_status_headers_and_body() {
@@ -174,31 +173,6 @@ fn unwrap_maps_response_status_headers_and_body() {
         )),
         Some("index-blob")
     );
-}
-
-#[test]
-fn repeated_session_evidence_cannot_prove_progress() {
-    for (id, first) in [(0x003E, "1#150"), (0x0021, "0")] {
-        let response = HttpResponse {
-            status: 200,
-            headers: Headers::new(),
-            body: response_frame(
-                200,
-                Uuid::parse_str(ACTIVITY_ID).unwrap(),
-                |tokens| {
-                    write_string_token(tokens, id, first);
-                    write_string_token(tokens, 0x0021, "1");
-                    write_string_token(tokens, 0x003E, "1#250");
-                },
-                b"",
-            ),
-        };
-        let decoded = unwrap_response_for_gateway_v2(response).unwrap();
-        let headers = CosmosResponseHeaders::from_headers(&decoded.headers);
-        assert!(headers.ambiguous_session);
-        assert_eq!(headers.session_token.unwrap().as_str(), "1:1#250");
-        assert_eq!(headers.partition_key_range_id.as_deref(), Some("1"));
-    }
 }
 
 #[test]

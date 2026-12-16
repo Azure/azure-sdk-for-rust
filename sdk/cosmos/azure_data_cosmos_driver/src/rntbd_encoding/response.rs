@@ -78,7 +78,6 @@ pub(crate) struct RntbdResponse {
     pub(crate) transport_request_id: Option<u32>,
     /// Session token for session consistency.
     pub(crate) session_token: Option<String>,
-    pub(crate) ambiguous_session: bool,
     /// Serialized query execution metrics.
     pub(crate) query_metrics: Option<String>,
     /// Serialized index utilization/advice metrics.
@@ -278,7 +277,6 @@ impl RntbdResponse {
         let mut item_local_lsn = None;
         let mut transport_request_id = None;
         let mut session_token = None;
-        let mut ambiguous_session = false;
         let mut query_metrics = None;
         let mut index_utilization = None;
         let mut query_execution_info = None;
@@ -349,7 +347,6 @@ impl RntbdResponse {
                         optional_metadata(token.as_u32(), "CurrentReplicaSetSize");
                 }
                 Ok(RntbdResponseToken::PartitionKeyRangeId) => {
-                    ambiguous_session |= partition_key_range_id.is_some();
                     partition_key_range_id = Some(expect_string(token, "PartitionKeyRangeId")?);
                 }
                 Ok(RntbdResponseToken::XpRole) => {
@@ -379,7 +376,6 @@ impl RntbdResponse {
                     transport_request_id = Some(expect_u32(token, "TransportRequestID")?);
                 }
                 Ok(RntbdResponseToken::SessionToken) => {
-                    ambiguous_session |= session_token.is_some();
                     session_token = Some(expect_string(token, "SessionToken")?);
                 }
                 Ok(RntbdResponseToken::QueryMetrics) => {
@@ -452,7 +448,6 @@ impl RntbdResponse {
             item_local_lsn,
             transport_request_id,
             session_token,
-            ambiguous_session,
             query_metrics,
             index_utilization,
             query_execution_info,
@@ -538,7 +533,6 @@ mod tests {
             item_local_lsn: None,
             transport_request_id: Some(14),
             session_token: Some("1#12".to_owned()),
-            ambiguous_session: false,
             query_metrics: Some("totalExecutionTimeInMs=1.5".to_owned()),
             index_utilization: Some("{}".to_owned()),
             query_execution_info: None,

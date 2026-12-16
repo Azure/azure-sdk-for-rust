@@ -545,7 +545,6 @@ fn thin_response(
         item_local_lsn: None,
         transport_request_id: None,
         session_token,
-        ambiguous_session: false,
         query_metrics: None,
         index_utilization: None,
         query_execution_info: None,

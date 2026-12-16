@@ -160,8 +160,6 @@ pub(crate) const DTX_RESOURCE_TYPE_HEADER_VALUE: &str = "DistributedTransactionB
 /// Standard Cosmos DB response header names.
 // cspell:ignore activityid acked llsn gatewayversion serviceversion
 pub(crate) mod response_header_names {
-    // Decoder-only marker for the single-value header map. Never emitted on the wire.
-    pub const AMBIGUOUS_SESSION: &str = "x-cosmos-sdk-ambiguous-session";
     pub const ACTIVITY_ID: &str = "x-ms-activity-id";
     pub const REQUEST_CHARGE: &str = "x-ms-request-charge";
     pub const SESSION_TOKEN: &str = "x-ms-session-token";
@@ -532,8 +530,6 @@ pub struct CosmosResponseHeaders {
     /// Session token for session consistency (`x-ms-session-token`).
     pub session_token: Option<SessionToken>,
 
-    pub(crate) ambiguous_session: bool,
-
     /// ETag for optimistic concurrency (`etag`).
     pub etag: Option<Etag>,
 
@@ -721,7 +717,6 @@ impl CosmosResponseHeaders {
                 response_header_names::SESSION_TOKEN => {
                     result.session_token = Some(SessionToken::new(value.as_str().to_owned()));
                 }
-                response_header_names::AMBIGUOUS_SESSION => result.ambiguous_session = true,
                 response_header_names::ETAG => {
                     result.etag = Some(Etag::from(value.as_str().to_owned()));
                 }
@@ -1613,7 +1608,6 @@ mod tests {
             activity_id: Some(ActivityId::from_string("abc-123".into())),
             request_charge: Some(RequestCharge::new(5.67)),
             session_token: Some(SessionToken::new("0:1#100")),
-            ambiguous_session: false,
             etag: Some(Etag::from("\"v1\"")),
             continuation: Some("next-page".into()),
             item_count: Some(10),
