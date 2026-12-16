@@ -2635,44 +2635,6 @@ async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
 }
 
 #[tokio::test]
-async fn invalid_explicit_progress_is_omitted_when_a_retry_learns_the_target() {
-    for v2 in [false, true] {
-        let (driver, client, read) = setup(
-            account_properties(2, v2, v2),
-            Scenario::GatewaySessionEarlyHedge,
-        )
-        .await;
-        let query = CosmosOperation::query_items(
-            read.container().unwrap().clone(),
-            Some(FeedRange::full()),
-        )
-        .with_body(br#"{"query":"SELECT * FROM c"}"#.to_vec())
-        .with_session_token("0:bad,1:1#20");
-        let response = driver
-            .execute_operation_direct(
-                &query,
-                OperationOverrides::default(),
-                &session_options(true),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::Ok);
-        let requests = client.requests.lock().unwrap();
-        let attempts = response.diagnostics_ref().requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(attempts.len(), requests.len());
-        for (request, attempt) in requests.iter().zip(attempts.iter()) {
-            assert_session_read(request, v2, None);
-            assert_eq!(
-                request.range_requests_at_send,
-                requests[0].range_requests_at_send
-            );
-            assert_session_token_fallback(attempt, Some("session_downgraded_to_eventual"));
-        }
-    }
-}
-
-#[tokio::test]
 async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
     for v2 in [false, true] {
         let (driver, client, read) = setup(writable_account(v2), Scenario::TargetRangeSplit).await;
@@ -2831,67 +2793,80 @@ async fn explicit_compounds_require_an_initial_map_before_dispatch_on_both_gatew
 }
 
 #[tokio::test]
-async fn loaded_map_with_offline_target_omits_explicit_compound_on_both_gateways() {
+async fn loaded_map_with_offline_target_omits_progress_on_both_gateways() {
     for v2 in [false, true] {
         let (driver, client, read) =
             setup(account_properties(1, v2, false), Scenario::OfflineTarget).await;
-        let response = driver
-            .execute_singleton_operation(
-                read.with_session_token(COMPOSITE_TOKEN),
-                session_options(false),
-            )
-            .await
-            .unwrap();
-        assert_session_token_fallback(
-            &response.diagnostics_ref().requests()[0],
-            Some("session_downgraded_to_eventual"),
-        );
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_session_read(&requests[0], v2, None);
+        for operation in [read.clone().with_session_token(COMPOSITE_TOKEN), read] {
+            let response = driver
+                .execute_singleton_operation(operation, session_options(true))
+                .await
+                .unwrap();
+            assert_session_token_fallback(
+                &response.diagnostics_ref().requests()[0],
+                Some("session_downgraded_to_eventual"),
+            );
+            assert_session_read(client.requests.lock().unwrap().last().unwrap(), v2, None);
+        }
+        assert_eq!(client.item_requests.load(Ordering::SeqCst), 2);
     }
 }
 
 #[tokio::test]
-async fn failed_warm_refresh_preserves_the_map_for_a_target_learned_on_retry() {
+async fn retry_scopes_only_valid_progress_when_it_learns_the_target() {
     for v2 in [false, true] {
-        let (driver, client, read) = setup(
-            account_properties(2, v2, v2),
-            Scenario::GatewaySessionEarlyHedge,
-        )
-        .await;
-        let container = read.container().unwrap();
-        driver
-            .resolve_all_partition_key_ranges(container, false)
-            .await
-            .unwrap();
-        let before = client.range_requests.load(Ordering::SeqCst);
-        client.topology_unavailable.store(true, Ordering::SeqCst);
-        let query = CosmosOperation::query_items(container.clone(), Some(FeedRange::full()))
-            .with_body(br#"{"query":"SELECT * FROM c"}"#.to_vec())
-            .with_session_token(COMPOSITE_TOKEN);
-        let response = driver
-            .execute_operation_direct(
-                &query,
-                OperationOverrides::default(),
-                &session_options(false),
+        for (token, fail_refresh, scoped) in [
+            (None, true, Some(SCOPED_TOKEN)),
+            (Some(COMPOSITE_TOKEN), true, Some(SCOPED_TOKEN)),
+            (Some("0:bad,1:1#20"), false, None),
+        ] {
+            let (driver, client, read) = setup(
+                account_properties(2, v2, v2),
+                Scenario::GatewaySessionEarlyHedge,
             )
-            .await
-            .unwrap();
-        let attempts = response.diagnostics_ref().requests();
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(attempts.len(), requests.len());
-        assert_eq!(requests.len(), 3);
-        assert!(requests[0].range_requests_at_send > before);
-        assert_session_read(&requests[0], v2, None);
-        assert_session_token_fallback(&attempts[0], Some("session_downgraded_to_eventual"));
-        for (request, attempt) in requests[1..].iter().zip(&attempts[1..]) {
-            assert_session_read(request, v2, Some(SCOPED_TOKEN));
-            assert_session_token_fallback(attempt, None);
-            assert_eq!(
-                request.range_requests_at_send,
-                requests[0].range_requests_at_send
-            );
+            .await;
+            let container = read.container().unwrap();
+            if fail_refresh {
+                driver
+                    .resolve_all_partition_key_ranges(container, false)
+                    .await
+                    .unwrap();
+                client.topology_unavailable.store(true, Ordering::SeqCst);
+            }
+            let before = client.range_requests.load(Ordering::SeqCst);
+            let mut query =
+                CosmosOperation::query_items(container.clone(), Some(FeedRange::full()))
+                    .with_body(br#"{"query":"SELECT * FROM c"}"#.to_vec());
+            if let Some(token) = token {
+                query = query.with_session_token(token);
+            }
+            let response = driver
+                .execute_operation_direct(
+                    &query,
+                    OperationOverrides::default(),
+                    &session_options(true),
+                )
+                .await
+                .unwrap();
+            let attempts = response.diagnostics_ref().requests();
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(attempts.len(), requests.len());
+            assert_eq!(requests.len(), 3);
+            assert!(requests[0].range_requests_at_send > before);
+            for (i, request) in requests.iter().enumerate() {
+                let expected = if i == 0 { None } else { scoped };
+                assert_session_read(request, v2, expected);
+                assert_session_token_fallback(
+                    &attempts[i],
+                    expected
+                        .is_none()
+                        .then_some("session_downgraded_to_eventual"),
+                );
+                assert_eq!(
+                    request.range_requests_at_send,
+                    requests[0].range_requests_at_send
+                );
+            }
         }
     }
 }
