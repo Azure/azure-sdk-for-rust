@@ -218,7 +218,6 @@ try {
 
   if ($OutputPath) {
     $OutputPath = New-Item -ItemType Directory -Path $OutputPath -Force | Select-Object -ExpandProperty FullName
-    Copy-Item -LiteralPath ([System.IO.Path]::Combine($PSScriptRoot, 'Publish-CratesToDevFeed.ps1')) -Destination $OutputPath -Force
 
     foreach ($package in $packages) {
       $sourcePath = [System.IO.Path]::Combine($RepoRoot, "target", "package", "$($package.name)-$($package.version)")
@@ -242,13 +241,6 @@ try {
 
       Write-Host "Copying .crate file for '$($package.name)' to '$targetPath'"
       Copy-Item -Path $cratePath -Destination $targetPath -Force
-
-      # Use the normalized manifest so path-only dev-dependencies omitted by Cargo are not published.
-      $packedManifest = [System.IO.Path]::Combine($sourcePath, 'Cargo.toml')
-      $packedMetadata = Invoke-LoggedCommand "cargo metadata --offline --no-deps --format-version 1 --manifest-path `"$packedManifest`"" |
-        ConvertFrom-Json -Depth 100
-      $publishMetadataPath = [System.IO.Path]::Combine($targetPath, "$($package.name)-$($package.version).publish.json")
-      Get-CargoPublishMetadata $packedMetadata.packages[0] | ConvertTo-Json -Depth 100 | Set-Content $publishMetadataPath
 
       if (-not $APIReview) {
         Write-Host "Creating API review file"
