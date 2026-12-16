@@ -4112,12 +4112,16 @@ async fn response_refresh_deadline_and_cancellation_detach_only_the_waiter() {
                 .as_str(),
             "2:1#1000#1=999"
         );
-        let completion = driver.pk_range_cache.pending_fill(&container).unwrap();
+        let mut completion = Box::pin(driver.resolve_all_partition_key_ranges(&container, true));
+        assert!(futures::poll!(&mut completion).is_pending());
         assert_eq!(client.item_requests.load(Ordering::SeqCst), 1);
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(2), completion)
             .await
+            .unwrap()
+            .unwrap()
             .unwrap();
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 2);
         assert_eq!(cached_range_ids(&driver, &container).await, ["2", "3"]);
     }
 }
@@ -4255,7 +4259,6 @@ async fn split_away_parent_progress_keeps_session_with_fallback() {
             .unwrap();
         // The untouched-target refresh runs once; a retired ancestor remains ambiguous.
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
-        assert!(driver.pk_range_cache.pending_fill(&container).is_none());
         assert_session_token_fallback(
             &response.diagnostics_ref().requests()[0],
             Some("session_downgraded_to_eventual"),
@@ -4282,7 +4285,7 @@ async fn outgoing_progress_alone_does_not_refresh_a_usable_route() {
             ),
             (None, ReadConsistencyStrategy::Eventual, None),
         ] {
-            let (driver, client, read, container, fetches) = setup_stale_parent_topology(v2).await;
+            let (driver, client, read, _, fetches) = setup_stale_parent_topology(v2).await;
             client.unrelated_range_split.store(true, Ordering::SeqCst);
             let mut request_options = session_options(explicit.is_none());
             request_options.read_consistency_strategy = Some(strategy);
@@ -4294,7 +4297,6 @@ async fn outgoing_progress_alone_does_not_refresh_a_usable_route() {
                 .execute_singleton_operation(read, request_options)
                 .await
                 .unwrap();
-            assert!(driver.pk_range_cache.pending_fill(&container).is_none());
             assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
