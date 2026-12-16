@@ -198,6 +198,7 @@ impl SessionContainer {
     }
 
     /// Checks token presence without serializing the container-wide composite.
+    #[cfg(test)]
     pub(crate) fn has_session_token(&self, container: &ContainerReference) -> bool {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let has_tokens = |rid: &str| {

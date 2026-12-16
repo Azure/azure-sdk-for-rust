@@ -61,17 +61,6 @@ impl SessionManager {
         }
     }
 
-    /// Scopes caller-owned progress using routing metadata, never cached session state.
-    ///
-    /// Returns `Ok(None)` when the target lineage has no progress, or an error when scoping is unsafe.
-    pub(crate) fn try_scope_explicit_token(
-        token: &SessionToken,
-        pk_range_id: Option<&str>,
-        topology: Option<&ContainerRoutingMap>,
-    ) -> Result<Option<SessionToken>, ScopingError> {
-        SessionContainer::try_scope_explicit_token(token, pk_range_id, topology)
-    }
-
     /// Resolves the session token that should be sent on the next request.
     ///
     /// Resolution order:
@@ -97,16 +86,15 @@ impl SessionManager {
         self.resolve_session_token_with_parents(operation, user_token, pk_range_id, &[])
     }
 
-    /// Scopes cached progress to the target and known parents on either gateway.
+    /// Scopes a caller compound or cached progress. Only an empty cache returns `Ok(None)`.
     pub(crate) fn try_resolve_gateway_session_token(
         &self,
         operation: &CosmosOperation,
-        user_token: Option<&SessionToken>,
         pk_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
     ) -> Result<Option<SessionToken>, ScopingError> {
-        if let Some(token) = user_token {
-            return Ok(Some(token.clone()));
+        if let Some(token) = operation.request_headers().session_token.as_ref() {
+            return SessionContainer::try_scope_explicit_token(token, pk_range_id, topology);
         }
         let Some(container) = operation.container() else {
             return Ok(None);
@@ -121,6 +109,7 @@ impl SessionManager {
     }
 
     /// Checks whether automatic session resolution has any cached token to scope.
+    #[cfg(test)]
     pub(crate) fn has_session_token(&self, operation: &CosmosOperation) -> bool {
         operation
             .container()

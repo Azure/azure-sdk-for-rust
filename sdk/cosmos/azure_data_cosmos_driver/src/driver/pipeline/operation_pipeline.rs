@@ -156,38 +156,17 @@ fn partition_key_range_id_from_overrides(
         .map(|id| PartitionKeyRangeId::from(id.to_owned()))
 }
 
-#[cfg(test)]
-fn resolve_session_token_for_attempt(
-    session_manager: &SessionManager,
-    operation: &CosmosOperation,
-    _transport_mode: TransportMode,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    overrides: &OperationOverrides,
-) -> Option<SessionToken> {
-    let user_token = operation.request_headers().session_token.as_ref();
-    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    session_manager
-        .try_resolve_gateway_session_token(
-            operation,
-            user_token,
-            target.as_deref(),
-            overrides.session_token_routing_map.as_deref(),
-        )
-        .ok()
-        .flatten()
-}
-
 #[derive(Clone)]
 enum AttemptSessionToken {
     Resolved(Option<SessionToken>),
-    CannotScope,
+    CannotScope(ScopingError),
 }
 
 impl AttemptSessionToken {
     fn apply(self, ctx: &mut TransportRequestContext<'_>) -> Option<SessionTokenFallback> {
         let (token, fallback) = match self {
             Self::Resolved(token) => (token, None),
-            Self::CannotScope => (None, Some(SessionTokenFallback)),
+            Self::CannotScope(_) => (None, Some(SessionTokenFallback)),
         };
         ctx.resolved_session_token = token;
         fallback
@@ -333,29 +312,9 @@ fn session_target_id(
     routing_map.range(id).map(|range| range.id.clone())
 }
 
-/// Scopes caller compound progress to an attempt's physical range for either gateway.
-fn scope_explicit_session_token(
-    operation: &CosmosOperation,
-    token: &SessionToken,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    overrides: &OperationOverrides,
-) -> AttemptSessionToken {
-    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    let scoped = SessionManager::try_scope_explicit_token(
-        token,
-        target.as_deref(),
-        overrides.session_token_routing_map.as_deref(),
-    );
-    match scoped {
-        Ok(Some(scoped)) => AttemptSessionToken::Resolved(Some(scoped)),
-        _ => AttemptSessionToken::CannotScope,
-    }
-}
-
 fn prepare_session_token_for_attempt(
     session_manager: &SessionManager,
     operation: &CosmosOperation,
-    _transport_mode: TransportMode,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
     automatic_resolution_active: bool,
@@ -365,28 +324,20 @@ fn prepare_session_token_for_attempt(
         if !session_applicable {
             return AttemptSessionToken::Resolved(None);
         }
-        if explicit_session_token_needs_scoping(token) {
-            return scope_explicit_session_token(
-                operation,
-                token,
-                partition_key_range_id,
-                overrides,
-            );
+        if !explicit_session_token_needs_scoping(token) {
+            return AttemptSessionToken::Resolved(Some(token.clone()));
         }
-        return AttemptSessionToken::Resolved(Some(token.clone()));
-    }
-    if !automatic_resolution_active {
+    } else if !automatic_resolution_active {
         return AttemptSessionToken::Resolved(None);
     }
-    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
+    let target = session_target_id(operation, partition_key_range_id, overrides);
     match session_manager.try_resolve_gateway_session_token(
         operation,
-        None,
         target.as_deref(),
         overrides.session_token_routing_map.as_deref(),
     ) {
         Ok(token) => AttemptSessionToken::Resolved(token),
-        Err(_) => AttemptSessionToken::CannotScope,
+        Err(error) => AttemptSessionToken::CannotScope(error),
     }
 }
 
@@ -943,30 +894,19 @@ pub(crate) async fn execute_operation_pipeline(
             .is_session_effective(account_default_consistency);
         let attempt_session_token_resolution_active =
             !session_capturing_disabled && attempt_session_token_applicable;
-        if attempt_session_token_applicable {
-            if let Err(error) = load_session_topology(
-                driver,
+        let attempt_session_token = match session_topology_refresh
+            .prepare(
                 operation,
                 retry_state.partition_key_range_id.as_ref(),
                 &mut overrides,
-                operation_options,
-                &mut session_topology_refresh,
-                attempt_session_token_resolution_active.then_some(session_manager),
+                attempt_session_token_resolution_active,
+                attempt_session_token_applicable,
             )
             .await
-            {
-                return Err(with_session_preparation_diagnostics(error, diagnostics));
-            }
-        }
-        let attempt_session_token = prepare_session_token_for_attempt(
-            session_manager,
-            operation,
-            routing.transport_mode,
-            retry_state.partition_key_range_id.as_ref(),
-            &overrides,
-            attempt_session_token_resolution_active,
-            attempt_session_token_applicable,
-        );
+        {
+            Ok(token) => token,
+            Err(error) => return Err(with_session_preparation_diagnostics(error, diagnostics)),
+        };
 
         // Emit one structured debug record per attempt with the chosen
         // routing decision. Tests and SREs filter on this to verify which
@@ -1655,21 +1595,21 @@ pub(crate) async fn execute_operation_pipeline(
                     }
                 };
                 // Retry advancement may change the target before either hedge leg is prepared.
-                if attempt_session_token_applicable {
-                    if let Err(error) = load_session_topology(
-                        driver,
+                let token = match session_topology_refresh
+                    .prepare(
                         operation,
                         retry_state.partition_key_range_id.as_ref(),
                         &mut overrides,
-                        operation_options,
-                        &mut session_topology_refresh,
-                        attempt_session_token_resolution_active.then_some(session_manager),
+                        attempt_session_token_resolution_active,
+                        attempt_session_token_applicable,
                     )
                     .await
-                    {
-                        return Err(with_session_preparation_diagnostics(error, diagnostics));
+                {
+                    Ok(token) => token,
+                    Err(error) => {
+                        return Err(with_session_preparation_diagnostics(error, diagnostics))
                     }
-                }
+                };
                 let attempt_ctx = AttemptContext {
                     driver,
                     operation_options,
@@ -1688,17 +1628,11 @@ pub(crate) async fn execute_operation_pipeline(
                     effective_consistency,
                     read_consistency_strategy,
                     session_manager,
-                    explicit_token: operation.request_headers().session_token.as_ref().map(|_| {
-                        prepare_session_token_for_attempt(
-                            session_manager,
-                            operation,
-                            primary_routing.transport_mode,
-                            retry_state.partition_key_range_id.as_ref(),
-                            &overrides,
-                            attempt_session_token_resolution_active,
-                            attempt_session_token_applicable,
-                        )
-                    }),
+                    explicit_token: operation
+                        .request_headers()
+                        .session_token
+                        .as_ref()
+                        .map(|_| token),
                     session_token_resolution_active,
                     session_token_capture_active,
                     options,
@@ -3835,7 +3769,6 @@ async fn perform_single_attempt(
         prepare_session_token_for_attempt(
             ctx.session_manager,
             ctx.operation,
-            routing.transport_mode,
             ctx.partition_key_range_id.as_ref(),
             ctx.overrides,
             ctx.session_token_resolution_active,
