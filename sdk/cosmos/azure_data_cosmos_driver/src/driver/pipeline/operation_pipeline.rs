@@ -35,7 +35,6 @@ use crate::{
     models::{
         cosmos_headers::{PATCH_CONTENT_TYPE, QUERY_CONTENT_TYPE},
         effective_partition_key::EffectivePartitionKey,
-        partition_key_range::PartitionKeyRangeStatus,
         request_header_names, AccountEndpoint, ActivityId, CosmosOperation, CosmosResponse,
         Credential, DefaultConsistencyLevel, OperationType, ResourceType, SessionToken,
         SubStatusCode,
@@ -204,8 +203,11 @@ fn set_session_token_header(headers: &mut Headers, token: Option<&SessionToken>)
     }
 }
 
-struct SessionTopologyRefresh {
-    blocking_attempted: bool,
+struct SessionTopologyRefresh<'a> {
+    driver: &'a CosmosDriver,
+    options: &'a OperationOptions,
+    manager: &'a SessionManager,
+    attempted: bool,
     deadline: Option<Instant>,
 }
 
@@ -213,116 +215,88 @@ fn explicit_session_token_needs_scoping(token: &SessionToken) -> bool {
     token.as_str().contains(',')
 }
 
-async fn load_session_topology(
-    driver: &CosmosDriver,
-    operation: &CosmosOperation,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    overrides: &mut OperationOverrides,
-    operation_options: &OperationOptions,
-    refresh: &mut SessionTopologyRefresh,
-    automatic: Option<&SessionManager>,
-) -> crate::error::Result<()> {
-    if !operation
-        .resource_type()
-        .is_partitioned(operation.operation_type())
-        || operation.operation_type() == OperationType::QueryPlan
-    {
-        return Ok(());
-    }
-    let explicit = operation.request_headers().session_token.as_ref();
-    let automatic = automatic
-        .filter(|_| explicit.is_none())
-        .filter(|manager| manager.has_session_token(operation));
-    if explicit.is_none() && automatic.is_none() {
-        return Ok(());
-    }
-    if explicit.is_some_and(|token| !explicit_session_token_needs_scoping(token)) {
-        return Ok(());
-    }
-    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    let target_resolved = overrides
-        .session_token_routing_map
-        .as_ref()
-        .is_some_and(|map| {
-            target
-                .as_deref()
-                .and_then(|id| map.range(id))
-                .is_some_and(|range| range.status == PartitionKeyRangeStatus::Online)
-        });
-    if target_resolved {
-        let scoped = if let Some(token) = explicit {
-            SessionManager::try_scope_explicit_token(
-                token,
-                target.as_deref(),
-                overrides.session_token_routing_map.as_deref(),
-            )
-        } else if let Some(manager) = automatic {
-            manager.try_resolve_gateway_session_token(
+impl SessionTopologyRefresh<'_> {
+    async fn prepare(
+        &mut self,
+        operation: &CosmosOperation,
+        partition_key_range_id: Option<&PartitionKeyRangeId>,
+        overrides: &mut OperationOverrides,
+        automatic_resolution_active: bool,
+        session_applicable: bool,
+    ) -> crate::error::Result<AttemptSessionToken> {
+        let prepare = |overrides: &OperationOverrides| {
+            prepare_session_token_for_attempt(
+                self.manager,
                 operation,
-                None,
-                target.as_deref(),
-                overrides.session_token_routing_map.as_deref(),
+                partition_key_range_id,
+                overrides,
+                automatic_resolution_active,
+                session_applicable,
             )
-        } else {
-            return Ok(());
         };
-        match scoped {
-            Ok(Some(_)) => return Ok(()),
-            Ok(_) | Err(ScopingError::UnknownProgress) => {}
-            Err(_) => return Ok(()),
-        }
-    }
-    if refresh.blocking_attempted {
-        return Ok(());
-    }
-    let Some(container) = operation.container() else {
-        return Ok(());
-    };
-    refresh.blocking_attempted = true;
-    let force_refresh = overrides.session_token_routing_map.is_some();
-    let explicit_bootstrap = explicit.is_some() && !force_refresh;
-    let lookup = driver
-        .load_session_token_routing_map(
-            container,
-            operation_options.clone(),
-            refresh.deadline,
-            force_refresh,
-        )
-        .await
-        .and_then(|map| {
-            map.ok_or_else(|| {
-                crate::error::CosmosError::builder()
-                    .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
-                    .with_message("no complete partition map available for session token scoping")
-                    .build()
-            })
-        });
-    match lookup {
-        Ok(map) => overrides.session_token_routing_map = Some(map),
-        Err(error) if explicit_bootstrap => return Err(error),
-        Err(error)
-            if matches!(
-                error.status().sub_status(),
-                Some(
-                    crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT
-                        | crate::error::status_codes::substatus::CLIENT_FFI_OPERATION_CANCELLED
-                )
-            ) =>
+        let token = prepare(overrides);
+        if !matches!(
+            token,
+            AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+        ) || self.attempted
+            || !operation
+                .resource_type()
+                .is_partitioned(operation.operation_type())
+            || operation.operation_type() == OperationType::QueryPlan
         {
-            return Err(error)
+            return Ok(token);
         }
-        Err(error) => {
-            tracing::warn!(%error, "session topology refresh failed");
-            // A retry may learn a physical target that the last usable map can still scope.
-            if explicit.is_none() {
-                overrides.session_token_routing_map = None;
+        let Some(container) = operation.container() else {
+            return Ok(token);
+        };
+        self.attempted = true;
+        let force_refresh = overrides.session_token_routing_map.is_some();
+        let explicit_bootstrap =
+            !force_refresh && operation.request_headers().session_token.is_some();
+        let lookup = self
+            .driver
+            .load_session_token_routing_map(
+                container,
+                self.options.clone(),
+                self.deadline,
+                force_refresh,
+            )
+            .await
+            .and_then(|map| {
+                map.ok_or_else(|| {
+                    crate::error::CosmosError::builder()
+                        .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                        .with_message(
+                            "no complete partition map available for session token scoping",
+                        )
+                        .build()
+                })
+            });
+        match lookup {
+            Ok(map) => {
+                overrides.session_token_routing_map = Some(map);
+                return Ok(prepare(overrides));
             }
+            Err(error) if explicit_bootstrap => return Err(error),
+            Err(error)
+                if matches!(
+                    error.status().sub_status(),
+                    Some(
+                        crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT
+                            | crate::error::status_codes::substatus::CLIENT_FFI_OPERATION_CANCELLED
+                    )
+                ) =>
+            {
+                return Err(error)
+            }
+            // A retry may learn a physical target that the last usable map can still scope.
+            Err(error) => tracing::warn!(%error, "session topology refresh failed"),
         }
+        Ok(token)
     }
-    Ok(())
 }
 
-fn explicit_session_target_id(
+fn session_target_id(
     operation: &CosmosOperation,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
@@ -918,7 +892,10 @@ pub(crate) async fn execute_operation_pipeline(
     };
 
     let mut session_topology_refresh = SessionTopologyRefresh {
-        blocking_attempted: false,
+        driver,
+        options: operation_options,
+        manager: session_manager,
+        attempted: false,
         deadline,
     };
     loop {
