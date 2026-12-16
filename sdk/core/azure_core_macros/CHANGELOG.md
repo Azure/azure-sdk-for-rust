@@ -1,14 +1,14 @@
 # Release History
 
-## 1.1.0-beta.1 (Unreleased)
-
-### Features Added
-
-### Breaking Changes
+## 1.0.1 (2026-12-15)
 
 ### Bugs Fixed
 
+- Fixed compilation with newer tracing dependencies.
+
 ### Other Changes
+
+- Updated dependencies.
 
 ## 1.0.0 (2026-05-11)
 
