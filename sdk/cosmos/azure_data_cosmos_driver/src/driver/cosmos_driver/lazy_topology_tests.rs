@@ -72,6 +72,7 @@ enum Scenario {
     OfflineTarget,
     UnrelatedRangeSplit,
     TargetRangeSplit,
+    MergedRange,
     OfflineMaximum,
     NoTargetProgress,
     ExplicitSessionRetry,
@@ -225,6 +226,8 @@ impl TransportClient for ScenarioClient {
                         headers,
                         body: if self.scenario == Scenario::TargetRangeSplit && split {
                             br#"{"PartitionKeyRanges":[{"id":"2","minInclusive":"","maxExclusive":"20","parents":["0"]},{"id":"3","minInclusive":"20","maxExclusive":"FF","parents":["0"]}],"_count":2}"#.to_vec()
+                        } else if self.scenario == Scenario::MergedRange {
+                            br#"{"PartitionKeyRanges":[{"id":"2","minInclusive":"","maxExclusive":"80","parents":["0","1"]},{"id":"4","minInclusive":"80","maxExclusive":"FF","parents":["3"]}],"_count":2}"#.to_vec()
                         } else if self.scenario == Scenario::OfflineMaximum {
                             br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"80"},{"id":"3","minInclusive":"80","maxExclusive":"FF","status":"offline"}],"_count":2}"#.to_vec()
                         } else if self.scenario == Scenario::UnrelatedRangeSplit && !split {
@@ -1275,33 +1278,60 @@ async fn automatic_preparation_formats_only_target_lineage_progress() {
 }
 
 #[tokio::test]
-async fn automatic_selected_mixed_token_kinds_fall_back_without_refreshing() {
+async fn both_gateways_scope_cached_and_caller_progress_identically() {
     for v2 in [false, true] {
-        let (driver, client, read) = setup_with_session_token(
-            account_properties(1, v2, false),
-            Scenario::TargetRangeSplit,
-            PartitionTopologyCacheMode::Lazy,
-            Some("0:5,2:1#100"),
-        )
-        .await;
-        client.unrelated_range_split.store(true, Ordering::SeqCst);
-        driver
-            .resolve_all_partition_key_ranges(read.container().unwrap(), false)
-            .await
-            .unwrap();
-        let fetches = client.range_requests.load(Ordering::SeqCst);
-        let response = driver
-            .execute_singleton_operation(read, session_options(true))
-            .await
-            .unwrap();
-        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
-        assert_session_token_fallback(
-            &response.diagnostics_ref().requests()[0],
-            Some("session_downgraded_to_eventual"),
-        );
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_session_read(&requests[0], v2, None);
+        for (token, expected, refreshes) in [
+            ("0:100,1:200", None, 0),
+            ("0:5,2:1#100", None, 0),
+            ("2:5,", None, 0),
+            ("3:1#10,", None, 1),
+            ("4:1#10,", None, 1),
+            ("3:5,0:1#18,2:1#4,2:1#20", Some("2:1#20"), 0),
+            (
+                "0:1#18#1=8,0:1#20#2=9,2:1#15#1=13,3:bad",
+                Some("2:1#20#1=13#2=9"),
+                0,
+            ),
+            (
+                "0:1#100#7=9#6=99,1:2#12#8=6,2:2#11#7=1",
+                Some("2:2#12#7=9#8=6"),
+                0,
+            ),
+        ] {
+            let (driver, client, read) = setup_with_session_token(
+                account_properties(1, v2, false),
+                Scenario::MergedRange,
+                PartitionTopologyCacheMode::Lazy,
+                Some(token),
+            )
+            .await;
+            driver
+                .resolve_all_partition_key_ranges(read.container().unwrap(), false)
+                .await
+                .unwrap();
+            for operation in [read.clone().with_session_token(token), read] {
+                let before = client.range_requests.load(Ordering::SeqCst);
+                let response = driver
+                    .execute_singleton_operation(operation, session_options(true))
+                    .await
+                    .unwrap();
+                assert_session_token_fallback(
+                    &response.diagnostics_ref().requests()[0],
+                    expected
+                        .is_none()
+                        .then_some("session_downgraded_to_eventual"),
+                );
+                let requests = client.requests.lock().unwrap();
+                let request = requests.last().unwrap();
+                assert_session_read(request, v2, expected);
+                assert_eq!(
+                    request.range_requests_at_send,
+                    before + refreshes,
+                    "{token}"
+                );
+            }
+            assert_eq!(client.item_requests.load(Ordering::SeqCst), 2);
+        }
     }
 }
 
@@ -2730,35 +2760,6 @@ async fn invalid_selected_progress_omits_the_whole_token_on_both_gateways() {
 }
 
 #[tokio::test]
-async fn both_gateways_merge_duplicate_selected_explicit_progress() {
-    for v2 in [false, true] {
-        let (driver, client, read) =
-            setup(account_properties(1, v2, false), Scenario::TargetRangeSplit).await;
-        client.unrelated_range_split.store(true, Ordering::SeqCst);
-        for (original, expected) in [
-            ("3:bad,0:1#18,2:1#4,2:1#20,3:99", "2:1#20"),
-            ("0:1#18#1=8,0:1#20#2=9,2:1#15#1=13,3:bad", "2:1#20#1=13#2=9"),
-        ] {
-            let mut request_options = options(false);
-            request_options.session_capturing_disabled = Some(true);
-            let response = driver
-                .execute_singleton_operation(
-                    read.clone().with_session_token(original),
-                    request_options,
-                )
-                .await
-                .unwrap();
-            assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
-            let requests = client.requests.lock().unwrap();
-            let request = requests.last().unwrap();
-            assert_eq!(request.thin, v2);
-            assert_eq!(request.session.as_deref(), Some(expected));
-        }
-        assert_eq!(client.requests.lock().unwrap().len(), 2);
-    }
-}
-
-#[tokio::test]
 async fn single_explicit_tokens_bypass_unavailable_topology_on_both_gateways() {
     for v2 in [false, true] {
         for capturing_disabled in [false, true] {
@@ -3782,75 +3783,5 @@ async fn known_offline_and_malformed_response_ranges_do_not_refresh() {
             .await
             .unwrap();
         assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
-    }
-}
-
-#[tokio::test]
-async fn split_away_parent_progress_keeps_session_with_fallback() {
-    for v2 in [false, true] {
-        let (driver, client, read) = setup_with_session_token(
-            account_properties(1, v2, false),
-            Scenario::UnrelatedRangeSplit,
-            PartitionTopologyCacheMode::Lazy,
-            Some("1:1#20"),
-        )
-        .await;
-        client.unrelated_range_split.store(true, Ordering::SeqCst);
-        let container = read.container().unwrap().clone();
-        driver
-            .resolve_all_partition_key_ranges(&container, false)
-            .await
-            .unwrap();
-        let fetches = client.range_requests.load(Ordering::SeqCst);
-        let response = driver
-            .execute_singleton_operation(read, session_options(true))
-            .await
-            .unwrap();
-        // The untouched-target refresh runs once; a retired ancestor remains ambiguous.
-        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
-        assert_session_token_fallback(
-            &response.diagnostics_ref().requests()[0],
-            Some("session_downgraded_to_eventual"),
-        );
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_session_read(&requests[0], v2, None);
-    }
-}
-
-#[tokio::test]
-async fn outgoing_progress_alone_does_not_refresh_a_usable_route() {
-    for v2 in [false, true] {
-        for (explicit, strategy, expected) in [
-            (
-                Some("2:1#90#1=89"),
-                ReadConsistencyStrategy::Session,
-                Some("2:1#90#1=89"),
-            ),
-            (
-                Some(SPLIT_PROGRESS),
-                ReadConsistencyStrategy::Eventual,
-                None,
-            ),
-            (None, ReadConsistencyStrategy::Eventual, None),
-        ] {
-            let (driver, client, read, _, fetches) = setup_stale_parent_topology(v2).await;
-            client.unrelated_range_split.store(true, Ordering::SeqCst);
-            let mut request_options = session_options(explicit.is_none());
-            request_options.read_consistency_strategy = Some(strategy);
-            let read = match explicit {
-                Some(token) => read.with_session_token(token),
-                None => read,
-            };
-            driver
-                .execute_singleton_operation(read, request_options)
-                .await
-                .unwrap();
-            assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches);
-            let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].thin, v2);
-            assert_eq!(requests[0].session.as_deref(), expected);
-        }
     }
 }
