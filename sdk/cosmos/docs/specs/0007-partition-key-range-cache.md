@@ -72,31 +72,15 @@ read/write eligibility, and region count. PPCB is
 enabled by default, so lazy mode can still load topology for a multi-region
 point read.
 
-Both gateways scope automatic and compound (comma-separated) explicit tokens to target-lineage progress; see
+Only automatic and compound (comma-separated) caller tokens need session topology.
+Single caller tokens pass through unchanged, even with a range prefix. See
 [session consistency](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0026-session-consistency.md#4-request-path--token-resolution)
-for details.
+for vector selection and fallback diagnostics.
 Missing target-lineage progress allows one deadline-bound lookup or refresh per pipeline call,
-shared by retries and hedges; usable progress avoids a blocking refresh despite unrelated IDs.
-Outgoing token IDs alone do not trigger a refresh when usable progress exists.
-A new range in a captured response session token can trigger a background refresh (§6.7).
-After refresh, automatic resolution keeps Session without a token when the target is online
-and cached progress belongs only to other present ranges. Retired ranges without a
-recorded target lineage remain ambiguous and use the structured fallback.
-Explicit compound tokens require valid vectors for all selected ranges. A selected
-simple LSN or malformed vector causes token omission, not a refresh, a retry, or
-a client-side error. Automatic scoping still accepts simple LSNs but omits mixed formats.
-An explicit compound token requires an initial map. Propagate lookup errors before data
-dispatch, or return `503/20305` if bounded recovery produces no map.
-If a later refresh fails, use the previous map to scope explicit progress when possible.
-An offline target, no matching progress, or an automatic lookup failure uses structured
-fallback: omit the token without changing requested consistency or discarding cached topology.
-The omitted progress is not enforced, so read-your-writes is not guaranteed for that request.
+shared by retries and hedges; usable progress avoids refresh despite unrelated IDs.
+The initial map is required for caller compounds but best effort for automatic progress.
+A failed refresh preserves the last map for retries. Omission never changes consistency.
 Cancellation and exhausted end-to-end deadlines still fail.
-Explicit single-segment tokens, bare or range-prefixed, pass through unchanged:
-no parsing, validation, range matching, session-only lookup, or fallback diagnostic,
-even for non-target ranges or unavailable topology. Automatic cached tokens still
-require scoping, including a cache containing only one range.
-Inapplicable tokens also cause no session-only lookup.
 
 Session-only loading happens in the operation pipeline, not during planning.
 Optional logical-identity recovery invalidates stale

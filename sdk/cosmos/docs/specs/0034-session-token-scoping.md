@@ -2,16 +2,10 @@
 
 ## Motivation and scope
 
-A session token carries a lower bound on progress, not a routing instruction.
-A request routed to one physical partition may need progress from that range
-and its parents, but not from unrelated ranges. After a split, a service
-response can supply a child barrier before the client's routing map lists the
-child. The next read should be able to use that barrier when routing is available.
-
-This design covers request preparation and response capture on Gateway V1 and
-Gateway V2. It does not change account consistency, service validation,
-or the protocol for retrying a `404/1002`. Single caller tokens are opaque:
-passing one through does not mean the service will accept it.
+A token is a lower bound on progress, not a routing instruction. After a split,
+a response may carry child progress before the routing map lists the child.
+Both gateways capture that progress immediately for use once routing is available.
+This does not change account consistency, service validation, or `404/1002` recovery.
 
 ## Request selection and outcomes
 
@@ -23,55 +17,45 @@ automatic capture is disabled.
 | Input on an eligible request | Preparation and wire result |
 | --- | --- |
 | Explicit, no comma | Forward unchanged. A bare value, `0:100`, `9:bad`, and a token naming another range take the same path. No parsing, session-only lookup, or fallback. V2 omits empty strings during encoding. |
-| Explicit, contains a comma (even a trailing comma) | Resolve the target from an explicit physical range, a complete logical key, or a range learned on an attempt. Select target and recorded parent IDs before parsing values. |
+| Explicit compound (even a trailing comma) or nonempty automatic cache (even one range) | Resolve the online target from an explicit physical range, a complete logical key, or a range learned on an attempt. Select only target and recorded parent IDs. |
 | Explicit compound, no partition map yet (bootstrap) | Load the initial map before data dispatch. Propagate the metadata error. If the lookup finishes without a usable map after bounded recovery, return `503/20305` (`ClientTopologyResolutionFailed`). Neither failure sends a data request. |
-| Explicit compound, refresh of an existing map fails | Keep the last usable map. Send safely scoped target or parent progress if available; otherwise omit the token and record a fallback diagnostic. A retry can use a target learned from the previous response. |
-| Explicit compound, all selected values are valid vectors | Merge them, including repeated IDs. Emit one token labeled with the **target** ID. Parent-only progress is usable without a forced refresh. |
-| Explicit compound, any selected value is a simple LSN or malformed vector (including repeated region fields) | Send the request without a token and record a fallback diagnostic. Never send a partial merge or substitute cached progress. Invalid input alone does not cause a client error, refresh, or retry. |
+| Refresh of an existing map fails | Both paths keep the last usable map. A retry can scope progress to a target learned from the previous response. |
+| All selected values are vectors | Merge them, including repeated caller IDs. Emit one token labeled with the **target** ID. Parent-only progress is usable without a forced refresh. |
+| Selected simple LSN or invalid caller vector (including repeated region fields) | Omit the whole token and record a fallback. Never substitute cached progress. Invalid input alone does not cause a client error, refresh, or retry. |
 | Unrelated value malformed, duplicated, or a simple LSN | Ignore it. Example: target `2`, parent `0`, token `3:bad,0:1#18,2:1#4,2:1#20,3:99` sends `2:1#20`. |
-| Loaded map, target missing or offline, or no matching progress | Allow at most one lookup or forced refresh per pipeline call. Re-evaluate the original token. Omit it if there is still no usable target progress. This is not a bootstrap error. |
+| Loaded map, target missing or offline, or no matching progress | Allow at most one lookup or forced refresh per pipeline call. If still unresolved, omit the token and record a fallback, even when all progress belongs to known siblings. |
 | Automatic cache empty or disabled | Do not attach cached progress. No session-only metadata fetch. |
-| Automatic cache contains progress | Scope even a single cached range. An online untouched range stays at Session without a token when other cached IDs are known present. Unknown or possibly ancestral retired IDs make the result ambiguous. |
-| Automatic selected values mix simple and vector | Omit the token with a fallback diagnostic. Do not turn retained client state into a persistent invalid-caller error. |
-| Automatic progress, session-only lookup or refresh fails | Omit the token with a fallback diagnostic, even if this was the first lookup. |
+| Automatic progress, initial session-only lookup fails | Omit the token with a fallback diagnostic. |
 
 Cancellation or an exhausted operation deadline before dispatch still stops the
 request. Mandatory routing for the operation itself is separate from session scoping.
 
-Only automatic scoping merges simple values, using the higher LSN. Equal-version
-vectors take the maximum global and per-region progress; a newer vector version
-supplies the global LSN and region set, retaining higher progress in overlapping
-regions. This avoids inventing progress from the global LSN of an older version.
+Caller segments are parsed after selection. The cache already holds parsed,
+per-range values. Both paths merge all vectors of the newest version first,
+taking the maximum global and per-region progress. Older versions can advance
+overlapping regions only. For target `2` with parents `0` and `1`, both paths
+omit `0:100,1:200` and resolve `0:1#100#7=9,1:2#12#8=6,2:2#11#7=1` to `2:2#12#7=9#8=6`.
 
 ## Response capture, state ownership, and retries
 
-1. Capture progress for a resolved container when automatic session management
-   is enabled, independent of the read strategy. Eligible statuses are success,
-   `409`, `412`, and `404` other than `404/1002`. Exclude master reads. In a hedge,
-   only the winning response advances the cache.
-2. Merge parseable response segments into that container generation's session
-   state. If an initialized map neither lists an accepted range ID nor marks it
-   gone, schedule a background routing refresh. Capture uses the ID **inside the
-   response token**. Known offline IDs, retired IDs, and malformed values
-   do not trigger this lookup.
-3. Concurrent responses for the same snapshot share one cache-owned fill. A newer
-   map cannot be replaced by an older observation. A cold lazy map stays cold;
-   this does not prevent subsequent request-side topology resolution.
-4. Return the data result, including any service error, without waiting for
-   repair. Reads can use the old map until publication. The fill uses metadata
-   transport timeouts, not the completed operation's deadline. Failure logs a
-   warning with the status, not the token, and leaves captured progress intact.
-   Invalidation or dropping the driver cancels the work. A later response can
-   trigger another repair if the range is still unknown.
+When enabled, automatic capture accepts success, `409`, `412`, and `404` other
+than `404/1002` for a resolved container, excluding master reads. Only the
+winning hedge advances the cache. Progress belongs to the container RID;
+a retained map cannot use a replacement container's progress.
+
+The [partition range cache](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0007-partition-key-range-cache.md)
+shares background repair for unknown IDs **inside accepted response tokens**.
+Known offline or retired ranges and malformed values do not trigger repair.
+The data result returns without waiting or replaying. Repair uses metadata
+transport timeouts, not the completed operation's deadline. Failure logs the
+status, not the token, and preserves progress. A later response can retry repair.
+Invalidation or dropping the driver cancels the work.
 
 Request-side metadata preparation is separate: retries and hedge arms share one
 lookup budget per pipeline call. The shared partition map read uses the default
 read strategy, not a caller override intended for the data operation. An empty
 snapshot awaiting eviction is not an initialized map. New attempts can re-scope
 the original caller token; transport retries within an attempt reuse its prepared token.
-
-Response capture repairs routing for future requests. It does not replay
-the request that returned the token.
 
 ### Omission and diagnostics
 

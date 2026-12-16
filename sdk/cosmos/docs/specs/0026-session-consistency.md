@@ -252,65 +252,41 @@ Inapplicable explicit tokens are stripped without session-related metadata I/O.
 The shared attempt resolver applies this precedence for both sequential and
 hedged requests:
 
-1. **Caller-supplied progress wins.** Single-segment tokens, bare or range-prefixed,
-   pass through unchanged on both gateways, without parsing, validation, range
-   matching, session-only topology loading, or a fallback diagnostic. Only
-   compound (comma-separated) explicit tokens are scoped: both gateways merge
-   vectors for the target and its known parents, ignoring unrelated segments.
-   The original token is retained for
+1. **Caller-supplied progress wins.** A token without a comma, bare or range-prefixed,
+   passes through unchanged without validation or session-only metadata I/O.
+   Any comma, even a trailing one, selects compound scoping. The original token is retained for
    retries, hedges, and pages; cached progress is never substituted.
-2. **Automatic progress** uses the same target and known-parent selection on
-   both gateways and still supports simple LSNs. Never send the full cached
-   composite as a fallback.
-
-The scoping rules below cover automatic cached progress and compound explicit
-tokens only. Automatic progress remains scoped even when the cache contains
-only one range. A comma, including a trailing comma, selects compound scoping.
+2. **Automatic progress** uses the same scoping rules as caller compounds,
+   even for one cached range. Never send the full cached composite as a fallback.
 
 - **Scope first:** select the target and known-parent progress, then validate
   only those values. Unrelated or unknown IDs cannot block usable progress.
-- **Request preparation:** load or refresh only when the target cannot be resolved or its
+- **Refresh:** load or refresh only when the target cannot be resolved or its
   lineage has no progress.
   One cold lookup or warm forced refresh is allowed per pipeline call (each page
   and fan-out partition request), shared by retries and hedges and deadline-bound.
   Later calls may try again; concurrent callers share the refresh.
-- **Usable parent:** send available target or parent progress without a lookup.
-  An unrelated ID in the outgoing token is not evidence that the route changed.
-- **Initial load:** without a usable map, an explicit compound token requires a
-  successful lookup. Propagate metadata errors before data dispatch. If recovery
-  produces no map, return `503/20305`. A loaded map with no online target or no
-  matching progress is not a load error.
-- **Refresh failure:** reuse the last map to scope explicit progress if possible.
-  Otherwise omit the token and diagnose the fallback. Automatic lookup failures
-  use the fallback even on the first load. Cancellation and exhausted operation
-  deadlines still stop the request before dispatch.
-- **Untouched automatic lineage:** after refresh, an online target with no cached
-  progress stays at Session without a token when all cached range IDs are present.
-  Unknown IDs may be newer descendants; retired ranges may be unrecorded ancestors.
-  Both remain ambiguous and use the fallback.
-- **Explicit compound progress:** merge only vectors, including repeated target
-  and parent IDs. Ignore whitespace around range IDs and values. If any selected
-  value is a simple LSN or a malformed vector (including repeated region fields),
-  omit the entire token. Do not send a partial merge, substitute cached
-  progress, refresh the map, or retry because of invalid input.
-- **Fallback:** automatic scoping also omits unsafe progress, including mixed simple
-  and vector values. Explicit scoping omits missing progress after loading a map.
-  The `compound_session_token_fallback` diagnostic records
-  `session_downgraded_to_eventual` for every fallback, including batches and
-  writes on multi-write accounts. It never records token contents. This
-  classification does not change the configured consistency, read strategy, or
-  consistency headers. Omitted prior progress is not enforced, so the request
-  cannot guarantee read-your-writes against that progress.
+- **Initial load:** caller compounds require a map before dispatch. Propagate
+  metadata errors or return `503/20305` if bounded recovery produces no map.
+  An initial automatic lookup failure uses the fallback below.
+- **Refresh failure:** keep the last map so a retry can use a newly learned target.
+  Cancellation and exhausted end-to-end deadlines still fail.
+- **Vectors only:** merge the newest topology version first, then older
+  overlapping region progress. A selected simple LSN or invalid vector prevents
+  the entire merge without triggering a refresh or retry. Caller segments may
+  repeat range IDs, but not region fields within a vector. Whitespace around
+  caller IDs and values is ignored. Cached values are already parsed (§5).
+- **Fallback:** both paths omit unsafe or missing progress and record
+  `compound_session_token_fallback`. The legacy label `session_downgraded_to_eventual`
+  does not change consistency or read strategy. Omitted progress is not enforced.
   Pipeline attempts re-evaluate the original token; transport retries within an
   attempt keep the same token, consistency, and fallback decision.
 - **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
   or updates the automatic session cache. That option still controls response capture.
 
-After refreshing for scoped tokens, send any safe target-lineage progress available;
-unrelated or still-unknown segments are never forwarded. Explicit single tokens
-remain unchanged even if they name a non-target or unknown range, have an invalid
-value, or topology is unavailable. No session-only metadata I/O occurs for those
-tokens, when tokens are inapplicable, or when the automatic cache has no progress.
+After refreshing, send any safe target-lineage progress available; unrelated
+or still-unknown IDs are never forwarded for scoped tokens. No session-only metadata I/O occurs
+when tokens are inapplicable or the automatic cache has no progress.
 Query-plan requests never carry a session token.
 Operations with no container reference never resolve an automatic token.
 
@@ -364,12 +340,10 @@ Gateway scoping uses only the routing map's container RID, never a replacement's
 Session state is *global to the client* but tokens are *per partition key range*,
 and requests are *per region*. Three interactions follow:
 
-- **Partition scoping.** For automatic and compound explicit tokens, both
-  gateways resolve the target from its logical key or physical range and the
-  routing map (§4). Explicit single tokens bypass scoping on both gateways.
-  Unknown IDs in a captured response token trigger cache repair for future
-  requests (§5). Transport retries preserve their prepared token.
-  `404/1002` and `410` retain their existing recovery paths.
+- **Partition scoping.** Both gateways resolve automatic and compound caller
+  progress from the logical key or physical range and the routing map (§4).
+  Response range IDs can inform later pipeline attempts; transport retries
+  preserve their prepared token.
 - **Region progress inside the token.** V2 tokens carry per-region LSNs, so a
   token gathered in one region is meaningful in another. Failing over to a
   region that has not yet replicated those LSNs is exactly the `1002` case in §7.
