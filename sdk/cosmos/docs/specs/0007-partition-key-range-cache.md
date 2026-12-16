@@ -78,7 +78,7 @@ for details.
 Missing target-lineage progress allows one deadline-bound lookup or refresh per pipeline call,
 shared by retries and hedges; usable progress avoids a blocking refresh despite unrelated IDs.
 Outgoing token IDs alone do not trigger a refresh when usable progress exists.
-A new range in a captured response session token can trigger an inline refresh (§6.7).
+A new range in a captured response session token can trigger a background refresh (§6.7).
 After refresh, automatic resolution keeps Session without a token when the target is online
 and cached progress belongs only to other present ranges. Retired ranges without a
 recorded target lineage remain ambiguous and use the structured fallback.
@@ -526,13 +526,13 @@ discarded before the next retry. Non-429 failures keep the existing bounded
 pipeline retries, cold-recovery rules, and previous-map fallback.
 
 After capturing a data response, compare the accepted token IDs with the current
-initialized snapshot. An ID that is neither listed nor gone triggers one incremental
-refresh before returning the response. Membership, not numeric order, matters.
-Concurrent callers share the pending fill. If a newer map was published in the
-meantime, the old snapshot cannot overwrite it. A metadata error or caller timeout
-does not undo capture or replace the data response. Plain lookups
-can still use the published snapshot. A later unknown response can trigger another
-refresh. A cold lazy map is not populated solely to inspect a response.
+initialized snapshot. An ID that is neither listed nor gone schedules an incremental
+refresh in the background. Membership, not numeric order, matters. Concurrent
+responses for that snapshot share the fill without waiting for it. A forced lookup
+can join the repair; ordinary reads can use the published map until repair completes.
+A stale observation cannot overwrite a newer map. Failure does not undo capture or
+replace the data response. A later unknown response can trigger another refresh.
+A cold lazy map is not populated solely to inspect a response.
 
 The cache owns an abort handle for each pending fill. Invalidating a container
 aborts that fill; dropping the cache aborts all remaining fills. The external

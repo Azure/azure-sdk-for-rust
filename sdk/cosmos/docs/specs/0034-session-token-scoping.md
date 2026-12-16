@@ -51,17 +51,18 @@ regions. This avoids inventing progress from the global LSN of an older version.
    only the winning response advances the cache.
 2. Merge parseable response segments into that container generation's session
    state. If an initialized map neither lists an accepted range ID nor marks it
-   gone, await one incremental routing refresh. Capture uses the ID **inside the
+   gone, schedule a background routing refresh. Capture uses the ID **inside the
    response token**. Known offline IDs, retired IDs, and malformed values
    do not trigger this lookup.
-3. Concurrent responses for the same snapshot join a cache-owned fill. A newer
+3. Concurrent responses for the same snapshot share one cache-owned fill. A newer
    map cannot be replaced by an older observation. A cold lazy map stays cold;
    this does not prevent subsequent request-side topology resolution.
-4. Wait no longer than the remaining operation deadline or metadata timeout.
-   A failed or timed-out refresh preserves the response (including a service error)
-   and captured progress. The driver logs a warning with the refresh status,
-   not the token. Cancellation detaches that waiter, not the shared fill.
-   A later response can retry if the range is still unknown.
+4. Return the data result, including any service error, without waiting for
+   repair. Reads can use the old map until publication. The fill uses metadata
+   transport timeouts, not the completed operation's deadline. Failure logs a
+   warning with the status, not the token, and leaves captured progress intact.
+   Invalidation or dropping the driver cancels the work. A later response can
+   trigger another repair if the range is still unknown.
 
 Request-side metadata preparation is separate: retries and hedge arms share one
 lookup budget per pipeline call. The shared partition map read uses the default

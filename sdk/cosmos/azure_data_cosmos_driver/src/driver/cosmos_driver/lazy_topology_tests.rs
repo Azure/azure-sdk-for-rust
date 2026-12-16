@@ -652,6 +652,16 @@ fn hold_topology_response(client: &ScenarioClient) -> futures::channel::oneshot:
     release
 }
 
+async fn wait_for_held_topology_request(client: &ScenarioClient) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.range_gate.lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background refresh must reach the metadata transport");
+}
+
 #[tokio::test]
 async fn stale_topology_gateway_first_send_preserves_target_progress() {
     let (driver, client, read) = setup(
@@ -3523,39 +3533,40 @@ async fn split_response_repairs_only_future_reads_when_capture_is_enabled() {
 }
 
 #[tokio::test]
-async fn unknown_response_range_waits_for_one_refresh_before_returning() {
+async fn unknown_response_ranges_return_before_one_shared_refresh_finishes() {
     for v2 in [false, true] {
         let (driver, client, read, container, fetches) = setup_stale_parent_topology(v2).await;
         client.unrelated_range_split.store(true, Ordering::SeqCst);
         *client.response_token.lock().unwrap() = Some("2:1#1000#1=999".into());
         let release = hold_topology_response(&client);
-        let mut first = Box::pin(driver.execute_singleton_operation(
+        let first = driver.execute_singleton_operation(
             read.clone().with_session_token(SPLIT_PROGRESS),
             session_options(true),
-        ));
-        let mut second =
-            Box::pin(driver.execute_singleton_operation(read.clone(), session_options(true)));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while client.range_requests.load(Ordering::SeqCst) == fetches
-                || client.item_requests.load(Ordering::SeqCst) < 2
-            {
-                assert!(futures::poll!(&mut first).is_pending());
-                assert!(futures::poll!(&mut second).is_pending());
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(futures::poll!(&mut first).is_pending());
-        assert!(futures::poll!(&mut second).is_pending());
-        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
-        release.send(()).unwrap();
+        );
+        let second = driver.execute_singleton_operation(read.clone(), session_options(true));
         let (first, second) =
             tokio::time::timeout(Duration::from_secs(2), futures::future::join(first, second))
                 .await
-                .unwrap();
+                .expect("data responses must not wait for routing repair");
         assert_eq!(first.unwrap().status(), StatusCode::Ok);
         assert_eq!(second.unwrap().status(), StatusCode::Ok);
+        assert_eq!(
+            driver
+                .session_manager
+                .resolve_session_token(&read, None, Some("2"))
+                .unwrap()
+                .as_str(),
+            "2:1#1000#1=999"
+        );
+        wait_for_held_topology_request(&client).await;
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
+        assert_eq!(cached_range_ids(&driver, &container).await, ["0"]);
+        release.send(()).unwrap();
+        driver
+            .pk_range_cache
+            .wait_for_response_refresh(&container)
+            .await
+            .unwrap();
         assert_eq!(cached_range_ids(&driver, &container).await, ["2", "3"]);
         driver
             .execute_singleton_operation(read, session_options(true))
@@ -3630,70 +3641,52 @@ async fn hedge_winner_drops_loser_and_returns_before_routing_repair() {
     let (loser, gate) = futures::channel::oneshot::channel();
     *client.response_gate.lock().unwrap() = Some(gate);
     let release = hold_topology_response(&client);
-    let mut read = Box::pin(driver.execute_singleton_operation(read, options(true)));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while client.range_requests.load(Ordering::SeqCst) == fetches {
-            assert!(futures::poll!(&mut read).is_pending());
-            tokio::task::yield_now().await;
-        }
-    })
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        driver.execute_singleton_operation(read, options(true)),
+    )
     .await
+    .expect("the winning response must not wait for routing repair")
     .unwrap();
+    assert_eq!(response.status(), StatusCode::Ok);
     assert_eq!(client.item_requests.load(Ordering::SeqCst), 2);
     assert!(loser.is_canceled());
+    wait_for_held_topology_request(&client).await;
+    assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
     release.send(()).unwrap();
-    assert_eq!(read.await.unwrap().status(), StatusCode::Ok);
 }
 
 #[tokio::test]
-async fn response_refresh_deadline_and_cancellation_detach_only_the_waiter() {
-    for cancel in [false, true] {
+async fn invalidation_and_driver_drop_cancel_background_response_refresh() {
+    for invalidate in [false, true] {
         let (driver, client, read, container, fetches) = setup_stale_parent_topology(false).await;
         client.unrelated_range_split.store(true, Ordering::SeqCst);
         *client.response_token.lock().unwrap() = Some("2:1#1000#1=999".into());
-        let release = hold_topology_response(&client);
-        let mut opts = session_options(true);
-        opts.end_to_end_latency_policy = Some(EndToEndOperationLatencyPolicy::new(
-            Duration::from_millis(250),
-        ));
-        let mut request = Box::pin(driver.execute_singleton_operation(read.clone(), opts));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while client.range_requests.load(Ordering::SeqCst) == fetches {
-                assert!(futures::poll!(&mut request).is_pending());
-                tokio::task::yield_now().await;
-            }
-        })
+        let mut release = hold_topology_response(&client);
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            driver.execute_singleton_operation(read, session_options(true)),
+        )
         .await
+        .unwrap()
         .unwrap();
-        if cancel {
-            drop(request);
-        } else {
-            let response = tokio::time::timeout(Duration::from_secs(2), request)
+        assert_eq!(response.status(), StatusCode::Ok);
+        wait_for_held_topology_request(&client).await;
+        if invalidate {
+            driver.pk_range_cache.invalidate(&container).await;
+            assert!(driver
+                .pk_range_cache
+                .cached_routing_map(&container)
                 .await
                 .unwrap()
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::Ok);
-            assert_eq!(response.diagnostics_ref().requests().len(), 1);
+                .is_none());
+        } else {
+            drop(driver);
         }
-        assert_eq!(
-            driver
-                .session_manager
-                .resolve_session_token(&read, None, Some("2"))
-                .unwrap()
-                .as_str(),
-            "2:1#1000#1=999"
-        );
-        let mut completion = Box::pin(driver.resolve_all_partition_key_ranges(&container, true));
-        assert!(futures::poll!(&mut completion).is_pending());
-        assert_eq!(client.item_requests.load(Ordering::SeqCst), 1);
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), completion)
+        tokio::time::timeout(Duration::from_secs(2), release.cancellation())
             .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 2);
-        assert_eq!(cached_range_ids(&driver, &container).await, ["2", "3"]);
+            .expect("the cache owner must cancel the worker");
+        assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
     }
 }
 
@@ -3714,10 +3707,14 @@ async fn failed_range_refresh_preserves_service_error_and_captured_progress() {
             "one",
         ))
         .with_body(br#"{"id":"one","pk":"key"}"#.to_vec());
-        let err = driver
-            .execute_singleton_operation(write, session_options(true))
-            .await
-            .unwrap_err();
+        let release = hold_topology_response(&client);
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            driver.execute_singleton_operation(write, session_options(true)),
+        )
+        .await
+        .expect("service errors must not wait for routing repair")
+        .unwrap_err();
         assert_eq!(err.status().status_code(), StatusCode::Conflict);
         let attempts = err.response().unwrap().diagnostics_ref().requests();
         assert_eq!(attempts[0].status().status_code(), StatusCode::Conflict);
@@ -3730,6 +3727,14 @@ async fn failed_range_refresh_preserves_service_error_and_captured_progress() {
                 .as_str(),
             "1:1#300#1=30"
         );
+        wait_for_held_topology_request(&client).await;
+        release.send(()).unwrap();
+        let error = driver
+            .pk_range_cache
+            .wait_for_response_refresh(&container)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status().status_code(), StatusCode::BadRequest);
     }
 }
 

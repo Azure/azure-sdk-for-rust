@@ -349,10 +349,11 @@ normal path; the strict variant (`set_session_token_checked`) is used only by
 distributed transactions (§9).
 
 When an accepted response token names a range absent from an initialized routing
-map (neither listed nor gone), the driver captures the progress and waits for one
-shared incremental refresh before returning the response. Known offline IDs do
-not trigger a refresh. A cold lazy map stays cold. A metadata error or timeout
-keeps the data response and captured progress without replaying the operation.
+map (neither listed nor gone), the driver captures the progress and schedules a
+shared incremental refresh without waiting for metadata. A subsequent request
+can still see the old map until the new one is published. Known offline IDs do
+not trigger a refresh. A cold lazy map stays cold. A failed refresh does not
+undo capture, change the data response, or replay the operation.
 See the [session token scoping design](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0034-session-token-scoping.md).
 
 A secondary `dbs/{db}/colls/{coll}` → RID index supports name-based lookup and
