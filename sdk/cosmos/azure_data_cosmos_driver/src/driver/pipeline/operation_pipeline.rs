@@ -4052,11 +4052,6 @@ pub(crate) fn deadline_signal(
     }
 }
 
-type HedgeAttempt = (
-    crate::error::Result<TransportResult>,
-    DiagnosticsContextBuilder,
-);
-
 // A throttled page gives its partner a bounded chance to succeed before the
 // page loop retries; a stuck partner must not retain this batch indefinitely.
 async fn await_pk_range_hedge_partner<F>(
@@ -4095,7 +4090,13 @@ async fn harvest_remaining_attempt<F>(
     parent: &mut DiagnosticsContextBuilder,
     harvest_window: Duration,
 ) where
-    F: Future<Output = HedgeAttempt> + Unpin + Send,
+    F: Future<
+            Output = (
+                crate::error::Result<TransportResult>,
+                DiagnosticsContextBuilder,
+            ),
+        > + Unpin
+        + Send,
 {
     let window = match azure_core::time::Duration::try_from(harvest_window) {
         Ok(d) => d,
@@ -4156,9 +4157,18 @@ async fn await_attempt_or_deadline_harvest<F>(
     deadline: Option<Instant>,
     parent: &mut DiagnosticsContextBuilder,
     harvest_window: Duration,
-) -> Option<HedgeAttempt>
+) -> Option<(
+    crate::error::Result<TransportResult>,
+    DiagnosticsContextBuilder,
+)>
 where
-    F: Future<Output = HedgeAttempt> + Unpin + Send,
+    F: Future<
+            Output = (
+                crate::error::Result<TransportResult>,
+                DiagnosticsContextBuilder,
+            ),
+        > + Unpin
+        + Send,
 {
     if deadline_elapsed(deadline) {
         harvest_remaining_attempt(attempt, parent, harvest_window).await;
@@ -13435,9 +13445,11 @@ mod tests {
         let mut parent = test_diagnostics();
         let attempt = Box::pin(async {
             (
-                Err(crate::error::CosmosError::builder()
-                    .with_message("simultaneous attempt timeout")
-                    .build()),
+                Err::<super::TransportResult, _>(
+                    crate::error::CosmosError::builder()
+                        .with_message("simultaneous attempt timeout")
+                        .build(),
+                ),
                 test_diagnostics(),
             )
         });
@@ -13480,9 +13492,11 @@ mod tests {
         // The "attempt" completes immediately (well within HARVEST_WINDOW).
         let attempt = Box::pin(async move {
             (
-                Err(crate::error::CosmosError::builder()
-                    .with_message("synthetic transport error")
-                    .build()),
+                Err::<super::TransportResult, _>(
+                    crate::error::CosmosError::builder()
+                        .with_message("synthetic transport error")
+                        .build(),
+                ),
                 child,
             )
         });
@@ -13518,9 +13532,11 @@ mod tests {
             )
             .await;
             (
-                Err(crate::error::CosmosError::builder()
-                    .with_message("should not reach here")
-                    .build()),
+                Err::<super::TransportResult, _>(
+                    crate::error::CosmosError::builder()
+                        .with_message("should not reach here")
+                        .build(),
+                ),
                 child,
             )
         });
