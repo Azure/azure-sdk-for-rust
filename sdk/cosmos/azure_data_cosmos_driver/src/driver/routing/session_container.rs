@@ -12,15 +12,23 @@ use crate::{
         ContainerReference, SessionToken,
     },
 };
-use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::RwLock,
+};
 
 use azure_core::fmt::SafeDebug;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScopingError {
+    NeedsTopology,
     UnsafeScoping,
-    UnknownProgress,
+}
+
+enum GatewayProgress<'a> {
+    Compound(&'a SessionToken),
+    Cached(&'a HashMap<String, SessionTokenValue>),
 }
 
 /// An in-memory cache of session tokens for Cosmos DB containers.
@@ -65,83 +73,78 @@ impl SessionContainer {
         }
     }
 
-    /// Scopes vectors from a caller-supplied compound token without using the session cache.
-    ///
-    /// Returns `Ok(None)` when the target lineage has no progress, or an error when scoping is unsafe.
+    /// Scopes caller-owned progress without consulting or updating the session cache.
     pub(crate) fn try_scope_explicit_token(
         token: &SessionToken,
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
     ) -> Result<Option<SessionToken>, ScopingError> {
-        let map = topology.ok_or(ScopingError::UnsafeScoping)?;
-        let range = partition_key_range_id
-            .and_then(|id| map.range(id))
-            .ok_or(ScopingError::UnsafeScoping)?;
-        if range.status != PartitionKeyRangeStatus::Online {
-            return Err(ScopingError::UnsafeScoping);
-        }
-        let parents = range.parents.as_deref().unwrap_or(&[]);
-        let mut selected = Vec::new();
-        for segment in token.as_str().split(',') {
-            let (id, value) = match segment.split_once(':') {
-                Some((id, value)) => (id.trim(), Some(value)),
-                None => (segment.trim(), None),
-            };
-            if id != range.id && !parents.iter().any(|parent| parent == id) {
-                continue;
-            }
-            let value = value.ok_or(ScopingError::UnsafeScoping)?.trim();
-            // The general parser tolerates repeated region fields; do not discard caller progress.
-            let mut regions = HashSet::new();
-            for progress in value.split('#').skip(2) {
-                let (region, _) = progress
-                    .split_once('=')
-                    .ok_or(ScopingError::UnsafeScoping)?;
-                if !regions.insert(
-                    region
-                        .parse::<u64>()
-                        .map_err(|_| ScopingError::UnsafeScoping)?,
-                ) {
-                    return Err(ScopingError::UnsafeScoping);
-                }
-            }
-            selected
-                .push(VectorSessionToken::parse(value).map_err(|_| ScopingError::UnsafeScoping)?);
-        }
+        Self::build_scoped_token(
+            GatewayProgress::Compound(token),
+            partition_key_range_id,
+            topology,
+        )
+    }
 
-        let Some((newest_index, _)) = selected
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, value)| value.topology_version())
-        else {
-            return Ok(None);
-        };
-        let mut merged = selected.swap_remove(newest_index);
-        let newest = merged.topology_version();
-        // Establish every region in the newest topology before dropping older-only regions.
-        for value in selected.iter().filter(|v| v.topology_version() == newest) {
-            merged.merge(value);
+    fn parse_caller_vector(value: &str) -> Result<VectorSessionToken, ScopingError> {
+        // The general parser tolerates repeated region fields; do not discard caller progress.
+        let mut regions = HashSet::new();
+        for progress in value.split('#').skip(2) {
+            let (region, _) = progress
+                .split_once('=')
+                .ok_or(ScopingError::UnsafeScoping)?;
+            if !regions.insert(
+                region
+                    .parse::<u64>()
+                    .map_err(|_| ScopingError::UnsafeScoping)?,
+            ) {
+                return Err(ScopingError::UnsafeScoping);
+            }
         }
-        for value in selected.iter().filter(|v| v.topology_version() != newest) {
-            merged.merge(value);
-        }
-        Ok(Some(SessionToken::new(format!("{}:{merged}", range.id))))
+        VectorSessionToken::parse(value).map_err(|_| ScopingError::UnsafeScoping)
     }
 
     fn build_scoped_token(
-        tokens: &HashMap<String, SessionTokenValue>,
-        target: &str,
-        sources: &[String],
+        progress: GatewayProgress<'_>,
+        partition_key_range_id: Option<&str>,
+        topology: Option<&ContainerRoutingMap>,
     ) -> Result<Option<SessionToken>, ScopingError> {
-        let mut kind = None;
-        for value in sources.iter().filter_map(|id| tokens.get(id)) {
-            let current = std::mem::discriminant(value);
-            if kind.is_some_and(|previous| previous != current) {
-                return Err(ScopingError::UnsafeScoping);
+        let range = topology
+            .and_then(|map| partition_key_range_id.and_then(|id| map.range(id)))
+            .filter(|range| range.status == PartitionKeyRangeStatus::Online)
+            .ok_or(ScopingError::NeedsTopology)?;
+        let sources = std::iter::once(&range.id).chain(range.parents.iter().flatten());
+        let mut selected = Vec::new();
+        match progress {
+            GatewayProgress::Compound(token) => {
+                for segment in token.as_str().split(',') {
+                    let (id, value) = match segment.split_once(':') {
+                        Some((id, value)) => (id.trim(), Some(value.trim())),
+                        None => (segment.trim(), None),
+                    };
+                    if sources.clone().any(|source| source == id) {
+                        let value = value.ok_or(ScopingError::UnsafeScoping)?;
+                        selected.push(Cow::Owned(Self::parse_caller_vector(value)?));
+                    }
+                }
             }
-            kind = Some(current);
+            GatewayProgress::Cached(tokens) => {
+                for value in sources.filter_map(|id| tokens.get(id)) {
+                    let SessionTokenValue::Vector(vector) = value else {
+                        return Err(ScopingError::UnsafeScoping);
+                    };
+                    selected.push(Cow::Borrowed(vector));
+                }
+            }
         }
-        Ok(Self::build_parent_token(tokens, target, sources))
+
+        // Establish every region in the newest topology before dropping older-only regions.
+        selected.sort_unstable_by_key(|v| v.topology_version());
+        let mut merged = selected.pop().ok_or(ScopingError::NeedsTopology)?;
+        for value in selected.iter().rev() {
+            merged.to_mut().merge(value);
+        }
+        Ok(Some(SessionToken::new(format!("{}:{merged}", range.id))))
     }
 
     /// Builds a composite session token string from the cached inner state.
@@ -258,7 +261,7 @@ impl SessionContainer {
         }
 
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let progress = guard.tokens.get(container.rid()).or_else(|| {
+        let pk_map = guard.tokens.get(container.rid()).or_else(|| {
             let np = index_path(container);
             guard
                 .name_to_rid
@@ -266,14 +269,6 @@ impl SessionContainer {
                 .and_then(|resolved_rid| guard.tokens.get(resolved_rid))
         })?;
 
-        Self::build_parent_token(progress, partition_key_range_id, parents)
-    }
-
-    fn build_parent_token(
-        pk_map: &HashMap<String, SessionTokenValue>,
-        partition_key_range_id: &str,
-        parents: &[String],
-    ) -> Option<SessionToken> {
         let mut merged: Option<SessionTokenValue> = None;
         for parent in parents {
             let Some(parent_token) = pk_map.get(parent) else {
@@ -306,21 +301,11 @@ impl SessionContainer {
         else {
             return Ok(None);
         };
-        let map = topology.ok_or(ScopingError::UnsafeScoping)?;
-        let range = partition_key_range_id
-            .and_then(|id| map.range(id))
-            .ok_or(ScopingError::UnsafeScoping)?;
-        if range.status != PartitionKeyRangeStatus::Online {
-            return Err(ScopingError::UnsafeScoping);
-        }
-        let mut sources = range.parents.clone().unwrap_or_default();
-        sources.push(range.id.clone());
-        let token = Self::build_scoped_token(tokens, &range.id, &sources)?;
-        // A retired range may be an unrecorded ancestor after multiple splits.
-        if token.is_none() && tokens.keys().any(|id| map.range(id).is_none()) {
-            return Err(ScopingError::UnknownProgress);
-        }
-        Ok(token)
+        Self::build_scoped_token(
+            GatewayProgress::Cached(tokens),
+            partition_key_range_id,
+            topology,
+        )
     }
 
     #[cfg(test)]
@@ -512,7 +497,7 @@ mod tests {
         }
         assert_eq!(
             SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
-            Ok(None)
+            Err(ScopingError::NeedsTopology)
         );
     }
 
@@ -634,7 +619,7 @@ mod tests {
         ] {
             assert_eq!(
                 SessionContainer::try_scope_explicit_token(&token, target, topology),
-                Err(ScopingError::UnsafeScoping)
+                Err(ScopingError::NeedsTopology)
             );
         }
         let unknown_lineage = topology(serde_json::json!([
@@ -653,7 +638,7 @@ mod tests {
         let token = SessionToken::new("0:1#100,1:1#200");
         assert_eq!(
             SessionContainer::try_scope_explicit_token(&token, Some("0"), Some(&offline)),
-            Err(ScopingError::UnsafeScoping)
+            Err(ScopingError::NeedsTopology)
         );
     }
 
@@ -765,28 +750,6 @@ mod tests {
         let sc = SessionContainer::new();
         let c = test_container("db1", "c1", "rid1");
         assert!(sc.resolve_session_token(&c).is_none());
-    }
-
-    #[test]
-    fn cached_progress_for_retired_parent_is_ambiguous_without_lineage() {
-        let sc = SessionContainer::new();
-        let c = test_container("db1", "c1", "rid1");
-        let split = topology(serde_json::json!([
-            {"id":"0","minInclusive":"","maxExclusive":"80"},
-            {"id":"2","minInclusive":"80","maxExclusive":"C0","parents":["1"]},
-            {"id":"3","minInclusive":"C0","maxExclusive":"FF","parents":["1"]}
-        ]));
-        sc.set_session_token(&c, "1:1#20");
-        assert_eq!(
-            sc.try_resolve_session_token_for_gateway(&c, Some("0"), Some(&split)),
-            Err(ScopingError::UnknownProgress)
-        );
-
-        sc.set_session_token(&c, "x:1#30");
-        assert_eq!(
-            sc.try_resolve_session_token_for_gateway(&c, Some("0"), Some(&split)),
-            Err(ScopingError::UnknownProgress)
-        );
     }
 
     #[test]
