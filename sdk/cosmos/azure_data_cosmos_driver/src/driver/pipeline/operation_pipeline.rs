@@ -209,31 +209,6 @@ struct SessionTopologyRefresh {
     deadline: Option<Instant>,
 }
 
-impl SessionTopologyRefresh {
-    fn response<'a>(
-        &self,
-        driver: &'a CosmosDriver,
-        operation: &'a CosmosOperation,
-        overrides: &'a OperationOverrides,
-        options: &'a OperationOptions,
-        capture: bool,
-    ) -> SessionResponse<'a> {
-        SessionResponse {
-            driver,
-            operation,
-            overrides,
-            options,
-            deadline: self.deadline,
-            capture,
-            original_compound: operation
-                .request_headers()
-                .session_token
-                .as_ref()
-                .filter(|token| explicit_session_token_needs_scoping(token)),
-        }
-    }
-}
-
 fn explicit_session_token_needs_scoping(token: &SessionToken) -> bool {
     token.as_str().contains(',')
 }
@@ -1215,13 +1190,6 @@ pub(crate) async fn execute_operation_pipeline(
 
         // ── STAGE 3: Build transport request ───────────────────────────
         let execution_context = compute_execution_context(&retry_state);
-        let response_session = session_topology_refresh.response(
-            driver,
-            operation,
-            &overrides,
-            operation_options,
-            session_token_capture_active,
-        );
 
         let mut transport_request = {
             let mut ctx = TransportRequestContext {
@@ -1264,8 +1232,6 @@ pub(crate) async fn execute_operation_pipeline(
         );
 
         apply_optional_request_headers(&mut transport_request, operation, options);
-
-        let replay_scope = response_session.replay_scope(&transport_request);
 
         tracing::trace!(
             method = ?transport_request.method,
@@ -1343,7 +1309,9 @@ pub(crate) async fn execute_operation_pipeline(
         // Abort, or a retry action. 409/412 map to Abort, and the Abort
         // variant does not carry headers — capturing after evaluation
         // would silently drop tokens from those responses.
-        response_session.process(replay_scope, &result).await;
+        if session_token_capture_active {
+            capture_response_session(driver, operation, operation_options, deadline, &result).await;
+        }
 
         let cold_capacity_failover =
             overrides.region_pin.is_none() && is_capacity_throttle(&result);
@@ -4021,98 +3989,10 @@ async fn capture_response_session(
         return;
     };
     if let Err(error) = driver
-        .capture_response_session_token(operation, Some(headers), None, options, deadline)
+        .capture_response_session_token(operation, headers, options, deadline)
         .await
     {
         tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");
-    }
-}
-
-struct SessionResponse<'a> {
-    driver: &'a CosmosDriver,
-    operation: &'a CosmosOperation,
-    overrides: &'a OperationOverrides,
-    options: &'a OperationOptions,
-    deadline: Option<Instant>,
-    capture: bool,
-    original_compound: Option<&'a SessionToken>,
-}
-
-impl SessionResponse<'_> {
-    fn replay_scope(&self, request: &TransportRequest) -> Option<PartitionKeyRangeId> {
-        self.original_compound?;
-        if !self.operation.is_read_only()
-            || !self.operation.is_idempotent()
-            || self.operation.is_patch_sub_operation()
-            || !self
-                .operation
-                .resource_type()
-                .is_partitioned(self.operation.operation_type())
-        {
-            return None;
-        }
-        // A concrete continuation replaces '*'. Replaying '*' would skip intervening writes.
-        if request.headers.get_optional_str(&HeaderName::from_static(
-            request_header_names::IF_NONE_MATCH,
-        )) == Some("*")
-            && request
-                .headers
-                .get_optional_str(&HeaderName::from_static(request_header_names::A_IM))
-                .is_some_and(|mode| !mode.is_empty())
-        {
-            return None;
-        }
-        let token = request.headers.get_optional_str(&HeaderName::from_static(
-            request_header_names::SESSION_TOKEN,
-        ))?;
-        let (range, _) = token.split_once(':')?;
-        Some(range.to_owned().into())
-    }
-
-    fn mismatch<'a>(
-        &self,
-        replay_scope: Option<PartitionKeyRangeId>,
-        result: &'a TransportResult,
-    ) -> Option<&'a str> {
-        let scoped = replay_scope?;
-        match &result.outcome {
-            TransportOutcome::Success { .. } => {}
-            TransportOutcome::HttpError { status, .. }
-                if status.is_not_found()
-                    && self.operation.resource_type() == ResourceType::Document
-                    && self.operation.operation_type() == OperationType::Read => {}
-            _ => return None,
-        }
-        let served = result.cosmos_headers()?.partition_key_range_id.as_deref()?;
-        (!served.trim().is_empty() && served != scoped.as_str()).then_some(served)
-    }
-
-    async fn process(&self, replay_scope: Option<PartitionKeyRangeId>, result: &TransportResult) {
-        let Some(headers) = result.cosmos_headers() else {
-            return;
-        };
-        let served = self.mismatch(replay_scope, result);
-        let capture = self.capture
-            && should_capture_session_token_from_status(
-                headers.substatus.as_ref(),
-                &result.outcome,
-            );
-        if !capture && served.is_none() {
-            return;
-        }
-        if let Err(error) = self
-            .driver
-            .capture_response_session_token(
-                self.operation,
-                capture.then_some(headers),
-                served.and(self.overrides.session_token_routing_map.as_ref()),
-                self.options,
-                self.deadline,
-            )
-            .await
-        {
-            tracing::warn!(status = %error.status(), "response session topology refresh failed; retaining the data response");
-        }
     }
 }
 
