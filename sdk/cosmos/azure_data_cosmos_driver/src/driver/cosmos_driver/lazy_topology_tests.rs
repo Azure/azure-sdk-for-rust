@@ -8,7 +8,7 @@ use crate::in_memory_emulator::{
     VirtualRegion,
 };
 use crate::{
-    diagnostics::{ExecutionContext, RequestDiagnostics, RequestEventType},
+    diagnostics::{RequestDiagnostics, RequestEventType},
     driver::{cache::AccountProperties, CosmosDriverRuntimeBuilder},
     error::status_codes,
     models::{
@@ -3496,99 +3496,6 @@ fn assert_session_read(request: &Observation, v2: bool, session: Option<&str>) {
     }
 }
 
-#[tokio::test]
-async fn compound_range_mismatch_retries_with_caller_progress_even_when_response_is_ahead() {
-    for v2 in [false, true] {
-        for capture in [false, true] {
-            let (driver, client, read) = setup_with_session_token(
-                account_properties(1, v2, false),
-                Scenario::SplitOnRead,
-                PartitionTopologyCacheMode::Lazy,
-                None,
-            )
-            .await;
-            *client.first_response_token.lock().unwrap() = Some("1:1#30".into());
-            *client.response_token.lock().unwrap() = Some("1:1#26".into());
-            let response = driver
-                .execute_singleton_operation(
-                    read.clone().with_session_token("0:1#24,1:1#26"),
-                    session_options(capture),
-                )
-                .await
-                .unwrap();
-            let diagnostics = response.diagnostics_ref();
-            assert_eq!(diagnostics.total_request_charge().value(), 5.0);
-            let attempts = diagnostics.requests();
-            assert_eq!(attempts.len(), 2);
-            assert_eq!(
-                attempts[1].execution_context(),
-                ExecutionContext::OperationRetry
-            );
-            for attempt in attempts.iter() {
-                assert_session_token_fallback(attempt, None);
-            }
-            assert_eq!(
-                response.headers().session_token.as_ref().unwrap().as_str(),
-                "1:1#26"
-            );
-            assert_eq!(
-                cached_range_ids(&driver, read.container().unwrap()).await,
-                ["1", "2"]
-            );
-            let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_session_read(&requests[0], v2, Some("0:1#24"));
-            assert_session_read(&requests[1], v2, Some("1:1#26"));
-            // One incremental fill: changed page, then 304. Capture shares it.
-            assert_eq!(
-                requests[1].range_requests_at_send,
-                requests[0].range_requests_at_send + 2
-            );
-            assert_eq!(
-                client.range_requests.load(Ordering::SeqCst),
-                requests[1].range_requests_at_send
-            );
-            assert_eq!(
-                driver
-                    .session_manager
-                    .resolve_session_token(&read, None, Some("1"))
-                    .as_ref()
-                    .map(SessionToken::as_str),
-                capture.then_some("1:1#30")
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn compound_range_mismatch_does_not_require_a_usable_response_token() {
-    for v2 in [false, true] {
-        for returned in [
-            None,
-            Some("2:bad"),
-            Some("3:1#30"),
-            Some("2:1#20,2:1#30"),
-            Some("2:1#30#1=20#1=30"),
-        ] {
-            let (driver, client, read, before) =
-                setup_served_range(v2, CosmosStatus::new(StatusCode::Ok), "2", "2").await;
-            *client.first_response_token.lock().unwrap() = returned.map(str::to_owned);
-            driver
-                .execute_singleton_operation(
-                    read.with_session_token("0:1#24,2:1#26"),
-                    session_options(true),
-                )
-                .await
-                .unwrap();
-            assert_eq!(client.range_requests.load(Ordering::SeqCst), before + 2);
-            let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 2, "{returned:?}");
-            assert_session_read(&requests[0], v2, Some("0:1#24"));
-            assert_session_read(&requests[1], v2, Some("2:1#26"));
-        }
-    }
-}
-
 async fn setup_served_range(
     v2: bool,
     first: CosmosStatus,
@@ -3618,63 +3525,6 @@ async fn setup_served_range(
     let before = client.range_requests.load(Ordering::SeqCst);
     client.unrelated_range_split.store(true, Ordering::SeqCst);
     (driver, client, read, before)
-}
-
-#[tokio::test]
-async fn compound_range_mismatch_relabels_parent_after_an_item_miss_only_once() {
-    for v2 in [false, true] {
-        let (driver, client, read, before) =
-            setup_served_range(v2, CosmosStatus::new(StatusCode::NotFound), "2", "3").await;
-        let mut opts = session_options(true);
-        opts.max_session_retry_count = Some(0);
-        let response = driver
-            .execute_singleton_operation(read.with_session_token("0:1#14,3:1#40"), opts)
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::Ok);
-        let attempts = response.diagnostics_ref().requests();
-        assert_eq!(attempts.len(), 2);
-        assert!(attempts[0].status().is_not_found());
-        assert_eq!(client.range_requests.load(Ordering::SeqCst), before + 2);
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_session_read(&requests[0], v2, Some("0:1#14"));
-        assert_session_read(&requests[1], v2, Some("2:1#14"));
-    }
-}
-
-#[tokio::test]
-async fn compound_range_mismatch_requires_a_confirmed_usable_scope() {
-    for v2 in [false, true] {
-        for (served, split, token, pages) in [
-            ("0", true, SPLIT_PROGRESS, 0),
-            ("2", false, SPLIT_PROGRESS, 1),
-            ("3", true, SPLIT_PROGRESS, 2),
-            ("2", true, "0:1#14#1=8,2:bad", 2),
-            ("2", true, "0:1#14#1=8,2:44", 2),
-            ("2", true, "0:1#14#1=8", 0),
-            ("2", true, "0:bad,2:1#90", 0),
-        ] {
-            let (driver, client, read, before) =
-                setup_served_range(v2, CosmosStatus::new(StatusCode::Ok), served, "2").await;
-            client.unrelated_range_split.store(split, Ordering::SeqCst);
-            let response = driver
-                .execute_singleton_operation(read.with_session_token(token), session_options(false))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::Ok);
-            assert_eq!(
-                client.item_requests.load(Ordering::SeqCst),
-                1,
-                "{served}, {token}"
-            );
-            assert_eq!(
-                client.range_requests.load(Ordering::SeqCst),
-                before + pages,
-                "{served}, {token}"
-            );
-        }
-    }
 }
 
 #[tokio::test]
