@@ -400,6 +400,13 @@ pub const CLIENT_USER_AGENT_PROPERTY_INVALID: CosmosStatus = CosmosStatus {
     sub_status: Some(SubStatusCode::new(20129)),
 };
 
+/// 400 / 20130 — a cross-partition `GROUP BY` exceeded its configured maximum
+/// number of retained unique groups.
+pub const CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED: CosmosStatus = CosmosStatus {
+    status_code: StatusCode::BadRequest,
+    sub_status: Some(SubStatusCode::new(20130)),
+};
+
 /// 500 / 20217 — a `DISTINCT` node was asked to forward a partition split,
 /// which would discard its deduplication state.
 pub const CLIENT_DISTINCT_CANNOT_FORWARD_SPLIT: CosmosStatus = CosmosStatus {

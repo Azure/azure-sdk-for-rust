@@ -506,6 +506,7 @@ impl SubStatusCode {
             20127 => Some("ClientPartitionKeyNumberNonFinite"),
             20128 => Some("ClientUserAgentSuffixInvalid"),
             20129 => Some("ClientUserAgentPropertyInvalid"),
+            20130 => Some("ClientBufferedQueryGroupLimitExceeded"),
             20150 => Some("ClientDuplicateFaultInjectionRuleId"),
             20153 => Some("ClientHttpClientConstructionFailed"),
             20154 => Some("ClientReqwestFeatureRequired"),
@@ -1057,6 +1058,11 @@ mod tests {
                 crate::error::status_codes::CLIENT_NON_STREAMING_ORDER_BY_WINDOW_TOO_LARGE,
                 "ClientNonStreamingOrderByWindowTooLarge",
             ),
+            (
+                20130,
+                crate::error::status_codes::CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED,
+                "ClientBufferedQueryGroupLimitExceeded",
+            ),
         ] {
             let status = CosmosStatus::new(StatusCode::BadRequest).with_sub_status(code);
             assert_eq!(status, expected);
@@ -1064,7 +1070,7 @@ mod tests {
         }
         assert_eq!(
             CosmosStatus::new(StatusCode::BadRequest)
-                .with_sub_status(20130)
+                .with_sub_status(20131)
                 .name(),
             None
         );

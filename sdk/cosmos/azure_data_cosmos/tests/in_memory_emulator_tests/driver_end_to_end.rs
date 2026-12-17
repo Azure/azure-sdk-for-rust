@@ -20,7 +20,9 @@ use azure_data_cosmos_driver::error::{
 use azure_data_cosmos_driver::models::{
     CosmosOperation, DatabaseReference, ItemReference, PartitionKey, ResponseBody,
 };
-use azure_data_cosmos_driver::options::{DriverOptions, OperationOptions, OperationOptionsBuilder};
+use azure_data_cosmos_driver::options::{
+    DriverOptions, OperationOptions, OperationOptionsBuilder, ReadConsistencyStrategy,
+};
 use azure_data_cosmos_driver::CosmosResponse;
 
 #[cfg(feature = "fault_injection")]
@@ -205,7 +207,10 @@ async fn create_and_read_item_through_driver() {
 
 #[tokio::test]
 #[cfg_attr(
-    test_category = "emulator_vnext",
+    any(
+        test_category = "emulator_vnext",
+        test_category = "emulator_vnext_gateway_v2"
+    ),
     ignore = "vnext emulator metadata-create response bodies differ under return-minimal options: https://github.com/Azure/azure-cosmos-db-emulator-docker/issues/384"
 )]
 async fn create_database_and_container_through_driver() {
@@ -496,33 +501,17 @@ async fn replace_item_through_driver() {
     backend.cleanup_real_database(&db_name).await;
 }
 
-fn assert_stale_session_read_error(error: &CosmosError, session_default: bool) {
-    if error.status() == CLIENT_READ_SESSION_NOT_AVAILABLE {
-        let source = error
-            .source()
-            .and_then(|source| source.downcast_ref::<CosmosError>())
-            .expect("a wrapped session failure must retain its original Cosmos error");
-        assert_eq!(source.status(), READ_SESSION_NOT_AVAILABLE, "{error:?}");
-    } else {
-        // A non-Session backend may ignore the token, but then the missing item
-        // must produce a plain 404, not a transport or routing failure.
-        assert!(
-            !session_default,
-            "expected a wrapped session failure: {error:?}"
-        );
-        assert_eq!(
-            error.status().status_code(),
-            azure_core::http::StatusCode::NotFound,
-            "{error:?}"
-        );
-        assert!(
-            error
-                .status()
-                .sub_status()
-                .is_none_or(|sub| sub.value() == 0),
-            "{error:?}"
-        );
-    }
+fn assert_stale_session_read_error(error: &CosmosError) {
+    assert_eq!(
+        error.status(),
+        CLIENT_READ_SESSION_NOT_AVAILABLE,
+        "expected a wrapped session failure: {error:?}"
+    );
+    let source = error
+        .source()
+        .and_then(|source| source.downcast_ref::<CosmosError>())
+        .expect("a wrapped session failure must retain its original Cosmos error");
+    assert_eq!(source.status(), READ_SESSION_NOT_AVAILABLE, "{error:?}");
 }
 
 #[test]
@@ -535,19 +524,7 @@ fn stale_session_assertion_accepts_wrappers_independently_of_account_default() {
                 .build(),
         )
         .build();
-    for session_default in [false, true] {
-        assert_stale_session_read_error(&error, session_default);
-    }
-}
-
-#[test]
-fn stale_session_assertion_accepts_only_plain_not_found_when_token_is_ignored() {
-    for status in [
-        CosmosStatus::new(azure_core::http::StatusCode::NotFound),
-        CosmosStatus::new(azure_core::http::StatusCode::NotFound).with_sub_status(0),
-    ] {
-        assert_stale_session_read_error(&CosmosError::builder().with_status(status).build(), false);
-    }
+    assert_stale_session_read_error(&error);
 }
 
 #[test]
@@ -564,7 +541,6 @@ fn stale_session_assertion_rejects_unrelated_failures() {
             std::panic::catch_unwind(|| {
                 assert_stale_session_read_error(
                     &CosmosError::builder().with_status(status).build(),
-                    false,
                 );
             })
             .is_err(),
@@ -575,12 +551,11 @@ fn stale_session_assertion_rejects_unrelated_failures() {
 
 #[test]
 #[should_panic(expected = "expected a wrapped session failure")]
-fn stale_session_assertion_rejects_plain_not_found_for_session_default() {
+fn stale_session_assertion_rejects_plain_not_found() {
     assert_stale_session_read_error(
         &CosmosError::builder()
             .with_status(CosmosStatus::new(azure_core::http::StatusCode::NotFound))
             .build(),
-        true,
     );
 }
 
@@ -658,8 +633,9 @@ async fn read_with_stale_session_token_returns_wrapped_503() {
         .to_string();
     let emu_stale_token = make_stale_session_token(&emu_seed_token);
 
-    // Disable session retries so the error propagates immediately.
+    // Exercise the token even on Strong accounts and surface the first session failure.
     let opts = OperationOptionsBuilder::new()
+        .with_read_consistency_strategy(ReadConsistencyStrategy::Session)
         .with_max_session_retry_count(0)
         .build();
 
@@ -678,7 +654,7 @@ async fn read_with_stale_session_token_returns_wrapped_503() {
         .await;
 
     let emu_err = emu_err.expect_err("Emulator should return an error for stale session read");
-    assert_stale_session_read_error(&emu_err, true);
+    assert_stale_session_read_error(&emu_err);
 
     // ── Real account (if available) ──────────────────────────────
     if let (Some(ref driver), Some(ref real_ctr)) = (&backend.real_driver, &real_container) {
@@ -714,10 +690,7 @@ async fn read_with_stale_session_token_returns_wrapped_503() {
             .await;
 
         let real_err = real_err.expect_err("Real should return an error for stale session read");
-        assert_stale_session_read_error(
-            &real_err,
-            DualBackend::real_account_uses_session_consistency(),
-        );
+        assert_stale_session_read_error(&real_err);
     }
 
     // Cleanup
@@ -1427,9 +1400,7 @@ async fn try_real_failover_comparison(
     use azure_data_cosmos_driver::driver::CosmosDriverRuntime;
     use azure_data_cosmos_driver::fault_injection::FaultInjectionRuleBuilder;
     use azure_data_cosmos_driver::models::{AccountReference, ConnectionString};
-    use azure_data_cosmos_driver::options::{
-        ConnectionPoolOptions, DriverOptionsBuilder, ServerCertificateValidation,
-    };
+    use azure_data_cosmos_driver::options::DriverOptionsBuilder;
     use std::sync::Arc;
 
     if std::env::var("AZURE_COSMOS_AUTH_MODE").is_ok_and(|value| value.eq_ignore_ascii_case("aad"))
@@ -1463,13 +1434,7 @@ async fn try_real_failover_comparison(
             .build(),
     );
 
-    let mut pool_builder = ConnectionPoolOptions::builder();
-    if conn_str.account_endpoint().contains("localhost") {
-        pool_builder = pool_builder.with_server_certificate_validation(
-            ServerCertificateValidation::RequiredUnlessEmulator,
-        );
-    }
-    let pool = pool_builder.build().ok()?;
+    let pool = super::external_connection_pool(conn_str.account_endpoint()).ok()?;
 
     let runtime = CosmosDriverRuntime::builder()
         .with_connection_pool(pool)

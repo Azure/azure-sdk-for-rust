@@ -17,6 +17,9 @@
 #include "test_common.h"
 #include <stddef.h>
 
+_Static_assert(COSMOS_OPERATION_KIND_DELETE_BY_PARTITION_KEY == 25,
+               "partition deletion appends an operation kind without changing existing values");
+
 _Static_assert(sizeof(((cosmos_operation_options_t *)0)->max_failover_retry_count) == 8,
                "ABI 0.3 carries the complete uint32 retry domain");
 #if UINTPTR_MAX == UINT64_MAX
@@ -38,7 +41,7 @@ static int test_options_default_is_all_unset(void)
        cosmos_operation_options_t opts = cosmos_operation_options_default();
        ASSERT(strcmp(cosmos_version(), AZURECOSMOSDRIVER_H_VERSION) == 0,
               "loaded library matches generated header");
-       ASSERT(strcmp(AZURECOSMOSDRIVER_H_VERSION, "0.3.0") == 0, "expected breaking ABI version");
+       ASSERT(strcmp(AZURECOSMOSDRIVER_H_VERSION, "0.4.0") == 0, "expected breaking ABI version");
        ASSERT(opts.throughput_bucket == -1 && opts.priority_level == 0, "throughput inherits");
        ASSERT(opts.max_throttle_retry_count == -1 &&
               opts.max_throttle_retry_wait_time_ms == -1, "throttling inherits");

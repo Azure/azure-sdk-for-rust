@@ -4,7 +4,10 @@
 // cspell:ignore sastoken refreshable
 
 use crate::{
-    common::recoverable::{RecoverableConnection, MAX_GENERATION_RETRIES},
+    common::{
+        recoverable::{RecoverableConnection, MAX_GENERATION_RETRIES},
+        SAS_TOKEN_TYPE,
+    },
     error::Result,
 };
 use async_lock::RwLock;
@@ -612,16 +615,31 @@ impl Authorizer {
                     }
                 };
 
-                // A credential that cannot renew this token (e.g. a pre-formed
-                // SAS) hands back the same expiry. Re-presenting it would not
-                // extend the link, so mark the path non-refreshable and leave
-                // the broker to enforce the real `se` rather than spinning.
+                // A credential that hands back the same expiry cannot extend the
+                // link with this token. For a pre-formed SAS the token is fixed for
+                // the life of the connection string, so mark the path
+                // non-refreshable and leave the broker to enforce the real `se`
+                // rather than spinning. For a JWT/Entra credential an unchanged
+                // expiry usually means the credential served its own cache (for
+                // example, `azure_identity`'s `TokenCache` returns the cached token
+                // until 300 s before expiry, inside this refresher's 360 s bias), so
+                // treat it as a failed refresh and retry on a later pass; the caller
+                // applies the retry backoff (#5813).
                 if new_token.expires_on <= previous_expiry {
-                    warn!(
-                        "Credential cannot refresh token for {url} (expiry did not advance past {previous_expiry}); \
-                         relying on broker-side expiry. This is expected for a pre-formed SAS token."
-                    );
-                    non_refreshable.insert(url.clone());
+                    if self.cbs_token_type == Some(SAS_TOKEN_TYPE) {
+                        warn!(
+                            "Credential cannot refresh token for {url} (expiry did not advance past {previous_expiry}); \
+                             relying on broker-side expiry. This is expected for a pre-formed SAS token."
+                        );
+                        non_refreshable.insert(url.clone());
+                    } else {
+                        warn!(
+                            path = %url,
+                            "Credential returned a token with an unchanged expiry for {url} (did not advance past {previous_expiry}); \
+                             will retry on a later pass."
+                        );
+                        refresh_failed = true;
+                    }
                     continue;
                 }
 
@@ -1171,7 +1189,7 @@ mod tests {
         let authorizer = Arc::new(Authorizer::new(
             Arc::downgrade(&connection),
             credential.clone(),
-            None,
+            Some(crate::common::SAS_TOKEN_TYPE),
         ));
         authorizer.disable_authorization().unwrap();
 
@@ -1204,6 +1222,98 @@ mod tests {
         let stored = authorizer.authorize_path(&connection, &path).await.unwrap();
         assert_eq!(stored.expires_on, credential.expires_on);
         assert_eq!(credential.calls.load(Ordering::SeqCst), calls);
+    }
+
+    // A JWT/Entra credential whose token cache lags behind the refresher's bias
+    // (for example `azure_identity`'s `TokenCache`, which serves the cached token
+    // until 300 s before expiry while the refresher refreshes at 360 s) hands
+    // back an unchanged expiry at the refresh point. The refresher must retry on
+    // a later pass rather than marking the path non-refreshable for the life of
+    // the client (#5813).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unchanged_token_for_jwt_credential_is_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct FixedExpiryCredential {
+            expires_on: OffsetDateTime,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl TokenCredential for FixedExpiryCredential {
+            async fn get_token(
+                &self,
+                _scopes: &[&str],
+                _options: Option<TokenRequestOptions<'_>>,
+            ) -> azure_core::Result<AccessToken> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(AccessToken::new(
+                    azure_core::credentials::Secret::new("mock_token"),
+                    self.expires_on,
+                ))
+            }
+        }
+
+        let credential = Arc::new(FixedExpiryCredential {
+            expires_on: OffsetDateTime::now_utc() + Duration::seconds(8),
+            calls: AtomicUsize::new(0),
+        });
+
+        let url = Url::parse("amqps://example.com").unwrap();
+        let connection = RecoverableConnection::new(
+            url.clone(),
+            None,
+            None,
+            Default::default(),
+            None,
+            credential.clone(),
+            Default::default(),
+            None,
+        );
+        connection.disable_connection().await.unwrap();
+
+        // The default JWT authorizer (`cbs_token_type: None`).
+        let authorizer = Arc::new(Authorizer::new(
+            Arc::downgrade(&connection),
+            credential.clone(),
+            None,
+        ));
+        authorizer.disable_authorization().unwrap();
+
+        // Refresh ~3s before the 8s expiry, so a refresh is attempted ~5s in.
+        authorizer
+            .set_token_refresh_times(TokenRefreshTimes {
+                before_expiration_refresh_time: Duration::seconds(3),
+                jitter_min: Duration::milliseconds(-500),
+                jitter_max: Duration::milliseconds(500),
+            })
+            .unwrap();
+
+        let path = Url::parse("amqps://example.com/cached").unwrap();
+        authorizer.authorize_path(&connection, &path).await.unwrap();
+        assert_eq!(credential.calls.load(Ordering::SeqCst), 1);
+
+        // Sleep past the refresh point and past one retry-backoff interval. The
+        // unchanged expiry must not stop the refresher: it keeps retrying while
+        // the credential cache holds the stale token.
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+
+        let calls = credential.calls.load(Ordering::SeqCst);
+        assert!(
+            calls >= 2,
+            "expected the unchanged token to be retried, but get_token was called only {calls} time(s)"
+        );
+
+        // The path stays refreshable: the cached token is unchanged and a later
+        // pass still considers the path due, so `get_token` is called again.
+        let before = credential.calls.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(35)).await;
+        let after = credential.calls.load(Ordering::SeqCst);
+        assert!(
+            after > before,
+            "expected the path to stay refreshable, but get_token was not called again ({before} -> {after})"
+        );
     }
 
     // Regression test for the self-deadlock described in

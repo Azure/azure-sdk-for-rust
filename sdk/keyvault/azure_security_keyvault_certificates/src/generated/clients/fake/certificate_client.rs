@@ -244,10 +244,10 @@ pub(crate) fn capture_certificate_client_update_issuer(
 }
 /// Fake server for [`CertificateClient`](crate::clients::CertificateClient).
 ///
-/// Implement the operations used by your test. Implement unused child server traits with an empty `impl`.
+/// Implement the operations and child server accessors used by your test.
 ///
 /// # Panics
-/// Default operation implementations call [`unimplemented!()`].
+/// Default operation and accessor implementations call [`unimplemented!()`].
 #[async_trait]
 pub trait CertificateServer: Send + Sync {
     /// Handles [`CertificateClient::backup_certificate()`](crate::clients::CertificateClient::backup_certificate).

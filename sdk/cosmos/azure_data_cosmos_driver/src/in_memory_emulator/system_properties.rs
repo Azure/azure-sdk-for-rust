@@ -64,7 +64,10 @@ pub(crate) fn database_to_json(meta: &super::store::DatabaseMetadata) -> serde_j
 }
 
 /// Returns a JSON representation of container metadata.
-pub(crate) fn container_to_json(meta: &super::store::ContainerMetadata) -> serde_json::Value {
+pub(crate) fn container_to_json(
+    meta: &super::store::ContainerMetadata,
+    config: &super::config::VirtualAccountConfig,
+) -> serde_json::Value {
     let pk_paths: Vec<&str> = meta
         .partition_key
         .paths()
@@ -103,9 +106,13 @@ pub(crate) fn container_to_json(meta: &super::store::ContainerMetadata) -> serde
         "_conflicts": "conflicts/"
     });
     if let Some(object) = body.as_object_mut() {
+        if config.continuous_backup_enabled {
+            object.insert("backupPolicy".into(), serde_json::json!({ "type": 1 }));
+        }
         for (name, value) in &meta.properties {
             if name != "id"
                 && name != "partitionKey"
+                && name != "backupPolicy"
                 && name != "conflictResolutionPolicy"
                 && !name.starts_with('_')
             {
@@ -248,7 +255,7 @@ pub(crate) fn account_properties_to_json(
         "readableLocations": readable,
         "writableLocations": writable,
         "enableMultipleWriteLocations": is_multi_write,
-        "continuousBackupEnabled": false,
+        "continuousBackupEnabled": config.continuous_backup_enabled,
         "enableNRegionSynchronousCommit": false,
         // Mirrors the real service contract for PPAF dynamic enablement. The
         // driver's background account-refresh loop polls this field; tests

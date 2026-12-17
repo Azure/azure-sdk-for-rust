@@ -16,7 +16,7 @@
 //!
 //! Inputs flow the other direction: callers hand the library a borrowed
 //! [`CosmosStringView`] (counted UTF-8). The library copies inputs before
-//! returning; outputs retain their existing NUL-terminated representation.
+//! returning. Borrowed outputs document their owner's lifetime.
 //!
 //! [`cosmos_version`]: crate::cosmos_version
 
@@ -24,9 +24,11 @@ use crate::error::CosmosErrorCode;
 use std::ffi::CString;
 use std::os::raw::c_char;
 
-/// Borrowed counted UTF-8 input, copied before the FFI call returns.
+/// Borrowed counted UTF-8 text.
 ///
 /// `len` counts bytes, not characters, and must not exceed `isize::MAX`.
+/// Inputs are copied before the FFI call returns. Outputs remain valid for the
+/// lifetime documented by their containing result.
 /// Nonempty data must occupy one readable allocation valid throughout the call.
 /// NULL/0 means unset for optional fields; non-NULL/0 means explicitly empty.
 /// Required fields reject NULL, except partition-key strings where NULL/0 is empty.

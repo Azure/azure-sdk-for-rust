@@ -157,7 +157,7 @@ if (!$SkipPackageAnalysis) {
   }
 
   # Ideally would want to install this with the others, but not replicate the conditions in which the tool is run.
-  if ($isNightlyToolchain) {
+  if ($isNightlyToolchain -and $publishablePackagesToAnalyze) {
     $cargoDocsRsVersionParams = Get-VersionParamsFromCgManifest cargo-docs-rs
     Invoke-LoggedCommand "cargo install cargo-docs-rs --locked $($cargoDocsRsVersionParams -join ' ')" -GroupOutput
   }
@@ -169,7 +169,7 @@ if (!$SkipPackageAnalysis) {
     Invoke-LoggedCommand "&$verifyDependenciesScript $packageManifestPath" -GroupOutput
     Invoke-LoggedCommand "&$verifyKeywordsScript $packageManifestPath" -GroupOutput
 
-    if ($isNightlyToolchain) {
+    if ($isNightlyToolchain -and (Test-CargoPackagePublishable $package)) {
       Invoke-LoggedCommand "cargo +$resolvedToolchain docs-rs --manifest-path $packageManifestPath" -GroupOutput
     }
 

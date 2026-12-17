@@ -21,8 +21,9 @@ exclude.workspace = true
 async-lock.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
-# Unreleased: transport retirement requires azure_core_amqp 1.2.0-beta.3.
-# Keep local core dependencies aligned for the types exchanged between crates.
+# Published core versions only. The local azure_core and azure_core_amqp sources
+# match the crates.io artifacts for these versions, so the published dependency
+# set resolves without waiting on a core release.
 azure_core = { path = "../../core/azure_core", version = "1.2.0-beta.2", default-features = false }
 # `default-features = false` so that the `default` feature below is what selects
 # the TLS stack, in the same shape as `azure_core` above. With the default

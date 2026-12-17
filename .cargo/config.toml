@@ -1,0 +1,7 @@
+# Defines the Azure SDK for Rust Azure Artifacts feed, which mirrors crates.io.
+#
+# This only defines the registry; crates still resolve from crates.io unless crates.io is replaced.
+# Microsoft developers should redirect crates.io to this registry by copying config.template.toml
+# to $CARGO_HOME/config.toml, which defaults to ~/.cargo/config.toml. See CONTRIBUTING.md for details.
+[registries]
+azure-sdk-for-rust-public = { index = "sparse+https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-rust-public/Cargo/index/" }

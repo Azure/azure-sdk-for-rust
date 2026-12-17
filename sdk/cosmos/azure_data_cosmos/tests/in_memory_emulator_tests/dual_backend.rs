@@ -25,8 +25,7 @@ use azure_data_cosmos_driver::{
         DatabaseReference, ItemReference, PartitionKey,
     },
     options::{
-        AvailabilityStrategy, ConnectionPoolOptions, DriverOptions, OperationOptions,
-        OperationOptionsBuilder, Region, ServerCertificateValidation,
+        AvailabilityStrategy, DriverOptions, OperationOptions, OperationOptionsBuilder, Region,
     },
     CosmosDriver,
 };
@@ -47,11 +46,6 @@ const AUTH_MODE_ENV_VAR: &str = "AZURE_COSMOS_AUTH_MODE";
 
 /// Environment variable controlling test mode.
 const TEST_MODE_ENV_VAR: &str = "AZURE_COSMOS_TEST_MODE";
-
-/// Environment variable exposing the real account's configured default
-/// consistency level (emitted by the test-resources deployment).
-/// This describes the default, not how a backend handles an explicit session token.
-const DEFAULT_CONSISTENCY_ENV_VAR: &str = "AZURE_COSMOS_DEFAULT_CONSISTENCY";
 
 /// Gateway URL used by the in-memory emulator.
 const EMULATOR_GATEWAY_URL: &str = "https://eastus.emulator.local";
@@ -101,13 +95,31 @@ impl DualBackend {
 
         let run_id = Uuid::new_v4().to_string()[..8].to_string();
 
+        let (real_driver, real_account, continuous_backup) = match resolve_real_account()
+            .await
+            .map_err(|e| format!("Failed to set up real account: {e}"))?
+        {
+            Some((driver, account)) => {
+                let continuous = driver
+                    .cached_continuous_backup_enabled_for_testing()
+                    .await
+                    .ok_or("Missing account discovery metadata for backup-mode parity")?;
+                (Some(driver), Some(account), continuous)
+            }
+            None => {
+                println!("  [dual-backend] Real account not configured — emulator-only mode");
+                (None, None, false)
+            }
+        };
+
         // ── Emulator ─────────────────────────────────────────────
         let config = VirtualAccountConfig::new(vec![VirtualRegion::new(
             "East US",
             Url::parse(EMULATOR_GATEWAY_URL).unwrap(),
         )])
         .unwrap()
-        .with_consistency(ConsistencyLevel::Session);
+        .with_consistency(ConsistencyLevel::Session)
+        .with_continuous_backup(continuous_backup);
 
         let emulator = Arc::new(InMemoryEmulatorHttpClient::new(config));
         let emulator_store = emulator.store();
@@ -120,18 +132,6 @@ impl DualBackend {
         let emulator_driver = emulator_runtime
             .create_driver(DriverOptions::builder(emulator_account.clone()).build())
             .await?;
-
-        // ── Real account (optional) ─────────────────────────────
-        let (real_driver, real_account) = match resolve_real_account().await {
-            Ok(Some((driver, account))) => (Some(driver), Some(account)),
-            Ok(None) => {
-                println!("  [dual-backend] Real account not configured — emulator-only mode");
-                (None, None)
-            }
-            Err(e) => {
-                return Err(format!("Failed to set up real account: {}", e).into());
-            }
-        };
 
         Ok(Self {
             emulator_driver,
@@ -146,19 +146,6 @@ impl DualBackend {
     /// Returns `true` when a real Cosmos DB account is available for comparison.
     pub fn has_real_backend(&self) -> bool {
         self.real_driver.is_some()
-    }
-
-    /// Whether the configured real account uses Session default consistency.
-    ///
-    /// A non-Session default does not guarantee that explicit session tokens
-    /// are ignored. Reads
-    /// [`DEFAULT_CONSISTENCY_ENV_VAR`], defaulting to `true` when unset (local
-    /// dev accounts and the Session CI legs are Session; the Eventual/Strong
-    /// legs set it explicitly).
-    pub fn real_account_uses_session_consistency() -> bool {
-        std::env::var(DEFAULT_CONSISTENCY_ENV_VAR)
-            .map(|v| v.eq_ignore_ascii_case("Session"))
-            .unwrap_or(true)
     }
 
     /// Generates a unique database name scoped to this run.
@@ -537,14 +524,7 @@ async fn resolve_real_account(
     let key = conn_str.account_key().secret().to_string();
     let account = AccountReference::with_account_key(endpoint, key);
 
-    let mut pool_builder = ConnectionPoolOptions::builder();
-    // If connecting to the local emulator, disable cert validation
-    if conn_str.account_endpoint().contains("localhost") {
-        pool_builder = pool_builder.with_server_certificate_validation(
-            ServerCertificateValidation::RequiredUnlessEmulator,
-        );
-    }
-    let pool = pool_builder.build()?;
+    let pool = super::external_connection_pool(conn_str.account_endpoint())?;
 
     let runtime = CosmosDriverRuntime::builder()
         .with_connection_pool(pool)

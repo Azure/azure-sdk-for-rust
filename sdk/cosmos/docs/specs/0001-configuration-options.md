@@ -480,7 +480,7 @@ pub struct QueryOptions {
 | Option | Type | Notes |
 | --- | --- | --- |
 | `operation` | `OperationOptions` | Layered group; `content_response_on_write` is ignored for queries. |
-| `max_buffered_query_window` | `u64` | Maximum global OFFSET plus effective take for client-buffered queries. Defaults to 1000; zero is valid. |
+| `max_buffered_query_window` | `u64` | Maximum global OFFSET plus effective take for window-gated buffered queries, and maximum unique groups retained by cross-partition GROUP BY. Defaults to 1000; zero is valid. |
 | `query_plan_mode` | `QueryPlanMode` | Per-query provider selection. Defaults to `LocalPreferred`; `GatewayOnly` bypasses local planning. |
 | `session_token` | `Option<SessionToken>` | Session token for session-consistent queries. Operation-only. |
 | `enable_scan_if_no_index` | `Option<bool>` | If the query can't be served by indexes because the relevant paths are not indexed, setting this permits the query engine to perform a full container scan. Operation-only. |
@@ -496,7 +496,9 @@ operation/account/runtime layering or reads environment variables.
 
 The SDK convenience setter
 `QueryOptions::with_max_buffered_query_window(u64)` sets the per-query field.
-A global TOP or LIMIT is always required for affected buffered shapes:
+Window-gated query shapes (including unordered DISTINCT, non-streaming
+ORDER BY, and buffered hybrid search) require a finite TOP or LIMIT. GROUP BY
+does not; it applies the setting as a runtime group-count cap:
 
 ```rust
 use azure_data_cosmos::options::{QueryOptions, QueryPlanMode};
@@ -507,13 +509,16 @@ let query_options = QueryOptions::default()
     .with_query_plan_mode(QueryPlanMode::GatewayOnly);
 ```
 
-Admission requires checked `OFFSET + min(TOP, LIMIT) <= max_buffered_query_window`,
-using whichever finite clause is present. Zero is valid; OFFSET still counts
-when take is zero. Missing bounds, arithmetic overflow, and excess windows fail
-with 400/20125, even at `u64::MAX`. The driver exports
+Admission for unordered DISTINCT and non-streaming ORDER BY requires checked
+`OFFSET + min(TOP, LIMIT) <= max_buffered_query_window`, using whichever finite
+clause is present. Zero is valid; OFFSET still counts when take is zero. Missing
+bounds, arithmetic overflow, and excess windows fail with 400/20125, even at
+`u64::MAX`. GROUP BY instead fails with 400/20130 before retaining a unique
+group beyond the configured maximum. The driver exports
 `DEFAULT_MAX_BUFFERED_QUERY_WINDOW = 1000`, reused internally by the SDK.
-There is no opt-out or C ABI option. This is a row-window admission policy,
-not a byte budget, and does not change service or continuation restrictions.
+There is no opt-out or C ABI option. The GROUP BY group-count limit is not a
+byte budget and does not limit documents scanned. Neither behavior changes
+service or continuation restrictions.
 
 ### 5.4 `TransactionalBatchOptions`
 

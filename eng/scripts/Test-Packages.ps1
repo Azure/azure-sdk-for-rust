@@ -129,36 +129,39 @@ foreach ($package in $packagesToTest) {
     }
   }
 
-  Write-Host "`n`nTesting package: '$($package.Name)'`n"
+  try {
+    Write-Host "`n`nTesting package: '$($package.Name)'`n"
 
-  $manifestPath = [System.IO.Path]::Combine($packageDirectory, 'Cargo.toml')
-  $buildCommand = (@('cargo', 'build', '--manifest-path', "'$manifestPath'") + $cargoFeatureArgs + @('--keep-going')) -join ' '
-  Invoke-LoggedCommand $buildCommand -GroupOutput
-  Write-Host "`n`n"
+    $manifestPath = [System.IO.Path]::Combine($packageDirectory, 'Cargo.toml')
+    $buildCommand = (@('cargo', 'build', '--manifest-path', "'$manifestPath'") + $cargoFeatureArgs + @('--keep-going')) -join ' '
+    Invoke-LoggedCommand $buildCommand -GroupOutput
+    Write-Host "`n`n"
 
-  $timestamp = Get-Date -Format "yyyyMMdd-HHmmss-fff"
+    $timestamp = Get-Date -Format "yyyyMMdd-HHmmss-fff"
 
-  $docTestOutput = ([System.IO.Path]::Combine($testResultsDir, "$($package.Name)-doctest-$timestamp.json"))
-  Invoke-CargoTest `
-    -TestParams "--doc" `
-    -PackageName $package.Name `
-    -ManifestPath $manifestPath `
-    -OutputFile $docTestOutput
+    $docTestOutput = ([System.IO.Path]::Combine($testResultsDir, "$($package.Name)-doctest-$timestamp.json"))
+    Invoke-CargoTest `
+      -TestParams "--doc" `
+      -PackageName $package.Name `
+      -ManifestPath $manifestPath `
+      -OutputFile $docTestOutput
 
-  $allTargetsOutput = ([System.IO.Path]::Combine($testResultsDir, "$($package.Name)-alltargets-$timestamp.json"))
-  Invoke-CargoTest `
-    -TestParams "--lib --bins --tests --examples" `
-    -PackageName $package.Name `
-    -ManifestPath $manifestPath `
-    -OutputFile $allTargetsOutput
+    $allTargetsOutput = ([System.IO.Path]::Combine($testResultsDir, "$($package.Name)-alltargets-$timestamp.json"))
+    Invoke-CargoTest `
+      -TestParams "--lib --bins --tests --examples" `
+      -PackageName $package.Name `
+      -ManifestPath $manifestPath `
+      -OutputFile $allTargetsOutput
 
-  $benchCommand = (@('cargo', 'test', '--benches', '--manifest-path', "'$manifestPath'") + $cargoFeatureArgs + @('--no-fail-fast')) -join ' '
-  Invoke-LoggedCommand $benchCommand -GroupOutput
-
-  $cleanupScript = ([System.IO.Path]::Combine($packageDirectory, 'Test-Cleanup.ps1'))
-  if (Test-Path $cleanupScript) {
-    Write-Host "`n`nRunning test cleanup script for package: '$($package.Name)'`n"
-    Invoke-LoggedCommand $cleanupScript -GroupOutput -DoNotExitOnFailedExitCode
-    # We ignore the exit code of the cleanup script.
+    $benchCommand = (@('cargo', 'test', '--benches', '--manifest-path', "'$manifestPath'") + $cargoFeatureArgs + @('--no-fail-fast')) -join ' '
+    Invoke-LoggedCommand $benchCommand -GroupOutput
+  }
+  finally {
+    $cleanupScript = ([System.IO.Path]::Combine($packageDirectory, 'Test-Cleanup.ps1'))
+    if (Test-Path $cleanupScript) {
+      Write-Host "`n`nRunning test cleanup script for package: '$($package.Name)'`n"
+      Invoke-LoggedCommand $cleanupScript -GroupOutput -DoNotExitOnFailedExitCode
+      # We ignore the exit code of the cleanup script.
+    }
   }
 }

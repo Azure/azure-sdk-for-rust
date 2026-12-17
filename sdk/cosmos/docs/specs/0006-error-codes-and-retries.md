@@ -11,6 +11,7 @@ This document describes the implemented retry behavior for the Azure Cosmos DB R
 | 400/20124 | `CLIENT_BUFFERED_QUERY_CONTINUATION_UNSUPPORTED` | Drain the cross-partition client-buffered query in-process rather than using continuation tokens. |
 | 400/20125 | `CLIENT_BUFFERED_QUERY_REQUIRES_FINITE_WINDOW` | Supply a finite global TOP/LIMIT and keep OFFSET plus effective take within per-query `max_buffered_query_window` (default 1000), or raise that finite maximum. Overflow is rejected. |
 | 400/20126 | `CLIENT_NON_STREAMING_ORDER_BY_WINDOW_TOO_LARGE` | Reduce the non-streaming candidate window or required storage. |
+| 400/20130 | `CLIENT_BUFFERED_QUERY_GROUP_LIMIT_EXCEEDED` | Raise per-query `max_buffered_query_window` or reduce the number of unique groups in the cross-partition GROUP BY. |
 
 The existing `CLIENT_NON_STREAMING_ORDER_BY_REQUIRES_FINITE_WINDOW` constant
 remains a compatibility alias. Both shapes report the symbolic name

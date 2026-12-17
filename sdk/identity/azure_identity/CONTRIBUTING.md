@@ -70,18 +70,14 @@ From the repository root, use the shared provisioning entry point, not the pre- 
 
 The [Bicep template](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/identity/test-resources.bicep) defaults `deployResources` to `false`.
 Enabling it creates two storage accounts, one user-assigned identity, one container registry, and one AKS cluster with a single node.
-The [post-provisioning script](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/identity/test-resources-post.ps1) builds and pushes the test app, creates an ACI instance, and deploys an AKS pod and public load balancer.
+The [post-provisioning script](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/identity/test-resources-post.ps1) builds and pushes the test app, creates an ACI instance, and deploys an AKS pod without a public Service.
 It uses the template's existing `IDENTITY_ACR_NAME` output to detect the effective deployment setting, whether passed through `AdditionalParameters` or `ArmTemplateParameters`.
 Disabled deployments skip post-provisioning; enabled deployments require complete resource outputs.
-Before publishing endpoints, the script waits for addresses, pod readiness, and successful authentication and storage access through each deployed app.
-Pod and IP address readiness use `ReadinessTimeoutSeconds` (180 seconds by default).
-Authentication and storage access use a separate `EndpointReadinessTimeoutSeconds` budget (900 seconds by default) to allow for identity and role propagation.
-Within that endpoint budget, the script checks TCP connectivity from the agent and unauthenticated HTTP reachability before testing authentication and storage access.
-A response such as HTTP 404 proves HTTP reachability, not successful authentication; the `/api` check must still return HTTP 200.
-TCP probes wait at most 5 seconds and HTTP reachability probes wait at most 10 seconds, both capped by the remaining endpoint budget.
-Each HTTP request waits at most 60 seconds or the remaining endpoint budget, whichever is shorter.
-Timeout errors retain the last HTTP error status and response body, when available.
-If AKS endpoint validation fails, the script collects pod logs, pod and service status, service endpoints, and recent pod and service events before cleaning up its temporary Kubernetes configuration.
+Pod and ACI IP readiness use `ReadinessTimeoutSeconds` (180 seconds by default).
+For ACI, the script checks TCP connectivity, HTTP reachability, and authentication and storage access within `EndpointReadinessTimeoutSeconds` (900 seconds by default).
+For AKS, `kubectl exec` runs curl inside the pod against the app's loopback endpoint, with a separate `AksEndpointReadinessTimeoutSeconds` budget (180 seconds by default).
+Both authentication and storage checks require HTTP 200 from `/api` before the script publishes the test configuration.
+If AKS provisioning or validation fails, the script collects pod status, logs, and recent events.
 These resources incur charges until removed.
 
 The identity weekly pipeline allows 120 minutes per test job, including provisioning, application setup, tests, and cleanup.
@@ -92,9 +88,12 @@ Cancellation diagnostics are best effort and cannot run after the agent terminat
 Azure Activity Log can still be inspected independently of the agent.
 
 Use the deployment outputs and post-provisioning output to set the environment variables in the shell running the tests.
-Endpoint variables are set in the provisioning PowerShell process and published as pipeline variables in CI.
+Test configuration variables are set in the provisioning PowerShell process and published as pipeline variables in CI.
 For another shell, including a parent shell that launched `pwsh`, use the printed PowerShell assignments or `sh` export commands.
-The script restores the caller's directory and removes its temporary manifest, Dockerfile, and Kubernetes configuration.
+The script restores the caller's directory and removes its temporary manifest and Dockerfile.
+The generated kubeconfig is stored outside the checkout, under the agent's temporary directory in CI or the OS temporary directory locally.
+The script deletes it on provisioning failure; CI deletes it after testing.
+Only the file path is published. Do not copy its contents into logs or artifacts.
 
 For ACI, set `IDENTITY_ACI_IP_USER_ASSIGNED`, `IDENTITY_STORAGE_NAME_USER_ASSIGNED`, and `IDENTITY_USER_ASSIGNED_IDENTITY_CLIENT_ID`:
 
@@ -103,7 +102,7 @@ AZURE_TEST_MODE=live cargo test -p azure_identity --all-features --lib \
   managed_identity_credential::tests::aci_user_assigned_live -- --exact
 ```
 
-For ordinary AKS workload identity, set `IDENTITY_AKS_IP` and `IDENTITY_STORAGE_NAME_USER_ASSIGNED`:
+For ordinary AKS workload identity, set `IDENTITY_AKS_POD_NAME`, `IDENTITY_AKS_KUBECONFIG` (the generated kubeconfig path), and `IDENTITY_STORAGE_NAME_USER_ASSIGNED`:
 
 ```sh
 AZURE_TEST_MODE=live cargo test -p azure_identity --all-features --lib \
@@ -168,35 +167,6 @@ This parsing check does not validate trust against a server; that requires the e
 Both tests read real CA material from `AZURE_KUBERNETES_CA_FILE` or `AZURE_KUBERNETES_CA_DATA`.
 Do not generate test CAs or copy CAs, projected tokens, or credentials into source files, images, or recordings.
 
-### GitHub Actions credential
-
-Provision the identity resources with GitHub OIDC trust for the repository and ref that will run the workflow:
-
-```powershell
-./eng/common/TestResources/New-TestResources.ps1 `
-    -ServiceDirectory identity `
-    -SubscriptionId "<subscription-id>" `
-    -ResourceGroupName "<resource-group>" `
-    -AdditionalParameters @{
-        deployResources = $true
-        githubRepository = 'Azure/azure-sdk-for-rust'
-        githubRef = 'refs/heads/main'
-    }
-```
-
-Use the deployment's `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` outputs to dispatch the [credential test workflow](https://github.com/Azure/azure-sdk-for-rust/blob/main/.github/workflows/github-actions-credential-test.yml):
-
-```sh
-gh workflow run github-actions-credential-test.yml --repo Azure/azure-sdk-for-rust \
-  --ref main -f tenant-id="<AZURE_TENANT_ID>" -f client-id="<AZURE_CLIENT_ID>" \
-  -f scope="https://management.azure.com/.default"
-```
-
-For a fork or another branch, update both the provisioning parameters and the workflow repository/ref.
-The workflow sets `AZURE_TEST_MODE=live` and `TEST_SCOPE`, then runs `cargo test --manifest-path sdk/identity/azure_identity/Cargo.toml --test github_actions_credential --all-features`.
-The `#[recorded::test(live)]` test requests a token using `GitHubActionsCredential`; it needs GitHub's runner-provided OIDC environment variables and cannot authenticate from a local shell.
-No recordings are created.
-
 ### Recording and playback
 
 There are currently no recorded identity tests or identity recording assets to publish.
@@ -223,7 +193,8 @@ Remove the dedicated test resource group after testing:
     -ResourceGroupName "<resource-group>"
 ```
 
-If reusing resources outside that group, separately remove the test pod, service, service account, Kubernetes role bindings, and identity binding.
+After a local run, delete the generated kubeconfig at `IDENTITY_AKS_KUBECONFIG`.
+If reusing resources outside that group, separately remove the test pod, service account, Kubernetes role bindings, and identity binding.
 Do not delete an identity's automatically created federated credential while other identity bindings still use it.
 
 ## Troubleshooting
@@ -231,7 +202,7 @@ Do not delete an identity's automatically created federated credential while oth
 - **Live test is ignored:** Set `AZURE_TEST_MODE=live` before compiling the tests; clean the package first if switching modes. Set the variables listed for that scenario before running it.
 - **CA/TLS test stays ignored in live mode:** These tests require separate manual setup and explicit `--ignored --exact` selection as described above.
 - **IMDS live test returns without authenticating:** Set `IDENTITY_IMDS_AVAILABLE=1` only on an Azure host with a configured system-assigned managed identity.
-- **Provisioning readiness times out:** Check the reported TCP, HTTP reachability, or authentication/storage phase, last HTTP error, AKS diagnostics, and identity role assignments. Endpoint validation allows 900 seconds by default; pod and IP readiness allow 180 seconds. The script does not publish an endpoint before its authentication/storage check succeeds.
+- **Provisioning readiness times out:** For ACI, check the reported TCP or HTTP phase. For AKS, check the `kubectl exec` output and pod diagnostics. In either case, check storage role assignments if the app reports an authorization failure.
 - **Weekly job times out during Azure deployment:** Check the deployment diagnostic step or Azure Activity Log for provider error codes and correlation IDs. Increasing endpoint readiness limits does not change the weekly job's 120-minute ceiling.
 - **Token proxy settings are missing:** Ordinary workload identity is insufficient; recreate the pod with the identity binding annotation after configuring the binding and Kubernetes authorization.
 - **CA or SNI failures:** Use the webhook-provided values inside the pod, and configure exactly one CA source. HTTP recordings cannot diagnose the live TLS handshake.

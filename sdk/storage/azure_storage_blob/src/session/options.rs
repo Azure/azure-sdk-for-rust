@@ -3,7 +3,7 @@
 
 //! Configuration for session token authentication.
 
-use crate::session::provider::SessionProvider;
+use crate::session::cache::SessionCache;
 use azure_core::fmt::SafeDebug;
 use std::sync::Arc;
 
@@ -35,12 +35,12 @@ pub struct SessionOptions {
     /// a custom domain, from which the account name cannot be derived.
     pub account_name: Option<String>,
 
-    /// A shared session provider.
+    /// A shared session cache.
     ///
-    /// Wrap [`ContainerSessionProvider::new`](crate::ContainerSessionProvider::new)
+    /// Wrap [`TokenCredentialSessionCache::new()`](crate::TokenCredentialSessionCache::new)
     /// in an [`Arc`] to reuse its session cache across clients. When unset, each
-    /// client uses its own provider.
-    pub session_provider: Option<Arc<dyn SessionProvider>>,
+    /// client uses its own cache.
+    pub session_cache: Option<Arc<dyn SessionCache>>,
 }
 
 impl SessionOptions {

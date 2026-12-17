@@ -27,16 +27,24 @@
 
 use std::sync::{Arc, Mutex};
 
-use azure_core::http::{headers::HeaderName, Method, Request, Url};
+use azure_core::{
+    credentials::Secret,
+    http::{headers::HeaderName, Method, Request, Url},
+};
+use azure_data_cosmos::{
+    options::{QueryOptions, QueryPlanMode, Region, RoutingStrategy},
+    AccountEndpoint, CosmosClientBuilder, CosmosRuntimeBuilder, FeedScope,
+};
 use azure_data_cosmos_driver::{
     in_memory_emulator::{
-        ConsistencyLevel, InMemoryEmulatorHttpClient, RequestObserver, VirtualAccountConfig,
-        VirtualRegion,
+        ConsistencyLevel, ContainerConfig, InMemoryEmulatorHttpClient, RequestObserver,
+        VirtualAccountConfig, VirtualRegion,
     },
     models::{AccountReference, ContainerReference, CosmosOperation, ItemReference, PartitionKey},
     options::{DriverOptions, OperationOptionsBuilder, ReadConsistencyStrategy},
     CosmosDriver,
 };
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 
 const EMULATOR_GATEWAY_URL: &str = "https://eastus.emulator.local";
@@ -633,5 +641,170 @@ async fn read_before_any_write_has_no_session_token() {
     assert_eq!(
         read.session_token, None,
         "a read against an empty session cache must not carry a token"
+    );
+}
+
+/// Query request kind, physical range header, and outgoing session token.
+type QueryRequest = (&'static str, Option<String>, Option<String>);
+
+#[derive(Debug, Default)]
+struct QueryObserver(Mutex<Vec<QueryRequest>>);
+
+impl QueryObserver {
+    fn take(&self) -> Vec<QueryRequest> {
+        let mut requests = std::mem::take(&mut *self.0.lock().unwrap());
+        requests.sort();
+        requests
+    }
+}
+
+impl RequestObserver for QueryObserver {
+    fn on_request(&self, request: &Request) {
+        let header = |name: &'static str| {
+            request
+                .headers()
+                .get_optional_str(&HeaderName::from_static(name))
+                .map(str::to_owned)
+        };
+        let kind = if header("x-ms-cosmos-is-query-plan-request").is_some() {
+            "plan"
+        } else if header("x-ms-documentdb-isquery").is_some() {
+            "data"
+        } else {
+            return;
+        };
+        self.0.lock().unwrap().push((
+            kind,
+            header("x-ms-documentdb-partitionkeyrangeid"),
+            header("x-ms-session-token"),
+        ));
+    }
+}
+
+/// Gateway queries send only the caller-token segment for each targeted physical range.
+#[tokio::test]
+async fn explicit_compound_token_is_scoped_per_gateway_query_range() {
+    const TOKEN: &str = "0:0#0#0=0,1:0#0#0=0";
+    let observer = Arc::new(QueryObserver::default());
+    let config = VirtualAccountConfig::new(vec![VirtualRegion::new(
+        "East US",
+        Url::parse(EMULATOR_GATEWAY_URL).unwrap(),
+    )])
+    .unwrap()
+    .with_consistency(ConsistencyLevel::Session);
+    let emulator =
+        Arc::new(InMemoryEmulatorHttpClient::new(config).with_request_observer(observer.clone()));
+    emulator.store().create_database("db");
+    emulator.store().create_container_with_config(
+        "db",
+        "coll",
+        serde_json::from_value(serde_json::json!({"paths": ["/pk"], "kind": "Hash", "version": 2}))
+            .unwrap(),
+        ContainerConfig::new()
+            .with_partition_count(2)
+            .build()
+            .unwrap(),
+    );
+    let client = CosmosClientBuilder::new()
+        .with_runtime(
+            CosmosRuntimeBuilder::from(emulator.runtime_builder())
+                .build()
+                .await
+                .unwrap(),
+        )
+        .build(
+            azure_data_cosmos::AccountReference::with_authentication_key(
+                EMULATOR_GATEWAY_URL.parse::<AccountEndpoint>().unwrap(),
+                Secret::new(EMULATOR_KEY),
+            ),
+            RoutingStrategy::ProximityTo(Region::EAST_US),
+        )
+        .await
+        .unwrap();
+    let container = client
+        .database_client("db")
+        .container_client("coll", None)
+        .await
+        .unwrap();
+    let created = container
+        .create_item(
+            "red",
+            "item-1",
+            TestItem {
+                id: "item-1".to_owned(),
+                pk: "red".to_owned(),
+                value: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let red_range = created
+        .headers()
+        .session_token()
+        .unwrap()
+        .as_str()
+        .split_once(':')
+        .unwrap()
+        .0
+        .to_owned();
+    let options = |gateway_plan: bool| {
+        let options = QueryOptions::default()
+            .with_session_token(TOKEN)
+            .with_operation_options(
+                OperationOptionsBuilder::new()
+                    .with_session_capturing_disabled(true)
+                    .build(),
+            );
+        if gateway_plan {
+            options.with_query_plan_mode(QueryPlanMode::GatewayOnly)
+        } else {
+            options
+        }
+    };
+
+    for gateway_plan in [false, true] {
+        observer.take();
+        let _: Vec<serde_json::Value> = container
+            .query_items(
+                "SELECT * FROM c",
+                FeedScope::full_container(),
+                Some(options(gateway_plan)),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let requests = observer.take();
+        // Query-plan requests stay token-free; each fan-out request carries only its range.
+        let data = |id: &str| ("data", Some(id.to_owned()), Some(format!("{id}:0#0#0=0")));
+        assert_eq!(
+            requests,
+            [data("0"), data("1")]
+                .into_iter()
+                .chain(gateway_plan.then_some(("plan", None, None)))
+                .collect::<Vec<_>>(),
+            "gateway_plan={gateway_plan}"
+        );
+    }
+
+    let _: Vec<serde_json::Value> = container
+        .query_items(
+            "SELECT * FROM c",
+            FeedScope::partition("red"),
+            Some(options(false)),
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let requests = observer.take();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].0, "data");
+    assert_eq!(
+        requests[0].2.as_deref(),
+        Some(format!("{red_range}:0#0#0=0").as_str())
     );
 }

@@ -46,7 +46,7 @@ function Get-OutputPackages($workspacePackages) {
   }
 }
 
-function Get-BaselineRevision($package) {
+function Get-BaselineVersion($package) {
   $prefix = "$($package.name)@"
   $currentVersion = [AzureEngSemanticVersion]::ParseVersionString($package.version)
   if (!$currentVersion) {
@@ -78,34 +78,18 @@ function Get-BaselineRevision($package) {
 
   $baselineVersion = if ($latestStableVersion) { $latestStableVersion } else { $latestVersion }
   if ($baselineVersion) {
-    return "$prefix$($baselineVersion.RawVersion)"
+    return $baselineVersion.RawVersion
   }
 
   return $null
 }
 
-$materializedBaselineCommits = @{}
-
-function Initialize-BaselineRevision($baselineRevision) {
-  $commit = Invoke-LoggedCommand "git rev-parse '$baselineRevision^{commit}'" -ExecutePath $RepoRoot
-  if ($materializedBaselineCommits.ContainsKey($commit)) {
-    return
-  }
-
-  $tempDirectory = if ($env:AGENT_TEMPDIRECTORY) { $env:AGENT_TEMPDIRECTORY } else { [System.IO.Path]::GetTempPath() }
-  $archivePath = [System.IO.Path]::Combine($tempDirectory, [System.IO.Path]::GetRandomFileName())
-  try {
-    # Sparse CI clones omit historical objects, which cargo-semver-checks cannot fetch from its local clone.
-    Invoke-LoggedCommand "git archive --format=tar --output='$archivePath' '$baselineRevision'" -ExecutePath $RepoRoot -GroupOutput
-    $materializedBaselineCommits[$commit] = $true
-  }
-  finally {
-    Remove-Item $archivePath -Force -ErrorAction SilentlyContinue
-  }
-}
-
 $packages = Get-CargoPackages
-$outputPackages = Get-OutputPackages $packages
+$outputPackages = @(Get-OutputPackages $packages | Where-Object { Test-CargoPackagePublishable $_ })
+if (!$outputPackages) {
+  Write-Host 'No publishable packages selected for SemVer comparison.'
+  return
+}
 
 $versionParams = @()
 if (!$IgnoreCgManifestVersion) {
@@ -121,10 +105,6 @@ $packageExemptions = @{
   azure_core_amqp = 'its fe2o3-amqp dependency does not compile with the resolved tokio-util version'
   azure_messaging_eventhubs = 'its fe2o3-amqp dependency does not compile with the resolved tokio-util version'
   azure_messaging_eventhubs_checkpointstore_blob = 'its fe2o3-amqp dependency does not compile with the resolved tokio-util version'
-
-  # cargo-semver-checks cannot process these packages because their baselines contain a symlink.
-  azure_security_keyvault_certificates = 'of https://github.com/Azure/azure-sdk-for-rust/issues/5143'
-  azure_security_keyvault_secrets = 'of https://github.com/Azure/azure-sdk-for-rust/issues/5143'
 }
 
 $finalExitCode = 0
@@ -137,14 +117,20 @@ foreach ($package in $outputPackages) {
   }
 
   $manifestPath = $package.manifest_path
-  $baselineRevision = Get-BaselineRevision $package
-  if (!$baselineRevision) {
+  $baselineVersion = Get-BaselineVersion $package
+  if (!$baselineVersion) {
     LogWarning "$currentPackageName has not been published yet and will be ignored"
     continue
   }
 
-  Initialize-BaselineRevision $baselineRevision
-  $output = Invoke-LoggedCommand "cargo +$resolvedToolchain semver-checks --manifest-path '$manifestPath' --baseline-rev '$baselineRevision'" -DoNotExitOnFailedExitCode -GroupOutput 2>&1
+  # Let Cargo authenticate and cache upstream releases before semver-checks reads the public index.
+  Invoke-LoggedCommand "cargo +$resolvedToolchain info '$currentPackageName@$baselineVersion' --registry crates-io" -DoNotExitOnFailedExitCode -GroupOutput
+  if ($LASTEXITCODE) {
+    $finalExitCode = $finalExitCode -bor $LASTEXITCODE
+    continue
+  }
+
+  $output = Invoke-LoggedCommand "cargo +$resolvedToolchain semver-checks --manifest-path '$manifestPath' --baseline-version '$baselineVersion'" -DoNotExitOnFailedExitCode -GroupOutput 2>&1
   if ($output -match 'error: no library targets found in package `(?<name>[\w_]+)`' -and $Matches['name'] -eq $currentPackageName) {
     LogWarning "$currentPackageName base version is a placeholder and will be ignored"
     continue

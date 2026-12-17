@@ -278,6 +278,7 @@ pub struct VirtualAccountConfig {
     topology: Arc<RwLock<AccountTopology>>,
     account_id: String,
     consistency: ConsistencyLevel,
+    pub(super) continuous_backup_enabled: bool,
     replication: ReplicationConfig,
     replication_overrides: HashMap<(String, String), ReplicationConfig>,
     ru_model: RequestUnitChargingModel,
@@ -348,6 +349,7 @@ impl VirtualAccountConfig {
             })),
             account_id: "emulator-account".to_owned(),
             consistency: ConsistencyLevel::Session,
+            continuous_backup_enabled: false,
             replication: ReplicationConfig::default(),
             replication_overrides: HashMap::new(),
             ru_model: RequestUnitChargingModel::default(),
@@ -396,6 +398,13 @@ impl VirtualAccountConfig {
     /// Sets the default consistency level.
     pub fn with_consistency(mut self, level: ConsistencyLevel) -> Self {
         self.consistency = level;
+        self
+    }
+
+    /// Sets whether account and container metadata report continuous backup.
+    /// The default is periodic backup, which omits `backupPolicy` from containers.
+    pub fn with_continuous_backup(mut self, enabled: bool) -> Self {
+        self.continuous_backup_enabled = enabled;
         self
     }
 

@@ -7,6 +7,7 @@ use crate::generated::models::{
     KeyVaultPrivateEndpointConnectionsClientBeginDeleteOperationStatus,
     KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions,
     KeyVaultPrivateEndpointConnectionsClientGetOptions,
+    KeyVaultPrivateEndpointConnectionsClientGetResult,
     KeyVaultPrivateEndpointConnectionsClientListByResourceOptions,
     KeyVaultPrivateEndpointConnectionsClientPutOptions, PrivateEndpointConnection,
     PrivateEndpointConnectionListResult,
@@ -31,7 +32,7 @@ pub struct KeyVaultPrivateEndpointConnectionsClient {
 }
 
 impl KeyVaultPrivateEndpointConnectionsClient {
-    /// Returns the Url associated with this client.
+    /// Returns the [`Url`] associated with this client.
     pub fn endpoint(&self) -> &Url {
         &self.endpoint
     }
@@ -124,7 +125,7 @@ impl KeyVaultPrivateEndpointConnectionsClient {
         vault_name: &str,
         private_endpoint_connection_name: &str,
         options: Option<KeyVaultPrivateEndpointConnectionsClientGetOptions<'_>>,
-    ) -> Result<Response<PrivateEndpointConnection>> {
+    ) -> Result<KeyVaultPrivateEndpointConnectionsClientGetResult> {
         if private_endpoint_connection_name.is_empty() {
             return Err(azure_core::Error::with_message(
                 azure_core::error::ErrorKind::Other,
@@ -184,7 +185,11 @@ impl KeyVaultPrivateEndpointConnectionsClient {
                 }),
             )
             .await?;
-        Ok(rsp.into())
+        Ok(match u16::from(rsp.status()) {
+            204 => KeyVaultPrivateEndpointConnectionsClientGetResult::NoContent(rsp.into()),
+            200 => KeyVaultPrivateEndpointConnectionsClientGetResult::Ok(rsp.into()),
+            _ => unreachable!("pipeline accepted a success status not described by the operation"),
+        })
     }
 
     /// The List operation gets information about the private endpoint connections associated with the vault.

@@ -85,10 +85,14 @@ $deployments = @(Invoke-IdentityAzDiagnostic -Label 'Deployment state' -Argument
   'deployment', 'group', 'list', '--resource-group', $group.name,
   '--query', '[].{name:name,state:properties.provisioningState,time:properties.timestamp,correlationId:properties.correlationId,errorCode:properties.error.code,message:properties.error.message}'
 ))
-Write-IdentityDiagnosticRecords -Label 'deployments' -Records $deployments
+if ($deployments.Count) {
+  Write-IdentityDiagnosticRecords -Label 'deployments' -Records $deployments
+} else {
+  Write-Host 'No ARM deployment records returned. The deployment wrapper may remove completed records while retaining the resources.'
+}
 foreach ($deployment in $deployments) {
   $operations = @(Invoke-IdentityAzDiagnostic -Label "Operations for $($deployment.name)" -Arguments @(
-    'deployment', 'operation', 'group', 'list', '--resource-group', $group.name, '--name', $deployment.name,
+    'deployment', 'operation', 'list', '--resource-group', $group.name, '--name', $deployment.name,
     '--query', '[?properties.provisioningState!=`Succeeded`].{time:properties.timestamp,state:properties.provisioningState,resource:properties.targetResource.id,message:properties.statusMessage}'
   ))
   Write-IdentityDiagnosticRecords -Label 'incomplete deployment operations' -Records $operations
@@ -97,7 +101,7 @@ Write-IdentityActivityFailures -ResourceGroup $group.name
 
 $clusters = @(Invoke-IdentityAzDiagnostic -Label 'AKS provisioning state' -Arguments @(
   'aks', 'list', '--resource-group', $group.name,
-  '--query', '[].{name:name,state:provisioningState,nodeResourceGroup:nodeResourceGroup,pools:agentPoolProfiles[].{name:name,state:provisioningState}}'
+  '--query', '[].{name:name,state:provisioningState,location:location,version:currentKubernetesVersion,nodeResourceGroup:nodeResourceGroup,network:networkProfile,pools:agentPoolProfiles[].{name:name,state:provisioningState}}'
 ))
 Write-IdentityDiagnosticRecords -Label 'AKS clusters' -Records $clusters
 foreach ($cluster in $clusters) {

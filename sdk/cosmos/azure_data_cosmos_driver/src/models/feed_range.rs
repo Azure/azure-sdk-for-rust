@@ -206,16 +206,45 @@ impl FeedRange {
     }
 
     /// Returns `true` if this feed range is entirely contained within `other`.
+    ///
+    /// A point range (`min_inclusive == max_exclusive`) is contained in an interval
+    /// when `min_inclusive <= point < max_exclusive`, and in a point only when equal.
     pub fn is_subset_of(&self, other: &FeedRange) -> bool {
-        other.min_inclusive() <= self.min_inclusive()
-            && other.max_exclusive() >= self.max_exclusive()
+        match (self.is_point(), other.is_point()) {
+            (true, _) => other.contains_epk(self.min_inclusive()),
+            (false, true) => false,
+            (false, false) => {
+                other.min_inclusive() <= self.min_inclusive()
+                    && other.max_exclusive() >= self.max_exclusive()
+            }
+        }
     }
 
     /// Returns `true` if this feed range and `other` share any portion of the EPK space.
     ///
-    /// Two feed ranges overlap when one starts before the other ends and vice versa.
+    /// Two intervals overlap when one starts before the other ends and vice versa.
+    /// A point range overlaps another range when that range contains the point.
     pub fn overlaps(&self, other: &FeedRange) -> bool {
-        self.min_inclusive() < other.max_exclusive() && other.min_inclusive() < self.max_exclusive()
+        match (self.is_point(), other.is_point()) {
+            (true, _) => other.contains_epk(self.min_inclusive()),
+            (false, true) => self.contains_epk(other.min_inclusive()),
+            (false, false) => {
+                self.min_inclusive() < other.max_exclusive()
+                    && other.min_inclusive() < self.max_exclusive()
+            }
+        }
+    }
+
+    fn is_point(&self) -> bool {
+        self.min_inclusive() == self.max_exclusive()
+    }
+
+    fn contains_epk(&self, epk: &EffectivePartitionKey) -> bool {
+        if self.is_point() {
+            self.min_inclusive() == epk
+        } else {
+            self.min_inclusive() <= epk && epk < self.max_exclusive()
+        }
     }
 
     fn to_json(&self) -> FeedRangeJson {
@@ -251,6 +280,24 @@ impl FeedRange {
             max_exclusive: max,
         }))
     }
+}
+
+/// Computes explicit EPK bounds for a partition key without retaining its logical identity.
+///
+/// A complete key yields a point; a MultiHash prefix covers all keys with that prefix.
+/// Unlike [`FeedRange::for_partition`], the result is an explicit range with no
+/// logical-partition semantics.
+///
+/// # Errors
+///
+/// Returns an error if the key is empty, exceeds the number of paths, or is a prefix
+/// for a non-MultiHash definition.
+pub fn partition_key_bounds(
+    partition_key: &PartitionKey,
+    definition: &PartitionKeyDefinition,
+) -> crate::error::Result<FeedRange> {
+    let bounds = EffectivePartitionKey::compute_range(partition_key.values(), definition)?;
+    FeedRange::new(bounds.start, bounds.end)
 }
 
 impl TryFrom<&PartitionKeyRange> for FeedRange {
@@ -344,6 +391,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partition_bounds_reject_non_multihash_prefix() {
+        let definition = PartitionKeyDefinition::from(("/tenant", "/user"))
+            .with_kind(crate::models::PartitionKeyKind::Hash);
+        let error = partition_key_bounds(&"tenant".into(), &definition).unwrap_err();
+        assert_eq!(
+            error.status(),
+            crate::error::status_codes::CLIENT_NON_MULTIHASH_PARTITION_KEY_ARITY_MISMATCH
+        );
+    }
+
+    #[test]
     fn full_range() {
         let full = FeedRange::full();
         assert_eq!(full.min_inclusive().to_hex(), "");
@@ -414,6 +472,28 @@ mod tests {
         )?;
         assert!(!a.overlaps(&b));
         assert!(!b.overlaps(&a));
+        Ok(())
+    }
+
+    #[test]
+    fn point_ranges_use_half_open_containment() -> crate::error::Result<()> {
+        let range = |min: &str, max: &str| -> crate::error::Result<FeedRange> {
+            FeedRange::new(
+                EffectivePartitionKey::try_from(min)?,
+                EffectivePartitionKey::try_from(max)?,
+            )
+        };
+        for (a, b, subset, overlap) in [
+            (range("10", "10")?, range("10", "10")?, true, true),
+            (range("10", "10")?, range("20", "20")?, false, false),
+            (range("10", "10")?, range("10", "20")?, true, true),
+            (range("20", "20")?, range("10", "20")?, false, false),
+            (range("10", "20")?, range("10", "10")?, false, true),
+            (range("10", "20")?, range("20", "20")?, false, false),
+        ] {
+            assert_eq!(a.is_subset_of(&b), subset, "{a:?} subset of {b:?}");
+            assert_eq!(a.overlaps(&b), overlap, "{a:?} overlaps {b:?}");
+        }
         Ok(())
     }
 

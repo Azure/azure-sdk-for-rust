@@ -34,6 +34,8 @@ pub(crate) struct AccountConfig {
     write_mode: WriteModeConfig,
     consistency: ConsistencyConfig,
     #[serde(default)]
+    continuous_backup_enabled: bool,
+    #[serde(default)]
     per_partition_failover: bool,
     #[serde(default)]
     throttling: bool,
@@ -283,6 +285,7 @@ impl EmulatorConfig {
             .with_account_id(self.account.id.clone())
             .with_write_mode(self.account.write_mode.into())
             .with_consistency(self.account.consistency.into())
+            .with_continuous_backup(self.account.continuous_backup_enabled)
             .with_replication_config(replication)
             .with_throttling_enabled(self.account.throttling)
             .with_per_partition_failover(self.account.per_partition_failover);

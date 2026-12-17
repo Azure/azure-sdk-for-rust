@@ -82,11 +82,14 @@ authoritative for exported names, layouts, and numeric values.
 The additive cursor records preserve existing ABI layouts, signatures,
 discriminants, and ownership contracts. Their `struct_size_bytes`/`abi_version`
 prefix is validated before accessing the rest of the caller-declared allocation.
-The current record version is 1. Unknown versions, insufficient sizes, invalid
+`cosmos_cursor_request_init` sets the feed cursor open request version to 2.
+Open rejects version 1 (opaque feed-range handles) before reading nested pointers.
+The read-many request and cursor completion remain at version 1.
+Unknown versions, insufficient sizes, invalid
 integer selectors, and unsupported nonzero extensions fail explicitly; reserved
 fields are zero.
 
-The open record embeds the frozen legacy request plus change-feed selectors.
+The open record embeds the operation request with value-based feed ranges plus change-feed selectors.
 Queries, read feeds, and change feed are accepted; writes, batches, and other
 singleton operations are rejected before planning. Common input and status
 contracts follow the native ABI, including the borrowed diagnostics handle in
