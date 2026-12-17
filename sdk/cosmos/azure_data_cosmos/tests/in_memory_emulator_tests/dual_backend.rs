@@ -316,6 +316,10 @@ impl DualBackend {
                                 && matches!(
                                     status.sub_status(),
                                     Some(COLLECTION_CREATE_IN_PROGRESS | OWNER_RESOURCE_NOT_FOUND)
+                                ))
+                            || (status.status_code() == StatusCode::Unauthorized
+                                && e.to_string().contains(
+                                    "The MAC signature found in the HTTP request is not the same as the computed signature",
                                 ));
                         if !(propagating || connection_failure(&e))
                             || Instant::now() + backoff >= deadline
@@ -516,16 +520,12 @@ mod tests {
             .store()
             .create_container("db", "coll", "/pk".into());
         let account_fault = connection_fault(FaultOperationType::MetadataReadDatabaseAccount);
-        let propagating = |id, region, code| {
+        let read_fault = |id, region, response: CustomResponseBuilder| {
             Arc::new(
                 FaultInjectionRuleBuilder::new(
                     id,
                     FaultInjectionResultBuilder::new()
-                        .with_custom_response(
-                            CustomResponseBuilder::new(StatusCode::NotFound)
-                                .with_sub_status(code)
-                                .build(),
-                        )
+                        .with_custom_response(response.build())
                         .build(),
                 )
                 .with_condition(
@@ -538,21 +538,40 @@ mod tests {
                 .build(),
             )
         };
-        let owner = propagating(
+        let owner = read_fault(
             "east-owner",
             Region::EAST_US_2,
-            OWNER_RESOURCE_NOT_FOUND.value(),
+            CustomResponseBuilder::new(StatusCode::NotFound)
+                .with_sub_status(OWNER_RESOURCE_NOT_FOUND.value()),
         );
-        let satellite = propagating(
+        let satellite = read_fault(
             "west-provisioning",
             Region::WEST_US_3,
-            COLLECTION_CREATE_IN_PROGRESS.value(),
+            CustomResponseBuilder::new(StatusCode::NotFound)
+                .with_sub_status(COLLECTION_CREATE_IN_PROGRESS.value()),
         );
+        let mismatch = read_fault(
+            "west-mac-mismatch",
+            Region::WEST_US_3,
+            CustomResponseBuilder::new(StatusCode::Unauthorized).with_body(
+                r#"{"message":"The MAC signature found in the HTTP request is not the same as the computed signature."}"#,
+            ),
+        );
+        mismatch.disable();
+        let unauthorized = read_fault(
+            "west-unauthorized",
+            Region::WEST_US_3,
+            CustomResponseBuilder::new(StatusCode::Unauthorized)
+                .with_body(r#"{"message":"Missing MAC signature"}"#),
+        );
+        unauthorized.disable();
         let runtime = emulator
             .runtime_builder_with_fault_rules(vec![
                 account_fault.clone(),
                 owner.clone(),
                 satellite.clone(),
+                mismatch.clone(),
+                unauthorized.clone(),
             ])
             .build()
             .await?;
@@ -570,10 +589,22 @@ mod tests {
             )
             .await?;
         let started = Instant::now();
-        DualBackend::wait_for_sentinel_readable_from_all_regions(&driver, seed).await?;
+        DualBackend::wait_for_sentinel_readable_from_all_regions(&driver, seed.clone()).await?;
         assert_eq!(owner.hit_count(), 1);
         assert_eq!(satellite.hit_count(), 1);
         assert!(started.elapsed() >= Duration::from_millis(500));
+
+        mismatch.enable();
+        let started = Instant::now();
+        DualBackend::wait_for_sentinel_readable_from_all_regions(&driver, seed.clone()).await?;
+        assert_eq!(mismatch.hit_count(), 1);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+
+        unauthorized.enable();
+        let error = DualBackend::wait_for_sentinel_readable_from_all_regions(&driver, seed)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Missing MAC signature"));
         Ok(())
     }
 }
