@@ -578,7 +578,7 @@ fn start_initial_download_task_channel(
     sender: UnboundedSender<Result<(usize, Bytes), Error>>,
 ) -> SpawnedTask {
     get_async_runtime().spawn(Box::pin(async move {
-        _ = body_to_channel(
+        _ = response_to_channel(
             initial_response,
             destination_offset,
             validation_strategy,
@@ -614,7 +614,7 @@ fn start_download_task_channel<Behavior: PartitionedDownloadBehavior + Send + Sy
             .await
         {
             Ok(response) => {
-                body_to_channel(response, destination_offset, validation_strategy, sender).await
+                response_to_channel(response, destination_offset, validation_strategy, sender).await
             }
             Err(err) => sender
                 .send(Err(err))
@@ -628,20 +628,20 @@ fn start_download_task_channel<Behavior: PartitionedDownloadBehavior + Send + Sy
 /// to calculate the offset for each individual Bytes message.
 /// When receiving an error from `body`, sends that error through the channel and terminates.
 /// Immediately returns on error sending a message through the channel.
-async fn body_to_channel(
+async fn response_to_channel(
     response: AsyncRawResponse,
-    mut destination_offset: usize,
+    destination_offset: usize,
     content_validation: ValidationStrategy,
-    mut sender: UnboundedSender<Result<(usize, Bytes), Error>>,
+    sender: UnboundedSender<Result<(usize, Bytes), Error>>,
 ) -> std::result::Result<(), Error> {
-    const CHANNEL_BATCH_LEN: usize = 8;
-    let mut batch_counter = BatchCounter::<CHANNEL_BATCH_LEN>::new();
-    let mut content: PinnedStream = match content_validation {
-        ValidationStrategy::None => Box::pin(response.into_body()),
+    match content_validation {
+        ValidationStrategy::None => {
+            content_stream_to_channel(response.into_body(), destination_offset, sender).await
+        }
         ValidationStrategy::Crc64Header => {
             let (_, headers, mut body) = response.deconstruct();
             let expected_crc = base64::decode(headers.get_str(&RESPONSE_CONTENT_CRC64)?)?;
-            Box::pin(try_stream! {
+            let checksum_validating_stream = Box::pin(try_stream! {
                 let mut digest = Digest::new(CrcAlgorithm::Crc64Nvme);
                 while let Some(chunk) = body.try_next().await? {
                     digest.update(&chunk);
@@ -653,7 +653,8 @@ async fn body_to_channel(
                         "Checksum mismatch validating data",
                     ))?;
                 }
-            })
+            });
+            content_stream_to_channel(checksum_validating_stream, destination_offset, sender).await
         }
         ValidationStrategy::StructuredMessage => {
             let (_, headers, body) = response.deconstruct();
@@ -666,7 +667,7 @@ async fn body_to_channel(
                 Box::pin(content_validation::structured_message::decode::decode(
                     body.map_err(core_to_std).into_async_read(),
                 ));
-            Box::pin(try_stream! {
+            let decoded_stream = Box::pin(try_stream! {
                 let mut read = 0;
                 while let Some(chunk) = decode_stream.try_next().await? {
                     read += chunk.len();
@@ -678,9 +679,22 @@ async fn body_to_channel(
                         "Structured content length mismatch. Expected {structured_content_length} bytes, got {read}.",
                     ))?;
                 }
-            })
+            });
+            content_stream_to_channel(decoded_stream, destination_offset, sender).await
         }
-    };
+    }
+}
+
+async fn content_stream_to_channel<S>(
+    mut content: S,
+    mut destination_offset: usize,
+    mut sender: UnboundedSender<Result<(usize, Bytes), Error>>,
+) -> Result<(), Error>
+where
+    S: Stream<Item = Result<Bytes, Error>> + Unpin,
+{
+    const CHANNEL_BATCH_LEN: usize = 8;
+    let mut batch_counter = BatchCounter::<CHANNEL_BATCH_LEN>::new();
     while let Some(result) = content.next().await {
         match result {
             Ok(bytes) => {
