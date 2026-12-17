@@ -534,8 +534,9 @@ async fn download_response_into(
             read
         }
         ValidationStrategy::StructuredMessage => {
-            if headers.get_str(&RESPONSE_STRUCTURED_BODY)? != STRUCTURED_BODY_TYPE {
-                todo!("return error for unexpected structured body type")
+            let structured_body_type = headers.get_str(&RESPONSE_STRUCTURED_BODY)?;
+            if structured_body_type != STRUCTURED_BODY_TYPE {
+                return Err(unsupported_structured_body_type(structured_body_type));
             }
             let structured_content_length = headers.get_as::<usize, _>(&RESPONSE_STRUCTURED_LEN)?;
             let mut decode_stream = pin!(content_validation::structured_message::decode::decode(
@@ -656,8 +657,9 @@ async fn body_to_channel(
         }
         ValidationStrategy::StructuredMessage => {
             let (_, headers, body) = response.deconstruct();
-            if headers.get_str(&RESPONSE_STRUCTURED_BODY)? != STRUCTURED_BODY_TYPE {
-                todo!("return error for unexpected structured body type")
+            let structured_body_type = headers.get_str(&RESPONSE_STRUCTURED_BODY)?;
+            if structured_body_type != STRUCTURED_BODY_TYPE {
+                return Err(unsupported_structured_body_type(structured_body_type));
             }
             let structured_content_length = headers.get_as::<usize, _>(&RESPONSE_STRUCTURED_LEN)?;
             let mut decode_stream =
@@ -824,6 +826,13 @@ fn core_to_std(error: azure_core::Error) -> std::io::Error {
         ErrorKind::Other => IoErrorKind::Other,
     };
     std::io::Error::new(kind, error)
+}
+
+fn unsupported_structured_body_type(body_type: &str) -> Error {
+    Error::with_message(
+        ErrorKind::Other,
+        format!("Unsupported structured body type {body_type}."),
+    )
 }
 
 trait DownloadRangeFuture: Future + Send {}
