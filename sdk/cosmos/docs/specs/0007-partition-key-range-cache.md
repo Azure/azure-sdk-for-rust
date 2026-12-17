@@ -513,7 +513,10 @@ An accepted response token ID neither listed nor marked gone in an initialized m
 schedules a background incremental refresh. Concurrent responses for the same
 snapshot share one fill without waiting. Forced lookups can join it; ordinary reads
 can use the published map. A stale observation cannot replace a newer snapshot,
-and inspecting a response never populates a cold lazy map.
+and inspecting a response never populates a cold lazy map. After a successful
+refresh that still leaves a reported range unknown, a one-second cooldown for that
+container and range suppresses repeated response-triggered repairs. Failed refreshes
+and required lookups are not suppressed; invalidation clears the cooldown.
 
 The cache owns an abort handle for each pending fill. Invalidating a container
 aborts that fill; dropping the cache aborts all remaining fills. The external

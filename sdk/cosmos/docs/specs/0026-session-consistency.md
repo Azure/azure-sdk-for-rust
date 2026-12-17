@@ -276,11 +276,14 @@ hedged requests:
   the entire merge without triggering a refresh or retry. Caller segments may
   repeat range IDs, but not region fields within a vector. Whitespace around
   caller IDs and values is ignored. Cached values are already parsed (§5).
-- **Fallback:** both paths omit unsafe or missing progress and record
-  `compound_session_token_fallback`. The legacy label `session_downgraded_to_eventual`
-  does not change consistency or read strategy. Omitted progress is not enforced.
-  Pipeline attempts re-evaluate the original token; transport retries within an
-  attempt keep the same token, consistency, and fallback decision.
+- **Fallback:** both paths omit unsafe progress and record
+  `compound_session_token_fallback`. If all progress IDs are known but none is in
+  the target lineage, the token is omitted without a fallback diagnostic. Unknown
+  ranges may trigger a topology refresh; unresolved progress falls back. The legacy
+  label `session_downgraded_to_eventual` does not change consistency or read strategy.
+  Omitted progress is not enforced. Pipeline attempts re-evaluate the original token;
+  transport retries within an attempt keep the same token, consistency, and fallback
+  decision.
 - **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
   or updates the automatic session cache. That option still controls response capture.
 

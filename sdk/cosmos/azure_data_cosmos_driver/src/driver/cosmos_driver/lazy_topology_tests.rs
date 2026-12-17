@@ -1280,22 +1280,42 @@ async fn automatic_preparation_formats_only_target_lineage_progress() {
 #[tokio::test]
 async fn both_gateways_scope_cached_and_caller_progress_identically() {
     for v2 in [false, true] {
-        for (token, expected, refreshes) in [
-            ("0:100,1:200", None, 0),
-            ("0:5,2:1#100", None, 0),
-            ("2:5,", None, 0),
-            ("3:1#10,", None, 1),
-            ("4:1#10,", None, 1),
-            ("3:5,0:1#18,2:1#4,2:1#20", Some("2:1#20"), 0),
+        for (
+            token,
+            expected,
+            caller_refreshes,
+            cached_refreshes,
+            caller_fallback,
+            cached_fallback,
+        ) in [
+            ("0:100,1:200", None, 0, 0, true, true),
+            ("0:5,2:1#100", None, 0, 0, true, true),
+            ("2:5,", None, 0, 0, true, true),
+            ("3:1#10,", None, 1, 0, true, false),
+            ("4:1#10,", None, 1, 0, true, false),
+            (
+                "3:5,0:1#18,2:1#4,2:1#20",
+                Some("2:1#20"),
+                0,
+                0,
+                false,
+                false,
+            ),
             (
                 "0:1#18#1=8,0:1#20#2=9,2:1#15#1=13,3:bad",
                 Some("2:1#20#1=13#2=9"),
                 0,
+                0,
+                false,
+                false,
             ),
             (
                 "0:1#100#7=9#6=99,1:2#12#8=6,2:2#11#7=1",
                 Some("2:2#12#7=9#8=6"),
                 0,
+                0,
+                false,
+                false,
             ),
         ] {
             let (driver, client, read) = setup_with_session_token(
@@ -1309,7 +1329,14 @@ async fn both_gateways_scope_cached_and_caller_progress_identically() {
                 .resolve_all_partition_key_ranges(read.container().unwrap(), false)
                 .await
                 .unwrap();
-            for operation in [read.clone().with_session_token(token), read] {
+            for (operation, refreshes, fallback_expected) in [
+                (
+                    read.clone().with_session_token(token),
+                    caller_refreshes,
+                    caller_fallback,
+                ),
+                (read, cached_refreshes, cached_fallback),
+            ] {
                 let before = client.range_requests.load(Ordering::SeqCst);
                 let response = driver
                     .execute_singleton_operation(operation, session_options(true))
@@ -1317,9 +1344,7 @@ async fn both_gateways_scope_cached_and_caller_progress_identically() {
                     .unwrap();
                 assert_session_token_fallback(
                     &response.diagnostics_ref().requests()[0],
-                    expected
-                        .is_none()
-                        .then_some("session_downgraded_to_eventual"),
+                    fallback_expected.then_some("session_downgraded_to_eventual"),
                 );
                 let requests = client.requests.lock().unwrap();
                 let request = requests.last().unwrap();
@@ -2265,12 +2290,12 @@ async fn explicit_compound_token_that_cannot_be_scoped_keeps_session_without_a_t
 }
 
 #[tokio::test]
-async fn no_caller_progress_for_target_uses_the_same_fallback_on_both_gateways() {
+async fn no_target_progress_falls_back_only_while_a_range_is_unknown() {
     for v2 in [false, true] {
         for retired_parent in [false, true] {
             for token in [
                 "1:1#20,2:1#30",
-                "garbage,1:1#20,2:1#30",
+                "unknown:1#20,1:1#20,2:1#30",
                 " 1 : 1#20 , 2 : 1#30 ",
             ] {
                 let scenario = if retired_parent {
@@ -2295,15 +2320,25 @@ async fn no_caller_progress_for_target_uses_the_same_fallback_on_both_gateways()
                     .execute_singleton_operation(read.with_session_token(token), request_options)
                     .await
                     .unwrap();
-                assert_eq!(client.range_requests.load(Ordering::SeqCst), fetches + 1);
+                let refresh_expected = token.contains("unknown:");
+                assert_eq!(
+                    client.range_requests.load(Ordering::SeqCst),
+                    fetches + usize::from(refresh_expected)
+                );
                 let attempts = response.diagnostics_ref().requests();
                 assert_eq!(attempts.len(), 1);
-                assert_session_token_fallback(&attempts[0], Some("session_downgraded_to_eventual"));
+                assert_session_token_fallback(
+                    &attempts[0],
+                    refresh_expected.then_some("session_downgraded_to_eventual"),
+                );
                 let requests = client.requests.lock().unwrap();
                 assert_eq!(requests.len(), 1);
                 assert_eq!(requests[0].thin, v2);
                 assert_eq!(requests[0].session, None);
-                assert_eq!(requests[0].range_requests_at_send, fetches + 1);
+                assert_eq!(
+                    requests[0].range_requests_at_send,
+                    fetches + usize::from(refresh_expected)
+                );
                 if v2 {
                     assert_eq!(requests[0].read_consistency_strategy, Some(0x02));
                 } else {
@@ -2355,6 +2390,39 @@ async fn unknown_caller_range_without_target_progress_refreshes_once_on_both_gat
             );
         }
     }
+}
+
+#[tokio::test]
+async fn session_retry_reuses_warm_topology_and_fetches_when_cold() {
+    let (driver, client, read) = setup(
+        account_properties(1, false, false),
+        Scenario::NoTargetProgress,
+    )
+    .await;
+    let container = read.container().unwrap();
+
+    driver
+        .load_session_token_routing_map(container, options(false), None, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let cold_fetches = client.range_requests.load(Ordering::SeqCst);
+    assert!(cold_fetches > 0);
+
+    driver
+        .load_session_token_routing_map(container, options(false), None, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.range_requests.load(Ordering::SeqCst), cold_fetches);
+
+    driver.pk_range_cache.invalidate(container).await;
+    driver
+        .load_session_token_routing_map(container, options(false), None, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(client.range_requests.load(Ordering::SeqCst) > cold_fetches);
 }
 
 #[tokio::test]
@@ -2460,14 +2528,11 @@ async fn batch_on_untouched_range_keeps_session_after_read_on_sibling() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::Ok);
-        assert_session_token_fallback(
-            &response.diagnostics_ref().requests()[0],
-            Some("session_downgraded_to_eventual"),
-        );
+        assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_default_session(&requests[1], v2, None);
-        assert_eq!(requests[1].range_requests_at_send, fetches + 1);
+        assert_eq!(requests[1].range_requests_at_send, fetches);
     }
 }
 
@@ -2606,10 +2671,7 @@ async fn gateway_v2_emulator_batch_on_untouched_range_keeps_session() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::Ok);
-    assert_session_token_fallback(
-        &response.diagnostics_ref().requests()[0],
-        Some("session_downgraded_to_eventual"),
-    );
+    assert_session_token_fallback(&response.diagnostics_ref().requests()[0], None);
     let frames = transport.batch_frames.lock().unwrap();
     assert_eq!(frames.len(), 1);
     assert!(!frames[0]

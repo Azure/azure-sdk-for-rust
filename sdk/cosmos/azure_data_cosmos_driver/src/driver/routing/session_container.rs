@@ -23,9 +23,12 @@ use azure_core::fmt::SafeDebug;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScopingError {
     NeedsTopology,
+    /// The map lists every progress range, and none is in the target's lineage.
+    NoTargetProgress,
     UnsafeScoping,
 }
 
+#[derive(Clone, Copy)]
 enum GatewayProgress<'a> {
     Compound(&'a SessionToken),
     Cached(&'a HashMap<String, SessionTokenValue>),
@@ -109,8 +112,9 @@ impl SessionContainer {
         partition_key_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
     ) -> Result<Option<SessionToken>, ScopingError> {
-        let range = topology
-            .and_then(|map| partition_key_range_id.and_then(|id| map.range(id)))
+        let map = topology.ok_or(ScopingError::NeedsTopology)?;
+        let range = partition_key_range_id
+            .and_then(|id| map.range(id))
             .filter(|range| range.status == PartitionKeyRangeStatus::Online)
             .ok_or(ScopingError::NeedsTopology)?;
         let sources = std::iter::once(&range.id).chain(range.parents.iter().flatten());
@@ -140,7 +144,21 @@ impl SessionContainer {
 
         // Establish every region in the newest topology before dropping older-only regions.
         selected.sort_unstable_by_key(|v| v.topology_version());
-        let mut merged = selected.pop().ok_or(ScopingError::NeedsTopology)?;
+        let Some(mut merged) = selected.pop() else {
+            // Only an ID the map doesn't list could be a child of the target that a refresh reveals.
+            let known = |id: &str| map.range(id).is_some() || map.is_gone(id);
+            let all_known = match progress {
+                GatewayProgress::Compound(token) => token.as_str().split(',').all(|segment| {
+                    known(segment.split_once(':').map_or(segment, |(id, _)| id).trim())
+                }),
+                GatewayProgress::Cached(tokens) => tokens.keys().all(|id| known(id)),
+            };
+            return Err(if all_known {
+                ScopingError::NoTargetProgress
+            } else {
+                ScopingError::NeedsTopology
+            });
+        };
         for value in selected.iter().rev() {
             merged.to_mut().merge(value);
         }
@@ -498,8 +516,29 @@ mod tests {
         }
         assert_eq!(
             SessionContainer::try_scope_explicit_token(&token, Some("2"), Some(&map)),
-            Err(ScopingError::NeedsTopology)
+            Err(ScopingError::NoTargetProgress)
         );
+        // An ID the map doesn't list may be the target's unseen child, so refresh instead.
+        for (original, expected) in [
+            ("0:1#100,1:1#20", ScopingError::NoTargetProgress),
+            ("0:1#100,9:1#20", ScopingError::NeedsTopology),
+        ] {
+            assert_eq!(
+                SessionContainer::try_scope_explicit_token(
+                    &SessionToken::new(original),
+                    Some("2"),
+                    Some(&map),
+                ),
+                Err(expected.clone())
+            );
+            let cache = SessionContainer::new();
+            let container = test_container("db", "coll", "rid");
+            cache.set_session_token(&container, original);
+            assert_eq!(
+                cache.try_resolve_session_token_for_gateway(&container, Some("2"), Some(&map)),
+                Err(expected)
+            );
+        }
     }
 
     #[test]

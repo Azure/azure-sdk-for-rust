@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use futures::{
@@ -82,11 +82,14 @@ type RoutingMapLookup = crate::error::Result<Option<Arc<ContainerRoutingMap>>>;
 type RoutingMapRefresh = crate::error::Result<Option<RoutingMapSnapshot>>;
 type SharedFill = Shared<BoxFuture<'static, RoutingMapRefresh>>;
 
+const RESPONSE_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+
 struct PendingRoutingMap {
     result: SharedFill,
     abort: AbortHandle,
     finished: Arc<AtomicBool>,
     response_map: Option<Weak<ContainerRoutingMap>>,
+    response_ranges: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl std::fmt::Debug for PendingRoutingMap {
@@ -121,6 +124,18 @@ fn is_caller_timeout(error: &crate::error::CosmosError) -> bool {
         == Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT)
 }
 
+fn response_refresh_is_cooled_down(
+    expirations: &mut HashMap<(ContainerReference, String), Instant>,
+    container: &ContainerReference,
+    unknown_ranges: &[String],
+    now: Instant,
+) -> bool {
+    expirations.retain(|_, cooldown_until| *cooldown_until > now);
+    unknown_ranges
+        .iter()
+        .all(|id| expirations.contains_key(&(container.clone(), id.clone())))
+}
+
 fn incomplete_refresh_error() -> crate::error::CosmosError {
     crate::error::CosmosError::builder()
         .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
@@ -142,6 +157,7 @@ pub(crate) struct PartitionKeyRangeCache {
     /// needed for the `x-ms-expected-rid` header on pkrange changefeed calls.
     cache: Arc<AsyncCache<ContainerReference, CachedRoutingMap>>,
     pending: Mutex<HashMap<ContainerReference, PendingRoutingMap>>,
+    response_refresh_expirations: Arc<Mutex<HashMap<(ContainerReference, String), Instant>>>,
 }
 
 impl PartitionKeyRangeCache {
@@ -150,6 +166,7 @@ impl PartitionKeyRangeCache {
         Self {
             cache: Arc::new(AsyncCache::new()),
             pending: Mutex::new(HashMap::new()),
+            response_refresh_expirations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -200,6 +217,7 @@ impl PartitionKeyRangeCache {
         &self,
         container: &ContainerReference,
         observed: &Arc<ContainerRoutingMap>,
+        unknown_ranges: &[String],
         fetch_pk_ranges: F,
     ) where
         F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
@@ -207,6 +225,9 @@ impl PartitionKeyRangeCache {
             + Send
             + 'static,
     {
+        if unknown_ranges.is_empty() {
+            return;
+        }
         self.cache
             .with_entry(container, |entry| {
                 let mut pending = self.pending_fills();
@@ -217,13 +238,38 @@ impl PartitionKeyRangeCache {
                 ) {
                     return;
                 }
-                if pending.get(container).is_some_and(|fill| {
+                if pending
+                    .get(container)
+                    .is_some_and(PendingRoutingMap::is_finished)
+                {
+                    pending.remove(container);
+                }
+                if response_refresh_is_cooled_down(
+                    &mut self.response_refresh_expirations(),
+                    container,
+                    unknown_ranges,
+                    Instant::now(),
+                ) {
+                    return;
+                }
+                if let Some(fill) = pending.get(container).filter(|fill| {
                     !fill.is_finished()
                         && fill
                             .response_map
                             .as_ref()
                             .is_none_or(|map| Weak::ptr_eq(map, &Arc::downgrade(observed)))
                 }) {
+                    if let Some(response_ranges) = &fill.response_ranges {
+                        response_ranges
+                            .lock()
+                            .unwrap_or_else(|error| {
+                                tracing::error!(
+                                    "partition key range response refresh ranges mutex poisoned"
+                                );
+                                error.into_inner()
+                            })
+                            .extend(unknown_ranges.iter().cloned());
+                    }
                     return;
                 }
                 let previous = pending.remove(container).filter(|fill| !fill.is_finished());
@@ -233,6 +279,7 @@ impl PartitionKeyRangeCache {
                     Some(Arc::clone(observed)),
                     fetch_pk_ranges,
                     previous,
+                    Some(Arc::new(Mutex::new(unknown_ranges.to_vec()))),
                 );
                 pending.insert(container.clone(), fill);
             })
@@ -246,6 +293,17 @@ impl PartitionKeyRangeCache {
             tracing::error!("partition key range fills mutex poisoned");
             error.into_inner()
         })
+    }
+
+    fn response_refresh_expirations(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(ContainerReference, String), Instant>> {
+        self.response_refresh_expirations
+            .lock()
+            .unwrap_or_else(|error| {
+                tracing::error!("partition key range response refresh cooldown mutex poisoned");
+                error.into_inner()
+            })
     }
 
     /// Observe the scheduled repair in tests without starting a new lookup.
@@ -320,8 +378,14 @@ impl PartitionKeyRangeCache {
                 if let Some(fill) = fill {
                     fill.result.clone()
                 } else {
-                    let fill =
-                        self.start_fill(container, force_refresh, None, fetch_pk_ranges, None);
+                    let fill = self.start_fill(
+                        container,
+                        force_refresh,
+                        None,
+                        fetch_pk_ranges,
+                        None,
+                        None,
+                    );
                     let result = fill.result.clone();
                     pending.insert(container.clone(), fill);
                     break result;
@@ -346,6 +410,7 @@ impl PartitionKeyRangeCache {
         observed: Option<Arc<ContainerRoutingMap>>,
         fetch_pk_ranges: F,
         previous: Option<PendingRoutingMap>,
+        response_ranges: Option<Arc<Mutex<Vec<String>>>>,
     ) -> PendingRoutingMap
     where
         F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
@@ -355,6 +420,8 @@ impl PartitionKeyRangeCache {
     {
         let response_map = observed.as_ref().map(Arc::downgrade);
         let cache = Arc::clone(&self.cache);
+        let response_refresh_expirations = Arc::clone(&self.response_refresh_expirations);
+        let response_ranges_for_worker = response_ranges.clone();
         let container = container.clone();
         let (sender, receiver) = oneshot::channel();
         let (abort, registration) = AbortHandle::new_pair();
@@ -373,6 +440,51 @@ impl PartitionKeyRangeCache {
                 fetch_pk_ranges,
             )
             .await;
+            if let (Some(response_ranges), Ok(Some(snapshot))) =
+                (response_ranges_for_worker, &result)
+            {
+                if snapshot.refresh_error.is_none() {
+                    cache
+                        .with_entry(&container, |entry| {
+                            if !matches!(
+                                entry.try_get().as_deref(),
+                                Some(Ok(current)) if Arc::ptr_eq(&current.map, &snapshot.map)
+                            ) {
+                                return;
+                            }
+                            let response_ranges = response_ranges
+                                .lock()
+                                .unwrap_or_else(|error| {
+                                    tracing::error!(
+                                        "partition key range response refresh ranges mutex poisoned"
+                                    );
+                                    error.into_inner()
+                                })
+                                .clone();
+                            let now = Instant::now();
+                            let cooldown_until = now + RESPONSE_REFRESH_COOLDOWN;
+                            let mut expirations =
+                                response_refresh_expirations.lock().unwrap_or_else(|error| {
+                                    tracing::error!(
+                                        "partition key range response refresh cooldown mutex poisoned"
+                                    );
+                                    error.into_inner()
+                                });
+                            expirations.retain(|_, expiry| *expiry > now);
+                            for id in response_ranges {
+                                let key = (container.clone(), id.clone());
+                                if snapshot.map.range(&id).is_none()
+                                    && !snapshot.map.is_gone(&id)
+                                {
+                                    expirations.insert(key, cooldown_until);
+                                } else {
+                                    expirations.remove(&key);
+                                }
+                            }
+                        })
+                        .await;
+                }
+            }
             if force_refresh {
                 let error = match &result {
                     Err(error) => Some(error),
@@ -407,6 +519,7 @@ impl PartitionKeyRangeCache {
             abort,
             finished,
             response_map,
+            response_ranges,
         }
     }
 
@@ -796,12 +909,15 @@ impl PartitionKeyRangeCache {
         self.cache
             .invalidate_with(container, || {
                 self.pending_fills().remove(container);
+                self.response_refresh_expirations()
+                    .retain(|(key, _), _| key != container);
             })
             .await;
     }
 
     pub(crate) fn abort_pending_fills(&self) {
         self.pending_fills().clear();
+        self.response_refresh_expirations().clear();
     }
 
     /// Reads initialized topology without fetching or waiting for a pending refresh.
@@ -1767,15 +1883,146 @@ mod tests {
         drop(refresh);
 
         cache
-            .schedule_refresh_if_current(&container, &previous, |container, token| {
-                assert_eq!(token.as_deref(), Some("test-etag"));
-                test_fetch(container, token)
-            })
+            .schedule_refresh_if_current(
+                &container,
+                &previous,
+                &["1".to_owned()],
+                |container, token| {
+                    assert_eq!(token.as_deref(), Some("test-etag"));
+                    test_fetch(container, token)
+                },
+            )
             .await;
         assert!(cache.has_response_refresh(&container));
         cache.wait_for_response_refresh(&container).await.unwrap();
         let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
         assert!(!Arc::ptr_eq(&previous, &refreshed));
+    }
+
+    #[tokio::test]
+    async fn successful_noop_response_repair_cools_down_only_that_range() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let initial = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let unknown_ranges = ["1".to_owned()];
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_calls = Arc::clone(&calls);
+        cache
+            .schedule_refresh_if_current(
+                &container,
+                &initial,
+                &unknown_ranges,
+                move |container, token| {
+                    refresh_calls.fetch_add(1, Ordering::SeqCst);
+                    test_fetch(container, token)
+                },
+            )
+            .await;
+        cache.wait_for_response_refresh(&container).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
+
+        cache
+            .schedule_refresh_if_current(&container, &refreshed, &unknown_ranges, |_, _| async {
+                panic!("a cooled-down response must not start another refresh")
+            })
+            .await;
+        assert!(!cache.has_response_refresh(&container));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let forced_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lookup_calls = Arc::clone(&forced_calls);
+        cache
+            .try_lookup_shared(
+                &container,
+                true,
+                move |container, token| {
+                    lookup_calls.fetch_add(1, Ordering::SeqCst);
+                    test_fetch(container, token)
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(forced_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn coalesced_response_repair_cools_down_each_reported_range() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let initial = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let (release, gate) = oneshot::channel::<()>();
+        let gate = gate.shared();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls = Arc::clone(&calls);
+
+        cache
+            .schedule_refresh_if_current(
+                &container,
+                &initial,
+                &["1".to_owned()],
+                move |container, token| {
+                    let gate = gate.clone();
+                    let calls = Arc::clone(&refresh_calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        gate.await.unwrap();
+                        test_fetch(container, token).await
+                    }
+                },
+            )
+            .await;
+        cache
+            .schedule_refresh_if_current(&container, &initial, &["2".to_owned()], |_, _| async {
+                panic!("the in-flight refresh should be shared")
+            })
+            .await;
+
+        release.send(()).unwrap();
+        cache.wait_for_response_refresh(&container).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
+
+        cache
+            .schedule_refresh_if_current(&container, &refreshed, &["2".to_owned()], |_, _| async {
+                panic!("a range reported during refresh must be cooled down")
+            })
+            .await;
+        assert!(!cache.has_response_refresh(&container));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn response_refresh_cooldown_expires() {
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let range = "1".to_owned();
+        let now = Instant::now();
+        let mut expirations = HashMap::from([(
+            (container.clone(), range.clone()),
+            now + RESPONSE_REFRESH_COOLDOWN,
+        )]);
+
+        assert!(response_refresh_is_cooled_down(
+            &mut expirations,
+            &container,
+            std::slice::from_ref(&range),
+            now,
+        ));
+        assert!(!response_refresh_is_cooled_down(
+            &mut expirations,
+            &container,
+            std::slice::from_ref(&range),
+            now + RESPONSE_REFRESH_COOLDOWN,
+        ));
     }
 
     #[tokio::test]
@@ -1787,7 +2034,7 @@ mod tests {
             .await
             .unwrap();
         cache
-            .schedule_refresh_if_current(&container, &initial, |_, _| async {
+            .schedule_refresh_if_current(&container, &initial, &["1".to_owned()], |_, _| async {
                 panic!("an obsolete response must not fetch")
             })
             .await;
@@ -1798,7 +2045,7 @@ mod tests {
             .await
             .unwrap();
         cache
-            .schedule_refresh_if_current(&container, &newer, test_fetch)
+            .schedule_refresh_if_current(&container, &newer, &["1".to_owned()], test_fetch)
             .await;
         let forced = cache.try_lookup_shared(&container, true, test_fetch, None);
         pin_mut!(forced);
@@ -1810,7 +2057,7 @@ mod tests {
         assert!(Arc::ptr_eq(&forced.await.unwrap().unwrap(), &refreshed));
         cache.invalidate(&container).await;
         cache
-            .schedule_refresh_if_current(&container, &refreshed, |_, _| async {
+            .schedule_refresh_if_current(&container, &refreshed, &["1".to_owned()], |_, _| async {
                 panic!("a response must not populate a cold map")
             })
             .await;
@@ -1837,18 +2084,23 @@ mod tests {
         let (release, gate) = oneshot::channel::<()>();
         let gate = gate.shared();
         cache
-            .schedule_refresh_if_current(&container, &initial, move |container, token| {
-                let gate = gate.clone();
-                async move {
-                    assert_eq!(token.as_deref(), Some("test-etag"));
-                    gate.await.unwrap();
-                    test_fetch(container, token).await
-                }
-            })
+            .schedule_refresh_if_current(
+                &container,
+                &initial,
+                &["1".to_owned()],
+                move |container, token| {
+                    let gate = gate.clone();
+                    async move {
+                        assert_eq!(token.as_deref(), Some("test-etag"));
+                        gate.await.unwrap();
+                        test_fetch(container, token).await
+                    }
+                },
+            )
             .await;
         let no_fetch = |_, _| async { panic!("a joined lookup must not fetch") };
         cache
-            .schedule_refresh_if_current(&container, &stale, no_fetch)
+            .schedule_refresh_if_current(&container, &stale, &["1".to_owned()], no_fetch)
             .await;
         let forced = cache.try_lookup_shared(&container, true, no_fetch, None);
         pin_mut!(forced);

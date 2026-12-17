@@ -63,8 +63,10 @@ Omitting a token does **not** enforce its barrier. For example, if range `2` has
 parent `0`, `2:1#10,0:bad`, `2:1#10,0:5`, and `0:99,2:4` all omit the token.
 The single token `2:5` passes through, but `2:5,` is compound and is omitted. The
 `compound_session_token_fallback` diagnostic records `session_downgraded_to_eventual`
-for every fallback, including batches and writes on multi-write accounts. This
-label describes the loss of the barrier, not a change to wire consistency or read strategy.
+when selected progress is unsafe or topology remains unresolved, including batches
+and writes on multi-write accounts. If all progress IDs are known but none is in
+the target lineage, the token is omitted without a fallback diagnostic. This label
+describes the loss of the barrier, not a change to wire consistency or read strategy.
 
 ## Transport and implementation differences
 

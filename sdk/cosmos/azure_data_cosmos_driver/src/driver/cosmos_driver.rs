@@ -2715,14 +2715,17 @@ impl CosmosDriver {
             return Ok(());
         };
         if let Some(map) = self.pk_range_cache.cached_routing_map(container).await? {
-            if captured
+            let unknown_ranges: Vec<String> = captured
                 .iter()
-                .any(|id| map.range(id).is_none() && !map.is_gone(id))
-            {
+                .filter(|id| map.range(id).is_none() && !map.is_gone(id))
+                .map(|id| (*id).to_owned())
+                .collect();
+            if !unknown_ranges.is_empty() {
                 self.pk_range_cache
                     .schedule_refresh_if_current(
                         container,
                         &map,
+                        &unknown_ranges,
                         self.pk_range_page_fetcher(options.clone(), None),
                     )
                     .await;
