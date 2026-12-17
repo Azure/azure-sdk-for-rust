@@ -1,0 +1,34 @@
+---
+name: review-sdk
+description: Review an Azure SDK for Rust change for high-signal API safety, guideline conformance, packaging, and release-readiness.
+---
+
+# Review SDK
+
+Review only high-signal merge risks. Ignore style nits.
+Review the requested crate's API and support files, relevant service support
+files, and workspace Cargo.toml. Ignore unrelated crates.
+
+Use eval_fetch_guideline to fetch and read the FULL contents of EVERY source in
+sources.json before reviewing. Do not rely on prior knowledge or summaries.
+Stop and report if any source is inaccessible or incomplete.
+Prioritize rust_introduction, then rust_implementation, then general guidance.
+Follow same-site links only when needed to resolve a conflict.
+Use the crate README template at head/sdk/core/azure_core/README.md.
+Use the review-doc-comments skill for public API documentation.
+
+Check API compatibility, security/PII/secrets, dependency/runtime constraints,
+module/export layout, model/error/paging/LRO contracts, packaging metadata,
+generated boundaries, tests, and required README sections.
+
+For normative findings, preserve the source's modal verb and conditions:
+DO/DO NOT → 🔴 High; SHOULD/SHOULD NOT → 🟡 Medium;
+MAY/MAY NOT → 🟢 Low. Optional guidance is permission, not a requirement;
+its absence is not a finding. Cite the applicable source URL and rule anchor.
+For demonstrated defects without a normative source, use impact: 🔴 High for
+breaking behavior, security/secrets, incorrect authentication/validation/errors,
+or proven generated-code hand edits; 🟡 Medium for concrete support/release risk;
+🟢 Low for material low-risk guidance. Use a null source for these pure defects.
+Report concrete fixes with evidence. Do not edit files or bypass CI or policy.
+Output the JSON review requested by the stimulus: overall readiness, findings
+ordered by severity, gates, and blocking or strongly recommended follow-ups.

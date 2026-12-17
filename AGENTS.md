@@ -282,6 +282,8 @@ Additional specialized instructions for specific workflows can be found in:
   - `create-recorded-test` - Generate a new recorded integration test
   - `document-crates` - Use before planning or editing any `README.md` or `CONTRIBUTING.md`
   - `lint-markdown` - Check and fix formatting in markdown files using markdownlint-cli2
+  - [review-sdk](.github/skills/review-sdk/SKILL.md) - Review API safety, guideline conformance, packaging, and release readiness before completing `sdk/<service>/<crate>` changes; include relevant crate/service support files and workspace `Cargo.toml`.
+- Copilot Code Review: delegate SDK review for covered crates to the [SDK review workflow](.github/workflows/review-sdk.md), which runs automatically on PR updates; do not duplicate its findings. It excludes `sdk/core`, `sdk/canary`, and `sdk/identity`; review those normally.
 - Before changing GitHub Agentic Workflows, run `gh extension upgrade aw`. For repository-wide upgrades, run `gh aw upgrade`; after any workflow change, run `gh aw compile` to update all workflow lock files.
 - Keep local AGENTS terse: add only deltas, use short imperative bullets, and link instead of repeating detail.
 
