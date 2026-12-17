@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "azure_messaging_eventhubs"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "async-lock",
  "async-stream",
