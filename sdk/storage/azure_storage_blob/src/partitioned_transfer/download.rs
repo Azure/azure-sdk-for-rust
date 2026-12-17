@@ -26,7 +26,6 @@ use azure_core::{
     error::{ErrorKind, ResultExt},
     http::{
         headers::{HeaderName, Headers},
-        response::PinnedStream,
         AsyncRawResponse, Etag, StatusCode,
     },
     stream::BytesStream,
@@ -45,6 +44,7 @@ use crate::models::{drains::SequentialBoundedDrain, http_ranges::ContentRange};
 use super::*;
 
 const RESPONSE_CONTENT_CRC64: HeaderName = HeaderName::from_static("x-ms-content-crc64");
+const RESPONSE_CONTENT_LEN: HeaderName = HeaderName::from_static("content-length");
 const RESPONSE_STRUCTURED_BODY: HeaderName = HeaderName::from_static("x-ms-structured-body");
 const RESPONSE_STRUCTURED_LEN: HeaderName =
     HeaderName::from_static("x-ms-structured-content-length");
@@ -214,6 +214,14 @@ async fn handle_streaming_oneshot(
     response: AsyncRawResponse,
     validation_strategy: ValidationStrategy,
 ) -> AzureResult<AsyncRawResponse> {
+    // A oneshot may be an empty blob. content validation headers do not play nice with empty blob edge cases.
+    let content_length = response
+        .headers()
+        .get_optional_as::<usize, _>(&RESPONSE_CONTENT_LEN)?;
+    if matches!(content_length, None | Some(0)) {
+        return Ok(response);
+    }
+
     match validation_strategy {
         ValidationStrategy::None => Ok(response),
         ValidationStrategy::StructuredMessage => {
@@ -748,7 +756,10 @@ where
         Ok(response) => Ok(response),
         Err(err) => match (err.http_status(), range_start) {
             (Some(StatusCode::RequestedRangeNotSatisfiable), 0) => {
-                client.transfer_range(None, None, validation_strategy).await
+                client
+                    // this is the empty-blob retry case, don't apply any validation (it will break)
+                    .transfer_range(None, None, ValidationStrategy::None)
+                    .await
             }
             _ => Err(err),
         },

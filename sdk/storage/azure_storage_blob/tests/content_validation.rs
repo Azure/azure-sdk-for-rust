@@ -18,7 +18,7 @@ use azure_core::{
 use azure_core_test::{recorded, TestContext};
 use azure_storage_blob::{
     models::{
-        AppendBlobClientAppendBlockOptions, BlobClientDownloadOptions,
+        AppendBlobClientAppendBlockOptions, BlobClientDownloadOptions, BlobClientUploadOptions,
         BlockBlobClientStageBlockOptions, DownloadContentValidation,
         PageBlobClientUploadPagesOptions, UploadContentValidation,
     },
@@ -635,7 +635,14 @@ async fn test_large_blob_download_uses_crc_header_validation(ctx: TestContext) -
         .map(|_| ctx.recording().random())
         .collect();
     client
-        .upload(Bytes::from(data.clone()).into(), None)
+        .upload(
+            Bytes::from(data.clone()).into(),
+            Some(BlobClientUploadOptions {
+                // avoiding block ID recording issues
+                partition_size: Some(NonZero::new(data.len() as u64 * 2).unwrap()),
+                ..Default::default()
+            }),
+        )
         .await?;
 
     {
