@@ -1,3 +1,5 @@
+<!-- cspell:ignore refreshable -->
+
 # Release History
 
 ## 0.18.0 (Unreleased)
