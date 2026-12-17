@@ -1,4 +1,4 @@
 directory: specification/appconfiguration/data-plane/AppConfiguration
-commit: 2831f359f052615c26675394fd3939cf6ca92a3b
+commit: a116553bf461de653acf44cdda471ba034876111
 repo: Azure/azure-rest-api-specs
 additionalDirectories:

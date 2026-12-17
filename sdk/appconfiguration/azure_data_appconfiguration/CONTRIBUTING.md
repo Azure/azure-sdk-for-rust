@@ -15,11 +15,11 @@ types used by the repository's `azure_core_test` infrastructure.
 
 ## Generation
 
-`tsp-location.yaml` identifies the App Configuration TypeSpec project and its
-base commit. The Rust emitter options, public-name customizations, and content-type
-variant names used for this initial generation are local spec changes, not part
-of that commit.
-Update the pinned commit after those changes are committed upstream.
+`tsp-location.yaml` pins the App Configuration TypeSpec project to commit
+`a116553bf461de653acf44cdda471ba034876111` from
+[Azure/azure-rest-api-specs#49143](https://github.com/Azure/azure-rest-api-specs/pull/49143).
+That commit includes the Rust emitter options, public-name customizations, and
+content-type variant names. Update the pin to the merged commit after the PR merges.
 
 Rust-scoped `@@clientName` customizations in `client.tsp` align public names with
 the .NET SDK, including `ConfigurationClient`, `ConfigurationSetting`,
@@ -28,15 +28,13 @@ the .NET SDK, including `ConfigurationClient`, `ConfigurationSetting`,
 and `delete_read_only_lock`; renaming alone doesn't add .NET's combined
 `SetReadOnly` convenience method. Wire names and other language SDKs are unchanged.
 
-Until then, regenerate from a local spec project containing those changes.
-Run these commands from the SDK repository root, replacing the placeholder with
-the directory containing App Configuration's `tspconfig.yaml`:
+Regenerate from the pinned specification by running these commands from the SDK
+repository root:
 
 ```powershell
 npm ci --prefix .\eng\common\tsp-client
 npm exec --prefix .\eng\common\tsp-client --no -- tsp-client update `
-    --output-dir .\sdk\appconfiguration\azure_data_appconfiguration `
-    --local-spec-repo <local-AppConfiguration-TypeSpec-directory>
+    --output-dir .\sdk\appconfiguration\azure_data_appconfiguration
 ```
 
 The SDK repository pins the emitter in `eng/emitter-package.json` and
@@ -145,9 +143,8 @@ immediately deleting snapshots.
 
 ## Troubleshooting
 
-If regeneration can't find Rust emitter options, make sure the local
-spec contains the Rust changes rather than only the base commit in
-`tsp-location.yaml`.
+If regeneration can't find Rust emitter options, verify that `tsp-location.yaml`
+still pins a commit containing the Rust changes.
 
 Conditional request options pass header values through unchanged. Quote ETags
 from response models before assigning them to `if_match`; an unquoted value
