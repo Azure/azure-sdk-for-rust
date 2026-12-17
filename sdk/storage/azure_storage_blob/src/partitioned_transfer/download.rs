@@ -4,23 +4,36 @@
 use std::{
     cmp::min,
     collections::VecDeque,
+    io::ErrorKind as IoErrorKind,
     ops::Range,
+    pin::pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
 };
 
-use crate::models::HttpRange;
+use crate::{
+    content_validation,
+    models::{DownloadContentValidation, HttpRange},
+};
 
+use async_stream::try_stream;
 use async_trait::async_trait;
 use azure_core::{
     async_runtime::{get_async_runtime, SpawnedTask},
-    error::ErrorKind,
-    http::{headers::Headers, AsyncRawResponse, AsyncResponseBody, Etag, StatusCode},
+    base64,
+    error::{ErrorKind, ResultExt},
+    http::{
+        headers::{HeaderName, Headers},
+        response::PinnedStream,
+        AsyncRawResponse, Etag, StatusCode,
+    },
+    stream::BytesStream,
     Error,
 };
 use bytes::Bytes;
+use crc_fast::{CrcAlgorithm, Digest};
 use futures::{
     channel::mpsc::{self, UnboundedReceiver, UnboundedSender},
     future::{self, Either},
@@ -31,13 +44,39 @@ use crate::models::{drains::SequentialBoundedDrain, http_ranges::ContentRange};
 
 use super::*;
 
+const RESPONSE_CONTENT_CRC64: HeaderName = HeaderName::from_static("x-ms-content-crc64");
+const RESPONSE_STRUCTURED_BODY: HeaderName = HeaderName::from_static("x-ms-structured-body");
+const RESPONSE_STRUCTURED_LEN: HeaderName =
+    HeaderName::from_static("x-ms-structured-content-length");
+
+const STRUCTURED_BODY_TYPE: &str = "XSM/1.0; properties=crc64";
+
+const MAX_CRC_HEADER_DOWNLOAD_LEN: usize = 4 * 1024 * 1024;
+
 #[async_trait]
 pub(crate) trait PartitionedDownloadBehavior {
     async fn transfer_range(
         &self,
         range: Option<Range<usize>>,
         etag_lock: Option<Etag>,
+        validation: ValidationStrategy,
     ) -> AzureResult<AsyncRawResponse>;
+}
+
+/// Strategy for validating downloaded content.
+///
+/// When the validation strategy is not `None`, the download is expected to validate the content
+/// according to the specified strategy.
+///
+/// This does not cover all usage of content validation headers. Raw access to some headers is still
+/// available in deprecated options on public APIs. When those are selected, they are handled
+/// opaquely by the [`PartitionedDownloadBehavior`] implementation. Behaviors handling these legacy
+/// options in their implementation will use [`ValidationStrategy::None`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValidationStrategy {
+    None,
+    StructuredMessage,
+    Crc64Header,
 }
 
 /// Returns a stream that runs up to parallel-many ranged downloads at a time.
@@ -54,6 +93,7 @@ pub(crate) async fn download<Behavior>(
     range: Option<HttpRange>,
     parallel: NonZero<usize>,
     partition_size: NonZero<usize>,
+    content_validation: DownloadContentValidation,
     client: Arc<Behavior>,
 ) -> AzureResult<AsyncRawResponse>
 where
@@ -67,28 +107,48 @@ where
         };
         start..end
     });
+    let validation_strategy = match content_validation {
+        DownloadContentValidation::Disabled => ValidationStrategy::None,
+        DownloadContentValidation::Crc64Nvme | DownloadContentValidation::Auto => {
+            if matches!(&range, Some(r) if r.len() <= MAX_CRC_HEADER_DOWNLOAD_LEN) {
+                ValidationStrategy::Crc64Header
+            } else if partition_size.get() <= MAX_CRC_HEADER_DOWNLOAD_LEN {
+                ValidationStrategy::Crc64Header
+            } else {
+                ValidationStrategy::StructuredMessage
+            }
+        }
+    };
     let parallel = parallel.get();
     let max_buffers = parallel * 2;
     let partition_size = partition_size.get();
 
-    let (initial_response, stats) =
-        get_initial_response_and_analyze(range, partition_size, client.clone()).await?;
-
-    let status = initial_response.status();
-    let headers = initial_response.headers().clone();
-    let etag_lock = headers.get_optional_str(&"etag".into()).map(Etag::from);
+    let initial_response = download_with_empty_blob_safety(
+        client.as_ref(),
+        capped_download_range(&range, partition_size),
+        validation_strategy,
+    )
+    .await?;
+    let stats = analyze_initial_response(
+        &initial_response,
+        partition_size,
+        range.as_ref().map(|r| r.end).unwrap_or(usize::MAX),
+    )?;
 
     let mut remaining_ranges = stats
         .map(|s| s.remaining_download_ranges)
         .unwrap_or_default();
     if remaining_ranges.is_empty() {
-        return Ok(AsyncRawResponse::new(
-            status,
-            headers,
-            Box::pin(initial_response.into_body()),
-        ));
+        return handle_streaming_oneshot(initial_response, validation_strategy).await;
     }
     let total_chunks = remaining_ranges.len() + 1;
+
+    let status = initial_response.status();
+    let headers = initial_response.headers().clone();
+    let etag_lock = initial_response
+        .headers()
+        .get_optional_str(&"etag".into())
+        .map(Etag::from);
 
     // channel for download workers to send results to their coordinator.
     let (tx, mut rx) = mpsc::unbounded();
@@ -98,6 +158,7 @@ where
     let mut next_task_index = 1;
     let mut task_bucket = vec![start_initial_download_task_buffer(
         initial_response,
+        validation_strategy,
         tx.clone(),
         active_tasks_counter.clone(),
         partition_size,
@@ -122,7 +183,7 @@ where
                         next_task_index += 1;
                         active_tasks_counter.fetch_add(1, Ordering::Relaxed);
                         let t = tx_opt.as_ref().ok_or_else(||Error::with_message(ErrorKind::Other, "Channel closed unexpectedly."))?.clone();
-                        task_bucket.push(start_download_task_buffer(client.clone(), range, etag_lock.clone(), t, active_tasks_counter.clone(), i));
+                        task_bucket.push(start_download_task_buffer(client.clone(), range, validation_strategy, etag_lock.clone(), t, active_tasks_counter.clone(), i));
                     }
                     None => {
                         // if ranges are finished, we'll never need to clone the transmitter again.
@@ -149,11 +210,61 @@ where
     Ok(AsyncRawResponse::new(status, headers, Box::pin(stream)))
 }
 
+async fn handle_streaming_oneshot(
+    response: AsyncRawResponse,
+    validation_strategy: ValidationStrategy,
+) -> AzureResult<AsyncRawResponse> {
+    match validation_strategy {
+        ValidationStrategy::None => Ok(response),
+        ValidationStrategy::StructuredMessage => {
+            let structured_body_type = response.headers().get_str(&RESPONSE_STRUCTURED_BODY)?;
+            if structured_body_type != STRUCTURED_BODY_TYPE {
+                return Err(Error::with_message(
+                    ErrorKind::Other,
+                    format!(
+                        "Unexpected structured body type: {structured_body_type}. Expected: {STRUCTURED_BODY_TYPE}"
+                    ),
+                ));
+            };
+            let (status, headers, body) = response.deconstruct();
+            let decode_body = content_validation::structured_message::decode::decode(
+                body.map_err(core_to_std).into_async_read(),
+            );
+            Ok(AsyncRawResponse::new(
+                status,
+                headers,
+                Box::pin(decode_body),
+            ))
+        }
+        ValidationStrategy::Crc64Header => {
+            let (status, headers, body) = response.deconstruct();
+            let crc64 = headers.get_str(&RESPONSE_CONTENT_CRC64)?;
+            let content = body.collect().await?;
+            let expected_crc = base64::decode(crc64)?;
+            let mut digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme);
+            digest.update(&content);
+            let actual_crc = digest.finalize().to_le_bytes();
+            if expected_crc != actual_crc {
+                return Err(Error::with_message(
+                    ErrorKind::Other,
+                    "CRC64 validation failed for the downloaded content.",
+                ));
+            }
+            Ok(AsyncRawResponse::new(
+                status,
+                headers,
+                Box::pin(BytesStream::new(content)),
+            ))
+        }
+    }
+}
+
 pub(crate) async fn download_into<Behavior>(
     buffer: &mut [u8],
     range: Option<HttpRange>,
     parallel: NonZero<usize>,
     partition_size: NonZero<usize>,
+    content_validation: DownloadContentValidation,
     client: Arc<Behavior>,
 ) -> AzureResult<(StatusCode, Headers, usize)>
 where
@@ -177,11 +288,32 @@ where
         };
         start..end
     });
+    let validation_strategy = match content_validation {
+        DownloadContentValidation::Disabled => ValidationStrategy::None,
+        DownloadContentValidation::Crc64Nvme | DownloadContentValidation::Auto => {
+            if matches!(&range, Some(r) if r.len() <= MAX_CRC_HEADER_DOWNLOAD_LEN) {
+                ValidationStrategy::Crc64Header
+            } else if partition_size.get() <= MAX_CRC_HEADER_DOWNLOAD_LEN {
+                ValidationStrategy::Crc64Header
+            } else {
+                ValidationStrategy::StructuredMessage
+            }
+        }
+    };
     let parallel = parallel.get();
     let partition_size = partition_size.get();
 
-    let (initial_response, response_analysis) =
-        get_initial_response_and_analyze(range, partition_size, client.clone()).await?;
+    let initial_response = download_with_empty_blob_safety(
+        client.as_ref(),
+        capped_download_range(&range, partition_size),
+        validation_strategy,
+    )
+    .await?;
+    let response_analysis = analyze_initial_response(
+        &initial_response,
+        partition_size,
+        range.as_ref().map(|r| r.end).unwrap_or(usize::MAX),
+    )?;
 
     let status = initial_response.status();
     let headers = initial_response.headers().clone();
@@ -206,7 +338,7 @@ where
         let mut total_read = initial_response.into_body().collect_into(buffer).await?;
         for range in response_analysis.remaining_download_ranges {
             total_read += client
-                .transfer_range(Some(range), etag_lock.clone())
+                .transfer_range(Some(range), etag_lock.clone(), validation_strategy)
                 .await?
                 .into_body()
                 .collect_into(&mut buffer[total_read..])
@@ -238,6 +370,7 @@ where
         download_workers.push(start_initial_download_task_channel(
             initial_response,
             0,
+            validation_strategy,
             tx.clone(),
         ));
 
@@ -250,6 +383,7 @@ where
                 range.clone(),
                 range.start - src_offset,
                 etag_lock.clone(),
+                validation_strategy,
                 tx.clone(),
             ));
         }
@@ -283,39 +417,13 @@ where
     Ok((status, headers, total_read))
 }
 
-async fn get_initial_response_and_analyze<Behavior>(
-    range: Option<Range<usize>>,
-    partition_size: usize,
-    client: Arc<Behavior>,
-) -> AzureResult<(AsyncRawResponse, Option<InitialResponseAnalysis>)>
-where
-    Behavior: PartitionedDownloadBehavior + Send + Sync + 'static,
-{
-    // Outer bound estimate of the resource range that will be downloaded. The actual download
-    // range will never exceed these bounds, but it may be smaller, based on the actual size
-    // of the remote resource.
-    let max_download_range = range.unwrap_or(0..usize::MAX);
-    if max_download_range.is_empty() {
-        return Err(Error::with_message(
-            ErrorKind::Other,
-            "Provided range must have length > 0.",
-        ));
+/// Converts an optional range into a concrete range wih a maximum length.
+/// If the range is `None`, returns `0..max_len`.
+fn capped_download_range(range: &Option<Range<usize>>, max_len: usize) -> Range<usize> {
+    match range {
+        Some(r) => r.start..min(r.end, r.start.saturating_add(max_len)),
+        None => 0..max_len,
     }
-
-    let initial_response = download_with_empty_blob_safety(
-        client.as_ref(),
-        max_download_range.start
-            ..min(
-                max_download_range.end,
-                max_download_range.start.saturating_add(partition_size),
-            ),
-    )
-    .await?;
-
-    let stats =
-        analyze_initial_response(&initial_response, partition_size, max_download_range.end)?;
-
-    Ok((initial_response, stats))
 }
 
 /// Race awaiting a message vs checking if tasks have completed successfully,
@@ -359,15 +467,14 @@ async fn await_message_while_joining_workers<T>(
 /// That buffer result is then sent through sender with chunk index 0.
 fn start_initial_download_task_buffer(
     initial_response: AsyncRawResponse,
+    validation_strategy: ValidationStrategy,
     mut sender: UnboundedSender<Result<(usize, Bytes), Error>>,
     active_tasks_counter: Arc<AtomicUsize>,
     partition_size: usize,
 ) -> SpawnedTask {
     get_async_runtime().spawn(Box::pin(async move {
         let mut dst = vec![0u8; partition_size];
-        let res = initial_response
-            .into_body()
-            .collect_into(&mut dst)
+        let res = download_response_into(initial_response, &mut dst, validation_strategy)
             .await
             // this is the initial download task, it's chunk index is 0
             .map(|_| (0usize, dst.into()));
@@ -381,6 +488,7 @@ fn start_initial_download_task_buffer(
 fn start_download_task_buffer<Behavior: PartitionedDownloadBehavior + Send + Sync + 'static>(
     client: Arc<Behavior>,
     range: Range<usize>,
+    validation_strategy: ValidationStrategy,
     etag_lock: Option<Etag>,
     mut sender: UnboundedSender<Result<(usize, Bytes), Error>>,
     active_tasks_counter: Arc<AtomicUsize>,
@@ -389,12 +497,10 @@ fn start_download_task_buffer<Behavior: PartitionedDownloadBehavior + Send + Syn
     get_async_runtime().spawn(Box::pin(async move {
         let mut dst = vec![0u8; range.len()];
         let res = async {
-            client
-                .transfer_range(Some(range), etag_lock)
-                .await?
-                .into_body()
-                .collect_into(&mut dst)
-                .await
+            let response = client
+                .transfer_range(Some(range), etag_lock, validation_strategy)
+                .await?;
+            download_response_into(response, &mut dst, validation_strategy).await
         }
         .await;
         if let Ok(count) = res {
@@ -403,6 +509,55 @@ fn start_download_task_buffer<Behavior: PartitionedDownloadBehavior + Send + Syn
         active_tasks_counter.fetch_sub(1, Ordering::Relaxed);
         let _send_res = sender.send(res.map(|_| (chunk_idx, dst.into()))).await;
     }))
+}
+
+async fn download_response_into(
+    initial_response: AsyncRawResponse,
+    mut dst: &mut [u8],
+    validation_strategy: ValidationStrategy,
+) -> Result<usize, Error> {
+    let (_, headers, body) = initial_response.deconstruct();
+    let bytes_read = match validation_strategy {
+        ValidationStrategy::None => body.collect_into(dst).await?,
+        ValidationStrategy::Crc64Header => {
+            let expected_crc = base64::decode(headers.get_str(&RESPONSE_CONTENT_CRC64)?)?;
+            let read = body.collect_into(dst).await?;
+            let mut digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme);
+            digest.update(dst);
+            let calculated_crc = digest.finalize();
+            if calculated_crc.to_le_bytes()[..] != expected_crc[..] {
+                return Err(Error::with_message(
+                    ErrorKind::Io,
+                    "Checksum mismatch validating data",
+                ));
+            }
+            read
+        }
+        ValidationStrategy::StructuredMessage => {
+            if headers.get_str(&RESPONSE_STRUCTURED_BODY)? != STRUCTURED_BODY_TYPE {
+                todo!("return error for unexpected structured body type")
+            }
+            let structured_content_length = headers.get_as::<usize, _>(&RESPONSE_STRUCTURED_LEN)?;
+            let mut decode_stream = pin!(content_validation::structured_message::decode::decode(
+                body.map_err(core_to_std).into_async_read(),
+            ));
+            let mut read = 0;
+            // decode stream handles integrity failures
+            while let Some(chunk) = decode_stream.try_next().await? {
+                dst[..chunk.len()].copy_from_slice(&chunk);
+                dst = &mut dst[chunk.len()..];
+                read += chunk.len();
+            }
+            if structured_content_length != read {
+                return Err(Error::with_message(
+                    ErrorKind::Io,
+                    format!("Expected {structured_content_length} bytes decoded from structured body, got {read}"),
+                ));
+            }
+            read
+        }
+    };
+    Ok(bytes_read)
 }
 
 /// Spawns a worker to take the given raw response and stream it through a channel.
@@ -418,10 +573,17 @@ fn start_download_task_buffer<Behavior: PartitionedDownloadBehavior + Send + Syn
 fn start_initial_download_task_channel(
     initial_response: AsyncRawResponse,
     destination_offset: usize,
+    validation_strategy: ValidationStrategy,
     sender: UnboundedSender<Result<(usize, Bytes), Error>>,
 ) -> SpawnedTask {
     get_async_runtime().spawn(Box::pin(async move {
-        _ = body_to_channel(initial_response.into_body(), destination_offset, sender).await;
+        _ = body_to_channel(
+            initial_response,
+            destination_offset,
+            validation_strategy,
+            sender,
+        )
+        .await;
     }))
 }
 
@@ -442,12 +604,21 @@ fn start_download_task_channel<Behavior: PartitionedDownloadBehavior + Send + Sy
     range: Range<usize>,
     destination_offset: usize,
     etag_lock: Option<Etag>,
+    validation_strategy: ValidationStrategy,
     mut sender: UnboundedSender<Result<(usize, Bytes), Error>>,
 ) -> SpawnedTask {
     get_async_runtime().spawn(Box::pin(async move {
-        _ = match client.transfer_range(Some(range), etag_lock).await {
-            Ok(response) => body_to_channel(response.into_body(), destination_offset, sender).await,
-            Err(err) => sender.send(Err(err)).await,
+        _ = match client
+            .transfer_range(Some(range), etag_lock, validation_strategy)
+            .await
+        {
+            Ok(response) => {
+                body_to_channel(response, destination_offset, validation_strategy, sender).await
+            }
+            Err(err) => sender
+                .send(Err(err))
+                .await
+                .with_context(ErrorKind::Other, "Error sending to channel."),
         };
     }))
 }
@@ -457,28 +628,86 @@ fn start_download_task_channel<Behavior: PartitionedDownloadBehavior + Send + Sy
 /// When receiving an error from `body`, sends that error through the channel and terminates.
 /// Immediately returns on error sending a message through the channel.
 async fn body_to_channel(
-    mut body: AsyncResponseBody,
+    response: AsyncRawResponse,
     mut destination_offset: usize,
+    content_validation: ValidationStrategy,
     mut sender: UnboundedSender<Result<(usize, Bytes), Error>>,
-) -> std::result::Result<(), mpsc::SendError> {
+) -> std::result::Result<(), Error> {
     const CHANNEL_BATCH_LEN: usize = 8;
     let mut batch_counter = BatchCounter::<CHANNEL_BATCH_LEN>::new();
-    while let Some(result) = body.next().await {
+    let mut content: PinnedStream = match content_validation {
+        ValidationStrategy::None => Box::pin(response.into_body()),
+        ValidationStrategy::Crc64Header => {
+            let (_, headers, mut body) = response.deconstruct();
+            let expected_crc = base64::decode(headers.get_str(&RESPONSE_CONTENT_CRC64)?)?;
+            Box::pin(try_stream! {
+                let mut digest = Digest::new(CrcAlgorithm::Crc64Nvme);
+                while let Some(chunk) = body.try_next().await? {
+                    digest.update(&chunk);
+                    yield chunk;
+                }
+                if digest.finalize().to_le_bytes()[..] != expected_crc[..] {
+                    Err(Error::with_message(
+                        ErrorKind::Io,
+                        "Checksum mismatch validating data",
+                    ))?;
+                }
+            })
+        }
+        ValidationStrategy::StructuredMessage => {
+            let (_, headers, body) = response.deconstruct();
+            if headers.get_str(&RESPONSE_STRUCTURED_BODY)? != STRUCTURED_BODY_TYPE {
+                todo!("return error for unexpected structured body type")
+            }
+            let structured_content_length = headers.get_as::<usize, _>(&RESPONSE_STRUCTURED_LEN)?;
+            let mut decode_stream =
+                Box::pin(content_validation::structured_message::decode::decode(
+                    body.map_err(core_to_std).into_async_read(),
+                ));
+            Box::pin(try_stream! {
+                let mut read = 0;
+                while let Some(chunk) = decode_stream.try_next().await? {
+                    read += chunk.len();
+                    yield chunk;
+                }
+                if read != structured_content_length {
+                    Err(Error::with_message(
+                        ErrorKind::Io,
+                        "Structured content length mismatch. Expected {structured_content_length} bytes, got {read}.",
+                    ))?;
+                }
+            })
+        }
+    };
+    while let Some(result) = content.next().await {
         match result {
             Ok(bytes) => {
                 let bytes_len = bytes.len();
-                sender.feed(Ok((destination_offset, bytes))).await?;
+                sender
+                    .feed(Ok((destination_offset, bytes)))
+                    .await
+                    .with_context(ErrorKind::Other, "Error feeding channel.")?;
                 destination_offset += bytes_len;
                 if batch_counter.eval() {
-                    sender.flush().await?;
+                    sender
+                        .flush()
+                        .await
+                        .with_context(ErrorKind::Other, "Error flushing channel.")?;
                 }
             }
             Err(err) => {
-                return sender.send(Err(err)).await;
+                return sender
+                    .send(Err(err))
+                    .await
+                    .with_context(ErrorKind::Other, "Error sending to channel.");
             }
         };
     }
-    sender.flush().await
+
+    sender
+        .flush()
+        .await
+        .with_context(ErrorKind::Other, "Error flushing channel.")
 }
 
 /// Performs a `transfer_range()` call with the given range. If this results in a
@@ -490,16 +719,20 @@ async fn body_to_channel(
 async fn download_with_empty_blob_safety<Behavior>(
     client: &Behavior,
     range: Range<usize>,
+    validation_strategy: ValidationStrategy,
 ) -> AzureResult<AsyncRawResponse>
 where
     Behavior: PartitionedDownloadBehavior + Send + Sync + 'static,
 {
     let range_start = range.start;
-    match client.transfer_range(Some(range), None).await {
+    match client
+        .transfer_range(Some(range), None, validation_strategy)
+        .await
+    {
         Ok(response) => Ok(response),
         Err(err) => match (err.http_status(), range_start) {
             (Some(StatusCode::RequestedRangeNotSatisfiable), 0) => {
-                client.transfer_range(None, None).await
+                client.transfer_range(None, None, validation_strategy).await
             }
             _ => Err(err),
         },
@@ -567,6 +800,32 @@ impl<const LEN: usize> BatchCounter<LEN> {
     }
 }
 
+fn core_to_std(error: azure_core::Error) -> std::io::Error {
+    let kind = match error.kind() {
+        ErrorKind::HttpResponse { status, .. } => match status {
+            StatusCode::Unauthorized | StatusCode::Forbidden => IoErrorKind::PermissionDenied,
+            StatusCode::NotFound => IoErrorKind::NotFound,
+            StatusCode::RequestTimeout | StatusCode::GatewayTimeout => IoErrorKind::TimedOut,
+            _ => IoErrorKind::Other,
+        },
+        ErrorKind::Connection => IoErrorKind::ConnectionRefused,
+        ErrorKind::Io => std::iter::successors(
+            Some(&error as &(dyn std::error::Error + 'static)),
+            |error| error.source(),
+        )
+        .find_map(|error| {
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(|error| error.kind())
+        })
+        .unwrap_or(IoErrorKind::Other),
+        ErrorKind::DataConversion => IoErrorKind::InvalidData,
+        ErrorKind::Credential => IoErrorKind::PermissionDenied,
+        ErrorKind::Other => IoErrorKind::Other,
+    };
+    std::io::Error::new(kind, error)
+}
+
 trait DownloadRangeFuture: Future + Send {}
 impl<T: Future + Send> DownloadRangeFuture for T {}
 
@@ -594,9 +853,65 @@ mod tests {
     pub const MB: usize = KB * 1024;
     pub const GB: usize = MB * 1024;
 
+    #[test]
+    fn core_to_std_maps_error_kinds() {
+        for (kind, expected) in [
+            (ErrorKind::Connection, IoErrorKind::ConnectionRefused),
+            (ErrorKind::Io, IoErrorKind::Other),
+            (ErrorKind::DataConversion, IoErrorKind::InvalidData),
+            (ErrorKind::Credential, IoErrorKind::PermissionDenied),
+            (ErrorKind::Other, IoErrorKind::Other),
+        ] {
+            let error = core_to_std(Error::with_message(kind.clone(), "download failed"));
+            assert_eq!(error.kind(), expected);
+            let source = error.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+            assert_eq!(source.kind(), &kind);
+            assert_eq!(source.to_string(), "download failed");
+        }
+    }
+
+    #[test]
+    fn core_to_std_maps_http_statuses() {
+        for (status, expected) in [
+            (StatusCode::Unauthorized, IoErrorKind::PermissionDenied),
+            (StatusCode::Forbidden, IoErrorKind::PermissionDenied),
+            (StatusCode::NotFound, IoErrorKind::NotFound),
+            (StatusCode::RequestTimeout, IoErrorKind::TimedOut),
+            (StatusCode::GatewayTimeout, IoErrorKind::TimedOut),
+            (StatusCode::InternalServerError, IoErrorKind::Other),
+        ] {
+            let error = core_to_std(
+                ErrorKind::HttpResponse {
+                    status,
+                    error_code: Some("service error".into()),
+                    raw_response: None,
+                }
+                .into_error(),
+            );
+            assert_eq!(error.kind(), expected);
+            let source = error.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+            assert_eq!(source.http_status(), Some(status));
+        }
+    }
+
+    #[test]
+    fn core_to_std_preserves_nested_io_kind_and_context() {
+        let error = Error::from(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            .with_context("download failed");
+        let error = core_to_std(error);
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        let source = error.get_ref().unwrap().downcast_ref::<Error>().unwrap();
+        assert_eq!(source.to_string(), "download failed");
+        let inner = source.downcast_ref::<Error>().unwrap();
+        assert_eq!(
+            inner.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
     #[derive(Clone, Debug)]
     enum MockPartitionedDownloadBehaviorInvocation {
-        TransferRange(Option<Range<usize>>, Option<Etag>),
+        TransferRange(Option<Range<usize>>, Option<Etag>, ValidationStrategy),
     }
 
     struct MockPartitionedDownloadBehavior {
@@ -632,12 +947,14 @@ mod tests {
             &self,
             requested_range: Option<Range<usize>>,
             etag_lock: Option<Etag>,
+            validation_strategy: ValidationStrategy,
         ) -> AzureResult<AsyncRawResponse> {
             {
                 self.invocations.lock().await.push(
                     MockPartitionedDownloadBehaviorInvocation::TransferRange(
                         requested_range.clone(),
                         etag_lock.clone(),
+                        validation_strategy,
                     ),
                 );
             }
@@ -665,11 +982,29 @@ mod tests {
                     self.0.to_string().into()
                 }
             }
+            struct ContentCrc(u64);
+            impl Header for ContentCrc {
+                fn name(&self) -> azure_core::http::headers::HeaderName {
+                    RESPONSE_CONTENT_CRC64.clone()
+                }
+                fn value(&self) -> azure_core::http::headers::HeaderValue {
+                    base64::encode(&self.0.to_le_bytes()).into()
+                }
+            }
+            struct StructuredBody;
+            impl Header for StructuredBody {
+                fn name(&self) -> azure_core::http::headers::HeaderName {
+                    RESPONSE_STRUCTURED_BODY.clone()
+                }
+                fn value(&self) -> azure_core::http::headers::HeaderValue {
+                    STRUCTURED_BODY_TYPE.into()
+                }
+            }
             let mut headers = Headers::new();
             if let Some(etag) = self.etag.lock().await.as_ref() {
                 headers.insert("etag", etag.to_string());
             }
-            match (requested_range, self.data.len()) {
+            let (status_code, response_data) = match (requested_range, self.data.len()) {
                 (Some(range), data_len) => {
                     if range.start >= data_len {
                         return Err(ErrorKind::HttpResponse {
@@ -688,11 +1023,7 @@ mod tests {
                     };
                     headers.add(ContentLength(range.len()))?;
                     let range = range.start..range.end;
-                    Ok(AsyncRawResponse::new(
-                        StatusCode::PartialContent,
-                        headers,
-                        Box::pin(BytesStream::from(self.data.slice(range))),
-                    ))
+                    (StatusCode::PartialContent, self.data.slice(range).to_vec())
                 }
                 (None, 0) => {
                     headers.add(ContentRange {
@@ -700,11 +1031,7 @@ mod tests {
                         total_len: None,
                     })?;
                     headers.add(ContentLength(0))?;
-                    Ok(AsyncRawResponse::new(
-                        StatusCode::Ok,
-                        headers,
-                        Box::pin(BytesStream::new_empty()),
-                    ))
+                    (StatusCode::Ok, Vec::new())
                 }
                 (None, data_len) => {
                     headers.add(ContentRange {
@@ -712,13 +1039,36 @@ mod tests {
                         total_len: Some(data_len),
                     })?;
                     headers.add(ContentLength(data_len))?;
-                    Ok(AsyncRawResponse::new(
-                        StatusCode::Ok,
-                        headers,
-                        Box::pin(BytesStream::from(self.data.clone())),
-                    ))
+                    (StatusCode::Ok, self.data[..].to_vec())
                 }
-            }
+            };
+            let response = match validation_strategy {
+                ValidationStrategy::None => AsyncRawResponse::new(
+                    status_code,
+                    headers,
+                    Box::pin(BytesStream::new(response_data)),
+                ),
+                ValidationStrategy::StructuredMessage => {
+                    headers.add(StructuredBody)?;
+                    let encoded_body = content_validation::structured_message::encode_in_place::encode_bytes_in_structured_message(response_data.into(), NonZero::new(4 * 1024 * 1024).unwrap()).concat();
+                    AsyncRawResponse::new(
+                        status_code,
+                        headers,
+                        Box::pin(BytesStream::new(encoded_body)),
+                    )
+                }
+                ValidationStrategy::Crc64Header => {
+                    let mut digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme);
+                    digest.update(&response_data);
+                    headers.add(ContentCrc(digest.finalize()))?;
+                    AsyncRawResponse::new(
+                        status_code,
+                        headers,
+                        Box::pin(BytesStream::new(response_data)),
+                    )
+                }
+            };
+            Ok(response)
         }
     }
 
@@ -793,6 +1143,7 @@ mod tests {
                 args.download_range.map(|r| (r.0..r.1).into()),
                 PARALLEL.try_into().unwrap(),
                 args.partition_len.try_into().unwrap(),
+                DownloadContentValidation::Auto,
                 mock.clone(),
             )
             .await?
@@ -837,6 +1188,7 @@ mod tests {
                 download_range.map(|r| (r.0..r.1).into()),
                 PARALLEL.try_into().unwrap(),
                 partition_len.try_into().unwrap(),
+                DownloadContentValidation::Auto,
                 mock.clone(),
             )
             .await?;
@@ -904,6 +1256,7 @@ mod tests {
                 args.download_range.map(|r| (r.0..r.1).into()),
                 args.parallel.try_into().unwrap(),
                 args.partition_len.try_into().unwrap(),
+                DownloadContentValidation::Auto,
                 mock.clone(),
             )
             .await?
@@ -968,6 +1321,7 @@ mod tests {
                 download_range.map(|r| (r.0..r.1).into()),
                 parallel.try_into().unwrap(),
                 partition_len.try_into().unwrap(),
+                DownloadContentValidation::Auto,
                 mock.clone(),
             )
             .await?;
@@ -1013,9 +1367,15 @@ mod tests {
             }),
         ));
 
-        let mut body = download(None, parallel, partition_size, mock.clone())
-            .await?
-            .into_body();
+        let mut body = download(
+            None,
+            parallel,
+            partition_size,
+            DownloadContentValidation::Auto,
+            mock.clone(),
+        )
+        .await?
+        .into_body();
         let downloaded_data = body.buffer_all().await?;
 
         assert_eq!(downloaded_data[..], data[..]);
@@ -1031,9 +1391,15 @@ mod tests {
         let data = get_random_data(0);
         let mock = Arc::new(MockPartitionedDownloadBehavior::new(data.clone(), None));
 
-        let mut body = download(None, parallel, partition_len, mock.clone())
-            .await?
-            .into_body();
+        let mut body = download(
+            None,
+            parallel,
+            partition_len,
+            DownloadContentValidation::Auto,
+            mock.clone(),
+        )
+        .await?
+        .into_body();
         let downloaded_data = body.buffer_all().await?;
 
         assert_eq!(downloaded_data.len(), 0);
@@ -1048,8 +1414,15 @@ mod tests {
         let data = get_random_data(0);
         let mock = Arc::new(MockPartitionedDownloadBehavior::new(data.clone(), None));
 
-        let (_, _, copied) =
-            download_into(&mut [0; 1024], None, parallel, partition_len, mock.clone()).await?;
+        let (_, _, copied) = download_into(
+            &mut [0; 1024],
+            None,
+            parallel,
+            partition_len,
+            DownloadContentValidation::Auto,
+            mock.clone(),
+        )
+        .await?;
 
         assert_eq!(copied, 0);
 
@@ -1072,17 +1445,23 @@ mod tests {
             }),
         ));
 
-        download(None, parallel, partition_len, mock.clone())
-            .await?
-            .into_body()
-            .collect()
-            .await?;
+        download(
+            None,
+            parallel,
+            partition_len,
+            DownloadContentValidation::Auto,
+            mock.clone(),
+        )
+        .await?
+        .into_body()
+        .collect()
+        .await?;
 
         let mut invocations: VecDeque<_> = mock.invocations.lock().await.iter().cloned().collect();
 
         // Assert first request doesn't supply a lock, as it hasn't received a tag to lock on yet.
         match invocations.pop_front().unwrap() {
-            MockPartitionedDownloadBehaviorInvocation::TransferRange(_, received_etag) => {
+            MockPartitionedDownloadBehaviorInvocation::TransferRange(_, received_etag, _) => {
                 assert_eq!(received_etag, None)
             }
         };
@@ -1090,7 +1469,7 @@ mod tests {
         // Assert subsequent requests supply the correct lock.
         assert!(!invocations.is_empty());
         match invocations.pop_front().unwrap() {
-            MockPartitionedDownloadBehaviorInvocation::TransferRange(_, received_etag) => {
+            MockPartitionedDownloadBehaviorInvocation::TransferRange(_, received_etag, _) => {
                 assert_eq!(received_etag, configured_etag)
             }
         };
@@ -1119,6 +1498,7 @@ mod tests {
             None,
             parallel,
             partition_len,
+            DownloadContentValidation::Auto,
             mock.clone(),
         )
         .await?;
@@ -1127,7 +1507,7 @@ mod tests {
 
         // Assert first request doesn't supply a lock, as it hasn't received a tag to lock on yet.
         match invocations.pop_front().unwrap() {
-            MockPartitionedDownloadBehaviorInvocation::TransferRange(_, received_etag) => {
+            MockPartitionedDownloadBehaviorInvocation::TransferRange(_, received_etag, _) => {
                 assert_eq!(received_etag, None)
             }
         };
@@ -1135,7 +1515,7 @@ mod tests {
         // Assert subsequent requests supply the correct lock.
         assert!(!invocations.is_empty());
         match invocations.pop_front().unwrap() {
-            MockPartitionedDownloadBehaviorInvocation::TransferRange(_, received_etag) => {
+            MockPartitionedDownloadBehaviorInvocation::TransferRange(_, received_etag, _) => {
                 assert_eq!(received_etag, configured_etag)
             }
         };
@@ -1168,11 +1548,17 @@ mod tests {
 
         let (download_result, _) = futures::future::join(
             async {
-                download(None, parallel, partition_len, mock.clone())
-                    .await?
-                    .into_body()
-                    .collect()
-                    .await
+                download(
+                    None,
+                    parallel,
+                    partition_len,
+                    DownloadContentValidation::Auto,
+                    mock.clone(),
+                )
+                .await?
+                .into_body()
+                .collect()
+                .await
             },
             async {
                 sleep(Duration::from_millis(etag_edit_delay_ms)).await;
@@ -1215,6 +1601,7 @@ mod tests {
                 None,
                 parallel,
                 partition_len,
+                DownloadContentValidation::Auto,
                 mock.clone(),
             ),
             async {
@@ -1251,6 +1638,7 @@ mod tests {
                         http_range.clone(),
                         NonZero::new(parallel).unwrap(),
                         NonZero::new(partition_len).unwrap(),
+                        DownloadContentValidation::Auto,
                         Arc::new(MockPartitionedDownloadBehavior::new(data.clone(), None)),
                     )
                     .await;

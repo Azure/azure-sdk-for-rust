@@ -4,7 +4,6 @@
 pub use crate::generated::clients::{BlobClient, BlobClientOptions};
 
 use crate::{
-    content_validation,
     generated::{
         clients::BlobClient as GeneratedBlobClient, models::BlobClientDownloadInternalOptions,
     },
@@ -13,12 +12,11 @@ use crate::{
         BlobClientUploadOptions, BlobClientUploadResult, BlobDownloadProperties,
         DownloadContentValidation, HttpRange, StorageErrorCode,
     },
-    partitioned_transfer::{self, PartitionedDownloadBehavior},
+    partitioned_transfer::{self, PartitionedDownloadBehavior, ValidationStrategy},
     AppendBlobClient, BlockBlobClient, PageBlobClient,
 };
 use async_trait::async_trait;
 use azure_core::{
-    base64,
     credentials::TokenCredential,
     error::ErrorKind,
     http::{
@@ -26,10 +24,8 @@ use azure_core::{
         AsyncRawResponse, ClientMethodOptions, Etag, NoFormat, Pipeline, RequestContent,
         StatusCode, Url, UrlExt,
     },
-    stream::BytesStream,
     tracing, Bytes, Error, Result,
 };
-use futures::TryStreamExt;
 use std::{num::NonZero, ops::Range, sync::Arc};
 
 const KB: u64 = 1024;
@@ -208,10 +204,15 @@ impl BlobClient {
             version: self.version.clone(),
             tracer: self.tracer.clone(),
         };
-        let behavior = BlobClientDownloadBehavior::new(inner_client, options, content_validation);
-        let response =
-            partitioned_transfer::download(range, parallel, partition_size, Arc::new(behavior))
-                .await?;
+        let behavior = BlobClientDownloadBehavior::new(inner_client, options);
+        let response = partitioned_transfer::download(
+            range,
+            parallel,
+            partition_size,
+            content_validation,
+            Arc::new(behavior),
+        )
+        .await?;
         BlobClientDownloadResult::from_headers(response)
     }
 
@@ -251,12 +252,13 @@ impl BlobClient {
             version: self.version.clone(),
             tracer: self.tracer.clone(),
         };
-        let behavior = BlobClientDownloadBehavior::new(inner_client, options, content_validation);
+        let behavior = BlobClientDownloadBehavior::new(inner_client, options);
         let (_, headers, len) = partitioned_transfer::download_into(
             buffer,
             range,
             parallel,
             partition_size,
+            content_validation,
             Arc::new(behavior),
         )
         .await?;
@@ -310,20 +312,11 @@ impl BlobClient {
 struct BlobClientDownloadBehavior<'a> {
     client: GeneratedBlobClient,
     options: BlobClientDownloadInternalOptions<'a>,
-    content_validation: DownloadContentValidation,
 }
 
 impl<'a> BlobClientDownloadBehavior<'a> {
-    fn new(
-        client: GeneratedBlobClient,
-        options: BlobClientDownloadInternalOptions<'a>,
-        content_validation: DownloadContentValidation,
-    ) -> Self {
-        Self {
-            client,
-            options,
-            content_validation,
-        }
+    fn new(client: GeneratedBlobClient, options: BlobClientDownloadInternalOptions<'a>) -> Self {
+        Self { client, options }
     }
 }
 
@@ -333,6 +326,7 @@ impl PartitionedDownloadBehavior for BlobClientDownloadBehavior<'_> {
         &self,
         range: Option<Range<usize>>,
         etag_lock: Option<Etag>,
+        validation_strategy: ValidationStrategy,
     ) -> Result<AsyncRawResponse> {
         const SM_TYPE: &str = "XSM/1.0; properties=crc64";
         let mut opt = self.options.clone();
@@ -344,70 +338,14 @@ impl PartitionedDownloadBehavior for BlobClientDownloadBehavior<'_> {
             opt.if_unmodified_since = None;
             opt.if_tags = None;
         }
-        if let DownloadContentValidation::Crc64Nvme | DownloadContentValidation::Auto =
-            self.content_validation
-        {
-            match &opt.range {
-                Some(range) if range.length().map(|len| len <= 4 * MB).unwrap_or(false) => {
-                    opt.range_get_content_crc64 = Some(true)
-                }
-                _ => opt.structured_body_type = Some(SM_TYPE.into()),
+        match validation_strategy {
+            ValidationStrategy::None => {}
+            ValidationStrategy::StructuredMessage => {
+                opt.structured_body_type = Some(SM_TYPE.into())
             }
+            ValidationStrategy::Crc64Header => opt.range_get_content_crc64 = Some(true),
         }
-        let response = self.client.download_internal(Some(opt)).await?;
-        if let Some(structured_body_type) = response
-            .headers()
-            .get_optional_str(&"x-ms-structured-body".into())
-        {
-            if structured_body_type != SM_TYPE {
-                return Err(Error::with_message(
-                    ErrorKind::Other,
-                    format!(
-                        "Unexpected structured body type: {structured_body_type}. Expected: {SM_TYPE}"
-                    ),
-                ));
-            }
-            let (status, headers, body) = response.deconstruct();
-            let decode_body = content_validation::structured_message::decode::decode(
-                body.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-                    .into_async_read(),
-            );
-            Ok(AsyncRawResponse::new(
-                status,
-                headers,
-                Box::pin(decode_body),
-            ))
-        } else if let Some(crc64) = response
-            .headers()
-            .get_optional_str(&"x-ms-content-crc64".into())
-            .map(|s| s.to_string())
-        {
-            let (status, headers, body) = response.deconstruct();
-            let content = body.collect().await?;
-            let expected_crc = base64::decode(crc64)?;
-            let mut digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme);
-            digest.update(&content);
-            let actual_crc = digest.finalize().to_le_bytes();
-            if expected_crc != actual_crc {
-                return Err(Error::with_message(
-                    ErrorKind::Other,
-                    "CRC64 validation failed for the downloaded content.",
-                ));
-            }
-            Ok(AsyncRawResponse::new(
-                status,
-                headers,
-                Box::pin(BytesStream::new(content)),
-            ))
-        } else if let Some(md5) = response
-            .headers()
-            .get_optional_str(&"content-md5".into())
-            .map(|s| s.to_string())
-        {
-            todo!("shouldn't be auto-validating unless `content_validation` is what's in use")
-        } else {
-            Ok(response.into())
-        }
+        Ok(self.client.download_internal(Some(opt)).await?.into())
     }
 }
 
