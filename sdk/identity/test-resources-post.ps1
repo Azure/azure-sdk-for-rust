@@ -329,9 +329,10 @@ try {
   az acr login -n $DeploymentOutputs['IDENTITY_ACR_NAME']
   $image = "$($DeploymentOutputs['IDENTITY_ACR_LOGIN_SERVER'])/live-test"
   $dockerfile = New-TemporaryFile
+  # Azure Linux packages come from Microsoft repositories, which network-isolated agents can reach; Ubuntu's archive mirrors are blocked.
   Set-Content -LiteralPath $dockerfile -Value @"
-FROM mcr.microsoft.com/mirror/docker/library/ubuntu:24.04
-RUN apt update && apt install ca-certificates curl --no-install-recommends -y
+FROM mcr.microsoft.com/azurelinux/base/core:3.0
+RUN tdnf install -y ca-certificates curl && tdnf clean all
 COPY target/bin/deployed_live_test .
 CMD ["./deployed_live_test"]
 "@
