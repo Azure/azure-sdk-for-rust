@@ -8,6 +8,8 @@
 
 ### Bugs Fixed
 
+- Send caller-supplied single session tokens unchanged and fix compound token handling after partition splits. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+
 ### Other Changes
 
 ## 1.1.1 (2026-12-07)

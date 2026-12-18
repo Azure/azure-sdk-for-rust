@@ -94,7 +94,16 @@ async fn classic_gateway_session_reads_across_service_split() -> Result<(), Box<
                     return Err("seed writes did not establish a single parent session".into());
                 }
 
-                // Poll topology through another runtime, without refreshing the reader's map.
+                // Keep the reader's parent map isolated from split polling and post-split writes.
+                let reader = run.fresh_management_client().await?;
+                let stale_reader = reader
+                    .database_client(database.id())
+                    .container_client("SessionSplit", None)
+                    .await?;
+                if stale_reader.read_feed_ranges(None).await? != before {
+                    return Err("reader did not cache the pre-split topology".into());
+                }
+
                 let management = run.fresh_management_client().await?;
                 let management_container = management
                     .database_client(database.id())
@@ -112,7 +121,7 @@ async fn classic_gateway_session_reads_across_service_split() -> Result<(), Box<
                     ItemReadOptions::default().with_operation_options(session.clone());
                 let mut child_ids = BTreeSet::new();
 
-                for item in &mut items {
+                for (index, item) in items.iter_mut().enumerate() {
                     item.merge_order = 1;
                     let written = container
                         .replace_item(
@@ -122,12 +131,32 @@ async fn classic_gateway_session_reads_across_service_split() -> Result<(), Box<
                             Some(write_options.clone()),
                         )
                         .await?;
-                    child_ids.insert(response_range(&written)?);
+                    let child_id = response_range(&written)?;
                     let explicit = written
                         .headers()
                         .session_token()
                         .ok_or("child write has no session token")?
                         .clone();
+                    if index == 0 {
+                        let first = stale_reader
+                            .read_item(
+                                &item.partition_key,
+                                &item.id,
+                                Some(read_options.clone().with_session_token(explicit.clone())),
+                            )
+                            .await?;
+                        if response_range(&first)? != child_id {
+                            return Err(
+                                "first post-split read did not reach the written child".into()
+                            );
+                        }
+                        if first.into_model::<MockItem>()? != *item {
+                            return Err(
+                                "stale reader missed the write on its first post-split read".into(),
+                            );
+                        }
+                    }
+                    child_ids.insert(child_id);
                     let automatic = container
                         .read_item(&item.partition_key, &item.id, Some(read_options.clone()))
                         .await?;

@@ -25,6 +25,7 @@ use crate::{
             partition_endpoint_state::{HealthStatus, PartitionStateUpdate},
             partition_key_range_id::PartitionKeyRangeId,
             remove_probe_succeeded_entry,
+            session_container::ScopingError,
             session_manager::SessionManager,
             AccountEndpointState, CosmosEndpoint, LocationEffect, LocationSnapshot,
             LocationStateStore,
@@ -34,7 +35,6 @@ use crate::{
     models::{
         cosmos_headers::{PATCH_CONTENT_TYPE, QUERY_CONTENT_TYPE},
         effective_partition_key::EffectivePartitionKey,
-        partition_key_range::PartitionKeyRangeStatus,
         request_header_names, AccountEndpoint, ActivityId, CosmosOperation, CosmosResponse,
         Credential, DefaultConsistencyLevel, OperationType, ResourceType, SessionToken,
         SubStatusCode,
@@ -156,68 +156,21 @@ fn partition_key_range_id_from_overrides(
         .map(|id| PartitionKeyRangeId::from(id.to_owned()))
 }
 
-fn resolve_session_token_for_attempt(
-    session_manager: &SessionManager,
-    operation: &CosmosOperation,
-    _transport_mode: TransportMode,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    overrides: &OperationOverrides,
-) -> Option<SessionToken> {
-    let user_token = operation.request_headers().session_token.as_ref();
-    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    session_manager
-        .try_resolve_gateway_session_token(
-            operation,
-            user_token,
-            target.as_deref(),
-            overrides.session_token_routing_map.as_deref(),
-        )
-        .ok()
-        .flatten()
-}
-
+#[derive(Clone)]
 enum AttemptSessionToken {
     Resolved(Option<SessionToken>),
-    CannotScope,
+    CannotScope(ScopingError),
 }
 
 impl AttemptSessionToken {
-    fn apply(
-        self,
-        ctx: &mut TransportRequestContext<'_>,
-        is_read_only: bool,
-    ) -> Option<SessionTokenFallback> {
-        let (token, fallback) = self.resolve(
-            &mut ctx.effective_consistency,
-            &mut ctx.read_consistency_strategy,
-            is_read_only,
-        );
+    fn apply(self, ctx: &mut TransportRequestContext<'_>) -> Option<SessionTokenFallback> {
+        let (token, fallback) = match self {
+            Self::Resolved(token) => (token, None),
+            Self::CannotScope(ScopingError::NoTargetProgress) => (None, None),
+            Self::CannotScope(_) => (None, Some(SessionTokenFallback)),
+        };
         ctx.resolved_session_token = token;
         fallback
-    }
-
-    fn resolve(
-        self,
-        consistency: &mut DefaultConsistencyLevel,
-        strategy: &mut ReadConsistencyStrategy,
-        is_read_only: bool,
-    ) -> (Option<SessionToken>, Option<SessionTokenFallback>) {
-        match self {
-            Self::Resolved(token) => (token, None),
-            Self::CannotScope if strategy.is_session_effective(*consistency) => {
-                *consistency = DefaultConsistencyLevel::Eventual;
-                *strategy = if is_read_only {
-                    ReadConsistencyStrategy::Eventual
-                } else {
-                    ReadConsistencyStrategy::Default
-                };
-                (
-                    None,
-                    Some(SessionTokenFallback::SessionDowngradedToEventual),
-                )
-            }
-            Self::CannotScope => (None, Some(SessionTokenFallback::ConsistencyUnchanged)),
-        }
     }
 }
 
@@ -230,108 +183,116 @@ fn set_session_token_header(headers: &mut Headers, token: Option<&SessionToken>)
     }
 }
 
-struct SessionTopologyRefresh {
-    attempted: bool,
+struct SessionTopologyRefresh<'a> {
+    driver: &'a CosmosDriver,
+    options: &'a OperationOptions,
+    manager: &'a SessionManager,
+    state: SessionTopologyRefreshState,
     deadline: Option<Instant>,
 }
 
-fn explicit_session_token_needs_scoping(token: &SessionToken) -> bool {
-    token.as_str().contains([':', ','])
+#[derive(Default)]
+struct SessionTopologyRefreshState {
+    attempted_container_rid: Option<String>,
 }
 
-async fn load_session_topology(
-    driver: &CosmosDriver,
-    operation: &CosmosOperation,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    overrides: &mut OperationOverrides,
-    operation_options: &OperationOptions,
-    refresh: &mut SessionTopologyRefresh,
-    automatic: Option<&SessionManager>,
-) -> crate::error::Result<()> {
-    if refresh.attempted
-        || !operation
+impl SessionTopologyRefreshState {
+    fn should_attempt(&mut self, container_rid: &str) -> bool {
+        if self.attempted_container_rid.as_deref() == Some(container_rid) {
+            return false;
+        }
+        self.attempted_container_rid = Some(container_rid.to_owned());
+        true
+    }
+}
+
+fn explicit_session_token_needs_scoping(token: &SessionToken) -> bool {
+    token.as_str().contains(',')
+}
+
+impl SessionTopologyRefresh<'_> {
+    async fn prepare(
+        &mut self,
+        operation: &CosmosOperation,
+        partition_key_range_id: Option<&PartitionKeyRangeId>,
+        overrides: &mut OperationOverrides,
+        automatic_resolution_active: bool,
+        session_applicable: bool,
+    ) -> crate::error::Result<AttemptSessionToken> {
+        let prepare = |overrides: &OperationOverrides| {
+            prepare_session_token_for_attempt(
+                self.manager,
+                operation,
+                partition_key_range_id,
+                overrides,
+                automatic_resolution_active,
+                session_applicable,
+            )
+        };
+        let token = prepare(overrides);
+        if !matches!(
+            token,
+            AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+        ) || !operation
             .resource_type()
             .is_partitioned(operation.operation_type())
-        || operation.operation_type() == OperationType::QueryPlan
-    {
-        return Ok(());
-    }
-    let explicit = operation.request_headers().session_token.as_ref();
-    let automatic = automatic
-        .filter(|_| explicit.is_none())
-        .filter(|manager| manager.has_session_token(operation));
-    if explicit.is_none() && automatic.is_none() {
-        return Ok(());
-    }
-    if explicit.is_some_and(|token| !explicit_session_token_needs_scoping(token)) {
-        return Ok(());
-    }
-    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    let target_resolved = overrides
-        .session_token_routing_map
-        .as_ref()
-        .is_some_and(|map| {
-            target
-                .as_deref()
-                .and_then(|id| map.range(id))
-                .is_some_and(|range| range.status == PartitionKeyRangeStatus::Online)
-        });
-    if target_resolved {
-        let scoped = if let Some(token) = explicit {
-            SessionManager::try_scope_explicit_token(
-                token,
-                target.as_deref(),
-                overrides.session_token_routing_map.as_deref(),
-            )
-        } else if let Some(manager) = automatic {
-            manager.try_resolve_gateway_session_token(
-                operation,
-                None,
-                target.as_deref(),
-                overrides.session_token_routing_map.as_deref(),
-            )
-        } else {
-            return Ok(());
-        };
-        if !matches!(scoped, Ok(None)) {
-            return Ok(());
-        }
-    }
-    let Some(container) = operation.container() else {
-        return Ok(());
-    };
-    refresh.attempted = true;
-    let force_refresh = overrides.session_token_routing_map.is_some();
-    match driver
-        .load_session_token_routing_map(
-            container,
-            operation_options.clone(),
-            refresh.deadline,
-            force_refresh,
-        )
-        .await
-    {
-        Ok(map) => overrides.session_token_routing_map = map,
-        Err(error)
-            if matches!(
-                error.status().sub_status(),
-                Some(
-                    crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT
-                        | crate::error::status_codes::substatus::CLIENT_FFI_OPERATION_CANCELLED
-                )
-            ) =>
+            || operation.operation_type() == OperationType::QueryPlan
         {
-            return Err(error)
+            return Ok(token);
         }
-        Err(error) => {
-            tracing::warn!(%error, "session topology unavailable; using structured fallback");
-            overrides.session_token_routing_map = None;
+        let Some(container) = operation.container() else {
+            return Ok(token);
+        };
+        if !self.state.should_attempt(container.rid()) {
+            return Ok(token);
         }
+        let force_refresh = overrides.session_token_routing_map.is_some();
+        let explicit_bootstrap =
+            !force_refresh && operation.request_headers().session_token.is_some();
+        let lookup = self
+            .driver
+            .load_session_token_routing_map(
+                container,
+                self.options.clone(),
+                self.deadline,
+                force_refresh,
+            )
+            .await
+            .and_then(|map| {
+                map.ok_or_else(|| {
+                    crate::error::CosmosError::builder()
+                        .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                        .with_message(
+                            "no complete partition map available for session token scoping",
+                        )
+                        .build()
+                })
+            });
+        match lookup {
+            Ok(map) => {
+                overrides.session_token_routing_map = Some(map);
+                return Ok(prepare(overrides));
+            }
+            Err(error) if explicit_bootstrap => return Err(error),
+            Err(error)
+                if matches!(
+                    error.status().sub_status(),
+                    Some(
+                        crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT
+                            | crate::error::status_codes::substatus::CLIENT_FFI_OPERATION_CANCELLED
+                    )
+                ) =>
+            {
+                return Err(error)
+            }
+            // A retry may learn a physical target that the last usable map can still scope.
+            Err(error) => tracing::warn!(%error, "session topology refresh failed"),
+        }
+        Ok(token)
     }
-    Ok(())
 }
 
-fn explicit_session_target_id(
+fn session_target_id(
     operation: &CosmosOperation,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
@@ -368,29 +329,9 @@ fn explicit_session_target_id(
     routing_map.range(id).map(|range| range.id.clone())
 }
 
-/// Scopes caller range-prefixed progress to an attempt's physical range for either gateway.
-fn scope_explicit_session_token(
-    operation: &CosmosOperation,
-    token: &SessionToken,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    overrides: &OperationOverrides,
-) -> AttemptSessionToken {
-    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    let scoped = SessionManager::try_scope_explicit_token(
-        token,
-        target.as_deref(),
-        overrides.session_token_routing_map.as_deref(),
-    );
-    match scoped {
-        Ok(Some(scoped)) => AttemptSessionToken::Resolved(Some(scoped)),
-        _ => AttemptSessionToken::CannotScope,
-    }
-}
-
 fn prepare_session_token_for_attempt(
     session_manager: &SessionManager,
     operation: &CosmosOperation,
-    transport_mode: TransportMode,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
     automatic_resolution_active: bool,
@@ -400,34 +341,35 @@ fn prepare_session_token_for_attempt(
         if !session_applicable {
             return AttemptSessionToken::Resolved(None);
         }
-        if explicit_session_token_needs_scoping(token) {
-            return scope_explicit_session_token(
-                operation,
-                token,
-                partition_key_range_id,
-                overrides,
-            );
+        if !explicit_session_token_needs_scoping(token) {
+            return AttemptSessionToken::Resolved(Some(token.clone()));
         }
-        return AttemptSessionToken::Resolved(Some(token.clone()));
+    } else if !automatic_resolution_active {
+        return AttemptSessionToken::Resolved(None);
     }
-    let resolved = automatic_resolution_active
-        .then(|| {
-            resolve_session_token_for_attempt(
-                session_manager,
-                operation,
-                transport_mode,
-                partition_key_range_id,
-                overrides,
-            )
-        })
-        .flatten();
-    match resolved {
-        Some(token) => AttemptSessionToken::Resolved(Some(token)),
-        None if automatic_resolution_active && session_manager.has_session_token(operation) => {
-            AttemptSessionToken::CannotScope
-        }
-        None => AttemptSessionToken::Resolved(None),
+    let target = session_target_id(operation, partition_key_range_id, overrides);
+    match session_manager.try_resolve_gateway_session_token(
+        operation,
+        target.as_deref(),
+        overrides.session_token_routing_map.as_deref(),
+    ) {
+        Ok(token) => AttemptSessionToken::Resolved(token),
+        Err(error) => AttemptSessionToken::CannotScope(error),
     }
+}
+
+fn with_session_preparation_diagnostics(
+    error: crate::error::CosmosError,
+    mut diagnostics: DiagnosticsContextBuilder,
+) -> crate::error::CosmosError {
+    if error.diagnostics_ref().is_some() {
+        return error;
+    }
+    let status = error.status();
+    diagnostics.set_operation_status(status.status_code(), status.sub_status());
+    crate::error::CosmosErrorBuilder::from_error(error)
+        .with_diagnostics(Arc::new(diagnostics.complete()))
+        .build()
 }
 
 fn unresolved_session_response_range<'a>(
@@ -918,7 +860,10 @@ pub(crate) async fn execute_operation_pipeline(
     };
 
     let mut session_topology_refresh = SessionTopologyRefresh {
-        attempted: false,
+        driver,
+        options: operation_options,
+        manager: session_manager,
+        state: SessionTopologyRefreshState::default(),
         deadline,
     };
     loop {
@@ -966,28 +911,19 @@ pub(crate) async fn execute_operation_pipeline(
             .is_session_effective(account_default_consistency);
         let attempt_session_token_resolution_active =
             !session_capturing_disabled && attempt_session_token_applicable;
-        let attempt_session_token_capture_active = session_token_capture_active;
-        if attempt_session_token_applicable {
-            load_session_topology(
-                driver,
+        let attempt_session_token = match session_topology_refresh
+            .prepare(
                 operation,
                 retry_state.partition_key_range_id.as_ref(),
                 &mut overrides,
-                operation_options,
-                &mut session_topology_refresh,
-                attempt_session_token_resolution_active.then_some(session_manager),
+                attempt_session_token_resolution_active,
+                attempt_session_token_applicable,
             )
-            .await?;
-        }
-        let attempt_session_token = prepare_session_token_for_attempt(
-            session_manager,
-            operation,
-            routing.transport_mode,
-            retry_state.partition_key_range_id.as_ref(),
-            &overrides,
-            attempt_session_token_resolution_active,
-            attempt_session_token_applicable,
-        );
+            .await
+        {
+            Ok(token) => token,
+            Err(error) => return Err(with_session_preparation_diagnostics(error, diagnostics)),
+        };
 
         // Emit one structured debug record per attempt with the chosen
         // routing decision. Tests and SREs filter on this to verify which
@@ -1063,6 +999,8 @@ pub(crate) async fn execute_operation_pipeline(
             });
             if let Some((upgrade, _hedge_permit)) = admitted {
                 let attempt_ctx = AttemptContext {
+                    driver,
+                    operation_options,
                     operation,
                     overrides: &overrides,
                     custom_headers,
@@ -1078,7 +1016,11 @@ pub(crate) async fn execute_operation_pipeline(
                     effective_consistency,
                     read_consistency_strategy,
                     session_manager,
-                    session_token_applicable: attempt_session_token_applicable,
+                    explicit_token: operation
+                        .request_headers()
+                        .session_token
+                        .as_ref()
+                        .map(|_| attempt_session_token),
                     session_token_resolution_active,
                     session_token_capture_active,
                     options,
@@ -1198,8 +1140,7 @@ pub(crate) async fn execute_operation_pipeline(
                 resolved_session_token: None,
                 throughput_control,
             };
-            let session_token_fallback =
-                attempt_session_token.apply(&mut ctx, operation.is_read_only());
+            let session_token_fallback = attempt_session_token.apply(&mut ctx);
             build_transport_request_with_fault_injection(
                 operation,
                 &overrides,
@@ -1302,15 +1243,8 @@ pub(crate) async fn execute_operation_pipeline(
         // Abort, or a retry action. 409/412 map to Abort, and the Abort
         // variant does not carry headers — capturing after evaluation
         // would silently drop tokens from those responses.
-        if attempt_session_token_capture_active {
-            if let Some(cosmos_headers) = result.cosmos_headers() {
-                if should_capture_session_token_from_status(
-                    cosmos_headers.substatus.as_ref(),
-                    &result.outcome,
-                ) {
-                    session_manager.capture_session_token(operation, cosmos_headers);
-                }
-            }
+        if session_token_capture_active {
+            capture_response_session(driver, operation, operation_options, &result).await;
         }
 
         let cold_capacity_failover =
@@ -1364,11 +1298,10 @@ pub(crate) async fn execute_operation_pipeline(
                             .build());
                     }
                     retry_state.pending_write_effects.clear();
-                    // The container generation changed, so any identity learned
-                    // before recovery is stale. Logical-key routing remains
-                    // valid without it; response-header capture can repopulate
-                    // the new generation's ID.
+                    // The container generation changed, so any identity and
+                    // topology snapshot learned before recovery are stale.
                     retry_state.partition_key_range_id = None;
+                    overrides.clear_resolved_partition_key_range();
                     throughput_control = operation
                         .container()
                         .map(|_| CosmosDriver::effective_throughput_control(options));
@@ -1678,19 +1611,24 @@ pub(crate) async fn execute_operation_pipeline(
                     }
                 };
                 // Retry advancement may change the target before either hedge leg is prepared.
-                if attempt_session_token_applicable {
-                    load_session_topology(
-                        driver,
+                let token = match session_topology_refresh
+                    .prepare(
                         operation,
                         retry_state.partition_key_range_id.as_ref(),
                         &mut overrides,
-                        operation_options,
-                        &mut session_topology_refresh,
-                        attempt_session_token_resolution_active.then_some(session_manager),
+                        attempt_session_token_resolution_active,
+                        attempt_session_token_applicable,
                     )
-                    .await?;
-                }
+                    .await
+                {
+                    Ok(token) => token,
+                    Err(error) => {
+                        return Err(with_session_preparation_diagnostics(error, diagnostics))
+                    }
+                };
                 let attempt_ctx = AttemptContext {
+                    driver,
+                    operation_options,
                     operation,
                     overrides: &overrides,
                     custom_headers,
@@ -1706,7 +1644,11 @@ pub(crate) async fn execute_operation_pipeline(
                     effective_consistency,
                     read_consistency_strategy,
                     session_manager,
-                    session_token_applicable: attempt_session_token_applicable,
+                    explicit_token: operation
+                        .request_headers()
+                        .session_token
+                        .as_ref()
+                        .map(|_| token),
                     session_token_resolution_active,
                     session_token_capture_active,
                     options,
@@ -3413,6 +3355,8 @@ pub(crate) enum HedgeOutcome {
 /// Bundles the read-only references that every per-attempt transport
 /// invocation needs.
 struct AttemptContext<'a> {
+    driver: &'a CosmosDriver,
+    operation_options: &'a OperationOptions,
     operation: &'a CosmosOperation,
     /// Per-operation header/body overrides applied by
     /// [`build_transport_request`] (e.g., PK-range-id targeting for
@@ -3440,10 +3384,10 @@ struct AttemptContext<'a> {
     /// rationale as `effective_consistency`.
     read_consistency_strategy: ReadConsistencyStrategy,
     session_manager: &'a SessionManager,
-    session_token_applicable: bool,
+    /// Both legs use the same explicit scope; automatic progress is resolved per leg.
+    explicit_token: Option<AttemptSessionToken>,
     /// Whether cached session-token resolution is active for this operation.
     session_token_resolution_active: bool,
-    /// Whether the winning response's session token should be captured.
     session_token_capture_active: bool,
     options: &'a OperationOptionsView<'a>,
     throughput_control: Option<ResolvedThroughputControl>,
@@ -3837,15 +3781,16 @@ async fn perform_single_attempt(
     diagnostics: &mut DiagnosticsContextBuilder,
     session_target: &OnceLock<PartitionKeyRangeId>,
 ) -> crate::error::Result<TransportResult> {
-    let attempt_session_token = prepare_session_token_for_attempt(
-        ctx.session_manager,
-        ctx.operation,
-        routing.transport_mode,
-        ctx.partition_key_range_id.as_ref(),
-        ctx.overrides,
-        ctx.session_token_resolution_active,
-        ctx.session_token_applicable,
-    );
+    let attempt_session_token = ctx.explicit_token.clone().unwrap_or_else(|| {
+        prepare_session_token_for_attempt(
+            ctx.session_manager,
+            ctx.operation,
+            ctx.partition_key_range_id.as_ref(),
+            ctx.overrides,
+            ctx.session_token_resolution_active,
+            ctx.session_token_resolution_active,
+        )
+    });
 
     let mut transport_request = {
         let mut request_ctx = TransportRequestContext {
@@ -3858,8 +3803,7 @@ async fn perform_single_attempt(
             effective_consistency: ctx.effective_consistency,
             read_consistency_strategy: ctx.read_consistency_strategy,
         };
-        let session_token_fallback =
-            attempt_session_token.apply(&mut request_ctx, ctx.operation.is_read_only());
+        let session_token_fallback = attempt_session_token.apply(&mut request_ctx);
         build_transport_request_with_fault_injection(
             ctx.operation,
             ctx.overrides,
@@ -3941,36 +3885,32 @@ async fn perform_single_attempt(
     )
     .await;
 
-    // Session-token capture deliberately deferred to the winning
-    // branch in `execute_hedged`. Capturing here would advance the
-    // session token off the *losing* leg's response on every race,
-    // which can leak stale state from a region whose mutation the
-    // caller never observes. See `capture_session_token_for_winner`.
+    // Only the winning leg may advance session state.
     Ok(result)
 }
 
-/// Captures the session token from a hedge race's **winning** leg's
-/// response, mirroring the non-hedged STAGE 4b logic without the inline
-/// capture that `perform_single_attempt` used to perform.
-///
-/// Called from each terminal "winner" branch in [`execute_hedged`] (the
-/// pre-threshold primary win, the post-threshold primary win, and the
-/// two alternate-win branches). The loser's headers are intentionally
-/// discarded — advancing the operation's session token from a region
-/// whose response the caller never observes would leak stale state and
-/// violate read-your-writes against the winning region.
-fn capture_session_token_for_winner(ctx: &AttemptContext<'_>, result: &TransportResult) {
-    if !ctx.session_token_capture_active {
-        return;
+async fn capture_session_token_for_winner(ctx: &AttemptContext<'_>, result: &TransportResult) {
+    if ctx.session_token_capture_active {
+        capture_response_session(ctx.driver, ctx.operation, ctx.operation_options, result).await;
     }
-    if let Some(cosmos_headers) = result.cosmos_headers() {
-        if should_capture_session_token_from_status(
-            cosmos_headers.substatus.as_ref(),
-            &result.outcome,
-        ) {
-            ctx.session_manager
-                .capture_session_token(ctx.operation, cosmos_headers);
-        }
+}
+
+async fn capture_response_session(
+    driver: &CosmosDriver,
+    operation: &CosmosOperation,
+    options: &OperationOptions,
+    result: &TransportResult,
+) {
+    let Some(headers) = result.cosmos_headers().filter(|h| {
+        should_capture_session_token_from_status(h.substatus.as_ref(), &result.outcome)
+    }) else {
+        return;
+    };
+    if let Err(error) = driver
+        .capture_response_session_token(operation, headers, options)
+        .await
+    {
+        tracing::warn!(status = %error.status(), "could not inspect cached topology for response session progress");
     }
 }
 
@@ -4553,7 +4493,7 @@ async fn execute_hedged(
                 );
                 // result is Ok by the `primary_was_final` guard above.
                 let tr = result.expect("Ok by primary_was_final guard");
-                capture_session_token_for_winner(ctx, &tr);
+                capture_session_token_for_winner(ctx, &tr).await;
                 return HedgedRaceResult::Terminal(finalize_hedge_attempt(
                     Box::new(tr),
                     parent_diagnostics,
@@ -4849,6 +4789,7 @@ async fn execute_hedged(
             match classify_secondary_hedge_result(primary_result, false, false) {
                 HedgeClass::Final(tr) => {
                     // Primary won post-threshold; drop secondary.
+                    drop(secondary_remaining);
                     parent_diagnostics.set_hedge_diagnostics(
                         HedgeDiagnostics::primary_won_after_hedge(
                             strategy_config,
@@ -4883,7 +4824,7 @@ async fn execute_hedged(
                             .or(ctx.partition_key_range_id.as_ref()),
                         primary_region.as_ref(),
                     );
-                    capture_session_token_for_winner(ctx, &tr);
+                    capture_session_token_for_winner(ctx, &tr).await;
                     HedgedRaceResult::Terminal(finalize_hedge_attempt(tr, parent_diagnostics))
                 }
                 HedgeClass::Transient => {
@@ -4963,7 +4904,6 @@ async fn execute_hedged(
                                     .or(ctx.partition_key_range_id.as_ref()),
                                 primary_region.as_ref(),
                             );
-                            capture_session_token_for_winner(ctx, &tr);
                             populate_hub_region_cache_for_hedge_winner(
                                 ctx,
                                 &secondary_routing.endpoint,
@@ -4974,6 +4914,7 @@ async fn execute_hedged(
                                     .or(ctx.partition_key_range_id.as_ref()),
                             )
                             .await;
+                            capture_session_token_for_winner(ctx, &tr).await;
                             HedgedRaceResult::Terminal(finalize_hedge_attempt(
                                 tr,
                                 parent_diagnostics,
@@ -5029,6 +4970,7 @@ async fn execute_hedged(
                 hub_only_read,
             ) {
                 HedgeClass::Final(tr) => {
+                    drop(primary_remaining);
                     parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::hedge_won(
                         strategy_config,
                         primary_region_for_diag.clone(),
@@ -5061,7 +5003,6 @@ async fn execute_hedged(
                             .or(ctx.partition_key_range_id.as_ref()),
                         primary_region.as_ref(),
                     );
-                    capture_session_token_for_winner(ctx, &tr);
                     populate_hub_region_cache_for_hedge_winner(
                         ctx,
                         &secondary_routing.endpoint,
@@ -5072,6 +5013,7 @@ async fn execute_hedged(
                             .or(ctx.partition_key_range_id.as_ref()),
                     )
                     .await;
+                    capture_session_token_for_winner(ctx, &tr).await;
                     HedgedRaceResult::Terminal(finalize_hedge_attempt(tr, parent_diagnostics))
                 }
                 HedgeClass::Transient => {
@@ -5146,7 +5088,7 @@ async fn execute_hedged(
                                     .or(ctx.partition_key_range_id.as_ref()),
                                 primary_region.as_ref(),
                             );
-                            capture_session_token_for_winner(ctx, &tr);
+                            capture_session_token_for_winner(ctx, &tr).await;
                             HedgedRaceResult::Terminal(finalize_hedge_attempt(
                                 tr,
                                 parent_diagnostics,
@@ -5191,9 +5133,10 @@ pub(crate) fn operation_allows_automatic_session_token_resolution(
     operation: &CosmosOperation,
     multiple_write_locations_enabled: bool,
 ) -> bool {
-    operation.is_read_only()
-        || operation.operation_type() == OperationType::Batch
-        || multiple_write_locations_enabled
+    operation.operation_type() != OperationType::QueryPlan
+        && (operation.is_read_only()
+            || operation.operation_type() == OperationType::Batch
+            || multiple_write_locations_enabled)
 }
 
 fn global_strong_account_validation_error(
@@ -5515,8 +5458,7 @@ mod tests {
     use super::{
         build_transport_request, container_recreation_retry_eligible,
         partition_key_range_id_from_overrides, prepare_session_token_for_attempt,
-        resolve_session_token_for_attempt, AttemptSessionToken, OperationOverrides,
-        TransportRequestContext,
+        AttemptSessionToken, OperationOverrides, ScopingError, TransportRequestContext,
     };
     #[cfg(feature = "fault_injection")]
     use crate::options::Region;
@@ -5569,12 +5511,16 @@ mod tests {
     }
 
     fn test_container() -> ContainerReference {
+        test_container_with_rid("testcontainer_rid")
+    }
+
+    fn test_container_with_rid(rid: &'static str) -> ContainerReference {
         ContainerReference::new(
             test_account(),
             "testdb",
             "testdb_rid",
             "testcontainer",
-            "testcontainer_rid",
+            rid,
             &test_container_props(),
         )
     }
@@ -5622,6 +5568,10 @@ mod tests {
         let write = CosmosOperation::create_item(item.clone()).with_body(b"{}".to_vec());
         let read = CosmosOperation::read_item(item);
         let batch = CosmosOperation::batch(test_container(), PartitionKey::from("pk1"));
+        let query_plan = CosmosOperation::query_plan(
+            test_container(),
+            std::borrow::Cow::Borrowed(crate::query::SUPPORTED_QUERY_FEATURES),
+        );
 
         assert_eq!(
             super::read_consistency_strategy_for_operation(
@@ -5649,6 +5599,149 @@ mod tests {
         assert!(super::operation_allows_automatic_session_token_resolution(
             &batch, false
         ));
+        assert!(!super::operation_allows_automatic_session_token_resolution(
+            &query_plan,
+            false
+        ));
+    }
+
+    #[test]
+    fn recreated_container_retry_uses_replacement_topology_for_cached_progress() {
+        let old_container = test_container_with_rid("old_rid");
+        let replacement = test_container_with_rid("new_rid");
+        let operation = CosmosOperation::read_item(ItemReference::from_name(
+            &replacement,
+            PartitionKey::from("pk"),
+            "doc1",
+        ));
+        let manager = SessionManager::new();
+        let old_operation = CosmosOperation::read_item(ItemReference::from_name(
+            &old_container,
+            PartitionKey::from("pk"),
+            "doc1",
+        ));
+        capture_session_token(&manager, &old_operation, "0:1#5#1=5");
+        assert!(manager.remap_container(&old_container, &replacement));
+        capture_session_token(&manager, &operation, "0:1#100#1=10,1:1#200#1=20");
+
+        let old_topology = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"FF"}
+        ]));
+        let replacement_topology = test_session_topology(serde_json::json!([
+            {"id":"1","minInclusive":"","maxExclusive":"FF"}
+        ]));
+        let mut overrides = OperationOverrides {
+            logical_partition_key_target: true,
+            resolved_partition_key_range_id: Some("0".to_owned()),
+            partition_key: Some(PartitionKey::from("pk")),
+            session_token_routing_map: Some(old_topology),
+            ..Default::default()
+        };
+        let old_token =
+            prepare_session_token_for_attempt(&manager, &operation, None, &overrides, true, true);
+        assert!(matches!(
+            old_token,
+            AttemptSessionToken::Resolved(Some(ref token)) if token.as_str() == "0:1#100#1=10"
+        ));
+
+        overrides.clear_resolved_partition_key_range();
+        assert!(overrides.resolved_partition_key_range_id.is_none());
+        assert!(overrides.session_token_routing_map.is_none());
+        assert!(matches!(
+            prepare_session_token_for_attempt(&manager, &operation, None, &overrides, true, true,),
+            AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+        ));
+        overrides.session_token_routing_map = Some(replacement_topology);
+
+        for mode in [TransportMode::Gateway, TransportMode::GatewayV2] {
+            let token = prepare_session_token_for_attempt(
+                &manager, &operation, None, &overrides, true, true,
+            );
+            assert_eq!(
+                attempt_session_header(
+                    &operation,
+                    &overrides,
+                    mode,
+                    token,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
+                Some("1:1#200#1=20")
+            );
+        }
+    }
+
+    #[test]
+    fn topology_refresh_is_limited_per_container_generation() {
+        let mut state = super::SessionTopologyRefreshState::default();
+        assert!(state.should_attempt("old_rid"));
+        assert!(!state.should_attempt("old_rid"));
+        assert!(state.should_attempt("new_rid"));
+        assert!(!state.should_attempt("new_rid"));
+    }
+
+    #[test]
+    fn query_plan_does_not_send_session_token_on_either_gateway() {
+        let manager = SessionManager::new();
+        let container = test_container();
+        let token = "0:1#10#1=9";
+        let data_operation =
+            CosmosOperation::query_items(container.clone(), Some(FeedRange::full()))
+                .with_session_token(token);
+        // Models the session-token option promoted to the operation request header.
+        let query_plan_operation = CosmosOperation::query_plan(
+            container,
+            std::borrow::Cow::Borrowed(crate::query::SUPPORTED_QUERY_FEATURES),
+        )
+        .with_body(br#"{"query":"SELECT * FROM c"}"#.to_vec())
+        .with_session_token(token);
+
+        for mode in [TransportMode::Gateway, TransportMode::GatewayV2] {
+            let query_plan_token = prepare_session_token_for_attempt(
+                &manager,
+                &query_plan_operation,
+                None,
+                &OperationOverrides::default(),
+                false,
+                super::operation_allows_automatic_session_token_resolution(
+                    &query_plan_operation,
+                    false,
+                ),
+            );
+            assert_eq!(
+                attempt_session_header(
+                    &query_plan_operation,
+                    &OperationOverrides::default(),
+                    mode,
+                    query_plan_token,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                ),
+                None
+            );
+
+            let data_token = prepare_session_token_for_attempt(
+                &manager,
+                &data_operation,
+                None,
+                &OperationOverrides::default(),
+                false,
+                super::operation_allows_automatic_session_token_resolution(&data_operation, false),
+            );
+            assert_eq!(
+                attempt_session_header(
+                    &data_operation,
+                    &OperationOverrides::default(),
+                    mode,
+                    data_token,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
+                Some(token)
+            );
+        }
     }
 
     #[test]
@@ -5891,22 +5984,25 @@ mod tests {
         let range = partition_key_range_id_from_overrides(&overrides);
         let routing = test_routing();
         let activity_id = ActivityId::from_string("session-scoping".to_owned());
-        let ctx = TransportRequestContext {
+        let mut ctx = TransportRequestContext {
             routing: &routing,
             activity_id: &activity_id,
             execution_context: ExecutionContext::Initial,
             deadline: None,
             effective_consistency: DefaultConsistencyLevel::Session,
             read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
-            resolved_session_token: resolve_session_token_for_attempt(
-                &manager,
-                &operation,
-                routing.transport_mode,
-                range.as_ref(),
-                &overrides,
-            ),
+            resolved_session_token: None,
             throughput_control: None,
         };
+        prepare_session_token_for_attempt(
+            &manager,
+            &operation,
+            range.as_ref(),
+            &overrides,
+            true,
+            true,
+        )
+        .apply(&mut ctx);
         let request = build_transport_request(&operation, &overrides, None, &ctx).unwrap();
         assert_eq!(
             request.headers.get_optional_str(&HeaderName::from_static(
@@ -5950,17 +6046,11 @@ mod tests {
             ..Default::default()
         };
         for automatic in [false, true] {
-            for (mode, id, expected) in [
-                (TransportMode::Gateway, "0", "0:1#10#1=9"),
-                (TransportMode::GatewayV2, "0", "0:1#10#1=9"),
-                (TransportMode::GatewayV2, "1", "0:1#10#1=9"),
-                (TransportMode::Gateway, "1", "0:1#10#1=9"),
-            ] {
+            for id in ["0", "1"] {
                 let id = PartitionKeyRangeId::from(id.to_owned());
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
                     &manager,
                     &operation,
-                    mode,
                     Some(&id),
                     &overrides,
                     automatic,
@@ -5968,7 +6058,7 @@ mod tests {
                 ) else {
                     panic!("trusted explicit progress must resolve");
                 };
-                assert_eq!(token.as_str(), expected);
+                assert_eq!(token.as_str(), "0:1#10#1=9");
                 assert_eq!(
                     operation
                         .request_headers()
@@ -6002,7 +6092,6 @@ mod tests {
             prepare_session_token_for_attempt(
                 &manager,
                 &operation,
-                TransportMode::GatewayV2,
                 None,
                 &OperationOverrides::default(),
                 false,
@@ -6020,16 +6109,12 @@ mod tests {
         };
         for original in ["1#120", "opaque", ""] {
             let operation = operation.clone().with_session_token(original);
-            for (mode, range, overrides) in [
-                (
-                    TransportMode::GatewayV2,
-                    None,
-                    &OperationOverrides::default(),
-                ),
-                (TransportMode::Gateway, Some(&range), &gateway_overrides),
+            for (range, overrides) in [
+                (None, &OperationOverrides::default()),
+                (Some(&range), &gateway_overrides),
             ] {
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
-                    &manager, &operation, mode, range, overrides, false, true,
+                    &manager, &operation, range, overrides, false, true,
                 ) else {
                     panic!("range-local explicit tokens must keep existing passthrough behavior");
                 };
@@ -6038,7 +6123,25 @@ mod tests {
         }
     }
 
-    /// Prepares, applies, and builds one Gateway attempt, returning its session header.
+    fn resolve_session_token_for_attempt(
+        manager: &SessionManager,
+        operation: &CosmosOperation,
+        mode: TransportMode,
+        range: Option<&PartitionKeyRangeId>,
+        overrides: &OperationOverrides,
+    ) -> Option<String> {
+        let token =
+            prepare_session_token_for_attempt(manager, operation, range, overrides, true, true);
+        attempt_session_header(
+            operation,
+            overrides,
+            mode,
+            token,
+            DefaultConsistencyLevel::Session,
+            ReadConsistencyStrategy::Default,
+        )
+    }
+
     fn gateway_attempt_session_header(
         manager: &SessionManager,
         operation: &CosmosOperation,
@@ -6048,7 +6151,34 @@ mod tests {
         expected_strategy: ReadConsistencyStrategy,
     ) -> Option<String> {
         let range = partition_key_range_id_from_overrides(overrides);
-        let routing = test_routing();
+        let token = prepare_session_token_for_attempt(
+            manager,
+            operation,
+            range.as_ref(),
+            overrides,
+            automatic,
+            true,
+        );
+        attempt_session_header(
+            operation,
+            overrides,
+            TransportMode::Gateway,
+            token,
+            expected_consistency,
+            expected_strategy,
+        )
+    }
+
+    fn attempt_session_header(
+        operation: &CosmosOperation,
+        overrides: &OperationOverrides,
+        mode: TransportMode,
+        token: AttemptSessionToken,
+        expected_consistency: DefaultConsistencyLevel,
+        expected_strategy: ReadConsistencyStrategy,
+    ) -> Option<String> {
+        let mut routing = test_routing();
+        routing.transport_mode = mode;
         let activity_id = ActivityId::from_string("gateway-explicit-session".to_owned());
         let mut ctx = TransportRequestContext {
             routing: &routing,
@@ -6060,16 +6190,7 @@ mod tests {
             resolved_session_token: None,
             throughput_control: None,
         };
-        prepare_session_token_for_attempt(
-            manager,
-            operation,
-            TransportMode::Gateway,
-            range.as_ref(),
-            overrides,
-            automatic,
-            true,
-        )
-        .apply(&mut ctx, operation.is_read_only());
+        token.apply(&mut ctx);
         assert_eq!(ctx.effective_consistency, expected_consistency);
         assert_eq!(ctx.read_consistency_strategy, expected_strategy);
         build_transport_request(operation, overrides, None, &ctx)
@@ -6089,6 +6210,102 @@ mod tests {
             partition_key_range_id: Some(id.to_owned()),
             session_token_routing_map: routing_map,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn token_fallback_never_changes_consistency_or_read_strategy() {
+        let routing = test_routing();
+        let activity_id = ActivityId::from_string("token-fallback".to_owned());
+        for (consistency, strategy) in [
+            (
+                DefaultConsistencyLevel::Session,
+                ReadConsistencyStrategy::Default,
+            ),
+            (
+                DefaultConsistencyLevel::Eventual,
+                ReadConsistencyStrategy::Session,
+            ),
+            (
+                DefaultConsistencyLevel::Strong,
+                ReadConsistencyStrategy::LatestCommitted,
+            ),
+        ] {
+            let mut ctx = TransportRequestContext {
+                routing: &routing,
+                activity_id: &activity_id,
+                execution_context: ExecutionContext::Initial,
+                deadline: None,
+                effective_consistency: consistency,
+                read_consistency_strategy: strategy,
+                resolved_session_token: Some(SessionToken::new("old".to_owned())),
+                throughput_control: None,
+            };
+            let fallback =
+                AttemptSessionToken::CannotScope(ScopingError::UnsafeScoping).apply(&mut ctx);
+            assert!(ctx.resolved_session_token.is_none());
+            assert_eq!(ctx.effective_consistency, consistency);
+            assert_eq!(ctx.read_consistency_strategy, strategy);
+            assert_eq!(
+                fallback.map(|fallback| fallback.as_str()),
+                Some("session_downgraded_to_eventual")
+            );
+        }
+    }
+
+    #[test]
+    fn no_target_progress_does_not_record_fallback() {
+        let routing = test_routing();
+        let activity_id = ActivityId::from_string("no-target-progress".to_owned());
+        let map = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80"},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+
+        for automatic in [false, true] {
+            let manager = SessionManager::new();
+            let query = CosmosOperation::query_items(test_container(), Some(FeedRange::full()));
+            let operation = if automatic {
+                capture_session_token(&manager, &query, "1:1#20#2=19");
+                query
+            } else {
+                query.with_session_token("1:1#20,1:1#21")
+            };
+            let overrides = gateway_range_overrides("0", Some(Arc::clone(&map)));
+            let range = partition_key_range_id_from_overrides(&overrides);
+            let token = prepare_session_token_for_attempt(
+                &manager,
+                &operation,
+                range.as_ref(),
+                &overrides,
+                automatic,
+                true,
+            );
+            assert!(
+                matches!(
+                    &token,
+                    AttemptSessionToken::CannotScope(ScopingError::NoTargetProgress)
+                ),
+                "automatic={automatic}"
+            );
+
+            let mut ctx = TransportRequestContext {
+                routing: &routing,
+                activity_id: &activity_id,
+                execution_context: ExecutionContext::Initial,
+                deadline: None,
+                effective_consistency: DefaultConsistencyLevel::Session,
+                read_consistency_strategy: ReadConsistencyStrategy::Default,
+                resolved_session_token: None,
+                throughput_control: None,
+            };
+            assert!(token.apply(&mut ctx).is_none());
+            assert!(ctx.resolved_session_token.is_none());
+            assert_eq!(ctx.effective_consistency, DefaultConsistencyLevel::Session);
+            assert_eq!(
+                ctx.read_consistency_strategy,
+                ReadConsistencyStrategy::Default
+            );
         }
     }
 
@@ -6173,16 +6390,8 @@ mod tests {
                     &operation,
                     &sibling,
                     false,
-                    if expected.is_some() {
-                        DefaultConsistencyLevel::Session
-                    } else {
-                        DefaultConsistencyLevel::Eventual
-                    },
-                    if expected.is_some() {
-                        ReadConsistencyStrategy::Default
-                    } else {
-                        ReadConsistencyStrategy::Eventual
-                    },
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
                 )
                 .as_deref(),
                 expected,
@@ -6197,7 +6406,6 @@ mod tests {
             prepare_session_token_for_attempt(
                 &manager,
                 &retired,
-                TransportMode::GatewayV2,
                 range.as_ref(),
                 &sibling,
                 false,
@@ -6238,7 +6446,7 @@ mod tests {
         let query = CosmosOperation::query_items(test_container(), Some(FeedRange::full()));
         let mut cases = Vec::new();
         for token in [
-            "0:1#10,0:1#20",
+            "0:1#10,0:20",
             "0:1#10#1=9#1=8,1:1#20",
             "0:future-format,1:1#20",
             "0,0:1#10",
@@ -6246,6 +6454,7 @@ mod tests {
             cases.push((
                 query.clone().with_session_token(token),
                 gateway_range_overrides("0", Some(Arc::clone(&map))),
+                ScopingError::UnsafeScoping,
             ));
         }
         let valid = query.with_session_token("0:1#10,1:1#20");
@@ -6259,22 +6468,21 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            cases.push((valid.clone(), overrides));
+            cases.push((valid.clone(), overrides, ScopingError::NeedsTopology));
         }
-        for (operation, overrides) in &cases {
+        for (operation, overrides, expected) in &cases {
             for automatic in [false, true] {
                 let range = partition_key_range_id_from_overrides(overrides);
                 assert!(matches!(
                     prepare_session_token_for_attempt(
                         &manager,
                         operation,
-                        TransportMode::Gateway,
                         range.as_ref(),
                         overrides,
                         automatic,
                         true,
                     ),
-                    AttemptSessionToken::CannotScope
+                    AttemptSessionToken::CannotScope(reason) if &reason == expected
                 ));
                 assert_eq!(
                     gateway_attempt_session_header(
@@ -6282,8 +6490,8 @@ mod tests {
                         operation,
                         overrides,
                         automatic,
-                        DefaultConsistencyLevel::Eventual,
-                        ReadConsistencyStrategy::Eventual,
+                        DefaultConsistencyLevel::Session,
+                        ReadConsistencyStrategy::Default,
                     ),
                     None
                 );
@@ -6341,18 +6549,17 @@ mod tests {
             .with_session_token(original);
         let overrides = gateway_range_overrides("0", Some(Arc::clone(&map)));
         let range = partition_key_range_id_from_overrides(&overrides);
-        // Missing target progress uses the common omission and consistency fallback.
+        // Known progress outside the target lineage is omitted without a fallback diagnostic.
         assert!(matches!(
             prepare_session_token_for_attempt(
                 &manager,
                 &operation,
-                TransportMode::Gateway,
                 range.as_ref(),
                 &overrides,
                 false,
                 true,
             ),
-            AttemptSessionToken::CannotScope
+            AttemptSessionToken::CannotScope(ScopingError::NoTargetProgress)
         ));
         assert_eq!(
             gateway_attempt_session_header(
@@ -6360,8 +6567,8 @@ mod tests {
                 &operation,
                 &overrides,
                 false,
-                DefaultConsistencyLevel::Eventual,
-                ReadConsistencyStrategy::Eventual,
+                DefaultConsistencyLevel::Session,
+                ReadConsistencyStrategy::Default,
             ),
             None
         );
@@ -6379,8 +6586,8 @@ mod tests {
                     &operation,
                     &overrides,
                     false,
-                    DefaultConsistencyLevel::Eventual,
-                    ReadConsistencyStrategy::Eventual,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
                 )
                 .as_deref(),
                 None
@@ -6401,29 +6608,15 @@ mod tests {
         let overrides = OperationOverrides::default();
         let range = PartitionKeyRangeId::from("0".to_owned());
         for automatic in [false, true] {
-            let initial = prepare_session_token_for_attempt(
-                &manager,
-                &operation,
-                TransportMode::Gateway,
-                None,
-                &overrides,
-                automatic,
-                true,
-            );
-            assert!(matches!(initial, AttemptSessionToken::CannotScope));
             // A response can supply physical identity even while the topology cache stays cold.
-            assert!(matches!(
-                prepare_session_token_for_attempt(
-                    &manager,
-                    &operation,
-                    TransportMode::Gateway,
-                    Some(&range),
-                    &overrides,
-                    automatic,
-                    true,
-                ),
-                AttemptSessionToken::CannotScope
-            ));
+            for id in [None, Some(&range)] {
+                assert!(matches!(
+                    prepare_session_token_for_attempt(
+                        &manager, &operation, id, &overrides, automatic, true
+                    ),
+                    AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+                ));
+            }
         }
         assert_eq!(
             operation
@@ -6434,33 +6627,6 @@ mod tests {
                 .as_str(),
             original
         );
-    }
-
-    #[test]
-    fn unresolved_explicit_scope_is_reported_by_attempt_preparation() {
-        let original = "0:1#10,1:1#20";
-        let operation = CosmosOperation::read_item(ItemReference::from_name(
-            &test_container(),
-            PartitionKey::from("pk"),
-            "item",
-        ))
-        .with_session_token(original);
-        let manager = SessionManager::new();
-        let id = PartitionKeyRangeId::from("0".to_owned());
-        for automatic in [false, true] {
-            assert!(matches!(
-                prepare_session_token_for_attempt(
-                    &manager,
-                    &operation,
-                    TransportMode::GatewayV2,
-                    Some(&id),
-                    &OperationOverrides::default(),
-                    automatic,
-                    true,
-                ),
-                AttemptSessionToken::CannotScope
-            ));
-        }
     }
 
     #[test]
@@ -6480,9 +6646,16 @@ mod tests {
         );
         let prefix =
             FeedRange::for_partition(PartitionKey::from("tenant"), &properties.partition_key);
-        let operation = CosmosOperation::query_items(container, Some(prefix.clone()));
+        let operation = CosmosOperation::query_items(container, Some(prefix.clone()))
+            .with_session_token("7:1#100,8:1#200");
+        let map = test_session_topology(serde_json::json!([
+            {"id":"7","minInclusive":"","maxExclusive":"80"},
+            {"id":"8","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        let manager = SessionManager::new();
         let overrides = OperationOverrides {
             partition_key_range_id: Some("7".into()),
+            session_token_routing_map: Some(Arc::clone(&map)),
             feed_range: Some(prefix.clone()),
             pkrange_bounds: Some(FeedRange::full()),
             continuation: Some("page-two".into()),
@@ -6496,19 +6669,47 @@ mod tests {
         .collect();
         let activity_id = ActivityId::from_string("hpk-prefix".into());
         for mode in [TransportMode::GatewayV2, TransportMode::Gateway] {
+            // An incomplete logical key alone cannot validate a previously resolved range.
+            let logical = OperationOverrides {
+                logical_partition_key_target: true,
+                resolved_partition_key_range_id: Some("8".into()),
+                session_token_routing_map: Some(Arc::clone(&map)),
+                ..Default::default()
+            };
+            assert!(matches!(
+                prepare_session_token_for_attempt(
+                    &manager,
+                    &operation,
+                    partition_key_range_id_from_overrides(&logical).as_ref(),
+                    &logical,
+                    false,
+                    true,
+                ),
+                AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+            ));
             for execution_context in [ExecutionContext::Initial, ExecutionContext::OperationRetry] {
                 let mut routing = test_routing();
                 routing.transport_mode = mode;
-                let context = TransportRequestContext {
+                let mut context = TransportRequestContext {
                     routing: &routing,
                     activity_id: &activity_id,
                     execution_context,
                     deadline: None,
                     effective_consistency: DefaultConsistencyLevel::Session,
                     read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
-                    resolved_session_token: Some(SessionToken::new("7:1#100")),
+                    resolved_session_token: None,
                     throughput_control: None,
                 };
+                let fallback = prepare_session_token_for_attempt(
+                    &manager,
+                    &operation,
+                    partition_key_range_id_from_overrides(&overrides).as_ref(),
+                    &overrides,
+                    false,
+                    true,
+                )
+                .apply(&mut context);
+                assert!(fallback.is_none());
                 let request = build_transport_request(
                     &operation,
                     &overrides,
@@ -6636,8 +6837,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_attempt_resolver_preserves_explicit_tokens() {
-        let caller_token = "1:1#300#1=30,0:1#400#1=40";
+    fn shared_attempt_resolver_preserves_explicit_single_tokens() {
+        let caller_token = "1:1#300#1=30";
         let operation = CosmosOperation::read_item(ItemReference::from_name(
             &test_container(),
             PartitionKey::from("pk"),
@@ -6715,7 +6916,7 @@ mod tests {
                 Some(&different),
                 &different_overrides,
             );
-            assert_eq!(token.as_ref().map(SessionToken::as_str), None,);
+            assert!(token.is_none());
         }
     }
 
