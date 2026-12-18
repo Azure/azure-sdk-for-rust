@@ -5,7 +5,7 @@
 ### Bugs Fixed
 
 - Send caller-supplied single session tokens unchanged and fix compound token handling after partition splits. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
-- Accept `azure_data_cosmos_macros` 1.0.0 or later so dependency resolution no longer requires the yanked 1.1.0, which 1.1.1 depended on.
+- Accept `azure_data_cosmos_macros` 1.0.0 or later so dependency resolution no longer requires the yanked 1.1.0, which 1.1.1 depended on. ([#5824](https://github.com/Azure/azure-sdk-for-rust/pull/5824))
 
 ## 1.1.1 (2026-12-07)
 
