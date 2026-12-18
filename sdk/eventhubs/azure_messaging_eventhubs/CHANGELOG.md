@@ -2,6 +2,22 @@
 
 # Release History
 
+## 0.18.0 (Unreleased)
+
+### Features Added
+
+### Breaking Changes
+
+### Bugs Fixed
+
+### Other Changes
+
+## 0.17.1 (2026-12-17)
+
+### Bugs Fixed
+
+- The token refresher no longer stops refreshing a path for the life of the client when a JWT/Entra credential returns a token whose expiry did not advance, such as `azure_identity`'s `TokenCache` serving the cached token until 300 s before expiry while the refresher wakes at 360 s. The refresher now retries such a refresh with the existing backoff, so a long-lived `ProducerClient` keeps renewing its token instead of letting the broker cut the links after the token expires. Only pre-formed SAS tokens, which cannot be re-signed, are marked non-refreshable. ([#5813](https://github.com/Azure/azure-sdk-for-rust/issues/5813))
+
 ## 0.17.0 (2026-12-07)
 
 ### Features Added
@@ -18,7 +34,6 @@
 
 ### Bugs Fixed
 
-- The token refresher no longer stops refreshing a path for the life of the client when a JWT/Entra credential returns a token whose expiry did not advance, such as `azure_identity`'s `TokenCache` serving the cached token until 300 s before expiry while the refresher wakes at 360 s. The refresher now retries such a refresh with the existing backoff, so a long-lived `ProducerClient` keeps renewing its token instead of letting the broker cut the links after the token expires. Only pre-formed SAS tokens, which cannot be re-signed, are marked non-refreshable. ([#5813](https://github.com/Azure/azure-sdk-for-rust/issues/5813))
 - `InMemoryCheckpointStore::claim_ownership` now treats a stale ETag as a lost claim instead of an error, the same way `BlobCheckpointStore` does. It skips that partition, returns the partitions it did claim, and logs the conflict at the debug level. A single lost claim used to return an error that reached `EventProcessor::run`, which stopped every partition the instance owned and discarded the new ETag for each partition that the same batch had already renewed. ([#5095](https://github.com/Azure/azure-sdk-for-rust/issues/5095))
 - Receivers sharing one partition link now resume after the last delivered offset or sequence number during link, session, and connection recovery. ([#5405](https://github.com/Azure/azure-sdk-for-rust/issues/5405))
 - `ConsumerClient::open_receiver_on_partition` logged that the receiver attached before it opened any AMQP link. The log now reports the deferred attach, so a trace of a failed connection no longer claims an attach that had not happened. Polling `EventReceiver::stream_events()` starts that attach when the receiver needs one, and the documentation on `open_receiver_on_partition`, `EventProcessor::run`, and `PartitionClient::stream_events` now states it. ([#5094](https://github.com/Azure/azure-sdk-for-rust/issues/5094))
