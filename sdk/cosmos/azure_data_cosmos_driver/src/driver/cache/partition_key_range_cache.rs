@@ -10,9 +10,9 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use futures::{
@@ -80,16 +80,27 @@ impl From<ContainerRoutingMap> for RoutingMapSnapshot {
 type CachedRoutingMap = crate::error::Result<RoutingMapSnapshot>;
 type RoutingMapLookup = crate::error::Result<Option<Arc<ContainerRoutingMap>>>;
 type RoutingMapRefresh = crate::error::Result<Option<RoutingMapSnapshot>>;
+type SharedFill = Shared<BoxFuture<'static, RoutingMapRefresh>>;
+
+const RESPONSE_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 
 struct PendingRoutingMap {
-    result: Shared<BoxFuture<'static, RoutingMapRefresh>>,
+    result: SharedFill,
     abort: AbortHandle,
     finished: Arc<AtomicBool>,
+    response_map: Option<Weak<ContainerRoutingMap>>,
+    response_ranges: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl std::fmt::Debug for PendingRoutingMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingRoutingMap").finish_non_exhaustive()
+    }
+}
+
+impl PendingRoutingMap {
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire) || self.result.peek().is_some()
     }
 }
 
@@ -99,9 +110,37 @@ impl Drop for PendingRoutingMap {
     }
 }
 
+// A cancelled waiter may not notice that the runtime dropped the worker.
+struct FillCompletion(Arc<AtomicBool>);
+
+impl Drop for FillCompletion {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 fn is_caller_timeout(error: &crate::error::CosmosError) -> bool {
     error.status().sub_status()
         == Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT)
+}
+
+fn response_refresh_is_cooled_down(
+    expirations: &mut HashMap<(ContainerReference, String), Instant>,
+    container: &ContainerReference,
+    unknown_ranges: &[String],
+    now: Instant,
+) -> bool {
+    expirations.retain(|_, cooldown_until| *cooldown_until > now);
+    unknown_ranges
+        .iter()
+        .all(|id| expirations.contains_key(&(container.clone(), id.clone())))
+}
+
+fn incomplete_refresh_error() -> crate::error::CosmosError {
+    crate::error::CosmosError::builder()
+        .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+        .with_message("partition key range refresh did not produce a complete routing map")
+        .build()
 }
 
 /// Cache that maps container RIDs to their partition key routing maps.
@@ -118,6 +157,7 @@ pub(crate) struct PartitionKeyRangeCache {
     /// needed for the `x-ms-expected-rid` header on pkrange changefeed calls.
     cache: Arc<AsyncCache<ContainerReference, CachedRoutingMap>>,
     pending: Mutex<HashMap<ContainerReference, PendingRoutingMap>>,
+    response_refresh_expirations: Arc<Mutex<HashMap<(ContainerReference, String), Instant>>>,
 }
 
 impl PartitionKeyRangeCache {
@@ -126,6 +166,7 @@ impl PartitionKeyRangeCache {
         Self {
             cache: Arc::new(AsyncCache::new()),
             pending: Mutex::new(HashMap::new()),
+            response_refresh_expirations: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -171,6 +212,128 @@ impl PartitionKeyRangeCache {
             .transpose()
     }
 
+    /// Register a cache-owned repair without adding a waiter for each response.
+    pub(crate) async fn schedule_refresh_if_current<F, Fut>(
+        &self,
+        container: &ContainerReference,
+        observed: &Arc<ContainerRoutingMap>,
+        unknown_ranges: &[String],
+        fetch_pk_ranges: F,
+    ) where
+        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
+            + Send
+            + 'static,
+    {
+        if unknown_ranges.is_empty() {
+            return;
+        }
+        self.cache
+            .with_entry(container, |entry| {
+                let mut pending = self.pending_fills();
+                // Check under both locks: a cancelled refresh can leave only the retained map.
+                if !matches!(
+                    entry.try_get().as_deref(),
+                    Some(Ok(snapshot)) if Arc::ptr_eq(&snapshot.map, observed)
+                ) {
+                    return;
+                }
+                if pending
+                    .get(container)
+                    .is_some_and(PendingRoutingMap::is_finished)
+                {
+                    pending.remove(container);
+                }
+                if response_refresh_is_cooled_down(
+                    &mut self.response_refresh_expirations(),
+                    container,
+                    unknown_ranges,
+                    Instant::now(),
+                ) {
+                    return;
+                }
+                if let Some(fill) = pending.get(container).filter(|fill| {
+                    !fill.is_finished()
+                        && fill
+                            .response_map
+                            .as_ref()
+                            .is_none_or(|map| Weak::ptr_eq(map, &Arc::downgrade(observed)))
+                }) {
+                    if let Some(response_ranges) = &fill.response_ranges {
+                        response_ranges
+                            .lock()
+                            .unwrap_or_else(|error| {
+                                tracing::error!(
+                                    "partition key range response refresh ranges mutex poisoned"
+                                );
+                                error.into_inner()
+                            })
+                            .extend(unknown_ranges.iter().cloned());
+                    }
+                    return;
+                }
+                let previous = pending.remove(container).filter(|fill| !fill.is_finished());
+                let fill = self.start_fill(
+                    container,
+                    true,
+                    Some(Arc::clone(observed)),
+                    fetch_pk_ranges,
+                    previous,
+                    Some(Arc::new(Mutex::new(unknown_ranges.to_vec()))),
+                );
+                pending.insert(container.clone(), fill);
+            })
+            .await;
+    }
+
+    fn pending_fills(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<ContainerReference, PendingRoutingMap>> {
+        self.pending.lock().unwrap_or_else(|error| {
+            tracing::error!("partition key range fills mutex poisoned");
+            error.into_inner()
+        })
+    }
+
+    fn response_refresh_expirations(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(ContainerReference, String), Instant>> {
+        self.response_refresh_expirations
+            .lock()
+            .unwrap_or_else(|error| {
+                tracing::error!("partition key range response refresh cooldown mutex poisoned");
+                error.into_inner()
+            })
+    }
+
+    /// Observe the scheduled repair in tests without starting a new lookup.
+    #[cfg(test)]
+    pub(crate) fn has_response_refresh(&self, container: &ContainerReference) -> bool {
+        self.pending_fills()
+            .get(container)
+            .is_some_and(|fill| fill.response_map.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_response_refresh(
+        &self,
+        container: &ContainerReference,
+    ) -> crate::error::Result<()> {
+        let result = {
+            let pending = self.pending_fills();
+            let fill = &pending[container];
+            assert!(fill.response_map.is_some(), "expected a response repair");
+            fill.result.clone()
+        };
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(2), result)
+            .await
+            .expect("response repair must complete")?;
+        match snapshot.and_then(|snapshot| snapshot.refresh_error) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     async fn lookup_shared<F, Fut>(
         &self,
         container: &ContainerReference,
@@ -184,19 +347,26 @@ impl PartitionKeyRangeCache {
             + Send
             + 'static,
     {
-        let cached = if force_refresh {
-            None
-        } else {
-            self.cache.get(container).await
-        };
-        let lookup = {
-            let mut pending = self.pending.lock().expect("pk-range fills mutex poisoned");
-            if pending.get(container).is_some_and(|fill| {
-                fill.finished.load(Ordering::Acquire) || fill.result.peek().is_some()
-            }) {
-                pending.remove(container);
-            }
-            if !pending.contains_key(container) {
+        let lookup = loop {
+            let cached = if force_refresh {
+                None
+            } else {
+                self.cache.get(container).await
+            };
+            let repair = {
+                let mut pending = self.pending_fills();
+                if pending
+                    .get(container)
+                    .is_some_and(PendingRoutingMap::is_finished)
+                {
+                    pending.remove(container);
+                }
+                let fill = pending.get(container);
+                if let Some(fill) = fill {
+                    if fill.response_map.is_none() {
+                        break fill.result.clone();
+                    }
+                }
                 if let Some(Ok(snapshot)) = cached.as_deref() {
                     if !snapshot.map.ranges().is_empty() {
                         return Ok(Some(RoutingMapSnapshot {
@@ -205,47 +375,155 @@ impl PartitionKeyRangeCache {
                         }));
                     }
                 }
-            }
-            let fill = pending.entry(container.clone()).or_insert_with(|| {
-                let cache = Arc::clone(&self.cache);
-                let container = container.clone();
-                let (sender, receiver) = oneshot::channel();
-                let (abort, registration) = AbortHandle::new_pair();
-                let finished = Arc::new(AtomicBool::new(false));
-                let worker_finished = Arc::clone(&finished);
-                let worker = async move {
-                    let result =
-                        Self::lookup_inner(&cache, &container, force_refresh, fetch_pk_ranges)
-                            .await;
-                    let _ = sender.send(result);
-                    worker_finished.store(true, Ordering::Release);
-                };
-                // Abortable also cancels on runtimes whose task handle only detaches.
-                drop(
-                    azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
-                        let _ = Abortable::new(worker, registration).await;
-                    })),
-                );
-                PendingRoutingMap {
-                    result: async move {
-                        receiver.await.unwrap_or_else(|_| {
-                            tracing::error!("partition key range fill stopped before completion");
-                            Err(crate::error::CosmosError::builder()
-                                .with_status(
-                                    crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED,
-                                )
-                                .with_message("partition key range fill stopped before completion")
-                                .build())
-                        })
-                    }
-                    .boxed()
-                    .shared(),
-                    abort,
-                    finished,
+                if let Some(fill) = fill {
+                    fill.result.clone()
+                } else {
+                    let fill = self.start_fill(
+                        container,
+                        force_refresh,
+                        None,
+                        fetch_pk_ranges,
+                        None,
+                        None,
+                    );
+                    let result = fill.result.clone();
+                    pending.insert(container.clone(), fill);
+                    break result;
                 }
-            });
-            fill.result.clone()
+            };
+            // A skipped or superseded repair cannot satisfy a required lookup.
+            let repaired = Self::wait_for_fill(repair, deadline).await?;
+            let current = self.cached_routing_map(container).await?;
+            if let (Some(snapshot), Some(current)) = (repaired, current) {
+                if Arc::ptr_eq(&current, &snapshot.map) {
+                    return Ok(Some(snapshot));
+                }
+            }
         };
+        Self::wait_for_fill(lookup, deadline).await
+    }
+
+    fn start_fill<F, Fut>(
+        &self,
+        container: &ContainerReference,
+        force_refresh: bool,
+        observed: Option<Arc<ContainerRoutingMap>>,
+        fetch_pk_ranges: F,
+        previous: Option<PendingRoutingMap>,
+        response_ranges: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> PendingRoutingMap
+    where
+        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
+            + Send
+            + 'static,
+    {
+        let response_map = observed.as_ref().map(Arc::downgrade);
+        let cache = Arc::clone(&self.cache);
+        let response_refresh_expirations = Arc::clone(&self.response_refresh_expirations);
+        let response_ranges_for_worker = response_ranges.clone();
+        let container = container.clone();
+        let (sender, receiver) = oneshot::channel();
+        let (abort, registration) = AbortHandle::new_pair();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = FillCompletion(Arc::clone(&finished));
+        let worker = async move {
+            // A new snapshot can be published before the preceding repair signals its waiters.
+            if let Some(previous) = previous {
+                let _ = previous.result.clone().await;
+            }
+            let result = Self::lookup_inner(
+                &cache,
+                &container,
+                force_refresh,
+                observed.as_ref(),
+                fetch_pk_ranges,
+            )
+            .await;
+            if let (Some(response_ranges), Ok(Some(snapshot))) =
+                (response_ranges_for_worker, &result)
+            {
+                if snapshot.refresh_error.is_none() {
+                    cache
+                        .with_entry(&container, |entry| {
+                            if !matches!(
+                                entry.try_get().as_deref(),
+                                Some(Ok(current)) if Arc::ptr_eq(&current.map, &snapshot.map)
+                            ) {
+                                return;
+                            }
+                            let response_ranges = response_ranges
+                                .lock()
+                                .unwrap_or_else(|error| {
+                                    tracing::error!(
+                                        "partition key range response refresh ranges mutex poisoned"
+                                    );
+                                    error.into_inner()
+                                })
+                                .clone();
+                            let now = Instant::now();
+                            let cooldown_until = now + RESPONSE_REFRESH_COOLDOWN;
+                            let mut expirations =
+                                response_refresh_expirations.lock().unwrap_or_else(|error| {
+                                    tracing::error!(
+                                        "partition key range response refresh cooldown mutex poisoned"
+                                    );
+                                    error.into_inner()
+                                });
+                            expirations.retain(|_, expiry| *expiry > now);
+                            for id in response_ranges {
+                                let key = (container.clone(), id.clone());
+                                if snapshot.map.range(&id).is_none()
+                                    && !snapshot.map.is_gone(&id)
+                                {
+                                    expirations.insert(key, cooldown_until);
+                                } else {
+                                    expirations.remove(&key);
+                                }
+                            }
+                        })
+                        .await;
+                }
+            }
+            if force_refresh {
+                let error = match &result {
+                    Err(error) => Some(error),
+                    Ok(Some(snapshot)) => snapshot.refresh_error.as_ref(),
+                    Ok(None) => None,
+                };
+                if let Some(error) = error {
+                    tracing::warn!(status = %error.status(), "shared partition key range refresh failed");
+                }
+            }
+            let _ = sender.send(result);
+            drop(worker_finished);
+        };
+        // Abortable also cancels on runtimes whose task handle only detaches.
+        drop(
+            azure_core::async_runtime::get_async_runtime().spawn(Box::pin(async move {
+                let _ = Abortable::new(worker, registration).await;
+            })),
+        );
+        PendingRoutingMap {
+            result: async move {
+                receiver.await.unwrap_or_else(|_| {
+                    tracing::error!("partition key range fill stopped before completion");
+                    Err(crate::error::CosmosError::builder()
+                        .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                        .with_message("partition key range fill stopped before completion")
+                        .build())
+                })
+            }
+            .boxed()
+            .shared(),
+            abort,
+            finished,
+            response_map,
+            response_ranges,
+        }
+    }
+
+    async fn wait_for_fill(lookup: SharedFill, deadline: Option<Instant>) -> RoutingMapRefresh {
         let timer = crate::driver::pipeline::operation_pipeline::deadline_signal(deadline);
         pin_mut!(lookup, timer);
         match futures::future::select(timer, lookup).await {
@@ -524,7 +802,8 @@ impl PartitionKeyRangeCache {
         Fut: std::future::Future<Output = R>,
         R: IntoPkRangeFetchOutcome,
     {
-        let lookup = Self::lookup_inner(&self.cache, container, force_refresh, fetch_pk_ranges);
+        let lookup =
+            Self::lookup_inner(&self.cache, container, force_refresh, None, fetch_pk_ranges);
         let timer = crate::driver::pipeline::operation_pipeline::deadline_signal(deadline);
         pin_mut!(lookup, timer);
         match futures::future::select(timer, lookup).await {
@@ -545,6 +824,7 @@ impl PartitionKeyRangeCache {
         cache: &AsyncCache<ContainerReference, CachedRoutingMap>,
         container: &ContainerReference,
         force_refresh: bool,
+        observed: Option<&Arc<ContainerRoutingMap>>,
         fetch_pk_ranges: F,
     ) -> RoutingMapRefresh
     where
@@ -555,31 +835,25 @@ impl PartitionKeyRangeCache {
         let key = container.clone();
 
         let cached_result = if force_refresh {
-            // Retrieve the existing routing map for incremental refresh.
-            let previous_result = cache.get(&key).await;
-            let previous = previous_result
+            let previous = cache.get(&key).await;
+            let prev_continuation = previous
                 .as_deref()
                 .and_then(|result| result.as_ref().ok())
-                .map(|snapshot| Arc::clone(&snapshot.map));
-            let prev_continuation = previous
-                .as_ref()
-                .and_then(|m| m.change_feed_next_if_none_match.clone());
-
-            cache
+                .and_then(|snapshot| snapshot.map.change_feed_next_if_none_match.as_ref());
+            let mut obsolete = false;
+            let refreshed = cache
                 .get_or_refresh_with_if(
                     key.clone(),
                     |existing| {
-                        // If there's no existing entry, we must fetch to populate the cache.
-                        if existing.is_none() {
-                            return true;
+                        // A replacement can have the same continuation as the observed map.
+                        if let Some(observed) = observed {
+                            obsolete = !matches!(existing, Some(Ok(current)) if Arc::ptr_eq(&current.map, observed));
+                            return !obsolete;
                         }
-                        let Ok(existing) = existing.expect("existing cache entry checked above")
-                        else {
-                            return true;
-                        };
-                        // Only refresh if the cached value hasn't been updated
-                        // by another concurrent request since we last saw it.
-                        existing.map.change_feed_next_if_none_match == prev_continuation
+                        match existing {
+                            Some(Ok(current)) => current.map.change_feed_next_if_none_match.as_ref() == prev_continuation,
+                            _ => true,
+                        }
                     },
                     |previous| {
                         let previous = previous
@@ -590,8 +864,12 @@ impl PartitionKeyRangeCache {
                     },
                     |result| !matches!(result, Err(error) if is_caller_timeout(error)),
                 )
-                .await
-                .expect("routing cache refresh requested")
+                .await;
+            // A skipped repair must not consume a concurrent caller's forced lookup.
+            let Some(refreshed) = refreshed.filter(|_| !obsolete) else {
+                return Ok(None);
+            };
+            refreshed
         } else {
             cache
                 .get_or_insert_with_if(
@@ -628,18 +906,18 @@ impl PartitionKeyRangeCache {
     ///
     /// Call this when a partition split is detected (e.g., 410/1002 Gone response).
     pub async fn invalidate(&self, container: &ContainerReference) {
-        self.pending
-            .lock()
-            .expect("pk-range fills mutex poisoned")
-            .remove(container);
-        self.cache.invalidate(container).await;
+        self.cache
+            .invalidate_with(container, || {
+                self.pending_fills().remove(container);
+                self.response_refresh_expirations()
+                    .retain(|(key, _), _| key != container);
+            })
+            .await;
     }
 
     pub(crate) fn abort_pending_fills(&self) {
-        self.pending
-            .lock()
-            .expect("pk-range fills mutex poisoned")
-            .clear();
+        self.pending_fills().clear();
+        self.response_refresh_expirations().clear();
     }
 
     /// Reads initialized topology without fetching or waiting for a pending refresh.
@@ -647,17 +925,12 @@ impl PartitionKeyRangeCache {
         &self,
         container: &ContainerReference,
     ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
-        self.cache
-            .get(container)
-            .await
-            .map(|cached| {
-                cached
-                    .as_ref()
-                    .as_ref()
-                    .map(|snapshot| Arc::clone(&snapshot.map))
-                    .map_err(Clone::clone)
-            })
-            .transpose()
+        let Some(cached) = self.cache.get(container).await else {
+            return Ok(None);
+        };
+        let snapshot = cached.as_ref().as_ref().map_err(Clone::clone)?;
+        // An empty fill can be visible briefly before lookup_inner evicts it.
+        Ok((!snapshot.map.ranges().is_empty()).then(|| Arc::clone(&snapshot.map)))
     }
 }
 
@@ -801,7 +1074,9 @@ where
                 Ok(refreshed) if !refreshed.map.ranges().is_empty() => return Ok(refreshed),
                 Err(error) if is_caller_timeout(&error) => return Err(error),
                 Err(error) => refresh_error = Some(error),
-                Ok(_) => {}
+                Ok(_) => {
+                    refresh_error.get_or_insert_with(incomplete_refresh_error);
+                }
             }
             // Both the pinned and the cold attempt failed. Keep serving
             // the previously cached ranges, but drop the continuation.
@@ -871,9 +1146,14 @@ where
         ))
         .await;
         return match refreshed {
-            Ok(refreshed) if refreshed.map.ranges().is_empty() => {
-                Ok(without_orphaned_continuation(&prev).into())
-            }
+            Ok(refreshed) if refreshed.map.ranges().is_empty() => Ok(RoutingMapSnapshot {
+                map: Arc::new(without_orphaned_continuation(&prev)),
+                refresh_error: Some(
+                    refreshed
+                        .refresh_error
+                        .unwrap_or_else(incomplete_refresh_error),
+                ),
+            }),
             Ok(refreshed) => Ok(refreshed),
             Err(error) if is_caller_timeout(&error) => Err(error),
             Err(error) => Ok(RoutingMapSnapshot {
@@ -1584,6 +1864,258 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, &current));
         assert!(Arc::ptr_eq(
             &current,
+            &cache.cached_routing_map(&container).await.unwrap().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn response_repair_takes_over_an_abandoned_refresh() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let previous = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let mut refresh = Box::pin(cache.try_lookup_result(&container, true, |_, _| {
+            futures::future::pending::<crate::error::Result<Option<PkRangeFetchResult>>>()
+        }));
+        assert!(futures::poll!(&mut refresh).is_pending());
+        drop(refresh);
+
+        cache
+            .schedule_refresh_if_current(
+                &container,
+                &previous,
+                &["1".to_owned()],
+                |container, token| {
+                    assert_eq!(token.as_deref(), Some("test-etag"));
+                    test_fetch(container, token)
+                },
+            )
+            .await;
+        assert!(cache.has_response_refresh(&container));
+        cache.wait_for_response_refresh(&container).await.unwrap();
+        let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&previous, &refreshed));
+    }
+
+    #[tokio::test]
+    async fn successful_noop_response_repair_cools_down_only_that_range() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let initial = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let unknown_ranges = ["1".to_owned()];
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_calls = Arc::clone(&calls);
+        cache
+            .schedule_refresh_if_current(
+                &container,
+                &initial,
+                &unknown_ranges,
+                move |container, token| {
+                    refresh_calls.fetch_add(1, Ordering::SeqCst);
+                    test_fetch(container, token)
+                },
+            )
+            .await;
+        cache.wait_for_response_refresh(&container).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
+
+        cache
+            .schedule_refresh_if_current(&container, &refreshed, &unknown_ranges, |_, _| async {
+                panic!("a cooled-down response must not start another refresh")
+            })
+            .await;
+        assert!(!cache.has_response_refresh(&container));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let forced_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lookup_calls = Arc::clone(&forced_calls);
+        cache
+            .try_lookup_shared(
+                &container,
+                true,
+                move |container, token| {
+                    lookup_calls.fetch_add(1, Ordering::SeqCst);
+                    test_fetch(container, token)
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(forced_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn coalesced_response_repair_cools_down_each_reported_range() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let initial = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let (release, gate) = oneshot::channel::<()>();
+        let gate = gate.shared();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls = Arc::clone(&calls);
+
+        cache
+            .schedule_refresh_if_current(
+                &container,
+                &initial,
+                &["1".to_owned()],
+                move |container, token| {
+                    let gate = gate.clone();
+                    let calls = Arc::clone(&refresh_calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        gate.await.unwrap();
+                        test_fetch(container, token).await
+                    }
+                },
+            )
+            .await;
+        cache
+            .schedule_refresh_if_current(&container, &initial, &["2".to_owned()], |_, _| async {
+                panic!("the in-flight refresh should be shared")
+            })
+            .await;
+
+        release.send(()).unwrap();
+        cache.wait_for_response_refresh(&container).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
+
+        cache
+            .schedule_refresh_if_current(&container, &refreshed, &["2".to_owned()], |_, _| async {
+                panic!("a range reported during refresh must be cooled down")
+            })
+            .await;
+        assert!(!cache.has_response_refresh(&container));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn response_refresh_cooldown_expires() {
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let range = "1".to_owned();
+        let now = Instant::now();
+        let mut expirations = HashMap::from([(
+            (container.clone(), range.clone()),
+            now + RESPONSE_REFRESH_COOLDOWN,
+        )]);
+
+        assert!(response_refresh_is_cooled_down(
+            &mut expirations,
+            &container,
+            std::slice::from_ref(&range),
+            now,
+        ));
+        assert!(!response_refresh_is_cooled_down(
+            &mut expirations,
+            &container,
+            std::slice::from_ref(&range),
+            now + RESPONSE_REFRESH_COOLDOWN,
+        ));
+    }
+
+    #[tokio::test]
+    async fn obsolete_response_cannot_replace_a_newer_map_or_consume_a_forced_lookup() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let initial = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        cache
+            .schedule_refresh_if_current(&container, &initial, &["1".to_owned()], |_, _| async {
+                panic!("an obsolete response must not fetch")
+            })
+            .await;
+        let repair = cache.pending.lock().unwrap()[&container].result.clone();
+        // Publish a different map with the same continuation before the worker runs.
+        let newer = cache
+            .try_lookup(&container, true, test_fetch)
+            .await
+            .unwrap();
+        cache
+            .schedule_refresh_if_current(&container, &newer, &["1".to_owned()], test_fetch)
+            .await;
+        let forced = cache.try_lookup_shared(&container, true, test_fetch, None);
+        pin_mut!(forced);
+        assert!(futures::poll!(&mut forced).is_pending());
+        assert!(repair.await.unwrap().is_none());
+        cache.wait_for_response_refresh(&container).await.unwrap();
+        let refreshed = cache.cached_routing_map(&container).await.unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&newer, &refreshed));
+        assert!(Arc::ptr_eq(&forced.await.unwrap().unwrap(), &refreshed));
+        cache.invalidate(&container).await;
+        cache
+            .schedule_refresh_if_current(&container, &refreshed, &["1".to_owned()], |_, _| async {
+                panic!("a response must not populate a cold map")
+            })
+            .await;
+        assert!(!cache.has_response_refresh(&container));
+        assert!(cache
+            .cached_routing_map(&container)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn response_refresh_shares_work_with_forced_lookups_but_not_cached_reads() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        let stale = cache
+            .try_lookup(&container, false, test_fetch)
+            .await
+            .unwrap();
+        let initial = cache
+            .try_lookup(&container, true, test_fetch)
+            .await
+            .unwrap();
+        let (release, gate) = oneshot::channel::<()>();
+        let gate = gate.shared();
+        cache
+            .schedule_refresh_if_current(
+                &container,
+                &initial,
+                &["1".to_owned()],
+                move |container, token| {
+                    let gate = gate.clone();
+                    async move {
+                        assert_eq!(token.as_deref(), Some("test-etag"));
+                        gate.await.unwrap();
+                        test_fetch(container, token).await
+                    }
+                },
+            )
+            .await;
+        let no_fetch = |_, _| async { panic!("a joined lookup must not fetch") };
+        cache
+            .schedule_refresh_if_current(&container, &stale, &["1".to_owned()], no_fetch)
+            .await;
+        let forced = cache.try_lookup_shared(&container, true, no_fetch, None);
+        pin_mut!(forced);
+        assert!(futures::poll!(&mut forced).is_pending());
+        let cached = cache
+            .try_lookup_shared(&container, false, no_fetch, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached, &initial));
+        release.send(()).unwrap();
+        let refreshed = forced.await.unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&initial, &refreshed));
+        assert!(Arc::ptr_eq(
+            &refreshed,
             &cache.cached_routing_map(&container).await.unwrap().unwrap()
         ));
     }
@@ -2604,7 +3136,7 @@ mod tests {
         let call_count = Arc::new(AtomicUsize::new(0));
         let count = call_count.clone();
 
-        let result = fetch_and_build_routing_map(
+        let result = super::fetch_and_build_routing_map_result(
             container,
             Some(previous),
             move |_container, continuation| {
@@ -2647,9 +3179,13 @@ mod tests {
         )
         .await?;
 
-        assert_eq!(result.ranges()[0].id, "0");
         assert_eq!(
-            result.change_feed_next_if_none_match, None,
+            result.refresh_error.unwrap().status(),
+            crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED
+        );
+        assert_eq!(result.map.ranges()[0].id, "0");
+        assert_eq!(
+            result.map.change_feed_next_if_none_match, None,
             "the cold retry released the pin, so its continuation is orphaned \
              and must be dropped with it",
         );
@@ -2766,6 +3302,24 @@ mod tests {
         assert_eq!(first_page_attempts.load(Ordering::SeqCst), 1);
         assert_eq!(second_page_attempts.load(Ordering::SeqCst), 2);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_snapshot_awaiting_eviction_is_not_initialized_topology() {
+        let cache = PartitionKeyRangeCache::new();
+        let container = make_container(r#"{"paths":["/pk"],"version":2}"#);
+        // Model a concurrent read between completion of the fill and eviction by lookup_inner.
+        cache
+            .cache
+            .get_or_insert_with(container.clone(), || async {
+                Ok(ContainerRoutingMap::empty().into())
+            })
+            .await;
+        assert!(cache
+            .cached_routing_map(&container)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test(start_paused = true)]

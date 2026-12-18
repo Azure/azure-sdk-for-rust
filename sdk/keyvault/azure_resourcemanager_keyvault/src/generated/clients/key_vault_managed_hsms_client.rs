@@ -15,7 +15,7 @@ use crate::generated::models::{
     KeyVaultManagedHsmsClientBeginUpdateOptions,
     KeyVaultManagedHsmsClientCheckMhsmNameAvailabilityOptions,
     KeyVaultManagedHsmsClientGetDeletedOptions, KeyVaultManagedHsmsClientGetOptions,
-    KeyVaultManagedHsmsClientListByResourceGroupOptions,
+    KeyVaultManagedHsmsClientGetResult, KeyVaultManagedHsmsClientListByResourceGroupOptions,
     KeyVaultManagedHsmsClientListBySubscriptionOptions,
     KeyVaultManagedHsmsClientListDeletedOptions, ManagedHsm, ManagedHsmListResult,
 };
@@ -39,7 +39,7 @@ pub struct KeyVaultManagedHsmsClient {
 }
 
 impl KeyVaultManagedHsmsClient {
-    /// Returns the Url associated with this client.
+    /// Returns the [`Url`] associated with this client.
     pub fn endpoint(&self) -> &Url {
         &self.endpoint
     }
@@ -392,7 +392,7 @@ impl KeyVaultManagedHsmsClient {
         resource_group_name: &str,
         name: &str,
         options: Option<KeyVaultManagedHsmsClientGetOptions<'_>>,
-    ) -> Result<Response<ManagedHsm>> {
+    ) -> Result<KeyVaultManagedHsmsClientGetResult> {
         if name.is_empty() {
             return Err(azure_core::Error::with_message(
                 azure_core::error::ErrorKind::Other,
@@ -441,7 +441,11 @@ impl KeyVaultManagedHsmsClient {
                 }),
             )
             .await?;
-        Ok(rsp.into())
+        Ok(match u16::from(rsp.status()) {
+            204 => KeyVaultManagedHsmsClientGetResult::NoContent(rsp.into()),
+            200 => KeyVaultManagedHsmsClientGetResult::Ok(rsp.into()),
+            _ => unreachable!("pipeline accepted a success status not described by the operation"),
+        })
     }
 
     /// Gets the specified deleted managed HSM.

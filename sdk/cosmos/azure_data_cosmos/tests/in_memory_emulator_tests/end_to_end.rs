@@ -23,12 +23,18 @@ use azure_core::http::StatusCode;
 use azure_data_cosmos::{
     models::{ContainerProperties, DatabaseProperties, ItemResponse, ThroughputProperties},
     options::{
-        AvailabilityStrategy, ContentResponseOnWrite, CreateContainerOptions, ExcludedRegions,
-        ItemReadOptions, ItemWriteOptions, OperationOptions, OperationOptionsBuilder,
-        ReadConsistencyStrategy, Region, ThrottlingRetryOptionsBuilder,
+        AvailabilityStrategy, ContainerClientOptions, ContentResponseOnWrite,
+        CreateContainerOptions, CreateDatabaseOptions, ExcludedRegions, ItemReadOptions,
+        ItemWriteOptions, OperationOptions, OperationOptionsBuilder, ReadConsistencyStrategy,
+        Region, ThrottlingRetryOptionsBuilder,
     },
     AccountEndpoint, AccountReference, ContainerClient, CosmosClient, CosmosClientBuilder,
     CosmosRuntimeBuilder, CosmosStatus, FeedScope, Query, RoutingStrategy, TransactionalBatch,
+};
+#[cfg(feature = "fault_injection")]
+use azure_data_cosmos_driver::fault_injection::{
+    CustomResponseBuilder, FaultInjectionConditionBuilder, FaultInjectionResultBuilder,
+    FaultInjectionRuleBuilder,
 };
 use azure_data_cosmos_driver::in_memory_emulator::{
     ConsistencyLevel, ContainerConfig, InMemoryEmulatorHttpClient, VirtualAccountConfig,
@@ -44,6 +50,9 @@ use uuid::Uuid;
 use super::validation::{
     compare_responses, BodyValidationSpec, HeaderValidationSpec, ResponseSnapshot,
 };
+
+#[path = "../../../test_support/metadata_setup.rs"]
+mod metadata_setup;
 
 // ─── Test model ──────────────────────────────────────────────────────────────
 
@@ -186,7 +195,9 @@ async fn create_database_if_needed(
     client: &CosmosClient,
     db_name: &str,
 ) -> Result<(), Box<dyn Error>> {
-    match client.create_database(db_name, None).await {
+    let options =
+        CreateDatabaseOptions::default().with_operation_options(metadata_setup::options());
+    match client.create_database(db_name, Some(options)).await {
         Ok(_) => Ok(()),
         // A timed-out create may have succeeded before its retry observes the resource.
         Err(e) if e.status().status_code() == StatusCode::Conflict => Ok(()),
@@ -200,9 +211,12 @@ async fn create_container_if_needed(
     props: ContainerProperties,
     options: Option<CreateContainerOptions>,
 ) -> Result<(), Box<dyn Error>> {
+    let options = options
+        .unwrap_or_default()
+        .with_operation_options(metadata_setup::options());
     match client
         .database_client(db_name)
-        .create_container(props, options)
+        .create_container(props, Some(options))
         .await
     {
         Ok(_) => Ok(()),
@@ -503,16 +517,23 @@ async fn setup_with_container() -> (
 
     if backend.has_real() {
         backend.create_real_database(&db_name).await.unwrap();
-        backend
+        if let Err(error) = backend
             .create_real_container(&db_name, container_name, pk_path)
             .await
-            .unwrap();
+        {
+            backend.cleanup_real_database(&db_name).await;
+            panic!("failed to create test container: {error}");
+        }
     }
 
-    let (emu_container, real_container) = backend
-        .container_clients(&db_name, container_name)
-        .await
-        .unwrap();
+    let (emu_container, real_container) =
+        match backend.container_clients(&db_name, container_name).await {
+            Ok(clients) => clients,
+            Err(error) => {
+                backend.cleanup_real_database(&db_name).await;
+                panic!("failed to resolve test container: {error}");
+            }
+        };
 
     (backend, db_name, emu_container, real_container)
 }
@@ -1478,6 +1499,51 @@ async fn sdk_read_with_stale_session_token_returns_error() {
     backend.cleanup_real_database(&db_name).await;
 }
 
+#[cfg(feature = "fault_injection")]
+#[tokio::test(start_paused = true)]
+async fn container_setup_recovers_after_metadata_throttling() -> Result<(), Box<dyn Error>> {
+    let region = VirtualRegion::new("East US", EMULATOR_GATEWAY_URL.parse()?);
+    let config = VirtualAccountConfig::new(vec![region])?;
+    let emulator = std::sync::Arc::new(InMemoryEmulatorHttpClient::new(config));
+    let response = CustomResponseBuilder::new(StatusCode::TooManyRequests)
+        .with_sub_status(3200)
+        .with_header("x-ms-retry-after-ms", "4000")
+        .build();
+    let rule = std::sync::Arc::new(
+        FaultInjectionRuleBuilder::new(
+            "container-setup",
+            FaultInjectionResultBuilder::new()
+                .with_custom_response(response)
+                .build(),
+        )
+        .with_condition(
+            FaultInjectionConditionBuilder::new()
+                .with_container_id("/dbs/setup/colls")
+                .build(),
+        )
+        .with_hit_limit(10)
+        .build(),
+    );
+    let runtime = emulator.runtime_builder_with_fault_rules(vec![rule.clone()]);
+    let client = CosmosClientBuilder::new()
+        .with_runtime(CosmosRuntimeBuilder::from(runtime).build().await?)
+        .build(
+            AccountReference::with_authentication_key(
+                EMULATOR_GATEWAY_URL.parse()?,
+                azure_core::credentials::Secret::new("dGVzdGtleQ=="),
+            ),
+            RoutingStrategy::ProximityTo(Region::EAST_US),
+        )
+        .await?;
+    create_database_if_needed(&client, "setup").await?;
+    let start = tokio::time::Instant::now();
+    let props = ContainerProperties::new("items", "/pk".into());
+    create_container_if_needed(&client, "setup", props, None).await?;
+    assert_eq!(rule.hit_count(), 10);
+    assert!(start.elapsed() >= Duration::from_secs(40));
+    Ok(())
+}
+
 #[tokio::test]
 async fn sdk_create_retries_after_429_throttling() {
     let run_id = Uuid::new_v4().to_string()[..8].to_string();
@@ -2185,9 +2251,11 @@ async fn resolve_container_when_ready(
     // Phase 1: resolve the container's metadata (routing / PK ranges).
     let mut backoff = Duration::from_millis(250);
     let container = loop {
+        let mut options = ContainerClientOptions::default();
+        options.operation = metadata_setup::options();
         match client
             .database_client(db_name)
-            .container_client(container_name, None)
+            .container_client(container_name, Some(options))
             .await
         {
             Ok(container) => break container,

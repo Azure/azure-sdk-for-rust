@@ -8,10 +8,10 @@ use azure_core_test::{recorded, TestContext};
 use azure_resourcemanager_keyvault::models::{
     ActivationStatus, CreateMode, DeletionRecoveryLevel, GeoReplicationRegionProvisioningState,
     JsonWebKeyCurveName, JsonWebKeyOperation, JsonWebKeyType, KeyRotationPolicyActionType,
-    MHSMNetworkRuleSet, ManagedHsm, ManagedHsmKey, ManagedHsmKeyCreateParameters,
-    ManagedHsmKeyProperties, ManagedHsmProperties, ManagedHsmSku, ManagedHsmSkuFamily,
-    ManagedHsmSkuNameV2, NetworkRuleAction, NetworkRuleBypassOptions, ProvisioningState,
-    PublicNetworkAccess,
+    KeyVaultManagedHsmsClientGetResult, MHSMNetworkRuleSet, ManagedHsm, ManagedHsmKey,
+    ManagedHsmKeyCreateParameters, ManagedHsmKeyProperties, ManagedHsmProperties, ManagedHsmSku,
+    ManagedHsmSkuFamily, ManagedHsmSkuNameV2, NetworkRuleAction, NetworkRuleBypassOptions,
+    ProvisioningState, PublicNetworkAccess,
 };
 use common::{assert_enum_values, assert_system_data, client, model_and_json};
 use futures::TryStreamExt as _;
@@ -105,7 +105,11 @@ async fn managed_hsm_lifecycle(ctx: TestContext) -> Result<()> {
     )?;
     assert_eq!(hsm.name.as_deref(), Some(name.as_str()));
     assert_hsm(&hsm, &raw);
-    let (hsm, raw) = model_and_json(hsms.get(&group, &name, None).await?)?;
+    let response = hsms.get(&group, &name, None).await?;
+    let KeyVaultManagedHsmsClientGetResult::Ok(response) = response else {
+        panic!("expected a Managed HSM, got HTTP {}", response.status());
+    };
+    let (hsm, raw) = model_and_json(response)?;
     assert_hsm(&hsm, &raw);
     let mut pager = hsms.list_by_resource_group(&group, None)?.into_stream();
     let mut found = false;
@@ -180,7 +184,11 @@ async fn managed_hsm_network_rules(ctx: TestContext) -> Result<()> {
                 None,
             )?
             .await?;
-        for response in [response, hsms.get(&group, &name, None).await?] {
+        let get_response = hsms.get(&group, &name, None).await?;
+        let KeyVaultManagedHsmsClientGetResult::Ok(get_response) = get_response else {
+            panic!("expected a Managed HSM, got HTTP {}", get_response.status());
+        };
+        for response in [response, get_response] {
             let (hsm, raw) = model_and_json(response)?;
             assert_hsm(&hsm, &raw);
             let properties = hsm.properties.unwrap();

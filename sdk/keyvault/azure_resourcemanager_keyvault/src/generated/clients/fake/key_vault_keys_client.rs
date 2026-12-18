@@ -100,10 +100,10 @@ pub(crate) fn capture_key_vault_keys_client_list_versions(
 }
 /// Fake server for [`KeyVaultKeysClient`](crate::clients::KeyVaultKeysClient).
 ///
-/// Implement the operations used by your test. Implement unused child server traits with an empty `impl`.
+/// Implement the operations and child server accessors used by your test.
 ///
 /// # Panics
-/// Default operation implementations call [`unimplemented!()`].
+/// Default operation and accessor implementations call [`unimplemented!()`].
 #[async_trait]
 pub trait KeyVaultKeysServer: Send + Sync {
     /// Handles [`KeyVaultKeysClient::create_if_not_exist()`](crate::clients::KeyVaultKeysClient::create_if_not_exist).

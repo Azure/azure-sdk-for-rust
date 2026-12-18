@@ -44,95 +44,95 @@ pub struct AccessPolicy {
     pub start: Option<OffsetDateTime>,
 }
 
-/// Contains results for `AppendBlobClient::append_block_from_url()`
+/// Contains results for [`AppendBlobClient::append_block_from_url()`](crate::generated::clients::AppendBlobClient::append_block_from_url())
 #[derive(SafeDebug)]
 pub struct AppendBlobClientAppendBlockFromUrlResult;
 
-/// Contains results for `AppendBlobClient::append_block()`
+/// Contains results for [`AppendBlobClient::append_block()`](crate::generated::clients::AppendBlobClient::append_block())
 #[derive(SafeDebug)]
 pub struct AppendBlobClientAppendBlockResult;
 
-/// Contains results for `AppendBlobClient::create()`
+/// Contains results for [`AppendBlobClient::create()`](crate::generated::clients::AppendBlobClient::create())
 #[derive(SafeDebug)]
 pub struct AppendBlobClientCreateResult;
 
-/// Contains results for `AppendBlobClient::seal()`
+/// Contains results for [`AppendBlobClient::seal()`](crate::generated::clients::AppendBlobClient::seal())
 #[derive(SafeDebug)]
 pub struct AppendBlobClientSealResult;
 
-/// Contains results for `BlobClient::acquire_lease()`
+/// Contains results for [`BlobClient::acquire_lease()`](crate::generated::clients::BlobClient::acquire_lease())
 #[derive(SafeDebug)]
 pub struct BlobClientAcquireLeaseResult;
 
-/// Contains results for `BlobClient::break_lease()`
+/// Contains results for [`BlobClient::break_lease()`](crate::generated::clients::BlobClient::break_lease())
 #[derive(SafeDebug)]
 pub struct BlobClientBreakLeaseResult;
 
-/// Contains results for `BlobClient::change_lease()`
+/// Contains results for [`BlobClient::change_lease()`](crate::generated::clients::BlobClient::change_lease())
 #[derive(SafeDebug)]
 pub struct BlobClientChangeLeaseResult;
 
-/// Contains results for `BlobClient::create_snapshot()`
+/// Contains results for [`BlobClient::create_snapshot()`](crate::generated::clients::BlobClient::create_snapshot())
 #[derive(SafeDebug)]
 pub struct BlobClientCreateSnapshotResult;
 
-/// Contains results for `BlobClient::download_internal()`
+/// Contains results for [`BlobClient::download_internal()`](crate::generated::clients::BlobClient::download_internal())
 #[derive(SafeDebug)]
 pub(crate) struct BlobClientDownloadInternalResult;
 
-/// Contains results for `BlobClient::get_account_info()`
+/// Contains results for [`BlobClient::get_account_info()`](crate::generated::clients::BlobClient::get_account_info())
 #[derive(SafeDebug)]
 pub struct BlobClientGetAccountInfoResult;
 
-/// Contains results for `BlobClient::get_properties()`
+/// Contains results for [`BlobClient::get_properties()`](crate::generated::clients::BlobClient::get_properties())
 #[derive(SafeDebug)]
 pub struct BlobClientGetPropertiesResult;
 
-/// Contains results for `BlobClient::release_lease()`
+/// Contains results for [`BlobClient::release_lease()`](crate::generated::clients::BlobClient::release_lease())
 #[derive(SafeDebug)]
 pub struct BlobClientReleaseLeaseResult;
 
-/// Contains results for `BlobClient::renew_lease()`
+/// Contains results for [`BlobClient::renew_lease()`](crate::generated::clients::BlobClient::renew_lease())
 #[derive(SafeDebug)]
 pub struct BlobClientRenewLeaseResult;
 
-/// Contains results for `BlobClient::start_copy_from_url()`
+/// Contains results for [`BlobClient::start_copy_from_url()`](crate::generated::clients::BlobClient::start_copy_from_url())
 #[derive(SafeDebug)]
 pub struct BlobClientStartCopyFromUrlResult;
 
-/// Contains results for `BlobContainerClient::acquire_lease()`
+/// Contains results for [`BlobContainerClient::acquire_lease()`](crate::generated::clients::BlobContainerClient::acquire_lease())
 #[derive(SafeDebug)]
 pub struct BlobContainerClientAcquireLeaseResult;
 
-/// Contains results for `BlobContainerClient::break_lease()`
+/// Contains results for [`BlobContainerClient::break_lease()`](crate::generated::clients::BlobContainerClient::break_lease())
 #[derive(SafeDebug)]
 pub struct BlobContainerClientBreakLeaseResult;
 
-/// Contains results for `BlobContainerClient::change_lease()`
+/// Contains results for [`BlobContainerClient::change_lease()`](crate::generated::clients::BlobContainerClient::change_lease())
 #[derive(SafeDebug)]
 pub struct BlobContainerClientChangeLeaseResult;
 
-/// Contains results for `BlobContainerClient::get_account_info()`
+/// Contains results for [`BlobContainerClient::get_account_info()`](crate::generated::clients::BlobContainerClient::get_account_info())
 #[derive(SafeDebug)]
 pub struct BlobContainerClientGetAccountInfoResult;
 
-/// Contains results for `BlobContainerClient::get_properties()`
+/// Contains results for [`BlobContainerClient::get_properties()`](crate::generated::clients::BlobContainerClient::get_properties())
 #[derive(SafeDebug)]
 pub struct BlobContainerClientGetPropertiesResult;
 
-/// Contains results for `BlobContainerClient::list_blobs_hierarchical_internal()`
+/// Contains results for [`BlobContainerClient::list_blobs_hierarchical_internal()`](crate::generated::clients::BlobContainerClient::list_blobs_hierarchical_internal())
 #[derive(SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsHierarchicalInternalResult;
 
-/// Contains results for `BlobContainerClient::list_blobs_internal()`
+/// Contains results for [`BlobContainerClient::list_blobs_internal()`](crate::generated::clients::BlobContainerClient::list_blobs_internal())
 #[derive(SafeDebug)]
 pub(crate) struct BlobContainerClientListBlobsInternalResult;
 
-/// Contains results for `BlobContainerClient::release_lease()`
+/// Contains results for [`BlobContainerClient::release_lease()`](crate::generated::clients::BlobContainerClient::release_lease())
 #[derive(SafeDebug)]
 pub struct BlobContainerClientReleaseLeaseResult;
 
-/// Contains results for `BlobContainerClient::renew_lease()`
+/// Contains results for [`BlobContainerClient::renew_lease()`](crate::generated::clients::BlobContainerClient::renew_lease())
 #[derive(SafeDebug)]
 pub struct BlobContainerClientRenewLeaseResult;
 
@@ -540,7 +540,7 @@ pub struct BlobProperties {
     pub tag_count: Option<i32>,
 }
 
-/// Contains results for `BlobServiceClient::get_account_info()`
+/// Contains results for [`BlobServiceClient::get_account_info()`](crate::generated::clients::BlobServiceClient::get_account_info())
 #[derive(SafeDebug)]
 pub struct BlobServiceClientGetAccountInfoResult;
 
@@ -636,23 +636,23 @@ pub struct Block {
     pub size: Option<i64>,
 }
 
-/// Contains results for `BlockBlobClient::commit_block_list()`
+/// Contains results for [`BlockBlobClient::commit_block_list()`](crate::generated::clients::BlockBlobClient::commit_block_list())
 #[derive(SafeDebug)]
 pub struct BlockBlobClientCommitBlockListResult;
 
-/// Contains results for `BlockBlobClient::stage_block_from_url()`
+/// Contains results for [`BlockBlobClient::stage_block_from_url()`](crate::generated::clients::BlockBlobClient::stage_block_from_url())
 #[derive(SafeDebug)]
 pub struct BlockBlobClientStageBlockFromUrlResult;
 
-/// Contains results for `BlockBlobClient::stage_block()`
+/// Contains results for [`BlockBlobClient::stage_block()`](crate::generated::clients::BlockBlobClient::stage_block())
 #[derive(SafeDebug)]
 pub struct BlockBlobClientStageBlockResult;
 
-/// Contains results for `BlockBlobClient::upload_blob_from_url()`
+/// Contains results for [`BlockBlobClient::upload_blob_from_url()`](crate::generated::clients::BlockBlobClient::upload_blob_from_url())
 #[derive(SafeDebug)]
 pub struct BlockBlobClientUploadBlobFromUrlResult;
 
-/// Contains results for `BlockBlobClient::upload_internal()`
+/// Contains results for [`BlockBlobClient::upload_internal()`](crate::generated::clients::BlockBlobClient::upload_internal())
 #[derive(SafeDebug)]
 pub(crate) struct BlockBlobClientUploadInternalResult;
 
@@ -1216,27 +1216,27 @@ pub struct ObjectReplicationMetadata {
     pub additional_properties: Option<HashMap<String, String>>,
 }
 
-/// Contains results for `PageBlobClient::clear_pages()`
+/// Contains results for [`PageBlobClient::clear_pages()`](crate::generated::clients::PageBlobClient::clear_pages())
 #[derive(SafeDebug)]
 pub struct PageBlobClientClearPagesResult;
 
-/// Contains results for `PageBlobClient::create()`
+/// Contains results for [`PageBlobClient::create()`](crate::generated::clients::PageBlobClient::create())
 #[derive(SafeDebug)]
 pub struct PageBlobClientCreateResult;
 
-/// Contains results for `PageBlobClient::resize()`
+/// Contains results for [`PageBlobClient::resize()`](crate::generated::clients::PageBlobClient::resize())
 #[derive(SafeDebug)]
 pub struct PageBlobClientResizeResult;
 
-/// Contains results for `PageBlobClient::set_sequence_number()`
+/// Contains results for [`PageBlobClient::set_sequence_number()`](crate::generated::clients::PageBlobClient::set_sequence_number())
 #[derive(SafeDebug)]
 pub struct PageBlobClientSetSequenceNumberResult;
 
-/// Contains results for `PageBlobClient::upload_pages_from_url()`
+/// Contains results for [`PageBlobClient::upload_pages_from_url()`](crate::generated::clients::PageBlobClient::upload_pages_from_url())
 #[derive(SafeDebug)]
 pub struct PageBlobClientUploadPagesFromUrlResult;
 
-/// Contains results for `PageBlobClient::upload_pages()`
+/// Contains results for [`PageBlobClient::upload_pages()`](crate::generated::clients::PageBlobClient::upload_pages())
 #[derive(SafeDebug)]
 pub struct PageBlobClientUploadPagesResult;
 
