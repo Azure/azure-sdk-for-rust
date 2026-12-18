@@ -262,6 +262,23 @@ extends:
                     test -s "$archive.cargo-sbom.json"
                     mkdir "$AGENT_TEMPDIRECTORY/precursor" "$BUILD_ARTIFACTSTAGINGDIRECTORY/control" "$BUILD_ARTIFACTSTAGINGDIRECTORY/scoped"
                     cp "$archive.cargo-sbom.json" "$AGENT_TEMPDIRECTORY/precursor/"
+                    # Standard-library crates the toolchain compiles into the archive. Component Detection
+                    # can't see them, so declare them for the scoped copy only and fail if any is absent.
+                    for dep in addr2line-0.25.1 gimli-0.32.3 hashbrown-0.16.1 libc-0.2.178 memchr-2.7.6 miniz_oxide-0.8.9 object-0.37.3 rustc-demangle-0.1.27; do
+                      grep -aqF "/rust/deps/$dep" "$archive" || { echo "##vso[task.logissue type=error]$dep is not in $archive"; exit 1; }
+                    done
+                    cat > "$AGENT_TEMPDIRECTORY/precursor/cgmanifest.json" <<'EOF'
+                    {"version": 1, "registrations": [
+                      {"component": {"type": "cargo", "cargo": {"name": "addr2line", "version": "0.25.1", "licenses": ["Apache-2.0 OR MIT"]}}},
+                      {"component": {"type": "cargo", "cargo": {"name": "gimli", "version": "0.32.3", "licenses": ["MIT OR Apache-2.0"]}}},
+                      {"component": {"type": "cargo", "cargo": {"name": "hashbrown", "version": "0.16.1", "licenses": ["MIT OR Apache-2.0"]}}},
+                      {"component": {"type": "cargo", "cargo": {"name": "libc", "version": "0.2.178", "licenses": ["MIT OR Apache-2.0"]}}},
+                      {"component": {"type": "cargo", "cargo": {"name": "memchr", "version": "2.7.6", "licenses": ["Unlicense OR MIT"]}}},
+                      {"component": {"type": "cargo", "cargo": {"name": "miniz_oxide", "version": "0.8.9", "licenses": ["MIT OR Zlib OR Apache-2.0"]}}},
+                      {"component": {"type": "cargo", "cargo": {"name": "object", "version": "0.37.3", "licenses": ["Apache-2.0 OR MIT"]}}},
+                      {"component": {"type": "cargo", "cargo": {"name": "rustc-demangle", "version": "0.1.27", "licenses": ["MIT OR Apache-2.0"]}}}
+                    ]}
+                    EOF
                     echo "##vso[task.uploadfile]$archive.cargo-sbom.json"
                     cp "$archive" "$BUILD_ARTIFACTSTAGINGDIRECTORY/control/"
                     cp "$archive" "$BUILD_ARTIFACTSTAGINGDIRECTORY/scoped/"
