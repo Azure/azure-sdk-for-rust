@@ -1,5 +1,19 @@
 # Release History
 
+## 0.5.0 (Unreleased)
+
+### Features Added
+
+- Added retained-feed options for exact buffered-window limits and distinct unset, server-decided, and full-width positive page hints through the new `options` parameter of `cosmos_cursor_open_submit`. Hosts zero-initialize `cosmos_feed_options_t` and set its size and version; there is no initializer function. ([#5661](https://github.com/Azure/azure-sdk-for-rust/pull/5661))
+
+### Breaking Changes
+
+- `cosmos_cursor_open_submit` now takes a `const cosmos_feed_options_t *options` argument after `request`; pass NULL to keep the previous behavior. The symbol name is unchanged, so rebuild bindings against the 0.5.0 header, bundle the matching library, and have dynamic loaders check `cosmos_version()`. ([#5661](https://github.com/Azure/azure-sdk-for-rust/pull/5661))
+
+### Bugs Fixed
+
+### Other Changes
+
 ## 0.4.0 (2026-12-07)
 
 ### Features Added
