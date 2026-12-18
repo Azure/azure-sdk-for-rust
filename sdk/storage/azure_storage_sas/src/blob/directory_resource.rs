@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+use crate::common::ensure_no_newline;
+
 /// A directory resource (ADLS Gen2) for user delegation SAS.
 #[derive(Debug)]
 pub(crate) struct DirectoryResource {
@@ -41,6 +43,11 @@ impl DirectoryResource {
 
     fn canonicalized_directory(&self) -> String {
         self.directory.replace('\\', "/")
+    }
+
+    pub(crate) fn validate(&self) -> azure_core::Result<()> {
+        ensure_no_newline("container", &self.container)?;
+        ensure_no_newline("directory", &self.directory)
     }
 }
 

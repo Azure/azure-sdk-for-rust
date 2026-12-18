@@ -82,7 +82,7 @@ async fn test_blob_user_delegation_sas_read(ctx: TestContext) -> Result<(), Box<
     )?
     .blob(&container_name, &blob_name)
     .read()
-    .build();
+    .build()?;
     let mut sas_url = blob_client.url().clone();
     sas_url.set_query(Some(&token));
 
@@ -121,7 +121,7 @@ async fn test_blob_user_delegation_sas_write(ctx: TestContext) -> Result<(), Box
     .read()
     .write()
     .create()
-    .build();
+    .build()?;
     let mut sas_url = blob_client.url().clone();
     sas_url.set_query(Some(&token));
 
@@ -188,7 +188,7 @@ async fn test_blob_version_user_delegation_sas(ctx: TestContext) -> Result<(), B
     .blob(&container_name, &blob_name)
     .version(&version_1)
     .read()
-    .build();
+    .build()?;
     let mut sas_url = version_1_client.url().clone();
     // Preserve the existing `versionid=` query parameter.
     match sas_url.query() {
@@ -260,7 +260,7 @@ async fn test_blob_snapshot_user_delegation_sas(ctx: TestContext) -> Result<(), 
     .blob(&container_name, &blob_name)
     .snapshot(&snapshot)
     .read()
-    .build();
+    .build()?;
     let mut sas_url = blob_client.url().clone();
     sas_url.set_query(Some(&token));
     assert!(
@@ -307,7 +307,7 @@ async fn test_container_user_delegation_sas(ctx: TestContext) -> Result<(), Box<
     .container(&container_name)
     .read()
     .list()
-    .build();
+    .build()?;
 
     // Build the blob URL within the container, then append the container SAS.
     let mut blob_url = container_client.url().clone();

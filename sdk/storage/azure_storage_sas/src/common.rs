@@ -47,6 +47,16 @@ pub(crate) struct CommonFields {
 }
 
 impl CommonFields {
+    /// Validates the caller-supplied string fields that are signed by every resource type.
+    ///
+    /// `account` is validated by [`SasBuilder::new`](crate::SasBuilder::new).
+    pub fn validate(&self) -> azure_core::Result<()> {
+        if let Some(v) = &self.delegated_user_object_id {
+            ensure_no_newline("delegated_user_object_id", v)?;
+        }
+        Ok(())
+    }
+
     /// Formats an `OffsetDateTime` as an ISO 8601 UTC string for SAS.
     pub fn format_time(t: &OffsetDateTime) -> String {
         let t = t.to_offset(time::UtcOffset::UTC);
@@ -116,7 +126,7 @@ impl<'a> ValidatedKey<'a> {
                 format!("user delegation key is missing required field: {field}")
             })
         }
-        Ok(Self {
+        let validated = Self {
             signed_oid: key
                 .signed_oid
                 .as_deref()
@@ -143,8 +153,31 @@ impl<'a> ValidatedKey<'a> {
                 .ok_or_else(|| missing("signed_version"))?,
             signed_delegated_user_tid: key.signed_delegated_user_tid.as_deref(),
             value: key.value.as_deref().ok_or_else(|| missing("value"))?,
-        })
+        };
+        ensure_no_newline("signed_oid", validated.signed_oid)?;
+        ensure_no_newline("signed_tid", validated.signed_tid)?;
+        ensure_no_newline("signed_service", validated.signed_service)?;
+        ensure_no_newline("signed_version", validated.signed_version)?;
+        if let Some(v) = validated.signed_delegated_user_tid {
+            ensure_no_newline("signed_delegated_user_tid", v)?;
+        }
+        Ok(validated)
     }
+}
+
+/// Rejects a value that contains `\n`, the string-to-sign field separator.
+///
+/// A newline inside a signed field would shift every following field, so the
+/// signature could authorize different permissions or resources than the ones
+/// emitted in the token. The error names the field but omits its value.
+pub(crate) fn ensure_no_newline(field: &'static str, value: &str) -> azure_core::Result<()> {
+    if value.contains('\n') {
+        return Err(Error::with_message_fn(
+            ErrorKind::DataConversion,
+            move || format!("SAS field `{field}` must not contain a newline character"),
+        ));
+    }
+    Ok(())
 }
 
 /// Computes the SAS string-to-sign and query parameters for a resource state.
@@ -152,6 +185,9 @@ impl<'a> ValidatedKey<'a> {
 /// Each typed state owns its service-specific signing logic, so adding a new
 /// field to one service does not affect the others.
 pub(crate) trait SasResource: sealed::Sealed {
+    /// Validates the caller-supplied string fields this resource signs.
+    fn validate(&self) -> azure_core::Result<()>;
+
     /// Builds the string-to-sign for this resource.
     fn string_to_sign(&self, common: &CommonFields, key: &ValidatedKey<'_>) -> String;
 
