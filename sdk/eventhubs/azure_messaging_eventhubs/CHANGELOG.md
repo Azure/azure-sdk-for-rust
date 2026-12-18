@@ -2,6 +2,16 @@
 
 # Release History
 
+## 0.18.0 (Unreleased)
+
+### Features Added
+
+### Breaking Changes
+
+### Bugs Fixed
+
+### Other Changes
+
 ## 0.17.1 (2026-12-17)
 
 ### Bugs Fixed
