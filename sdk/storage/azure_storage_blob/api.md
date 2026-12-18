@@ -415,6 +415,7 @@ pub mod models {
     }
     #[derive(Clone, Debug, Default)]
     pub struct BlobClientDownloadOptions<'a> {
+        pub content_validation: Option<DownloadContentValidation>,
         pub encryption_algorithm: Option<crate::models::EncryptionAlgorithmType>,
         pub encryption_key: Option<String>,
         pub encryption_key_sha256: Option<String>,
@@ -428,8 +429,6 @@ pub mod models {
         pub parallel: Option<std::num::NonZero<usize>>,
         pub partition_size: Option<std::num::NonZero<usize>>,
         pub range: Option<crate::models::HttpRange>,
-        pub range_get_content_crc64: Option<bool>,
-        pub range_get_content_md5: Option<bool>,
         pub snapshot: Option<String>,
         pub timeout: Option<i32>,
         pub version_id: Option<String>,
