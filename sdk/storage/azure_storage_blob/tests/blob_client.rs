@@ -23,8 +23,8 @@ use azure_storage_blob::{
         BlobClientSetImmutabilityPolicyOptions, BlobClientSetMetadataOptions,
         BlobClientSetPropertiesOptions, BlobClientSetTierOptions,
         BlobClientStartCopyFromUrlResultHeaders, BlobTags, BlockBlobClientUploadOptions,
-        CopyStatus, ImmutabilityPolicyMode, KeyInfo, LeaseState, RehydratePriority,
-        StorageErrorCode,
+        CopyStatus, DownloadContentValidation, ImmutabilityPolicyMode, KeyInfo, LeaseState,
+        RehydratePriority, StorageErrorCode,
     },
     BlobClient, BlobClientOptions, BlobContainerClient, BlobContainerClientOptions, StorageError,
 };
@@ -1812,7 +1812,13 @@ async fn test_gzip_blob_with_metadata_roundtrip(ctx: TestContext) -> Result<(), 
         .await?;
 
     // Download - auto-decompression is disabled so we get raw bytes.
-    let response = blob_client.download(None).await?;
+    let response = blob_client
+        .download(Some(BlobClientDownloadOptions {
+            // https://github.com/Azure/azure-sdk-for-rust/issues/5819
+            content_validation: Some(DownloadContentValidation::Disabled),
+            ..Default::default()
+        }))
+        .await?;
 
     // content-encoding header is present because reqwest did not strip it.
     assert_eq!(
