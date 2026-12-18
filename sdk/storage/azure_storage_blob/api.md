@@ -271,8 +271,6 @@ pub mod models {
         pub max_size: Option<i64>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub timeout: Option<i32>,
-        pub transactional_content_crc64: Option<Vec<u8>>,
-        pub transactional_content_md5: Option<Vec<u8>>,
     }
     #[derive(Debug)]
     pub struct AppendBlobClientAppendBlockResult;
@@ -1081,8 +1079,6 @@ pub mod models {
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub timeout: Option<i32>,
-        pub transactional_content_crc64: Option<Vec<u8>>,
-        pub transactional_content_md5: Option<Vec<u8>>,
     }
     #[derive(Debug)]
     pub struct BlockBlobClientStageBlockResult;
@@ -1622,8 +1618,6 @@ pub mod models {
         pub lease_id: Option<String>,
         pub method_options: azure_core::http::ClientMethodOptions<'a>,
         pub timeout: Option<i32>,
-        pub transactional_content_crc64: Option<Vec<u8>>,
-        pub transactional_content_md5: Option<Vec<u8>>,
     }
     #[derive(Debug)]
     pub struct PageBlobClientUploadPagesResult;
