@@ -78,7 +78,7 @@ directly by Rust source remain with their crates.
 | 0002 | Schema-agnostic driver boundary (`adrs/0002-schema-agnostic-driver-boundary.md`) | Accepted |
 | 0003 | SDK requires the driver (`adrs/0003-sdk-requires-driver.md`) | Accepted |
 | 0004 | Three-tier execution pipeline (`adrs/0004-three-tier-execution-pipeline.md`) | Accepted |
-| 0005 | Flat native ABI data model (`adrs/0005-flat-native-abi-data-model.md`) | Accepted |
+| 0005 | Flat native ABI data model (`adrs/0005-flat-native-abi-data-model.md`) | Accepted; ABI evolution consequence superseded by ADR-0017 on PR merge |
 | 0006 | Internal HTTP transport (`adrs/0006-internal-http-transport.md`) | Accepted |
 | 0007 | Cargo feature categories (`adrs/0007-cargo-feature-categories.md`) | Accepted |
 | 0008 | Layered operation configuration (`adrs/0008-layered-operation-configuration.md`) | Accepted |
@@ -90,6 +90,7 @@ directly by Rust source remain with their crates.
 | 0014 | Diagnostics collection and emission (`adrs/0014-diagnostics-collection-and-emission.md`) | Accepted |
 | 0015 | Eager partition topology loading (`adrs/0015-eager-partition-topology-loading.md`) | Accepted |
 | 0016 | Driver-owned normalized User-Agent format (`adrs/0016-normalized-user-agent.md`) | Approved on PR merge |
+| 0017 | Native ABI evolution (`adrs/0017-native-abi-evolution.md`) | Approved on PR merge |
 
 ## Reports
 

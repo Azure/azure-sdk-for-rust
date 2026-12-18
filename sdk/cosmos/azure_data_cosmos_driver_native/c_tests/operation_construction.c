@@ -23,11 +23,7 @@ _Static_assert(COSMOS_OPERATION_KIND_DELETE_BY_PARTITION_KEY == 25,
 _Static_assert(sizeof(((cosmos_operation_options_t *)0)->max_failover_retry_count) == 8,
                "ABI 0.3 carries the complete uint32 retry domain");
 #if UINTPTR_MAX == UINT64_MAX
-_Static_assert(sizeof(cosmos_operation_options_t) == 136, "ABI 0.3 options layout");
 _Static_assert(sizeof(cosmos_operation_request_t) == 232, "ABI 0.3 request layout");
-_Static_assert(sizeof(cosmos_runtime_options_t) == 72, "ABI 0.3 runtime layout");
-_Static_assert(sizeof(cosmos_driver_options_config_v2_t) == 72,
-               "ABI 0.3 driver options v2 layout");
 _Static_assert(offsetof(cosmos_operation_request_t, options_snapshot) == 224, "snapshot offset");
 #endif
 
@@ -38,15 +34,22 @@ _Static_assert(offsetof(cosmos_operation_request_t, options_snapshot) == 224, "s
 static int test_options_default_is_all_unset(void)
 {
        int result = TEST_PASS;
-       cosmos_operation_options_t opts = cosmos_operation_options_default();
        ASSERT(strcmp(cosmos_version(), AZURECOSMOSDRIVER_H_VERSION) == 0,
               "loaded library matches generated header");
-       ASSERT(strcmp(AZURECOSMOSDRIVER_H_VERSION, "0.4.0") == 0, "expected breaking ABI version");
+       ASSERT(strcmp(AZURECOSMOSDRIVER_H_VERSION, "0.5.0") == 0, "expected breaking ABI version");
+       if (result != TEST_PASS) return result;
+       cosmos_operation_options_t opts = cosmos_operation_options_default();
        ASSERT(opts.throughput_bucket == -1 && opts.priority_level == 0, "throughput inherits");
        ASSERT(opts.max_throttle_retry_count == -1 &&
-              opts.max_throttle_retry_wait_time_ms == -1, "throttling inherits");
+              opts.max_throttle_retry_wait_time.is_set == 0 &&
+              opts.max_throttle_retry_wait_time.seconds == 0 &&
+              opts.max_throttle_retry_wait_time.nanoseconds == 0,
+              "throttling inherits");
        ASSERT(opts.hedging_enabled == 0 && opts.availability_strategy == 0 &&
-              opts.hedge_threshold_ms == -1, "availability inherits");
+              opts.hedge_threshold.is_set == 0 &&
+              opts.hedge_threshold.seconds == 0 &&
+              opts.hedge_threshold.nanoseconds == 0,
+              "availability inherits");
 
        ASSERT(COSMOS_READ_CONSISTENCY_STRATEGY_GLOBAL_STRONG == 4,
               "global strong ABI value (=%d)",
@@ -74,8 +77,10 @@ static int test_options_default_is_all_unset(void)
               "max_session unset (=%lld)", (long long)opts.max_session_retry_count);
        ASSERT(opts.end_to_end_timeout_ms < 0,
               "e2e timeout unset (=%lld)", (long long)opts.end_to_end_timeout_ms);
-       ASSERT(opts.endpoint_unavailability_ttl_ms < 0,
-              "endpoint ttl unset (=%lld)", (long long)opts.endpoint_unavailability_ttl_ms);
+       ASSERT(opts.endpoint_unavailability_ttl.is_set == 0 &&
+              opts.endpoint_unavailability_ttl.seconds == 0 &&
+              opts.endpoint_unavailability_ttl.nanoseconds == 0,
+              "endpoint ttl inherits");
        ASSERT(opts.excluded_regions == NULL, "excluded_regions unset");
        ASSERT(opts.excluded_regions_len == 0, "excluded_regions_len 0");
        ASSERT(opts.custom_headers == NULL, "custom_headers unset");

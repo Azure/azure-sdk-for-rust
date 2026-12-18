@@ -10,7 +10,7 @@
 //   2. Validation paths on `cosmos_account_ref_with_master_key` (NULL
 //      args + invalid endpoint URL).
 //   3. `cosmos_database_ref_create` happy path + NULL-arg rejection.
-//   4. Driver-options construction, including v2 resource-name validation.
+//   4. Driver-options construction and configuration validation.
 //
 // `cosmos_driver_get_or_create_blocking` is not exercised here because
 // it touches the network. The emulator-backed scenario (stand up a driver,
@@ -147,7 +147,7 @@ static int test_driver_options_build_happy_path(void) {
     REQUIRE(account != NULL, "account allocated");
 
     cosmos_string_view_t regions[] = {SV("East US"), SV("West US 3")};
-    cosmos_driver_options_config_t cfg = cosmos_driver_options_config_default();
+    cosmos_driver_options_config_t cfg = {0};
     cfg.preferred_regions = regions;
     cfg.preferred_regions_len = 2;
     cosmos_operation_options_t operation_options = cosmos_operation_options_default();
@@ -157,13 +157,14 @@ static int test_driver_options_build_happy_path(void) {
     operation_options.throughput_bucket = UINT32_MAX;
     operation_options.priority_level = 2;
     operation_options.max_throttle_retry_count = 0;
-    operation_options.max_throttle_retry_wait_time_ms = 0;
+    operation_options.max_throttle_retry_wait_time =
+        (cosmos_duration_t){.is_set = 1, .seconds = 0, .nanoseconds = 0};
     operation_options.hedging_enabled = 1;
     operation_options.availability_strategy = 1;
     cfg.operation_options = &operation_options;
 
     cosmos_driver_options_t *opts = NULL;
-    int32_t rc = cosmos_driver_options_build(account, &cfg, &opts);
+    int32_t rc = cosmos_driver_options_build(account, &cfg, &opts, NULL);
     ASSERT(rc == COSMOS_STATUS_SUCCESS,
            "build returned SUCCESS (rc=%d)", rc);
     ASSERT(opts != NULL, "build produced a non-NULL handle");
@@ -184,7 +185,7 @@ static int test_driver_options_build_null_config(void) {
 
     // A NULL config means "no preferred regions, default operation options".
     cosmos_driver_options_t *opts = NULL;
-    int32_t rc = cosmos_driver_options_build(account, NULL, &opts);
+    int32_t rc = cosmos_driver_options_build(account, NULL, &opts, NULL);
     ASSERT(rc == COSMOS_STATUS_SUCCESS, "build(NULL config) works (rc=%d)", rc);
     ASSERT(opts != NULL, "build produced a non-NULL handle");
 
@@ -202,17 +203,17 @@ static int test_driver_options_build_rejects_nulls(void) {
         SV("https://x.documents.azure.com:443/"), SV("k"), &account, &err);
     REQUIRE(account != NULL, "account allocated");
 
-    cosmos_driver_options_config_t cfg = cosmos_driver_options_config_default();
+    cosmos_driver_options_config_t cfg = {0};
     cosmos_driver_options_t *opts = NULL;
 
     // NULL account.
-    int32_t rc = cosmos_driver_options_build(NULL, &cfg, &opts);
+    int32_t rc = cosmos_driver_options_build(NULL, &cfg, &opts, NULL);
     ASSERT(COSMOS_STATUS_SUB(rc) == COSMOS_SUB_STATUS_CLIENT_FFI_NULL_ARGUMENT,
            "NULL account rejected (rc=%d)", rc);
     ASSERT(opts == NULL, "out_options untouched on NULL account");
 
     // NULL out_options.
-    rc = cosmos_driver_options_build(account, &cfg, NULL);
+    rc = cosmos_driver_options_build(account, &cfg, NULL, NULL);
     ASSERT(COSMOS_STATUS_SUB(rc) == COSMOS_SUB_STATUS_CLIENT_FFI_NULL_ARGUMENT,
            "NULL out_options rejected (rc=%d)", rc);
 
@@ -220,7 +221,7 @@ static int test_driver_options_build_rejects_nulls(void) {
     cosmos_string_view_t bad_regions[] = {SV_NULL};
     cfg.preferred_regions = bad_regions;
     cfg.preferred_regions_len = 1;
-    rc = cosmos_driver_options_build(account, &cfg, &opts);
+    rc = cosmos_driver_options_build(account, &cfg, &opts, NULL);
     ASSERT(COSMOS_STATUS_SUB(rc) == COSMOS_SUB_STATUS_CLIENT_FFI_NULL_ARGUMENT,
            "NULL region entry rejected (rc=%d)", rc);
     ASSERT(opts == NULL, "out_options untouched on NULL region entry");
@@ -230,7 +231,7 @@ cleanup:
     return result;
 }
 
-static int test_driver_options_build_v2_validation(void) {
+static int test_driver_options_build_validation(void) {
     int result = TEST_PASS;
     cosmos_account_ref_t *account = NULL;
     cosmos_error_t *err = NULL;
@@ -238,29 +239,21 @@ static int test_driver_options_build_v2_validation(void) {
         SV("https://x.documents.azure.com:443/"), SV("k"), &account, &err);
     REQUIRE(account != NULL, "account allocated");
 
-    cosmos_driver_options_config_v2_t cfg =
-        cosmos_driver_options_config_v2_default();
+    cosmos_driver_options_config_t cfg = {0};
     cfg.resource_name_validation_enabled = 1;
     cosmos_driver_options_t *opts = NULL;
-    int32_t rc = cosmos_driver_options_build_v2(account, &cfg, &opts);
+    int32_t rc = cosmos_driver_options_build(account, &cfg, &opts, NULL);
     ASSERT(rc == COSMOS_STATUS_SUCCESS,
-           "v2 build accepts disabled resource-name validation (rc=%d)", rc);
-    ASSERT(opts != NULL, "v2 build produced a non-NULL handle");
+           "build accepts resource-name validation configuration (rc=%d)", rc);
+    ASSERT(opts != NULL, "build produced a non-NULL handle");
     cosmos_driver_options_free(opts);
     opts = NULL;
 
     cfg.resource_name_validation_enabled = 3;
-    rc = cosmos_driver_options_build_v2(account, &cfg, &opts);
+    rc = cosmos_driver_options_build(account, &cfg, &opts, NULL);
     ASSERT(COSMOS_STATUS_SUB(rc) == COSMOS_SUB_STATUS_CLIENT_FFI_INVALID_OPTION_VALUE,
-           "v2 build rejects an invalid validation discriminator (rc=%d)", rc);
-    ASSERT(opts == NULL, "invalid v2 config does not produce a handle");
-
-    cfg = cosmos_driver_options_config_v2_default();
-    cfg.header.struct_size -= 1;
-    rc = cosmos_driver_options_build_v2(account, &cfg, &opts);
-    ASSERT(COSMOS_STATUS_SUB(rc) == COSMOS_SUB_STATUS_CLIENT_FFI_INVALID_OPTION_VALUE,
-           "v2 build rejects a pre-0.3-sized record (rc=%d)", rc);
-    ASSERT(opts == NULL, "undersized v2 config does not produce a handle");
+           "build rejects an invalid validation discriminator (rc=%d)", rc);
+    ASSERT(opts == NULL, "invalid config does not produce a handle");
 
 cleanup:
     cosmos_driver_options_free(opts);
@@ -278,5 +271,5 @@ TEST_REGISTER(database_ref_rejects_null_arguments)
 TEST_REGISTER(driver_options_build_happy_path)
 TEST_REGISTER(driver_options_build_null_config)
 TEST_REGISTER(driver_options_build_rejects_nulls)
-TEST_REGISTER(driver_options_build_v2_validation)
+TEST_REGISTER(driver_options_build_validation)
 TEST_SUITE_END("Account / Database / Driver Options Lifecycle")

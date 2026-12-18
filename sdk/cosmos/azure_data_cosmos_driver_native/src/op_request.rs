@@ -33,7 +33,10 @@
 //! and partition-key handles retain Rust state. Feed ranges are caller-owned
 //! bounds values, copied and validated synchronously before submit returns.
 
-use crate::string::{optional_text, required_text, validate_array, CosmosStringView};
+use crate::{
+    configuration::CosmosDuration,
+    string::{optional_text, required_text, validate_array, CosmosStringView},
+};
 use std::collections::HashMap;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU8};
 
@@ -75,7 +78,7 @@ use crate::partition_key::{CosmosPartitionKeyComponent, PartitionKeyHandle};
 ///   and binary-encoding flags): `0` = unset, `1` = `false`, `2` = `true`.
 /// - **i64 numeric fields** (retry counters/bucket): `< 0` = unset,
 ///   `0..=u32::MAX` = the value; larger values are rejected.
-/// - **i64 duration fields** (`*_ms`): `< 0` = unset, `>= 0` = milliseconds.
+/// - **exact durations**: zeroed is unset; `is_set = 1` specifies a duration.
 /// - **array fields** (`excluded_regions`, `custom_headers`): NULL with length
 ///   `0` = unset (inherit); non-NULL with length `0` clears inherited values.
 ///   NULL with a nonzero length is invalid.
@@ -425,8 +428,8 @@ pub struct CosmosOperationOptions {
     pub max_session_retry_count: i64,
     /// End-to-end timeout (milliseconds). `< 0` = unset.
     pub end_to_end_timeout_ms: i64,
-    /// Endpoint unavailability TTL (milliseconds). `< 0` = unset.
-    pub endpoint_unavailability_ttl_ms: i64,
+    /// Endpoint unavailability TTL. An unset value inherits.
+    pub endpoint_unavailability_ttl: CosmosDuration,
     /// Excluded regions — array of counted UTF-8 region ids.
     /// NULL / `0` length = unset; non-NULL with `0` length clears exclusions.
     pub excluded_regions: *const CosmosStringView,
@@ -489,16 +492,15 @@ pub struct CosmosOperationOptions {
     pub priority_level: i32,
     /// Throttling retry count. `< 0` inherits; otherwise must fit `u32`.
     pub max_throttle_retry_count: i64,
-    /// Cumulative throttle retry wait per transport invocation, in milliseconds.
-    /// `< 0` inherits; `0` explicitly disables waiting.
-    pub max_throttle_retry_wait_time_ms: i64,
+    /// Cumulative throttle retry wait per transport invocation.
+    /// Unset inherits; an explicitly set zero disables waiting.
+    pub max_throttle_retry_wait_time: CosmosDuration,
     /// Hedging master switch: `0` inherits, `1` false, `2` true.
     pub hedging_enabled: i8,
     /// Availability strategy: `0` inherits, `1` disabled, `2` hedging.
     pub availability_strategy: i32,
-    /// Positive hedge threshold in milliseconds for strategy `2`.
-    /// Must be negative (unset) for any other strategy.
-    pub hedge_threshold_ms: i64,
+    /// Positive hedge threshold; setting it enables hedging unless disabled.
+    pub hedge_threshold: CosmosDuration,
 }
 
 impl CosmosOperationOptions {
@@ -542,22 +544,24 @@ impl CosmosOperationOptions {
         }
         let mut throttling = ThrottlingRetryOptions::default();
         throttling.max_retry_count = decode_opt_u32(self.max_throttle_retry_count)?;
-        if self.max_throttle_retry_wait_time_ms >= 0 {
-            throttling.max_retry_wait_time = Some(std::time::Duration::from_millis(
-                self.max_throttle_retry_wait_time_ms as u64,
-            ));
-        }
+        throttling.max_retry_wait_time = self
+            .max_throttle_retry_wait_time
+            .decode()
+            .map_err(|_| CosmosErrorCode::CosmosErrorCodeInvalidOptionValue)?;
         if throttling.max_retry_count.is_some() || throttling.max_retry_wait_time.is_some() {
             opts.throttling_retry_options = Some(throttling);
         }
         opts.hedging_enabled = decode_tristate_bool(self.hedging_enabled)?;
-        opts.availability_strategy = match (self.availability_strategy, self.hedge_threshold_ms) {
-            (0, threshold) if threshold < 0 => None,
-            (1, threshold) if threshold < 0 => Some(AvailabilityStrategy::Disabled),
-            (2, threshold) if threshold > 0 => {
-                let threshold =
-                    HedgeThreshold::new(std::time::Duration::from_millis(threshold as u64))
-                        .ok_or(CosmosErrorCode::CosmosErrorCodeInvalidOptionValue)?;
+        let hedge_threshold = self
+            .hedge_threshold
+            .decode()
+            .map_err(|_| CosmosErrorCode::CosmosErrorCodeInvalidOptionValue)?;
+        opts.availability_strategy = match (self.availability_strategy, hedge_threshold) {
+            (0, None) => None,
+            (1, None) => Some(AvailabilityStrategy::Disabled),
+            (0 | 2, Some(threshold)) => {
+                let threshold = HedgeThreshold::new(threshold)
+                    .ok_or(CosmosErrorCode::CosmosErrorCodeInvalidOptionValue)?;
                 Some(AvailabilityStrategy::Hedging(HedgingStrategy::new(
                     threshold,
                 )))
@@ -569,11 +573,10 @@ impl CosmosOperationOptions {
             let dur = std::time::Duration::from_millis(self.end_to_end_timeout_ms as u64);
             opts.end_to_end_latency_policy = Some(EndToEndOperationLatencyPolicy::from(dur));
         }
-        if self.endpoint_unavailability_ttl_ms >= 0 {
-            opts.endpoint_unavailability_ttl = Some(std::time::Duration::from_millis(
-                self.endpoint_unavailability_ttl_ms as u64,
-            ));
-        }
+        opts.endpoint_unavailability_ttl = self
+            .endpoint_unavailability_ttl
+            .decode()
+            .map_err(|_| CosmosErrorCode::CosmosErrorCodeInvalidOptionValue)?;
 
         // SAFETY: caller contract on the array pointer + length.
         if let Some(regions) =
@@ -655,7 +658,7 @@ pub extern "C" fn cosmos_operation_options_default() -> CosmosOperationOptions {
         max_failover_retry_count: -1,
         max_session_retry_count: -1,
         end_to_end_timeout_ms: -1,
-        endpoint_unavailability_ttl_ms: -1,
+        endpoint_unavailability_ttl: CosmosDuration::default(),
         excluded_regions: std::ptr::null(),
         excluded_regions_len: 0,
         custom_headers: std::ptr::null(),
@@ -665,10 +668,10 @@ pub extern "C" fn cosmos_operation_options_default() -> CosmosOperationOptions {
         throughput_bucket: -1,
         priority_level: 0,
         max_throttle_retry_count: -1,
-        max_throttle_retry_wait_time_ms: -1,
+        max_throttle_retry_wait_time: CosmosDuration::default(),
         hedging_enabled: TRISTATE_UNSET,
         availability_strategy: 0,
-        hedge_threshold_ms: -1,
+        hedge_threshold: CosmosDuration::default(),
     }
 }
 
@@ -830,7 +833,7 @@ impl CosmosPreconditionKind {
 /// `400` / `CLIENT_FFI_NULL_ARGUMENT`).
 ///
 /// All pointers are borrowed for the duration of the submit call only.
-/// This unversioned record requires matching native 0.4.0 bindings. Hosts must
+/// This unversioned record requires matching native 0.5.0 bindings. Hosts must
 /// verify the exact library version and artifact hash before passing range values.
 #[repr(C)]
 pub struct CosmosOperationRequest {
@@ -1653,12 +1656,19 @@ mod tests {
         let mut options = cosmos_operation_options_default();
         options.throughput_bucket = 0;
         options.max_throttle_retry_count = i64::from(u32::MAX);
-        options.max_throttle_retry_wait_time_ms = 0;
+        options.max_throttle_retry_wait_time = CosmosDuration {
+            is_set: 1,
+            ..CosmosDuration::default()
+        };
         options.max_failover_retry_count = i64::from(u32::MAX);
         options.max_session_retry_count = i64::from(u32::MAX);
         options.hedging_enabled = 1;
         options.availability_strategy = 2;
-        options.hedge_threshold_ms = 1;
+        options.hedge_threshold = CosmosDuration {
+            is_set: 1,
+            seconds: 0,
+            nanoseconds: 1,
+        };
         // SAFETY: default option arrays are NULL/0.
         let decoded = unsafe { options.to_driver() }.unwrap();
         assert_eq!(
@@ -1683,10 +1693,50 @@ mod tests {
         assert_eq!(decoded.max_failover_retry_count, Some(u32::MAX));
         assert_eq!(decoded.max_session_retry_count, Some(u32::MAX));
         assert_eq!(decoded.hedging_enabled, Some(false));
-        for (kind, threshold) in [(0, 1), (1, 0), (2, -1), (2, 0), (3, -1)] {
+        assert!(matches!(
+            decoded.availability_strategy,
+            Some(AvailabilityStrategy::Hedging(strategy))
+                if strategy.threshold().get() == std::time::Duration::from_nanos(1)
+        ));
+        options.availability_strategy = 0;
+        // SAFETY: arrays remain NULL/0.
+        assert!(matches!(
+            unsafe { options.to_driver() }
+                .unwrap()
+                .availability_strategy,
+            Some(AvailabilityStrategy::Hedging(_))
+        ));
+        for (kind, threshold) in [(1, Some(1)), (2, None), (2, Some(0)), (3, None)] {
             options.availability_strategy = kind;
-            options.hedge_threshold_ms = threshold;
+            options.hedge_threshold =
+                threshold.map_or(CosmosDuration::default(), |nanos| CosmosDuration {
+                    is_set: 1,
+                    seconds: 0,
+                    nanoseconds: nanos,
+                });
             // SAFETY: arrays remain NULL/0.
+            assert_eq!(
+                unsafe { options.to_driver() }.unwrap_err(),
+                CosmosErrorCode::CosmosErrorCodeInvalidOptionValue
+            );
+        }
+    }
+
+    #[test]
+    fn exact_operation_durations_reject_invalid_payloads() {
+        let invalid = CosmosDuration {
+            is_set: 1,
+            seconds: 0,
+            nanoseconds: 1_000_000_000,
+        };
+        for field in 0..3 {
+            let mut options = cosmos_operation_options_default();
+            match field {
+                0 => options.endpoint_unavailability_ttl = invalid,
+                1 => options.max_throttle_retry_wait_time = invalid,
+                _ => options.hedge_threshold = invalid,
+            }
+            // SAFETY: all borrowed inputs are unset.
             assert_eq!(
                 unsafe { options.to_driver() }.unwrap_err(),
                 CosmosErrorCode::CosmosErrorCodeInvalidOptionValue
@@ -1943,7 +1993,7 @@ mod tests {
         assert_eq!(o.max_failover_retry_count, -1);
         assert_eq!(o.max_session_retry_count, -1);
         assert_eq!(o.end_to_end_timeout_ms, -1);
-        assert_eq!(o.endpoint_unavailability_ttl_ms, -1);
+        assert_eq!(o.endpoint_unavailability_ttl.is_set, 0);
         assert!(o.excluded_regions.is_null());
         assert_eq!(o.excluded_regions_len, 0);
         assert!(o.custom_headers.is_null());
@@ -1980,7 +2030,7 @@ mod tests {
     fn operation_options_abi_layout_is_stable() {
         use std::mem::{offset_of, size_of};
 
-        assert_eq!(size_of::<CosmosOperationOptions>(), 136);
+        assert_eq!(size_of::<CosmosOperationOptions>(), 184);
         assert_eq!(
             offset_of!(CosmosOperationOptions, read_consistency_strategy),
             0
@@ -1996,16 +2046,16 @@ mod tests {
         );
         assert_eq!(
             offset_of!(CosmosOperationOptions, binary_encoding_enabled),
-            80
+            96
         );
         assert_eq!(
             offset_of!(
                 CosmosOperationOptions,
                 binary_encoding_request_text_response
             ),
-            81
+            97
         );
-        assert_eq!(offset_of!(CosmosOperationOptions, query_plan_mode), 84);
+        assert_eq!(offset_of!(CosmosOperationOptions, query_plan_mode), 100);
         assert_eq!(
             offset_of!(CosmosOperationOptions, max_failover_retry_count),
             16
@@ -2014,22 +2064,22 @@ mod tests {
             offset_of!(CosmosOperationOptions, max_session_retry_count),
             24
         );
-        assert_eq!(offset_of!(CosmosOperationOptions, throughput_bucket), 88);
-        assert_eq!(offset_of!(CosmosOperationOptions, priority_level), 96);
+        assert_eq!(offset_of!(CosmosOperationOptions, throughput_bucket), 104);
+        assert_eq!(offset_of!(CosmosOperationOptions, priority_level), 112);
         assert_eq!(
             offset_of!(CosmosOperationOptions, max_throttle_retry_count),
-            104
+            120
         );
         assert_eq!(
-            offset_of!(CosmosOperationOptions, max_throttle_retry_wait_time_ms),
-            112
+            offset_of!(CosmosOperationOptions, max_throttle_retry_wait_time),
+            128
         );
-        assert_eq!(offset_of!(CosmosOperationOptions, hedging_enabled), 120);
+        assert_eq!(offset_of!(CosmosOperationOptions, hedging_enabled), 152);
         assert_eq!(
             offset_of!(CosmosOperationOptions, availability_strategy),
-            124
+            156
         );
-        assert_eq!(offset_of!(CosmosOperationOptions, hedge_threshold_ms), 128);
+        assert_eq!(offset_of!(CosmosOperationOptions, hedge_threshold), 160);
     }
 
     #[test]

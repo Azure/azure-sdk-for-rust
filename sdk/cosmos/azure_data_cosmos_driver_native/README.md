@@ -63,7 +63,50 @@ for the full design.
 | Patch instruction builder | ⏳ planned |
 | Transactional batch sub-operation builder | ⏳ planned |
 | Custom per-operation request headers | ✅ via `cosmos_CosmosOperationOptions.custom_headers` (array of `cosmos_CosmosHeaderKv`) |
-| Driver fault injection | Supported through versioned `cosmos_driver_options_config_v2_t` records |
+| Driver fault injection | Supported through `cosmos_driver_options_config_t` |
+
+## Runtime and client configuration
+
+Zero-initialize `cosmos_runtime_options_t` and
+`cosmos_driver_options_config_t`, then pass them to `cosmos_runtime_build` and
+`cosmos_driver_options_build`. These are the only runtime/client configuration
+records and builders; they have no default helpers, version-specific variants, or
+size/version headers. Pass a NULL options/config pointer to use defaults.
+Fault-injection rule records retain their own size/version headers; set
+`fault_injection_rule_stride` only when supplying rules. The optional error
+output receives a rich error when available; free it with `cosmos_error_free`.
+Validation failures return a status without a rich error. Runtime fields expose
+identity, transport/pooling, and diagnostics defaults/retention. Client fields
+expose regions, fault-injection rules, resource-name validation, topology/failover,
+ordered bootstrap backups, and independent identity. Both accept the existing
+optional `cosmos_operation_options_t` pointer; NULL inherits.
+All borrowed strings, arrays, rules, and operation options are copied during
+construction. Preserve explicit optional numeric, duration, and tri-state values;
+zero initialization leaves those fields unset.
+Native builders retain environment/default precedence and validation.
+NULL/0 client identity inherits the runtime identity; non-NULL/0 omits the suffix for that client.
+Backup endpoint NULL/0 inherits the account list; non-NULL/0 clears it.
+
+Exact endpoint-unavailability TTL, throttle-wait, and hedge-threshold defaults
+live only on `cosmos_operation_options_t` as `cosmos_duration_t` fields:
+`endpoint_unavailability_ttl`, `max_throttle_retry_wait_time`, and
+`hedge_threshold`. Configure them through the `operation_options` pointer on
+runtime or client options; NULL inherits. `is_set` distinguishes unset from an
+explicit zero duration and must be 0 or 1; an explicitly set hedge threshold
+must be positive.
+Nanoseconds must be less than 1,000,000,000 and unset payloads must be zero.
+Monotonic-clock overflow and native option bounds are rejected. The configuration
+and exact-duration changes are pre-adoption; no compatibility commitment was
+made for those configuration APIs. Unrelated legacy records and entry points
+keep their published layouts and meanings.
+
+These configuration and exact-duration changes require a matching newly built
+native library and header. The published v0.4.0 platform modules use the previous
+released configuration layouts, which predate this configuration surface. A local build is not a
+published platform-module/header/checksum/provenance release.
+Use release builds for distribution. Debug driver builds can reject differing
+process-wide CPU sampling intervals with a runtime-construction error; release
+builds retain the first initialized interval, as in the published driver.
 
 ## Feed ranges
 
@@ -112,10 +155,10 @@ they validate the query and scope; older ones without it only check saved-range
 containment and pipeline shape. Opaque server tokens are passed through only
 where supported and do not provide client-side scope validation.
 
-This is the native 0.4.0 contract; 0.3.x used opaque range handles.
+These bounds were introduced in native 0.4.0; 0.3.x used opaque range handles.
 `cosmos_cursor_request_init` sets request `abi_version = 2`; version 1 is
 rejected before nested pointers are read. Ordinary operation requests have no
-version field: hosts must rebuild bindings and bundle the matching 0.4.0
+version field: hosts must rebuild bindings and bundle the matching 0.5.0
 header/library together, checking exact version and artifact hashes before use.
 Dynamic loaders must check `cosmos_version()` before initialization.
 Neither request size nor a pointer value identifies an old opaque range;
@@ -160,8 +203,8 @@ configuration at admission when the request did not supply a snapshot.
 Use the existing operation `precondition_kind` and `precondition_etag` fields for
 typed If-Match/If-None-Match conditions; they also preserve header inheritance.
 
-These exports require a matching newly built native library and
-header; the published v0.3.0 platform modules do not contain them.
+These exports are available in the published v0.4.0 platform modules; use a
+matching native library and header.
 
 ## Read-many cursors
 
@@ -220,7 +263,7 @@ relative to another API is guaranteed without measuring the workload.
 
 ## Building
 
-Version **0.4.0** is a breaking C ABI revision. Check `cosmos_version()` against
+Version **0.5.0** is a breaking C ABI revision. Check `cosmos_version()` against
 `AZURECOSMOSDRIVER_H_VERSION` before any layout-sensitive call, including options
 returned by value. Rebuild host bindings and vendor the generated header together
 with the matching library; do not mix headers and libraries from different versions.
@@ -229,7 +272,9 @@ with the matching library; do not mix headers and libraries from different versi
 
 The same `cosmos_operation_options_t` supplies request, driver and runtime defaults.
 Initialize it with `cosmos_operation_options_default()`, not zero initialization:
-negative numeric values inherit, while zero retry counts and durations are explicit.
+negative numeric values inherit, while zero retry counts are explicit. The three
+exact duration fields use `is_set` to distinguish unset from explicit zero;
+hedge threshold must be positive.
 Retry counts and throughput buckets accept the complete `uint32_t` range through
 checked `int64_t` fields. Non-NULL, zero-length regions/headers clear inherited
 collections. Throughput and throttle members inherit independently; binary flags
@@ -445,16 +490,14 @@ operations and representable raw feed responses keep their existing behavior.
 
 ---
 
-## Versioned driver options and fault injection
+## Driver options and fault injection
 
 Native hosts can configure resource-name validation and install
 the driver's existing fault-injection rules when they construct driver options.
-Existing callers keep using
-`cosmos_driver_options_config_t` and `cosmos_driver_options_build`; the additive
-surface is `cosmos_driver_options_config_v2_t` plus
-`cosmos_driver_options_build_v2`.
+Zero-initialize `cosmos_driver_options_config_t` and call
+`cosmos_driver_options_build`. Passing NULL for the config uses defaults.
 
-Initialize every v2 record with its default function:
+Initialize fault-injection rule records with their existing helpers:
 
 ```c
 cosmos_fault_injection_rule_t rule = cosmos_fault_injection_rule_default();
@@ -473,8 +516,7 @@ rule.condition = &condition;
 rule.result = &result;
 rule.hit_limit = 1;
 
-cosmos_driver_options_config_v2_t config =
-    cosmos_driver_options_config_v2_default();
+cosmos_driver_options_config_t config = {0};
 config.resource_name_validation_enabled = 1; /* disabled for compatibility */
 config.fault_injection_rules = &rule;
 config.fault_injection_rules_len = 1;
@@ -482,7 +524,7 @@ config.fault_injection_rule_stride = sizeof(rule);
 
 cosmos_driver_options_t *options = NULL;
 cosmos_status_code_t status =
-    cosmos_driver_options_build_v2(account, &config, &options);
+    cosmos_driver_options_build(account, &config, &options, NULL);
 ```
 
 `resource_name_validation_enabled` is a tri-state boolean: `0` leaves the
@@ -500,11 +542,11 @@ retry-after, delay, probability, hit limit, start delay, and expiration.
 Custom responses take precedence over predefined errors. Values of `-1` mean
 "unset" for optional signed fields; zero remains a configured value.
 
-All records are size/version-prefixed, and the rule array is explicitly
-strided. A v1 host sets each record to ABI version 1 and uses
+Fault-injection rule records retain their existing size/version headers, and
+the rule array is explicitly strided. Use
 `sizeof(cosmos_fault_injection_rule_t)` as the stride. The input records and
 every pointer reachable from them are borrowed only for
-`cosmos_driver_options_build_v2`: the function validates and copies rule ids,
+`cosmos_driver_options_build`: the function validates and copies rule ids,
 strings, headers, and body bytes before returning. The resulting options handle
 owns the rules and is freed with `cosmos_driver_options_free`. Driver creation
 clones rule ownership, so the host may free the options immediately after
@@ -839,9 +881,8 @@ internal static class Program
 
     static void Main()
     {
-        // 1. Runtime + queue. Pass NULL for driver defaults. To add a user-agent
-        //    suffix, call cosmos_runtime_options_default(), set .user_agent_suffix,
-        //    and pass the options pointer to cosmos_runtime_build.
+        // 1. Runtime + queue. Pass NULL for defaults. For overrides, zero-initialize
+        //    cosmos_runtime_options_t, set the desired fields, and pass its address.
         Cosmos.CheckStatus(Cosmos.cosmos_runtime_build(IntPtr.Zero, out var rt, out var err), err, "runtime build");
         var q = Cosmos.cosmos_completion_queue_create(rt, IntPtr.Zero);
 
@@ -1181,9 +1222,8 @@ public final class CosmosSample {
             MemorySegment coll = MemorySegment.NULL;
             MemorySegment pk = MemorySegment.NULL;
             try {
-                // 1. Runtime + queue. Pass NULL for driver defaults. To add a
-                //    user-agent suffix, call cosmos_runtime_options_default(), set
-                //    .user_agent_suffix, and pass the options pointer to build.
+                // 1. Runtime + queue. Pass NULL for defaults. For overrides,
+                //    zero-initialize cosmos_runtime_options_t and set desired fields.
                 MemorySegment outRt = outAddress(arena);
                 MemorySegment outErr = outAddress(arena);
                 checkStatus((int) RT_BUILD.invokeExact(MemorySegment.NULL, outRt, outErr), outErr, "runtime build");
@@ -1404,9 +1444,8 @@ func itemRequest(kind C.int32_t, container *C.cosmos_container_ref_t, pk *C.cosm
 }
 
 func main() {
-    // 1. Runtime + queue. Pass nil for driver defaults. To add a user-agent
-    //    suffix, call cosmos_runtime_options_default(), set .user_agent_suffix,
-    //    and pass &options to cosmos_runtime_build.
+    // 1. Runtime + queue. Pass nil for defaults. For overrides, zero-initialize
+    //    cosmos_runtime_options_t, set the desired fields, and pass &options.
     var rt *C.cosmos_runtime_t
     var err *C.cosmos_error_t
     checkStatus(C.cosmos_runtime_build(nil, &rt, &err), err, "runtime build")
@@ -1722,9 +1761,8 @@ def main() -> int:
     container = void_p()
     pk = void_p()
     try:
-        # 1. Runtime + queue. Pass None for driver defaults. To add a user-agent
-        #    suffix, call cosmos_runtime_options_default(), set .user_agent_suffix,
-        #    and pass byref(options) to cosmos_runtime_build.
+        # 1. Runtime + queue. Pass None for defaults. For overrides, zero-initialize
+        #    cosmos_runtime_options_t, set the desired fields, and pass byref(options).
         err = void_p()
         check_status(_runtime_build(None, ctypes.byref(rt), ctypes.byref(err)), err, "runtime build")
         q = _cq_create(rt, None)

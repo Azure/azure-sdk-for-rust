@@ -105,6 +105,8 @@ fn generate_c_header() {
     // table can list the full naming policy in one place.
     let rename = HashMap::from([
         ("CosmosCursorRequest".into(), "cursor_request_t".into()),
+        ("CosmosOptionalU64".into(), "optional_u64_t".into()),
+        ("CosmosDuration".into(), "duration_t".into()),
         (
             "CosmosThroughputOptions".into(),
             "throughput_options_t".into(),
@@ -218,10 +220,6 @@ fn generate_c_header() {
         (
             "CosmosDriverOptionsConfig".into(),
             "driver_options_config_t".into(),
-        ),
-        (
-            "CosmosDriverOptionsConfigV2".into(),
-            "driver_options_config_v2_t".into(),
         ),
         (
             "CosmosFaultInjectionRecordHeader".into(),
