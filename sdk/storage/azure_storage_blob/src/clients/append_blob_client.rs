@@ -2,15 +2,24 @@
 // Licensed under the MIT License.
 
 pub use crate::generated::clients::{AppendBlobClient, AppendBlobClientOptions};
+use crate::{
+    content_validation::{self, StorageUploadBody},
+    models::{
+        AppendBlobClientAppendBlockInternalOptions, AppendBlobClientAppendBlockOptions,
+        AppendBlobClientAppendBlockResult,
+    },
+};
 
 use azure_core::{
     credentials::TokenCredential,
+    error::ErrorKind,
     http::{
         policies::{auth::BearerTokenAuthorizationPolicy, Policy},
-        Pipeline, Url,
+        NoFormat, Pipeline, RequestContent, Response, Url,
     },
-    tracing, Result,
+    tracing, Error, Result,
 };
+use bytes::Bytes;
 use std::sync::Arc;
 
 impl AppendBlobClient {
@@ -72,5 +81,105 @@ impl AppendBlobClient {
     /// Gets the URL of the blob.
     pub fn url(&self) -> &Url {
         &self.endpoint
+    }
+
+    /// Uploads a new block of data to the end of an append blob.
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The body of the request.
+    /// * `content_length` - The length of the request.
+    /// * `options` - Optional parameters for the request.
+    ///
+    /// ## Response Headers
+    ///
+    /// The returned [`Response`](azure_core::http::Response) implements the [`AppendBlobClientAppendBlockResultHeaders`] trait, which provides
+    /// access to response headers. For example:
+    ///
+    /// ```ignore
+    /// use azure_core::{Result, http::{Response, NoFormat}};
+    /// use azure_storage_blob::models::{AppendBlobClientAppendBlockResult, AppendBlobClientAppendBlockResultHeaders};
+    /// async fn example() -> Result<()> {
+    ///     let response: Response<AppendBlobClientAppendBlockResult, NoFormat> = unimplemented!();
+    ///     // Access response headers
+    ///     if let Some(content_md5) = response.content_md5()? {
+    ///         println!("content-md5: {:?}", content_md5);
+    ///     }
+    ///     if let Some(etag) = response.etag()? {
+    ///         println!("etag: {:?}", etag);
+    ///     }
+    ///     if let Some(last_modified) = response.last_modified()? {
+    ///         println!("last-modified: {:?}", last_modified);
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// ### Available headers
+    /// * [`content_md5`()](crate::models::AppendBlobClientAppendBlockResultHeaders::content_md5) - content-md5
+    /// * [`etag`()](crate::models::AppendBlobClientAppendBlockResultHeaders::etag) - etag
+    /// * [`last_modified`()](crate::models::AppendBlobClientAppendBlockResultHeaders::last_modified) - last-modified
+    /// * [`blob_append_offset`()](crate::models::AppendBlobClientAppendBlockResultHeaders::blob_append_offset) - x-ms-blob-append-offset
+    /// * [`blob_committed_block_count`()](crate::models::AppendBlobClientAppendBlockResultHeaders::blob_committed_block_count) - x-ms-blob-committed-block-count
+    /// * [`content_crc64`()](crate::models::AppendBlobClientAppendBlockResultHeaders::content_crc64) - x-ms-content-crc64
+    /// * [`encryption_key_sha256`()](crate::models::AppendBlobClientAppendBlockResultHeaders::encryption_key_sha256) - x-ms-encryption-key-sha256
+    /// * [`encryption_scope`()](crate::models::AppendBlobClientAppendBlockResultHeaders::encryption_scope) - x-ms-encryption-scope
+    /// * [`is_server_encrypted`()](crate::models::AppendBlobClientAppendBlockResultHeaders::is_server_encrypted) - x-ms-request-server-encrypted
+    ///
+    /// [`AppendBlobClientAppendBlockResultHeaders`]: crate::models::AppendBlobClientAppendBlockResultHeaders
+    #[tracing::function("Storage.Blob.AppendBlobClient.appendBlock")]
+    pub async fn append_block(
+        &self,
+        body: RequestContent<Bytes, NoFormat>,
+        content_length: u64,
+        options: Option<AppendBlobClientAppendBlockOptions<'_>>,
+    ) -> Result<Response<AppendBlobClientAppendBlockResult, NoFormat>> {
+        let options = options.unwrap_or_default();
+        let mut content_length = content_length;
+        let content_validation_options = options.content_validation;
+
+        #[allow(deprecated, reason = "Accepting possible deprecated user input.")]
+        let mut options = AppendBlobClientAppendBlockInternalOptions {
+            append_position: options.append_position,
+            encryption_algorithm: options.encryption_algorithm,
+            encryption_key: options.encryption_key,
+            encryption_key_sha256: options.encryption_key_sha256,
+            encryption_scope: options.encryption_scope,
+            if_match: options.if_match,
+            if_modified_since: options.if_modified_since,
+            if_none_match: options.if_none_match,
+            if_tags: options.if_tags,
+            if_unmodified_since: options.if_unmodified_since,
+            lease_id: options.lease_id,
+            max_size: options.max_size,
+            method_options: options.method_options,
+            structured_body_type: None,
+            structured_content_length: None,
+            timeout: options.timeout,
+            transactional_content_crc64: options.transactional_content_crc64,
+            transactional_content_md5: options.transactional_content_md5,
+            // avoid `..Default::default()` to ensure new generated options are caught in future
+        };
+
+        let body = content_validation::apply_upload_content_validation(
+            body.into(),
+            content_validation_options,
+            &mut options.transactional_content_crc64,
+            &mut options.transactional_content_md5,
+            &mut options.structured_body_type,
+            &mut options.structured_content_length,
+        )?;
+        if let StorageUploadBody::StructuredMessage(body) = &body {
+            content_length = body.len().ok_or_else(|| {
+                Error::with_message(
+                    ErrorKind::Other,
+                    "Expected structured message to have known length.",
+                )
+            })?;
+        }
+
+        self.append_block_internal(body.into(), content_length, Some(options))
+            .await
+            .map(|r| r.to_raw_response().into())
     }
 }

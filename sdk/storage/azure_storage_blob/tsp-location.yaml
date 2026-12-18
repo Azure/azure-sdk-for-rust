@@ -1,4 +1,4 @@
 directory: specification/storage/data-plane/BlobStorage
-commit: c6c3b679c62943e7ef41a092b3c12cc66f317cd8
+commit: 526f5fbf2749cee3cd2b645c4798ea7ca81808c1
 repo: jaschrep-msft/azure-rest-api-specs
 additionalDirectories:

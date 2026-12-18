@@ -290,6 +290,7 @@ async fn test_append_block_transactional_checksums(ctx: TestContext) -> Result<(
             RequestContent::from(content.clone()),
             u64::try_from(content.len())?,
             Some(AppendBlobClientAppendBlockOptions {
+                #[allow(deprecated)]
                 transactional_content_md5: Some(vec![0u8; 16]),
                 ..Default::default()
             }),
@@ -306,6 +307,7 @@ async fn test_append_block_transactional_checksums(ctx: TestContext) -> Result<(
             RequestContent::from(content.clone()),
             u64::try_from(content.len())?,
             Some(AppendBlobClientAppendBlockOptions {
+                #[allow(deprecated)]
                 transactional_content_md5: Some(correct_md5),
                 ..Default::default()
             }),
@@ -318,6 +320,7 @@ async fn test_append_block_transactional_checksums(ctx: TestContext) -> Result<(
             RequestContent::from(content.clone()),
             u64::try_from(content.len())?,
             Some(AppendBlobClientAppendBlockOptions {
+                #[allow(deprecated)]
                 transactional_content_crc64: Some(vec![0u8; 8]),
                 ..Default::default()
             }),
@@ -334,6 +337,7 @@ async fn test_append_block_transactional_checksums(ctx: TestContext) -> Result<(
             RequestContent::from(content.clone()),
             u64::try_from(content.len())?,
             Some(AppendBlobClientAppendBlockOptions {
+                #[allow(deprecated)]
                 transactional_content_crc64: Some(correct_crc64),
                 ..Default::default()
             }),

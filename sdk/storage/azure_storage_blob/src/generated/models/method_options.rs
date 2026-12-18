@@ -104,58 +104,65 @@ pub struct AppendBlobClientAppendBlockFromUrlOptions<'a> {
     pub transactional_content_md5: Option<Vec<u8>>,
 }
 
-/// Options to be passed to `AppendBlobClient::append_block()`
+/// Options to be passed to `AppendBlobClient::append_block_internal()`
 #[derive(Clone, Default, SafeDebug)]
-pub struct AppendBlobClientAppendBlockOptions<'a> {
+pub(crate) struct AppendBlobClientAppendBlockInternalOptions<'a> {
     /// A byte offset where the operation will only succeed if the append position is equal. If not, the request will fail with
     /// AppendPositionConditionNotMet.
-    pub append_position: Option<i64>,
+    pub(crate) append_position: Option<i64>,
 
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
-    pub encryption_algorithm: Option<EncryptionAlgorithmType>,
+    pub(crate) encryption_algorithm: Option<EncryptionAlgorithmType>,
 
     /// Specifies the encryption key to use to encrypt the data provided in the request.
-    pub encryption_key: Option<String>,
+    pub(crate) encryption_key: Option<String>,
 
     /// The SHA-256 hash of the provided encryption key. Must be provided if the encryption key is provided.
-    pub encryption_key_sha256: Option<String>,
+    pub(crate) encryption_key_sha256: Option<String>,
 
     /// Specifies the encryption scope used to encrypt the data.
-    pub encryption_scope: Option<String>,
+    pub(crate) encryption_scope: Option<String>,
 
     /// Specify this value to operate only on a blob with a matching Etag value.
-    pub if_match: Option<Etag>,
+    pub(crate) if_match: Option<Etag>,
 
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
-    pub if_modified_since: Option<OffsetDateTime>,
+    pub(crate) if_modified_since: Option<OffsetDateTime>,
 
     /// Specify this value to operate only on a blob with a non-matching Etag value.
-    pub if_none_match: Option<Etag>,
+    pub(crate) if_none_match: Option<Etag>,
 
     /// Specifies a SQL-like where clause on blob tags to operate only on a blob with matching tags.
-    pub if_tags: Option<String>,
+    pub(crate) if_tags: Option<String>,
 
     /// Specify this value to operate only on a blob if it has not been modified since the specified date-time.
-    pub if_unmodified_since: Option<OffsetDateTime>,
+    pub(crate) if_unmodified_since: Option<OffsetDateTime>,
 
     /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
-    pub lease_id: Option<String>,
+    pub(crate) lease_id: Option<String>,
 
     /// The max length of the blob. If the operation would cause the blob to exceed that limit or if the blob size is already
     /// greater than the value specified, the request will fail with MaxBlobSizeConditionNotMet.
-    pub max_size: Option<i64>,
+    pub(crate) max_size: Option<i64>,
 
     /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub(crate) method_options: ClientMethodOptions<'a>,
+
+    /// Required if the request body is a structured message. Specifies the message schema version and properties.
+    pub(crate) structured_body_type: Option<String>,
+
+    /// Required if the request body is a structured message. Specifies the length of the blob/file content inside the message
+    /// body. Will always be smaller than Content-Length.
+    pub(crate) structured_content_length: Option<u64>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
-    pub timeout: Option<i32>,
+    pub(crate) timeout: Option<i32>,
 
     /// Specifies the transactional CRC64 hash for the body.
-    pub transactional_content_crc64: Option<Vec<u8>>,
+    pub(crate) transactional_content_crc64: Option<Vec<u8>>,
 
     /// Specifies the transactional MD5 hash for the body.
-    pub transactional_content_md5: Option<Vec<u8>>,
+    pub(crate) transactional_content_md5: Option<Vec<u8>>,
 }
 
 /// Options to be passed to `AppendBlobClient::create()`
@@ -2076,57 +2083,64 @@ pub struct PageBlobClientUploadPagesFromUrlOptions<'a> {
     pub timeout: Option<i32>,
 }
 
-/// Options to be passed to `PageBlobClient::upload_pages()`
+/// Options to be passed to `PageBlobClient::upload_pages_internal()`
 #[derive(Clone, Default, SafeDebug)]
-pub struct PageBlobClientUploadPagesOptions<'a> {
+pub(crate) struct PageBlobClientUploadPagesInternalOptions<'a> {
     /// The algorithm used to produce the encryption key hash. Must be provided if the encryption key is provided.
-    pub encryption_algorithm: Option<EncryptionAlgorithmType>,
+    pub(crate) encryption_algorithm: Option<EncryptionAlgorithmType>,
 
     /// Specifies the encryption key to use to encrypt the data provided in the request.
-    pub encryption_key: Option<String>,
+    pub(crate) encryption_key: Option<String>,
 
     /// The SHA-256 hash of the provided encryption key. Must be provided if the encryption key is provided.
-    pub encryption_key_sha256: Option<String>,
+    pub(crate) encryption_key_sha256: Option<String>,
 
     /// Specifies the encryption scope used to encrypt the data.
-    pub encryption_scope: Option<String>,
+    pub(crate) encryption_scope: Option<String>,
 
     /// Specify this value to operate only on a blob with a matching Etag value.
-    pub if_match: Option<Etag>,
+    pub(crate) if_match: Option<Etag>,
 
     /// Specify this value to operate only on a blob if it has been modified since the specified date-time.
-    pub if_modified_since: Option<OffsetDateTime>,
+    pub(crate) if_modified_since: Option<OffsetDateTime>,
 
     /// Specify this value to operate only on a blob with a non-matching Etag value.
-    pub if_none_match: Option<Etag>,
+    pub(crate) if_none_match: Option<Etag>,
 
     /// Specify this value to operate only on a blob if it has the specified sequence number.
-    pub if_sequence_number_equal_to: Option<i64>,
+    pub(crate) if_sequence_number_equal_to: Option<i64>,
 
     /// Specify this value to operate only on a blob if it has a sequence number less than the specified.
-    pub if_sequence_number_less_than: Option<i64>,
+    pub(crate) if_sequence_number_less_than: Option<i64>,
 
     /// Specify this value to operate only on a blob if it has a sequence number less than or equal to the specified.
-    pub if_sequence_number_less_than_or_equal_to: Option<i64>,
+    pub(crate) if_sequence_number_less_than_or_equal_to: Option<i64>,
 
     /// Specifies a SQL-like where clause on blob tags to operate only on a blob with matching tags.
-    pub if_tags: Option<String>,
+    pub(crate) if_tags: Option<String>,
 
     /// Specify this value to operate only on a blob if it has not been modified since the specified date-time.
-    pub if_unmodified_since: Option<OffsetDateTime>,
+    pub(crate) if_unmodified_since: Option<OffsetDateTime>,
 
     /// If specified, the operation only succeeds if the resource's lease is active and matches this ID.
-    pub lease_id: Option<String>,
+    pub(crate) lease_id: Option<String>,
 
     /// Allows customization of the method call.
-    pub method_options: ClientMethodOptions<'a>,
+    pub(crate) method_options: ClientMethodOptions<'a>,
+
+    /// Required if the request body is a structured message. Specifies the message schema version and properties.
+    pub(crate) structured_body_type: Option<String>,
+
+    /// Required if the request body is a structured message. Specifies the length of the blob/file content inside the message
+    /// body. Will always be smaller than Content-Length.
+    pub(crate) structured_content_length: Option<u64>,
 
     /// The timeout parameter is expressed in seconds. For more information, see [Setting Timeouts for Blob Service Operations.](\"<https://docs.microsoft.com/en-us/rest/api/storageservices/fileservices/setting-timeouts-for-blob-service-operations\>")
-    pub timeout: Option<i32>,
+    pub(crate) timeout: Option<i32>,
 
     /// Specifies the transactional CRC64 hash for the body.
-    pub transactional_content_crc64: Option<Vec<u8>>,
+    pub(crate) transactional_content_crc64: Option<Vec<u8>>,
 
     /// Specifies the transactional MD5 hash for the body.
-    pub transactional_content_md5: Option<Vec<u8>>,
+    pub(crate) transactional_content_md5: Option<Vec<u8>>,
 }
