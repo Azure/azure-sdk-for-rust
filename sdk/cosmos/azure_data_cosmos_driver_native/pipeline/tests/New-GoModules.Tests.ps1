@@ -295,6 +295,83 @@ BeforeEach {
         @($provenance.targets)[0].id | Should -Be 'linux-amd64-musl'
     }
 
+    It 'binds a per-module NOTICE.txt into schema 3 provenance when -NoticeRoot is set' {
+        $noticeRoot = Join-Path $TestDrive 'notices-bound'
+        foreach ($row in $Matrix.targets) {
+            Write-TestFile `
+                -Path (Join-Path $noticeRoot $row.module_path 'NOTICE.txt') `
+                -Content "third-party notices for $($row.id)`n"
+        }
+
+        & $ScriptPath -ArtifactRoot $ArtifactRoot -OutputRoot $OutputRoot -NoticeRoot $noticeRoot
+
+        $provenance = Get-Content (Join-Path $OutputRoot 'provenance.json') -Raw | ConvertFrom-Json
+        $provenance.schema_version | Should -Be 3
+        @($provenance.targets).Count | Should -Be @($Matrix.targets).Count
+        foreach ($target in @($provenance.targets)) {
+            $notice = Join-Path $OutputRoot $target.module_path 'NOTICE.txt'
+            Get-Content $notice -Raw | Should -Be "third-party notices for $($target.id)`n"
+            $target.notice_sha256 |
+                Should -Be (Get-FileHash $notice -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
+
+    It 'rejects a -NoticeRoot that lacks a selected module notice' {
+        $noticeRoot = Join-Path $TestDrive 'notices-partial'
+        Write-TestFile -Path (Join-Path $noticeRoot 'linux/amd64/NOTICE.txt') -Content "notices`n"
+
+        {
+            & $ScriptPath -ArtifactRoot $ArtifactRoot -OutputRoot $OutputRoot -NoticeRoot $noticeRoot
+        } | Should -Throw '*missing generated notice*'
+    }
+
+    It 'binds all three target SBOMs into schema 3 provenance when -IncludeTargetSbom is set' {
+        foreach ($row in $Matrix.targets) {
+            Write-TestFile `
+                -Path (Join-Path $ArtifactRoot $row.id '_manifest/spdx_2.2/manifest.spdx.json') `
+                -Content "spdx 2.2 for $($row.id)`n"
+            Write-TestFile `
+                -Path (Join-Path $ArtifactRoot $row.id '_manifest/spdx_3.0/manifest.spdx.json') `
+                -Content "spdx 3.0 for $($row.id)`n"
+            Write-TestFile `
+                -Path (Join-Path $ArtifactRoot $row.id 'libazurecosmosdriver.spdx.json') `
+                -Content "spdx 2.3 for $($row.id)`n"
+        }
+
+        & $ScriptPath -ArtifactRoot $ArtifactRoot -OutputRoot $OutputRoot -IncludeTargetSbom
+
+        $provenance = Get-Content (Join-Path $OutputRoot 'provenance.json') -Raw | ConvertFrom-Json
+        $provenance.schema_version | Should -Be 3
+        foreach ($target in @($provenance.targets)) {
+            $target.PSObject.Properties.Name | Should -Not -Contain 'notice_sha256'
+            foreach ($sbom in @(
+                @{ File = 'sbom.spdx.json'; Field = 'sbom_sha256'; Content = "spdx 2.2 for $($target.id)`n" },
+                @{ File = 'sbom.spdx3.json'; Field = 'sbom_spdx3_sha256'; Content = "spdx 3.0 for $($target.id)`n" },
+                @{ File = 'libazurecosmosdriver.spdx.json'; Field = 'component_sbom_sha256'; Content = "spdx 2.3 for $($target.id)`n" }
+            )) {
+                $sbomPath = Join-Path $OutputRoot $target.module_path $sbom.File
+                Get-Content $sbomPath -Raw | Should -Be $sbom.Content
+                $target.($sbom.Field) | Should -Be (Get-TestHash -Path $sbomPath)
+            }
+        }
+    }
+
+    It 'rejects -IncludeTargetSbom when a target lacks <File>' -ForEach @(
+        @{ File = '_manifest/spdx_2.2/manifest.spdx.json' }
+        @{ File = '_manifest/spdx_3.0/manifest.spdx.json' }
+        @{ File = 'libazurecosmosdriver.spdx.json' }
+    ) {
+        foreach ($name in '_manifest/spdx_2.2/manifest.spdx.json', '_manifest/spdx_3.0/manifest.spdx.json', 'libazurecosmosdriver.spdx.json') {
+            if ($name -ne $File) {
+                Write-TestFile -Path (Join-Path $ArtifactRoot 'darwin-arm64' $name) -Content "sbom`n"
+            }
+        }
+
+        {
+            & $ScriptPath -ArtifactRoot $ArtifactRoot -OutputRoot $OutputRoot -TargetId 'darwin-arm64' -IncludeTargetSbom
+        } | Should -Throw '*darwin-arm64*missing target SBOM*'
+    }
+
     It 'rejects an artifact ID that does not match its matrix row' {
         Update-TestMetadata -Root $ArtifactRoot -TargetId 'darwin-arm64' -Update {
             param($metadata)
