@@ -226,6 +226,9 @@ extends:
           dependsOn: []
           jobs:
             - job: compare
+              variables:
+                # Opt in to 1ES license lookup for both copies; it fills licenseConcluded only.
+                ManifestGenerator_SbomToolkitPopulateLicenseMetadata_OptIn: 'true'
               pool:
                 name: azsdk-pool
                 image: ubuntu-22.04
