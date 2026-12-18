@@ -162,6 +162,7 @@ pub struct BlobClientDownloadOptions<'a> {
         since = "1.2.0",
         note = "Use `content_validation` field instead. Operation will fail if both `range_get_content_crc64` and `content_validation` are `Some`."
     )]
+    #[doc(hidden)]
     pub range_get_content_crc64: Option<bool>,
 
     /// When set to true and specified together with the `Range` header, the service returns the MD5 hash for the range, as long
@@ -170,6 +171,7 @@ pub struct BlobClientDownloadOptions<'a> {
         since = "1.2.0",
         note = "Use `content_validation` field instead. Operation will fail if both `range_get_content_md5` and `content_validation` are `Some`."
     )]
+    #[doc(hidden)]
     pub range_get_content_md5: Option<bool>,
 
     /// Specifies the snapshot of the blob.
