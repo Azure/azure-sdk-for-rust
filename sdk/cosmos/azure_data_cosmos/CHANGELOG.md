@@ -1,16 +1,11 @@
 # Release History
 
-## 1.2.0-beta.1 (Unreleased)
-
-### Features Added
-
-### Breaking Changes
+## 1.1.2 (2026-12-18)
 
 ### Bugs Fixed
 
 - Send caller-supplied single session tokens unchanged and fix compound token handling after partition splits. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
-
-### Other Changes
+- Requires `azure_data_cosmos_driver` 1.1.2, which no longer depends on the yanked `azure_data_cosmos_macros` 1.1.0.
 
 ## 1.1.1 (2026-12-07)
 
