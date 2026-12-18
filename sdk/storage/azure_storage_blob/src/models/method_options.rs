@@ -93,6 +93,7 @@ pub struct AppendBlobClientAppendBlockOptions<'a> {
         since = "1.2.0",
         note = "Use `content_validation` field instead. Operation will fail if both `transactional_content_crc64` and `content_validation` are `Some`."
     )]
+    #[doc(hidden)]
     pub transactional_content_crc64: Option<Vec<u8>>,
 
     /// Specifies the transactional MD5 hash for the body.
@@ -100,6 +101,7 @@ pub struct AppendBlobClientAppendBlockOptions<'a> {
         since = "1.2.0",
         note = "MD5 checksums are no longer recommended. Instead, use other checksums via `content_validation` field instead. Operation will fail if both `transactional_content_md5` and `content_validation` are `Some`."
     )]
+    #[doc(hidden)]
     pub transactional_content_md5: Option<Vec<u8>>,
 }
 
@@ -231,6 +233,7 @@ pub struct BlockBlobClientStageBlockOptions<'a> {
         since = "1.2.0",
         note = "Use `content_validation` field instead. Operation will fail if both `transactional_content_crc64` and `content_validation` are `Some`."
     )]
+    #[doc(hidden)]
     pub transactional_content_crc64: Option<Vec<u8>>,
 
     /// Specifies the transactional MD5 hash for the body.
@@ -238,6 +241,7 @@ pub struct BlockBlobClientStageBlockOptions<'a> {
         since = "1.2.0",
         note = "MD5 checksums are no longer recommended. Instead, use other checksums via `content_validation` field instead. Operation will fail if both `transactional_content_md5` and `content_validation` are `Some`."
     )]
+    #[doc(hidden)]
     pub transactional_content_md5: Option<Vec<u8>>,
 }
 
@@ -389,6 +393,7 @@ pub struct PageBlobClientUploadPagesOptions<'a> {
         since = "1.2.0",
         note = "Use `content_validation` field instead. Operation will fail if both `transactional_content_crc64` and `content_validation` are `Some`."
     )]
+    #[doc(hidden)]
     pub transactional_content_crc64: Option<Vec<u8>>,
 
     /// Specifies the transactional MD5 hash for the body.
@@ -396,5 +401,6 @@ pub struct PageBlobClientUploadPagesOptions<'a> {
         since = "1.2.0",
         note = "MD5 checksums are no longer recommended. Instead, use other checksums via `content_validation` field instead. Operation will fail if both `transactional_content_md5` and `content_validation` are `Some`."
     )]
+    #[doc(hidden)]
     pub transactional_content_md5: Option<Vec<u8>>,
 }
