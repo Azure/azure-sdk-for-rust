@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SDK review result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["overall", "findings", "gates", "followUps"],
+  "properties": {
+    "overall": { "enum": ["Ready", "Needs changes"] },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "source", "path", "line", "evidence", "problem", "fix"],
+        "properties": {
+          "severity": { "enum": ["🔴 High", "🟡 Medium", "🟢 Low"] },
+          "source": {
+            "type": ["string", "null"],
+            "description": "Canonical guideline URL#rule-anchor for a normative allegation; null only for a demonstrated defect without a normative source."
+          },
+          "path": {
+            "type": "string",
+            "description": "A PR-head file path: repository-relative (sdk/..., Cargo.toml) or explicitly prefixed with head/. Never cite base/ or unrelated files."
+          },
+          "line": { "type": "integer", "minimum": 1 },
+          "evidence": {
+            "type": "string",
+            "description": "The exact, complete verbatim source line at path:line, without a line-number prefix. Do not summarize, paraphrase, or replace it with an interpretation."
+          },
+          "problem": { "type": "string", "minLength": 30 },
+          "fix": { "type": "string", "minLength": 20 }
+        }
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api", "cargo", "metadata", "security"],
+      "properties": {
+        "api": { "$ref": "#/$defs/gate" },
+        "cargo": { "$ref": "#/$defs/gate" },
+        "metadata": { "$ref": "#/$defs/gate" },
+        "security": { "$ref": "#/$defs/gate" }
+      }
+    },
+    "followUps": { "type": "array", "items": { "type": "string" } }
+  },
+  "$defs": {
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "rationale"],
+      "properties": {
+        "status": { "enum": ["Pass", "Fail"] },
+        "rationale": { "type": "string", "minLength": 15 }
+      }
+    }
+  }
+}
