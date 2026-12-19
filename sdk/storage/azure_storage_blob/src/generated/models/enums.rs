@@ -54,7 +54,7 @@ pub enum AccessTier {
     /// The Premium access tier.
     Premium,
 
-    /// Any other value not defined in `AccessTier`.
+    /// Any other value not defined in [`AccessTier`].
     UnknownValue(String),
 }
 
@@ -92,7 +92,7 @@ pub enum ArchiveStatus {
     /// The archive status is rehydrating pending to Smart.
     RehydratePendingToSmart,
 
-    /// Any other value not defined in `ArchiveStatus`.
+    /// Any other value not defined in [`ArchiveStatus`].
     UnknownValue(String),
 }
 
@@ -102,7 +102,7 @@ pub(crate) enum AuthenticationType {
     /// HMAC authentication.
     Hmac,
 
-    /// Any other value not defined in `AuthenticationType`.
+    /// Any other value not defined in [`AuthenticationType`].
     UnknownValue(String),
 }
 
@@ -181,7 +181,7 @@ pub(crate) enum DownloadHint {
     /// The blob layout can be retrieved with the Get Blob Layout operation.
     Layout,
 
-    /// Any other value not defined in `DownloadHint`.
+    /// Any other value not defined in [`DownloadHint`].
     UnknownValue(String),
 }
 
@@ -198,7 +198,7 @@ pub enum FileShareTokenIntent {
     /// The file share token intent is backup.
     Backup,
 
-    /// Any other value not defined in `FileShareTokenIntent`.
+    /// Any other value not defined in [`FileShareTokenIntent`].
     UnknownValue(String),
 }
 
@@ -224,7 +224,7 @@ pub enum GeoReplicationStatusType {
     /// Geo-replication is unavailable.
     Unavailable,
 
-    /// Any other value not defined in `GeoReplicationStatusType`.
+    /// Any other value not defined in [`GeoReplicationStatusType`].
     UnknownValue(String),
 }
 
@@ -377,7 +377,7 @@ pub enum PremiumPageBlobAccessTier {
     /// The premium page blob access tier is P80.
     P80,
 
-    /// Any other value not defined in `PremiumPageBlobAccessTier`.
+    /// Any other value not defined in [`PremiumPageBlobAccessTier`].
     UnknownValue(String),
 }
 
@@ -390,7 +390,7 @@ pub enum PublicAccessType {
     /// Container access.
     Container,
 
-    /// Any other value not defined in `PublicAccessType`.
+    /// Any other value not defined in [`PublicAccessType`].
     UnknownValue(String),
 }
 
@@ -403,7 +403,7 @@ pub enum RehydratePriority {
     /// The rehydrate priority is standard.
     Standard,
 
-    /// Any other value not defined in `RehydratePriority`.
+    /// Any other value not defined in [`RehydratePriority`].
     UnknownValue(String),
 }
 
@@ -802,6 +802,6 @@ pub enum StorageErrorCode {
     /// Unsupported XML node.
     UnsupportedXmlNode,
 
-    /// Any other value not defined in `StorageErrorCode`.
+    /// Any other value not defined in [`StorageErrorCode`].
     UnknownValue(String),
 }

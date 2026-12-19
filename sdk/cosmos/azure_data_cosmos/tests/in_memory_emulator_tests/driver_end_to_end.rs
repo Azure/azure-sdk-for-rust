@@ -29,6 +29,7 @@ use azure_data_cosmos_driver::CosmosResponse;
 use azure_data_cosmos_driver::options::Region;
 
 use super::dual_backend::DualBackend;
+use super::read_retry::retry_read;
 use super::validation::{
     compare_responses, parse_body_json, BodyValidationSpec, HeaderValidationSpec, ResponseSnapshot,
 };
@@ -667,34 +668,29 @@ async fn read_with_stale_session_token_returns_wrapped_503() {
         // returns a plain resource 404 (no sub-status) instead of the session
         // 404/1002 we assert below. Confirm the seed item is point-readable from
         // every advertised read region before issuing the stale read.
-        backend
-            .wait_for_sentinel_readable_from_all_regions(
-                &db_name,
-                "testcoll",
-                "pk1",
-                "seed-for-session",
-            )
-            .await
-            .expect("seed item should become readable from all regions");
-
-        let real_err = driver
-            .execute_singleton_operation(
-                CosmosOperation::read_item(ItemReference::from_name(
-                    real_ctr,
-                    PartitionKey::from("pk1"),
-                    "no-such-item",
-                ))
-                .with_session_token(stale_token),
-                opts.clone(),
-            )
-            .await;
-
+        let seed =
+            ItemReference::from_name(real_ctr, PartitionKey::from("pk1"), "seed-for-session");
+        if let Err(error) =
+            DualBackend::wait_for_sentinel_readable_from_all_regions(driver, seed).await
+        {
+            backend.cleanup_real_database(&db_name).await;
+            panic!("seed item should become readable from all regions: {error}");
+        }
+        let item = ItemReference::from_name(real_ctr, PartitionKey::from("pk1"), "no-such-item");
+        let real_err = retry_read(async || {
+            driver
+                .execute_singleton_operation(
+                    CosmosOperation::read_item(item.clone())
+                        .with_session_token(stale_token.clone()),
+                    opts.clone(),
+                )
+                .await
+        })
+        .await;
+        backend.cleanup_real_database(&db_name).await;
         let real_err = real_err.expect_err("Real should return an error for stale session read");
         assert_stale_session_read_error(&real_err);
     }
-
-    // Cleanup
-    backend.cleanup_real_database(&db_name).await;
 }
 
 #[tokio::test]

@@ -13,7 +13,7 @@ parameters:
   default: Build
 - name: DevFeedName
   type: string
-  default: 'public/azure-sdk-for-rust'
+  default: 'public/azure-sdk-for-rust-public'
 
 stages:
 - ${{ if eq(variables['System.TeamProject'], 'internal') }}:
@@ -61,7 +61,7 @@ stages:
                 AuthToken: ''
 
         - deployment: PublishPackage
-          displayName: "Publish to Crates.io"
+          displayName: "Publish to Crates.io and Dev Feed"
           condition: and(succeeded(), ne(variables['Skip.PublishPackage'], 'true'))
           templateContext:
             type: releaseJob  # Required, this indicates this deployment job is a release job
@@ -151,6 +151,18 @@ stages:
                       approvers: ${{ coalesce(variables['Build.RequestedForEmail'], 'azuresdk@microsoft.com') }}
                       serviceendpointurl: 'https://api.esrp.microsoft.com/'
                       mainpublisher: 'ESRPRELPACMANTEST'
+
+                - task: PowerShell@2
+                  displayName: Publish released crates to Dev Feed
+                  inputs:
+                    pwsh: true
+                    filePath: $(Pipeline.Workspace)/drop/Publish-CratesToDevFeed.ps1
+                    arguments: >
+                      -ArtifactPath '$(Pipeline.Workspace)/drop'
+                      -PackageNames '${{ join(',', parameters.Artifacts.*.name) }}'
+                      -FeedName '${{ parameters.DevFeedName }}'
+                  env:
+                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 
         - job: UpdatePackageVersion
           displayName: "API Review and Package Version Update"

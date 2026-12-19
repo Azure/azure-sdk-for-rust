@@ -37,7 +37,7 @@ rand = { workspace = true, features = ["thread_rng"] }
 serde_json.workspace = true
 serde_test.workspace = true
 serial_test.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tracing-subscriber.workspace = true
 
 [features]

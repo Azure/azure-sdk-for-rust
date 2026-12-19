@@ -17,3 +17,5 @@ pub use enums::*;
 pub use header_traits::*;
 pub use method_options::*;
 pub use models::*;
+pub(crate) mod unions;
+pub(crate) use unions::*;

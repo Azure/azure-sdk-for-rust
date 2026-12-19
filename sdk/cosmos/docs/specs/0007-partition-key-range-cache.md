@@ -72,15 +72,15 @@ read/write eligibility, and region count. PPCB is
 enabled by default, so lazy mode can still load topology for a multi-region
 point read.
 
-Both gateways scope automatic and range-prefixed explicit tokens to target-lineage progress; see
+Only automatic and compound (comma-separated) caller tokens need session topology.
+Single caller tokens pass through unchanged, even with a range prefix. See
 [session consistency](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0026-session-consistency.md#4-request-path--token-resolution)
-for details.
+for vector selection and fallback diagnostics.
 Missing target-lineage progress allows one deadline-bound lookup or refresh per pipeline call,
 shared by retries and hedges; usable progress avoids refresh despite unrelated IDs.
-Unsafe or unavailable progress, including topology-loading failures, uses structured fallback:
-omit the token and use Eventual for Session reads without discarding usable cached topology.
+The initial map is required for caller compounds but best effort for automatic progress.
+A failed refresh preserves the last map for retries. Omission never changes consistency.
 Cancellation and exhausted end-to-end deadlines still fail.
-Inapplicable tokens and single range-local values without a range ID cause no session-only lookup.
 
 Session-only loading happens in the operation pipeline, not during planning.
 Optional logical-identity recovery invalidates stale
@@ -508,6 +508,15 @@ future work. HTTP 429
 retries retain the same page and honor bounded backoff; batch diagnostics are
 discarded before the next retry. Non-429 failures keep the existing bounded
 pipeline retries, cold-recovery rules, and previous-map fallback.
+
+An accepted response token ID neither listed nor marked gone in an initialized map
+schedules a background incremental refresh. Concurrent responses for the same
+snapshot share one fill without waiting. Forced lookups can join it; ordinary reads
+can use the published map. A stale observation cannot replace a newer snapshot,
+and inspecting a response never populates a cold lazy map. After a successful
+refresh that still leaves a reported range unknown, a one-second cooldown for that
+container and range suppresses repeated response-triggered repairs. Failed refreshes
+and required lookups are not suppressed; invalidation clears the cooldown.
 
 The cache owns an abort handle for each pending fill. Invalidating a container
 aborts that fill; dropping the cache aborts all remaining fills. The external

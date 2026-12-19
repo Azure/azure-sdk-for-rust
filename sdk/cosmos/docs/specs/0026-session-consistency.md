@@ -252,16 +252,12 @@ Inapplicable explicit tokens are stripped without session-related metadata I/O.
 The shared attempt resolver applies this precedence for both sequential and
 hedged requests:
 
-1. **Caller-supplied progress wins.** Both gateways merge range-prefixed progress
-   for the target and its known parents, ignoring unrelated segments.
-   The original token is retained for
+1. **Caller-supplied progress wins.** A token without a comma, bare or range-prefixed,
+   passes through unchanged without validation or session-only metadata I/O.
+   Any comma, even a trailing one, selects compound scoping. The original token is retained for
    retries, hedges, and pages; cached progress is never substituted.
-2. **Automatic progress** uses the same target and known-parent merge rules on
-   both gateways. Never send the full cached composite as a fallback.
-
-These rules cover automatic cached progress and range-prefixed explicit tokens,
-whether single or compound. Single range-local values without a range ID remain
-passthrough and do not load topology.
+2. **Automatic progress** uses the same scoping rules as caller compounds,
+   even for one cached range. Never send the full cached composite as a fallback.
 
 - **Scope first:** select the target and known-parent progress, then validate
   only those values. Unrelated or unknown IDs cannot block usable progress.
@@ -270,24 +266,29 @@ passthrough and do not load topology.
   One cold lookup or warm forced refresh is allowed per pipeline call (each page
   and fan-out partition request), shared by retries and hedges and deadline-bound.
   Later calls may try again; concurrent callers share the refresh.
-- **Errors:** topology-loading failures use the fallback below, retaining usable
-  cached topology. Cancellation and exhausted end-to-end deadlines still fail.
-- **Unsafe values:** malformed target-lineage values, duplicate relevant IDs or
-  region fields, and mixed token kinds cannot be scoped and do not themselves
-  trigger a refresh. Whitespace around IDs and values is ignored.
-- **Fallback:** both paths omit unsafe or missing progress and record
-  `compound_session_token_fallback`; Session reads use Eventual. The diagnostic records
-  `session_downgraded_to_eventual` or `consistency_unchanged`, never token contents.
-  Pipeline attempts re-evaluate the original token; transport retries within an
-  attempt keep the same token, consistency, and fallback decision.
-  Classic Session reads without a token were already effectively Eventual.
+- **Initial load:** caller compounds require a map before dispatch. Propagate
+  metadata errors or return `503/20305` if bounded recovery produces no map.
+  An initial automatic lookup failure uses the fallback below.
+- **Refresh failure:** keep the last map so a retry can use a newly learned target.
+  Cancellation and exhausted end-to-end deadlines still fail.
+- **Vectors only:** merge the newest topology version first, then older
+  overlapping region progress. A selected simple LSN or invalid vector prevents
+  the entire merge without triggering a refresh or retry. Caller segments may
+  repeat range IDs, but not region fields within a vector. Whitespace around
+  caller IDs and values is ignored. Cached values are already parsed (§5).
+- **Fallback:** both paths omit unsafe progress and record
+  `compound_session_token_fallback`. If all progress IDs are known but none is in
+  the target lineage, the token is omitted without a fallback diagnostic. Unknown
+  ranges may trigger a topology refresh; unresolved progress falls back. The legacy
+  label `session_downgraded_to_eventual` does not change consistency or read strategy.
+  Omitted progress is not enforced. Pipeline attempts re-evaluate the original token;
+  transport retries within an attempt keep the same token, consistency, and fallback
+  decision.
 - **Independence:** explicit scoping ignores `session_capturing_disabled` and never reads
   or updates the automatic session cache. That option still controls response capture.
-- **Stale parents:** usable old-parent progress avoids refresh even when the token
-  also names a newer child unknown to the snapshot.
 
 After refreshing, send any safe target-lineage progress available; unrelated
-or still-unknown IDs are never forwarded. No session-only metadata I/O occurs
+or still-unknown IDs are never forwarded for scoped tokens. No session-only metadata I/O occurs
 when tokens are inapplicable or the automatic cache has no progress.
 Query-plan requests never carry a session token.
 Operations with no container reference never resolve an automatic token.
@@ -326,9 +327,14 @@ version-aware merge from §2.3. Malformed segments are skipped silently on the
 normal path; the strict variant (`set_session_token_checked`) is used only by
 distributed transactions (§9).
 
+An unknown range in accepted progress schedules a shared background refresh of
+an initialized map for future requests. The operation does not wait or replay.
+See the [session token scoping design](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0034-session-token-scoping.md).
+
 A secondary `dbs/{db}/colls/{coll}` → RID index supports name-based lookup and
 **container-recreation detection**: if the name now maps to a different RID, the
 old RID's tokens are dropped, because a recreated container's LSNs are unrelated.
+Gateway scoping uses only the routing map's container RID, never a replacement's progress.
 
 ---
 
@@ -337,9 +343,10 @@ old RID's tokens are dropped, because a recreated container's LSNs are unrelated
 Session state is *global to the client* but tokens are *per partition key range*,
 and requests are *per region*. Three interactions follow:
 
-- **Partition scoping.** Both gateways resolve the target from its logical key
-  or physical range and the routing map (§4). Response range IDs can inform
-  later pipeline attempts; transport retries preserve their prepared token.
+- **Partition scoping.** Both gateways resolve automatic and compound caller
+  progress from the logical key or physical range and the routing map (§4).
+  Response range IDs can inform later pipeline attempts; transport retries
+  preserve their prepared token.
 - **Region progress inside the token.** V2 tokens carry per-region LSNs, so a
   token gathered in one region is meaningful in another. Failing over to a
   region that has not yet replicated those LSNs is exactly the `1002` case in §7.
@@ -347,12 +354,13 @@ and requests are *per region*. Three interactions follow:
   can be resolved.
 
 Cached session tokens are **never cleared** by routing decisions. Failover,
-hedging, and session retries all preserve the cache. The explicit-token
+hedging, and session retries all preserve the cache. The compound explicit-token
 fallback in §4 omits only the affected attempt's token and records
 `compound_session_token_fallback` in request diagnostics; it does not discard
 cached or caller-owned progress.
 
-Cross-region hedging resolves the token for each arm's range and transport, and a `1002`
+Cross-region hedging scopes automatic and compound explicit tokens for each arm;
+single explicit tokens pass through unchanged. A `1002`
 observed on either arm propagates into the surrounding retry state (see
 0009 (`0009-cross-region-hedging.md`)).
 

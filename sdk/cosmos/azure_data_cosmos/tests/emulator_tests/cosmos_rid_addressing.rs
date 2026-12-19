@@ -13,6 +13,8 @@ use azure_data_cosmos::{
     models::{ContainerProperties, ThroughputProperties},
     Query, ResourceId,
 };
+use azure_data_cosmos_driver::models::is_database_rid;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 
@@ -255,56 +257,60 @@ pub async fn mixed_name_and_rid_addressing_is_rejected() -> Result<(), Box<dyn E
 pub async fn container_rid_from_another_database_is_rejected() -> Result<(), Box<dyn Error>> {
     TestClient::run_with_unique_db(
         async |run_context, db_client| {
-            // db1 is the unique database created by the harness.
-            let db1_rid = db_client
-                .read(None)
-                .await?
-                .into_model()?
-                .system_properties
-                .resource_id
-                .expect("db1 read should return a _rid");
-
-            let db2_name = format!("rid-otherdb-{}", Uuid::new_v4());
-            run_context.create_database(&db2_name).await?;
-            let db2_client = run_context.client().database_client(db2_name.as_str());
-            let container2_name = format!("rid-otherc-{}", Uuid::new_v4());
-            let container2 = run_context
+            let container = run_context
                 .create_container(
-                    &db2_client,
-                    ContainerProperties::new(container2_name.clone(), "/pk".into()),
+                    db_client,
+                    ContainerProperties::new("rid-container", "/pk".into()),
                     None,
                 )
                 .await?;
-            let container2_rid = container2
+            let db_rid = db_client
                 .read(None)
                 .await?
                 .into_model()?
                 .system_properties
                 .resource_id
-                .expect("container2 read should return a _rid");
+                .expect("database read should return a _rid");
+            let container_rid = container
+                .read(None)
+                .await?
+                .into_model()?
+                .system_properties
+                .resource_id
+                .expect("container read should return a _rid");
+            let container_rid = ResourceId::from(container_rid);
 
-            // Address db1 by RID but hand it a container RID that belongs to db2.
-            let rid_db1_client = run_context
+            // A malformed container RID would produce the same error as a mismatched parent.
+            run_context
                 .client()
-                .database_client(ResourceId::from(db1_rid));
-            let result = rid_db1_client
-                .container_client(ResourceId::from(container2_rid), None)
-                .await;
+                .database_client(ResourceId::from(&db_rid))
+                .container_client(&container_rid, None)
+                .await?;
 
-            // Clean up db2 regardless of the assertion outcome below.
-            run_context.delete_database(&db2_name).await?;
-
-            let Err(err) = result else {
+            // The parent check is local, so a different four-byte RID needs no second database.
+            let [first, second] = [1_u32, 2].map(|id| STANDARD.encode(id.to_be_bytes()));
+            let other_db_rid = if db_rid == first { second } else { first };
+            assert!(is_database_rid(&other_db_rid));
+            let Err(err) = run_context
+                .client()
+                .database_client(ResourceId::from(other_db_rid))
+                .container_client(container_rid, None)
+                .await
+            else {
                 panic!("expected a container RID from another database to be rejected");
             };
             assert_eq!(
                 azure_data_cosmos_driver::error::status_codes::CLIENT_INVALID_RESOURCE_ID,
                 err.status()
             );
+            assert!(!err.is_from_wire());
 
             Ok(())
         },
-        Some(TestOptions::for_emulator()),
+        Some(TestOptions {
+            disable_throttle_replay: true,
+            ..TestOptions::for_emulator()
+        }),
     )
     .await
 }
