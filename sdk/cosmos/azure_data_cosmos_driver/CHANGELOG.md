@@ -1,5 +1,17 @@
 # Release History
 
+## 1.2.0-beta.1 (Unreleased)
+
+### Features Added
+
+- Cross-region hedging now races individual partition pages of cross-partition queries, including `ORDER BY`. A slow page can incur an additional request charge. ([#5633](https://github.com/Azure/azure-sdk-for-rust/pull/5633))
+
+### Breaking Changes
+
+### Bugs Fixed
+
+### Other Changes
+
 ## 1.1.2 (2026-12-18)
 
 ### Bugs Fixed

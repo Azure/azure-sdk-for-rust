@@ -679,24 +679,16 @@ fn try_handle_read_session_not_available(
         return None;
     }
 
-    if !retry_state.can_use_multiple_write_locations && retry_state.session_token_retry_count >= 2 {
-        return Some((
-            OperationAction::Abort {
-                error: build_service_error(status, cosmos_headers, body),
-            },
-            Vec::new(),
-        ));
-    }
-
-    Some((
-        OperationAction::SessionRetry {
-            new_state: build_session_retry_state(retry_state),
+    let action = match build_session_retry_state(retry_state) {
+        Some(new_state) => OperationAction::SessionRetry { new_state },
+        None => OperationAction::Abort {
+            error: build_service_error(status, cosmos_headers, body),
         },
-        Vec::new(),
-    ))
+    };
+    Some((action, Vec::new()))
 }
 
-/// Builds the `OperationRetryState` for a 404/1002 session retry,
+/// Builds the `OperationRetryState` for a permitted 404/1002 session retry,
 /// latching the `hub_region_processing_only` flag when the trigger
 /// conditions defined by Spec 0010: Hub-region processing header.
 ///
@@ -719,7 +711,15 @@ fn try_handle_read_session_not_available(
 /// the per-state flag, propagating the discovery from one hedge to its
 /// siblings without each hedge independently re-running the 404/1002
 /// cycle.
-fn build_session_retry_state(retry_state: &OperationRetryState) -> OperationRetryState {
+pub(super) fn build_session_retry_state(
+    retry_state: &OperationRetryState,
+) -> Option<OperationRetryState> {
+    if !retry_state.can_retry_session()
+        || (!retry_state.can_use_multiple_write_locations
+            && retry_state.session_token_retry_count >= 2)
+    {
+        return None;
+    }
     let mut new_state = retry_state.clone().advance_session_retry();
     if retry_state.is_dataplane
         && !retry_state.can_use_multiple_write_locations
@@ -737,7 +737,7 @@ fn build_session_retry_state(retry_state: &OperationRetryState) -> OperationRetr
             shared.store(true, Ordering::Release);
         }
     }
-    new_state
+    Some(new_state)
 }
 
 /// Handles the retry-trigger group — 503 ServiceUnavailable, 410 Gone,
