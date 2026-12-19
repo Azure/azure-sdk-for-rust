@@ -21,16 +21,49 @@ use std::sync::Arc;
 /// authorization to prompt an authentication challenge.
 #[derive(Debug)]
 pub(crate) struct KeyVaultAuthorizer {
-    scope: RwLock<String>,
+    challenge: RwLock<Option<CachedChallenge>>,
     verify_challenge_resource: bool,
+}
+
+#[derive(Debug)]
+struct CachedChallenge {
+    origin: String,
+    scope: String,
+}
+
+impl CachedChallenge {
+    fn verify_origin(&self, url: &Url) -> Result<()> {
+        if self.origin != url.origin().ascii_serialization() {
+            return Err(Error::with_message(
+                ErrorKind::Other,
+                "request origin does not match the Key Vault authentication challenge origin",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl KeyVaultAuthorizer {
     pub fn new(verify_challenge_resource: bool) -> Arc<Self> {
         Arc::new(Self {
-            scope: RwLock::new(String::new()),
+            challenge: RwLock::new(None),
             verify_challenge_resource,
         })
+    }
+
+    async fn cache_challenge(&self, url: &Url, scope: String) -> Result<()> {
+        let mut challenge = self.challenge.write().await;
+        // Two initial requests can be challenged before either response is cached.
+        if let Some(cached) = challenge.as_mut() {
+            cached.verify_origin(url)?;
+            cached.scope = scope;
+        } else {
+            *challenge = Some(CachedChallenge {
+                origin: url.origin().ascii_serialization(),
+                scope,
+            });
+        }
+        Ok(())
     }
 
     // Parses authentication parameters from a Key Vault authentication challenge.
@@ -45,6 +78,9 @@ impl KeyVaultAuthorizer {
                     let value_start = i + 2;
                     if let Some(end) = challenge[value_start..].find('"') {
                         let value = &challenge[value_start..value_start + end];
+                        if value.is_empty() {
+                            break;
+                        }
                         return Ok(if sub.ends_with("scope") {
                             value.to_string()
                         } else {
@@ -79,17 +115,16 @@ impl OnRequest for KeyVaultAuthorizer {
         request: &mut Request,
         authorizer: &dyn Authorizer,
     ) -> azure_core::Result<()> {
-        let scope = self.scope.read().await;
-        if scope.is_empty() {
-            if request.body().is_empty() != Some(true) {
-                let body = request.body_mut().take();
-                ctx.insert(body);
-                let headers = request.headers_mut();
-                headers.remove(CONTENT_LENGTH);
-                headers.remove(CONTENT_TYPE);
+        let scope = {
+            let challenge = self.challenge.read().await;
+            if let Some(cached) = challenge.as_ref() {
+                cached.verify_origin(request.url())?;
+                Some(cached.scope.clone())
+            } else {
+                None
             }
-            Ok(())
-        } else {
+        };
+        if let Some(scope) = scope.filter(|scope| !scope.is_empty()) {
             authorizer
                 .authorize(
                     request,
@@ -101,6 +136,15 @@ impl OnRequest for KeyVaultAuthorizer {
                     },
                 )
                 .await
+        } else {
+            if request.body().is_empty() != Some(true) {
+                let body = request.body_mut().take();
+                ctx.insert(body);
+                let headers = request.headers_mut();
+                headers.remove(CONTENT_LENGTH);
+                headers.remove(CONTENT_TYPE);
+            }
+            Ok(())
         }
     }
 }
@@ -149,10 +193,7 @@ impl OnChallenge for KeyVaultAuthorizer {
                 )));
             }
         }
-        {
-            let mut cached_scope = self.scope.write().await;
-            *cached_scope = scope.clone();
-        }
+        self.cache_challenge(request.url(), scope.clone()).await?;
         if let Some(saved_body) = context.value::<Body>() {
             request.set_body(saved_body);
             request.insert_header(
@@ -236,6 +277,17 @@ mod tests {
                     "no more mock tokens",
                 )
             })
+        }
+    }
+
+    #[test]
+    fn empty_challenge_values_are_rejected() {
+        for challenge in [
+            r#"Bearer authorization="https://login.microsoftonline.com/tenant", scope="""#,
+            r#"Bearer authorization="https://login.microsoftonline.com/tenant", resource="""#,
+            r#"Bearer authorization="https://login.microsoftonline.com/tenant", scope="", resource="https://a.b""#,
+        ] {
+            assert!(KeyVaultAuthorizer::parse_scope_from_challenge(challenge).is_err());
         }
     }
 
@@ -488,7 +540,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_challenges_cannot_replace_the_cached_origin() {
+        for verify_resource in [true, false] {
+            let authorizer = KeyVaultAuthorizer::new(verify_resource);
+            let url = Url::parse("https://vault.a.b/").unwrap();
+            authorizer
+                .cache_challenge(&url, "first".into())
+                .await
+                .unwrap();
+            for other in [
+                "https://other.a.b/",
+                "http://vault.a.b/",
+                "https://vault.a.b:8443/",
+            ] {
+                authorizer
+                    .cache_challenge(&Url::parse(other).unwrap(), "other".into())
+                    .await
+                    .expect_err("a different origin must not replace the cached challenge");
+            }
+            authorizer
+                .cache_challenge(
+                    &Url::parse("https://VAULT.a.b:0443/keys?version=2").unwrap(),
+                    "updated".into(),
+                )
+                .await
+                .unwrap();
+            let challenge = authorizer.challenge.read().await;
+            assert_eq!(challenge.as_ref().unwrap().scope, "updated");
+        }
+    }
+
+    #[tokio::test]
     async fn cached_challenge_authorizes_next_request_without_new_challenge() {
+        for verify_resource in [true, false] {
+            check_cached_challenge(verify_resource).await;
+        }
+    }
+
+    async fn check_cached_challenge(verify_resource: bool) {
         // Positive-path counterpart to `rejected_challenge_is_not_cached`: after a valid challenge is
         // verified and its scope cached, a later request to the same vault must be authorized up front
         // from the cache, without eliciting another 401 challenge. The rejection test alone would still
@@ -560,7 +649,7 @@ mod tests {
             ..Default::default()
         };
 
-        let authorizer = KeyVaultAuthorizer::new(true);
+        let authorizer = KeyVaultAuthorizer::new(verify_resource);
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(mock_credential.clone(), Vec::<String>::new())
                 .with_on_request(authorizer.clone())
@@ -587,9 +676,29 @@ mod tests {
             .await
             .expect("first request should succeed after the challenge");
 
+        let calls = mock_credential.call_count();
+        for url in ["https://other.a.b/", "https://vault.a.b:8443/"] {
+            let mut request = Request::new(Url::parse(url).unwrap(), Method::Get);
+            let err = pipeline
+                .send(&Context::default(), &mut request, None)
+                .await
+                .expect_err("expected an origin mismatch");
+            assert!(err
+                .into_inner()
+                .unwrap()
+                .to_string()
+                .contains("request origin"));
+            assert!(request
+                .headers()
+                .get_str(&HeaderName::from_static("authorization"))
+                .is_err());
+        }
+        assert_eq!(mock_credential.call_count(), calls);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
         // Second request must be authorized up front from the cache, with no new challenge.
         let mut second = Request::new(
-            Url::parse("https://vault.a.b/keys/foo").unwrap(),
+            Url::parse("https://VAULT.a.b:443/keys/bar?page=2").unwrap(),
             Method::Put,
         );
         second.insert_header("content-type", "application/json");
