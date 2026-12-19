@@ -15,9 +15,15 @@
 - A durably aborted distributed write transaction (`452`) is retried under a new idempotency token. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 - Distributed transaction session tokens are captured from eligible non-success sub-operations, and malformed tokens, including non-string values, fail under Session consistency before retrying while preserving response diagnostics. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
 - Distributed write retry headers now advance after bodyless HTTP `429` responses without counting socket resends; DTX token validation rejects legacy V1 payloads without changing ordinary session-token support. ([#5609](https://github.com/Azure/azure-sdk-for-rust/pull/5609))
-- Send caller-supplied single session tokens unchanged and fix compound token handling after partition splits. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
 
 ### Other Changes
+
+## 1.1.2 (2026-12-18)
+
+### Bugs Fixed
+
+- Send caller-supplied single session tokens unchanged and fix compound token handling after partition splits. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+- Accept `azure_data_cosmos_macros` 1.0.0 or later so dependency resolution no longer requires the yanked 1.1.0, which 1.1.1 depended on. ([#5824](https://github.com/Azure/azure-sdk-for-rust/pull/5824))
 
 ## 1.1.1 (2026-12-07)
 
