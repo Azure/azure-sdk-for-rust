@@ -36,6 +36,7 @@ pub struct CertificateClientOptions {
     pub client_options: ClientOptions,
     /// Controls whether the client requires the resource specified in authentication
     /// challenges to match the Key Vault or Managed HSM domain. True by default.
+    /// Disabling this option does not allow requests to a different origin from the configured endpoint.
     pub verify_challenge_resource: Option<bool>,
 }
 
@@ -54,7 +55,7 @@ impl CertificateClient {
     ///
     /// # Arguments
     ///
-    /// * `endpoint` - Service host
+    /// * `endpoint` - Service host. Requests, including paging continuations, must use the same scheme, host, and port.
     /// * `credential` - An implementation of [`TokenCredential`](azure_core::credentials::TokenCredential) that can provide an
     ///   Entra ID token to use when authenticating.
     /// * `options` - Optional configuration for the client.
@@ -72,11 +73,14 @@ impl CertificateClient {
                 format!("{endpoint} must use http(s)"),
             ));
         }
-        let authorizer = KeyVaultAuthorizer::new(options.verify_challenge_resource.unwrap_or(true));
+        let authorizer = KeyVaultAuthorizer::new(
+            endpoint.clone(),
+            options.verify_challenge_resource.unwrap_or(true),
+        );
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(credential, Vec::<String>::new())
                 .with_on_request(authorizer.clone())
-                .with_on_challenge(authorizer)
+                .with_on_challenge(authorizer.clone())
                 .with_options((&options.client_options).into()),
         );
         Ok(Self {
@@ -86,7 +90,7 @@ impl CertificateClient {
                 option_env!("CARGO_PKG_NAME"),
                 option_env!("CARGO_PKG_VERSION"),
                 options.client_options,
-                Vec::new(),
+                vec![authorizer],
                 vec![auth_policy],
                 None,
             ),
