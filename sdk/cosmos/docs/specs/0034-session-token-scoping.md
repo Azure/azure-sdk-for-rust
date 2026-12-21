@@ -4,7 +4,7 @@
 
 A token is a lower bound on progress, not a routing instruction. After a split,
 a response may carry child progress before the routing map lists the child.
-Both gateways capture that progress immediately for use once routing is available.
+Both gateways can repair the routing map independently of session capture.
 This does not change account consistency, service validation, or `404/1002` recovery.
 
 ## Request selection and outcomes
@@ -19,7 +19,7 @@ automatic capture is disabled.
 | Explicit, no comma | Forward unchanged. A bare value, `0:100`, `9:bad`, and a token naming another range take the same path. No parsing, session-only lookup, or fallback. V2 omits empty strings during encoding. |
 | Explicit compound (even a trailing comma) or nonempty automatic cache (even one range) | Resolve the online target from an explicit physical range, a complete logical key, or a range learned on an attempt. Select only target and recorded parent IDs. |
 | Explicit compound, no partition map yet (bootstrap) | Load the initial map before data dispatch. Propagate the metadata error. If the lookup finishes without a usable map after bounded recovery, return `503/20305` (`ClientTopologyResolutionFailed`). Neither failure sends a data request. |
-| Refresh of an existing map fails | Both paths keep the last usable map. A retry can scope progress to a target learned from the previous response. |
+| Request preparation fails to refresh an existing map | Both paths keep the last usable map. A retry can scope progress to a target learned from the previous response. |
 | All selected values are vectors | Merge them, including repeated caller IDs. Emit one token labeled with the **target** ID. Parent-only progress is usable without a forced refresh. |
 | Selected simple LSN or invalid caller vector (including repeated region fields) | Omit the whole token and record a fallback. Never substitute cached progress. Invalid input alone does not cause a client error, refresh, or retry. |
 | Unrelated value malformed, duplicated, or a simple LSN | Ignore it. Example: target `2`, parent `0`, token `3:bad,0:1#18,2:1#4,2:1#20,3:99` sends `2:1#20`. |
@@ -44,9 +44,12 @@ winning hedge advances the cache. Progress belongs to the container RID;
 a retained map cannot use a replacement container's progress.
 
 The [partition range cache](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0007-partition-key-range-cache.md)
-shares background repair for unknown IDs **inside accepted response tokens**.
-Known offline or retired ranges and malformed values do not trigger repair.
-The data result returns without waiting or replaying. Repair uses metadata
+shares background repair for unknown IDs in the serving range header or valid
+session token segments on these partitioned responses. Disabling capture prevents
+storage and automatic reuse, not routing repair. Cold maps stay cold. Known
+offline or retired ranges, malformed segments, and responses for superseded
+container RIDs do not trigger repair.
+Ordinary data requests return without waiting or replaying. Repair uses metadata
 transport timeouts, not the completed operation's deadline. Failure logs the
 status, not the token, and preserves progress. A later response can retry repair.
 Invalidation or dropping the driver cancels the work.
@@ -56,6 +59,40 @@ lookup budget per pipeline call. The shared partition map read uses the default
 read strategy, not a caller override intended for the data operation. An empty
 snapshot awaiting eviction is not an initialized map. New attempts can re-scope
 the original caller token; transport retries within an attempt reuse its prepared token.
+
+### Correcting a stale scope
+
+1. Check only a replay-safe partitioned read that sent a scoped caller compound
+   and returned success (including `304`) or `404` other than `404/1002`. For a
+   hedge, check only the winner. Exclude writes, batches, internal PATCH reads,
+   query plans, single tokens, automatic progress, and omitted tokens. Never
+   replay an initial change-feed `Now` poll (`If-None-Match: *`): a second poll
+   could skip intervening writes. A concrete continuation fixes the start point.
+2. Compare the sent prefix with the serving range ID, stripping a collection
+   RID qualifier. If unavailable, use a single response token's prefix.
+   A missing or matching ID needs no correction.
+3. On mismatch, join or start a refresh unless a newer map already accounts
+   for the serving range. A concurrent `304` alone doesn't confirm a child.
+   The earlier of the operation deadline and metadata timeout bounds the wait.
+   Return the actual refresh failure with operation diagnostics, or `503/20305`
+   if no usable map remains.
+4. Scope the original compound to the serving range and its parents. If that
+   range is absent, use the refreshed logical key target. Never redirect a
+   physically pinned request. Keep the first response if there's no safe
+   barrier or the response already proves it. Equal-version vectors must have
+   the same regions and no lower global or regional progress. A newer version
+   must not regress in shared regions. Older, malformed, or ambiguous progress
+   cannot prove the barrier.
+5. Otherwise, retry once on the winning endpoint with the corrected token.
+   Don't start another hedge or reset the deadline. Preserve both attempts
+   and their charges. Normal service recovery still applies, including
+   `404/1002`, `410`, and `449`. A second mismatch can't trigger another correction.
+
+For example, the caller supplies `0:1#24,1:1#26`. A stale map puts the key in
+parent `0`, so the request sends `0:1#24`. If the response reports child `1`,
+the refreshed map confirms its parent and the required token is `1:1#26`.
+The driver keeps a response with `1:1#30` but retries one with `1:1#25`.
+Disabling capture changes neither decision.
 
 ### Omission and diagnostics
 
@@ -79,7 +116,7 @@ bare value, a simple `range:lsn`, or several values separated by commas or
 semicolons can be rejected by the service. Ineligible requests strip the token;
 the backend can validate a supplied token even when Session is not requested.
 On responses, the thin transport pairs a bare vector with its response range
-ID before capture.
+ID before capture. Repeated session or range fields cannot prove progress.
 
 Compute's explicit-token helper parses each segment, then merges only target and
 known parent segments (including duplicates). Malformed values fail parsing;

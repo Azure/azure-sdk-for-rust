@@ -176,6 +176,39 @@ fn unwrap_maps_response_status_headers_and_body() {
 }
 
 #[test]
+fn repeated_session_or_range_fields_cannot_prove_progress() {
+    for (id, first) in [(0x003E, "1#20"), (0x0021, "0")] {
+        let response = HttpResponse {
+            status: 200,
+            headers: Headers::new(),
+            body: response_frame(
+                200,
+                Uuid::parse_str(ACTIVITY_ID).unwrap(),
+                |tokens| {
+                    write_string_token(tokens, id, first);
+                    write_string_token(tokens, 0x0021, "1");
+                    write_string_token(tokens, 0x003E, "1#30");
+                },
+                b"",
+            ),
+        };
+        let decoded = unwrap_response_for_gateway_v2(response).unwrap();
+        assert_eq!(
+            decoded
+                .headers
+                .get_optional_str(&response_header_names::PARTITION_KEY_RANGE_ID.into()),
+            Some("1")
+        );
+        assert_eq!(
+            decoded
+                .headers
+                .get_optional_str(&response_header_names::SESSION_TOKEN.into()),
+            None
+        );
+    }
+}
+
+#[test]
 fn unwrap_prefixes_session_token_with_partition_key_range_id() {
     let response = HttpResponse {
         status: 200,
@@ -185,7 +218,7 @@ fn unwrap_prefixes_session_token_with_partition_key_range_id() {
             Uuid::parse_str(ACTIVITY_ID).unwrap(),
             |tokens| {
                 // GW2 surfaces the bare vector token and the pk range id separately.
-                write_string_token(tokens, 0x0021, "0");
+                write_string_token(tokens, 0x0021, "-NY+AJoR+cc=,0");
                 write_string_token(tokens, 0x003E, "0#2#2=-1");
             },
             b"",

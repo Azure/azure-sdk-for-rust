@@ -327,8 +327,16 @@ version-aware merge from §2.3. Malformed segments are skipped silently on the
 normal path; the strict variant (`set_session_token_checked`) is used only by
 distributed transactions (§9).
 
-An unknown range in accepted progress schedules a shared background refresh of
-an initialized map for future requests. The operation does not wait or replay.
+Even with capture disabled, the winning data response can identify an unknown
+range through its serving range header or a valid session token segment. This
+schedules a background refresh of an initialized map without storing or reusing
+progress when capture is off. Ordinary requests do not wait or replay.
+
+A replay-safe read that sent a scoped caller compound to a different range
+waits for verification. The driver re-scopes the original token, not the
+captured response. It retries once on the winning endpoint only if it can
+derive a safe corrected token and the response does not prove that progress.
+This is separate from `404/1002` recovery and shares the operation deadline.
 See the [session token scoping design](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0034-session-token-scoping.md).
 
 A secondary `dbs/{db}/colls/{coll}` → RID index supports name-based lookup and

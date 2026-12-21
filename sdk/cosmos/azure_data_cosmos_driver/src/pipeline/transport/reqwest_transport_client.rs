@@ -11,7 +11,7 @@
 use azure_core::http::headers::{HeaderName, HeaderValue, Headers};
 
 use crate::diagnostics::RequestSentStatus;
-use crate::models::CosmosStatus;
+use crate::models::{cosmos_headers::response_header_names, CosmosStatus};
 
 use super::cosmos_transport_client::{HttpRequest, HttpResponse, TransportClient, TransportError};
 
@@ -158,6 +158,17 @@ fn refine_status_from_source_chain(
 fn to_driver_headers(reqwest_headers: &reqwest::header::HeaderMap) -> Headers {
     let mut headers = Headers::new();
     for (name, value) in reqwest_headers.iter() {
+        // A single-value map must not turn conflicting fields into proof of session progress.
+        if name == response_header_names::SESSION_TOKEN
+            && (reqwest_headers.get_all(name).iter().nth(1).is_some()
+                || reqwest_headers
+                    .get_all(response_header_names::PARTITION_KEY_RANGE_ID)
+                    .iter()
+                    .nth(1)
+                    .is_some())
+        {
+            continue;
+        }
         if let Ok(val) = value.to_str() {
             headers.insert(
                 HeaderName::from(name.as_str().to_owned()),
@@ -171,6 +182,21 @@ fn to_driver_headers(reqwest_headers: &reqwest::header::HeaderMap) -> Headers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_session_or_range_headers_cannot_prove_progress() {
+        let session = response_header_names::SESSION_TOKEN;
+        let range = response_header_names::PARTITION_KEY_RANGE_ID;
+        for (name, value) in [(session, "1:1#20"), (range, "0")] {
+            let mut raw = reqwest::header::HeaderMap::new();
+            raw.append(name, value.parse().unwrap());
+            raw.append(session, "1:1#30".parse().unwrap());
+            raw.append(range, "1".parse().unwrap());
+            let headers = to_driver_headers(&raw);
+            assert_eq!(headers.get_optional_str(&range.into()), Some("1"));
+            assert_eq!(headers.get_optional_str(&session.into()), None);
+        }
+    }
 
     #[test]
     fn method_conversion_roundtrip() {

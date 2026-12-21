@@ -215,6 +215,17 @@ pub(crate) mod response_header_names {
     pub const DTX_IDEMPOTENCY_TOKEN: &str = "x-ms-cosmos-idempotency-token";
 }
 
+/// A gateway may qualify a response range ID with the collection RID.
+pub(crate) fn response_range_id(header: &str) -> Option<&str> {
+    let id = match header.split_once(',') {
+        Some((rid, id)) if !rid.trim().is_empty() => id.trim(),
+        Some(_) => return None,
+        None => header.trim(),
+    };
+    (!id.is_empty() && !id.contains([',', ';', ':', '#', '=']) && !id.contains(char::is_whitespace))
+        .then_some(id)
+}
+
 pub const QUERY_CONTENT_TYPE: &str = "application/query+json";
 
 /// Content type required by a server-side single-document PATCH request.

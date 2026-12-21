@@ -509,14 +509,22 @@ retries retain the same page and honor bounded backoff; batch diagnostics are
 discarded before the next retry. Non-429 failures keep the existing bounded
 pipeline retries, cold-recovery rules, and previous-map fallback.
 
-An accepted response token ID neither listed nor marked gone in an initialized map
-schedules a background incremental refresh. Concurrent responses for the same
+A partitioned data response can identify an unknown range through the serving
+range header or a valid session token segment. If the initialized map neither
+lists the range nor marks it gone, the driver schedules a background incremental
+refresh, even with automatic session capture disabled. Concurrent responses for the same
 snapshot share one fill without waiting. Forced lookups can join it; ordinary reads
 can use the published map. A stale observation cannot replace a newer snapshot,
 and inspecting a response never populates a cold lazy map. After a successful
 refresh that still leaves a reported range unknown, a one-second cooldown for that
 container and range suppresses repeated response-triggered repairs. Failed refreshes
 and required lookups are not suppressed; invalidation clears the cooldown.
+
+A read that sent a scoped caller compound to a different range must verify its
+scope. It can join a repair for the same snapshot. If that repair started before
+the data response and still leaves the serving range unknown, waiters share a
+fresh lookup. A retained map cannot hide a required refresh error. The caller's
+deadline bounds its wait, not the shared fill.
 
 The cache owns an abort handle for each pending fill. Invalidating a container
 aborts that fill; dropping the cache aborts all remaining fills. The external

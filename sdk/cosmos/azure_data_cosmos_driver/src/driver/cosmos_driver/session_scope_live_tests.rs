@@ -51,6 +51,7 @@ struct Observation {
 #[derive(Default)]
 struct Recorder {
     observations: Mutex<Vec<Observation>>,
+    first_expected_token: Mutex<Option<String>>,
     expected_token: Mutex<Option<String>>,
     topology_requests: AtomicUsize,
 }
@@ -63,7 +64,10 @@ impl fmt::Debug for Recorder {
 }
 
 #[derive(Debug)]
-struct ObservingFactory(Arc<Recorder>);
+struct ObservingFactory {
+    inner: Arc<dyn HttpClientFactory>,
+    recorder: Arc<Recorder>,
+}
 
 impl HttpClientFactory for ObservingFactory {
     fn build(
@@ -72,9 +76,9 @@ impl HttpClientFactory for ObservingFactory {
         config: HttpClientConfig,
     ) -> crate::error::Result<Arc<dyn TransportClient>> {
         Ok(Arc::new(ObservingClient {
-            inner: DefaultHttpClientFactory::new().build(pool, config)?,
+            inner: self.inner.build(pool, config)?,
             transport: config.transport_kind,
-            recorder: self.0.clone(),
+            recorder: self.recorder.clone(),
         }))
     }
 }
@@ -137,9 +141,11 @@ impl TransportClient for ObservingClient {
                 range_ids: token.map(range_ids).unwrap_or_default(),
                 explicit_equal: self
                     .recorder
-                    .expected_token
+                    .first_expected_token
                     .lock()
                     .unwrap()
+                    .take()
+                    .or_else(|| self.recorder.expected_token.lock().unwrap().clone())
                     .as_ref()
                     .map(|expected| token == Some(expected.as_str())),
                 status: None,
@@ -163,7 +169,10 @@ async fn client(
 ) -> (Arc<CosmosDriver>, Arc<Recorder>) {
     let recorder = Arc::new(Recorder::default());
     let runtime = CosmosDriverRuntimeBuilder::new()
-        .with_mock_http_client_factory(Arc::new(ObservingFactory(recorder.clone())))
+        .with_mock_http_client_factory(Arc::new(ObservingFactory {
+            inner: Arc::new(DefaultHttpClientFactory::new()),
+            recorder: recorder.clone(),
+        }))
         .with_connection_pool(
             ConnectionPoolOptions::builder()
                 .with_gateway_v2_disabled(gateway_v2_disabled)
@@ -591,4 +600,284 @@ async fn gateway_v2_explicit_session_scope_live() {
     })
     .await
     .expect("bounded explicit-token regression timed out");
+}
+
+#[cfg(feature = "fault_injection")]
+mod split_retry {
+    use super::{
+        client, execute, item, keys_for_all_ranges, AvailabilityStrategy, CosmosDriver,
+        CosmosDriverRuntimeBuilder, CosmosOperation, CosmosResponse, DriverOptions,
+        ObservingFactory, OperationOptions, PartitionTopologyCacheMode, ReadConsistencyStrategy,
+        Recorder, TransportKind,
+    };
+    use crate::{
+        diagnostics::ExecutionContext,
+        driver::cosmos_driver::lazy_topology_tests::thin_response,
+        fault_injection::{
+            CustomResponseBuilder, FaultInjectingHttpClientFactory, FaultInjectionConditionBuilder,
+            FaultInjectionEvaluation, FaultInjectionResultBuilder, FaultInjectionRule,
+            FaultInjectionRuleBuilder, FaultOperationType,
+        },
+        models::{vector_session_token::VectorSessionToken, CosmosStatus},
+    };
+    use azure_core::http::StatusCode;
+    use futures::FutureExt;
+    use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+    use tokio::time::timeout;
+    use uuid::Uuid;
+
+    fn once(
+        id: &'static str,
+        operation: FaultOperationType,
+        response: CustomResponseBuilder,
+    ) -> Arc<FaultInjectionRule> {
+        Arc::new(
+            FaultInjectionRuleBuilder::new(
+                id,
+                FaultInjectionResultBuilder::new()
+                    .with_custom_response(response.build())
+                    .build(),
+            )
+            .with_condition(
+                FaultInjectionConditionBuilder::new()
+                    .with_operation_type(operation)
+                    .build(),
+            )
+            .with_hit_limit(1)
+            .build(),
+        )
+    }
+
+    fn split_rules(
+        transport: TransportKind,
+        child: &str,
+        vector: &VectorSessionToken,
+        body: Vec<u8>,
+    ) -> Vec<Arc<FaultInjectionRule>> {
+        // Omit the ETag so verification reads the backend's range feed without a synthetic continuation.
+        let page = br#"{"PartitionKeyRanges":[{"id":"0","minInclusive":"","maxExclusive":"FF"}],"_count":1}"#;
+        let ranges = FaultOperationType::MetadataPartitionKeyRanges;
+        let response = CustomResponseBuilder::new(StatusCode::Ok);
+        let response = if transport == TransportKind::GatewayV2 {
+            response.with_body(
+                thin_response(
+                    CosmosStatus::new(StatusCode::Ok),
+                    Uuid::new_v4(),
+                    body,
+                    Some(vector.to_string()),
+                    Some(child.to_owned()),
+                    None,
+                )
+                .body,
+            )
+        } else {
+            response
+                .with_header("x-ms-documentdb-partitionkeyrangeid", child.to_owned())
+                .with_header("x-ms-session-token", format!("{child}:{vector}"))
+                .with_body(body)
+        };
+        vec![
+            once(
+                "stale-map",
+                ranges,
+                CustomResponseBuilder::new(StatusCode::Ok).with_body(page),
+            ),
+            once(
+                "stale-end",
+                ranges,
+                CustomResponseBuilder::new(StatusCode::NotModified),
+            ),
+            once("unexpected-child", FaultOperationType::ReadItem, response),
+        ]
+    }
+
+    fn assert_attempts(
+        response: &CosmosResponse,
+        recorder: &Recorder,
+        transport: TransportKind,
+        behind: bool,
+        live: bool,
+    ) {
+        let attempts = response.diagnostics().requests();
+        let sends = recorder.observations.lock().unwrap();
+        assert_eq!(sends.len(), attempts.len());
+        assert!(sends.iter().all(|s| s.transport == Some(transport)));
+        assert!(sends.iter().all(|s| s.explicit_equal == Some(true)));
+        assert_eq!(sends[0].range_ids, ["0"]);
+        assert_eq!(attempts[0].execution_context(), ExecutionContext::Initial);
+        assert_eq!(attempts[0].status().status_code(), StatusCode::Ok);
+        assert!(attempts[0]
+            .fault_injection_evaluations()
+            .iter()
+            .any(|e| e.rule_id() == "unexpected-child" && e.was_applied()));
+        if !behind {
+            assert_eq!(attempts.len(), 1);
+            return;
+        }
+        assert!(attempts.len() >= 2, "missing corrective read");
+        assert_eq!(
+            attempts[1].execution_context(),
+            ExecutionContext::OperationRetry
+        );
+        assert_eq!(attempts[1].endpoint(), attempts[0].endpoint());
+        assert!(attempts[1].fault_injection_evaluations().iter().any(|e|
+            matches!(e, FaultInjectionEvaluation::HitLimitExhausted { rule_id, .. } if rule_id == "unexpected-child")
+        ));
+        // Only a failed live correction can justify further service retries.
+        for attempt in &attempts[1..attempts.len() - 1] {
+            let status = attempt.status();
+            assert!(live && (status.is_transient() || status.is_read_session_not_available()));
+        }
+        assert_eq!(
+            attempts.last().unwrap().status().status_code(),
+            StatusCode::Ok
+        );
+    }
+
+    async fn exercise(writer: &CosmosDriver, database: &str, transport: TransportKind, live: bool) {
+        let container = writer
+            .resolve_container(database, "items", OperationOptions::default())
+            .await
+            .unwrap();
+        let keys = keys_for_all_ranges(writer, &container).await;
+        let (child, key) = keys.iter().find(|(id, _)| *id != "0").unwrap();
+        let label = format!("split-{}", Uuid::new_v4());
+        let target = item(&container, key, &label);
+        let scenarios = async {
+            let document = |version| {
+                serde_json::to_vec(&serde_json::json!({
+                    "id": format!("{label}-{key}"), "pk": key, "version": version
+                }))
+                .unwrap()
+            };
+            let write = |version| {
+                execute(
+                    writer,
+                    CosmosOperation::upsert_item(target.clone()).with_body(document(version)),
+                    OperationOptions::default(),
+                )
+            };
+            let progress = |response: &CosmosResponse| {
+                let token = response.headers().session_token.as_ref().unwrap();
+                let (id, value) = token.as_str().split_once(':').unwrap();
+                assert_eq!(id, child);
+                VectorSessionToken::parse(value).expect("write returned a vector")
+            };
+            let prior = progress(&write(1).await);
+            let current = progress(&write(2).await);
+            assert!(!prior.is_as_recent_as(&current));
+            let barrier = format!("{child}:{current}");
+            let read = CosmosOperation::read_item(target.clone())
+                .with_session_token(format!("0:{prior},{barrier}"));
+
+            for behind in [true, false] {
+                let vector = if behind { &prior } else { &current };
+                let body = document(if behind { 1 } else { 2 });
+                let rules = split_rules(transport, child, vector, body);
+                // Wrap the injector to observe both the intercepted send and the real retry.
+                let recorder = Arc::new(Recorder::default());
+                *recorder.first_expected_token.lock().unwrap() = Some(format!("0:{prior}"));
+                *recorder.expected_token.lock().unwrap() = Some(barrier.clone());
+                let factory = FaultInjectingHttpClientFactory::new(
+                    writer.runtime().http_client_factory().clone(),
+                    rules.clone(),
+                );
+                let runtime = CosmosDriverRuntimeBuilder::new()
+                    .with_connection_pool(writer.runtime().connection_pool().clone())
+                    .with_mock_http_client_factory(Arc::new(ObservingFactory {
+                        inner: Arc::new(factory),
+                        recorder: recorder.clone(),
+                    }))
+                    .with_fault_injection_enabled(true)
+                    .build()
+                    .await
+                    .unwrap();
+                let reader = runtime
+                    .create_driver(DriverOptions::builder(writer.account().clone()).build())
+                    .await
+                    .unwrap();
+                let response = execute(
+                    &reader,
+                    read.clone(),
+                    OperationOptions {
+                        read_consistency_strategy: Some(ReadConsistencyStrategy::Session),
+                        session_capturing_disabled: Some(true),
+                        availability_strategy: Some(AvailabilityStrategy::Disabled),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                for rule in rules {
+                    assert_eq!(rule.hit_count(), 1, "{}", rule.id());
+                }
+                assert_attempts(&response, &recorder, transport, behind, live);
+                let body: serde_json::Value = response.into_body().into_single().unwrap();
+                assert_eq!(body["version"], 2);
+                assert_eq!(body["id"], format!("{label}-{key}"));
+                assert!(!reader.session_manager.has_session_token(&read));
+                let map = reader
+                    .pk_range_cache
+                    .cached_routing_map(&container)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(map.range(child).is_some());
+            }
+        };
+        let result = AssertUnwindSafe(timeout(Duration::from_secs(180), scenarios))
+            .catch_unwind()
+            .await;
+        let cleanup = writer.execute_singleton_operation(
+            CosmosOperation::delete_item(target),
+            OperationOptions::default(),
+        );
+        match timeout(Duration::from_secs(30), cleanup).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => eprintln!("split test cleanup failed: {:?}", error.status()),
+            Err(_) => eprintln!("split test cleanup timed out"),
+        }
+        match result {
+            Ok(result) => result.expect("bounded split retry regression timed out"),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    async fn live(transport: TransportKind) {
+        let (account, database) = super::live_configuration();
+        let (writer, _) = timeout(
+            Duration::from_secs(90),
+            client(
+                account,
+                PartitionTopologyCacheMode::Eager,
+                transport == TransportKind::Gateway,
+            ),
+        )
+        .await
+        .expect("live writer initialization timed out");
+        exercise(&writer, &database, transport, true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicitly provisioned live Cosmos DB resources and credentials"]
+    async fn classic_gateway_split_retry_live() {
+        live(TransportKind::Gateway).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicitly provisioned thin-client Cosmos DB resources and credentials"]
+    async fn gateway_v2_split_retry_live() {
+        live(TransportKind::GatewayV2).await;
+    }
+
+    #[cfg(feature = "__internal_in_memory_emulator")]
+    #[tokio::test]
+    async fn split_retry_with_in_memory_gateways() {
+        for transport in [TransportKind::Gateway, TransportKind::GatewayV2] {
+            let (writer, _) = crate::driver::cosmos_driver::lazy_topology_tests::gateway_emulator(
+                transport == TransportKind::Gateway,
+            )
+            .await;
+            exercise(&writer, "db", transport, false).await;
+        }
+    }
 }

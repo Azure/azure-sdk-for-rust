@@ -101,11 +101,13 @@ pub struct OperationOptions {
     ///
     /// Explicit tokens are independent of this option but require effective Session
     /// consistency and a read, batch, or multi-write request. Otherwise, they are
-    /// stripped without session-related metadata loading. Both gateways use the
-    /// same target-partition scoping rules for automatic and explicit
-    /// [`SessionToken`](crate::models::SessionToken) values.
+    /// stripped without session-related metadata loading. Both gateways forward
+    /// a single explicit [`SessionToken`](crate::models::SessionToken) unchanged
+    /// and scope compound tokens to the target partition and its parents.
     /// Explicit scoping never reads or updates the automatic cache; this option
-    /// still controls response-token capture.
+    /// still controls response-token capture. Disabling capture doesn't prevent
+    /// the driver from refreshing an initialized partition map after a split or
+    /// verifying a compound token you supplied.
     pub session_capturing_disabled: Option<bool>,
 
     /// Maximum number of session-consistency retries on 404/1002 errors.

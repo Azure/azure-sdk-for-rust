@@ -57,6 +57,14 @@ struct SessionContainerInner {
     name_to_rid: HashMap<String, ResourceId>,
 }
 
+impl SessionContainerInner {
+    fn is_current(&self, container: &ContainerReference) -> bool {
+        self.name_to_rid
+            .get(index_path(container))
+            .is_none_or(|rid| rid.as_str() == container.rid())
+    }
+}
+
 /// Returns the container path used as the session-token index key, reusing the
 /// pre-computed path by skipping the leading `/`.
 ///
@@ -336,7 +344,7 @@ impl SessionContainer {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Stores or merges a session token and returns the accepted range IDs.
+    /// Stores or merges a session token.
     ///
     /// The `session_token_value` is the raw `x-ms-session-token` header value
     /// which may contain multiple comma-separated `<pkRangeId>:<vector>` segments.
@@ -344,16 +352,14 @@ impl SessionContainer {
     /// A differing existing name→RID mapping is left unchanged. Container
     /// recreation remaps names explicitly through [`Self::remap_container`], so a
     /// late response from the old container cannot restore stale session state.
-    pub(crate) fn set_session_token<'a>(
+    pub(crate) fn set_session_token(
         &self,
         container: &ContainerReference,
-        session_token_value: &'a str,
-    ) -> Vec<&'a str> {
-        self.set_session_token_inner(container, session_token_value, false)
-            .unwrap_or_else(|error| {
-                tracing::warn!(status = %error.status(), "failed to capture session progress");
-                Vec::new()
-            })
+        session_token_value: &str,
+    ) {
+        if let Err(error) = self.set_session_token_inner(container, session_token_value, false) {
+            tracing::warn!(status = %error.status(), "failed to capture session progress");
+        }
     }
 
     /// Stores or merges a session token and returns an error if any segment is malformed.
@@ -364,15 +370,21 @@ impl SessionContainer {
         session_token_value: &str,
     ) -> crate::error::Result<()> {
         self.set_session_token_inner(container, session_token_value, true)
-            .map(drop)
     }
 
-    fn set_session_token_inner<'a>(
+    pub(crate) fn is_current(&self, container: &ContainerReference) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_current(container)
+    }
+
+    fn set_session_token_inner(
         &self,
         container: &ContainerReference,
-        session_token_value: &'a str,
+        session_token_value: &str,
         strict: bool,
-    ) -> crate::error::Result<Vec<&'a str>> {
+    ) -> crate::error::Result<()> {
         let mut parsed = Vec::new();
         for segment in session_token_value.split(',') {
             let segment = segment.trim();
@@ -403,29 +415,22 @@ impl SessionContainer {
 
         let rid = ResourceId::new(collection_rid.to_owned());
 
-        if guard
-            .name_to_rid
-            .get(np)
-            .is_some_and(|current| current.as_str() != collection_rid)
-        {
-            return Ok(Vec::new());
+        if !guard.is_current(container) {
+            return Ok(());
         }
         guard.name_to_rid.insert(np.to_owned(), rid.clone());
 
         let progress = guard.tokens.entry(rid).or_default();
 
-        Ok(parsed
-            .into_iter()
-            .filter_map(|(pk_range_id, new_token)| {
-                progress
-                    .entry(pk_range_id.to_owned())
-                    .and_modify(|existing| {
-                        existing.merge(&new_token);
-                    })
-                    .or_insert(new_token);
-                (!pk_range_id.is_empty()).then_some(pk_range_id)
-            })
-            .collect())
+        for (pk_range_id, new_token) in parsed {
+            progress
+                .entry(pk_range_id.to_owned())
+                .and_modify(|existing| {
+                    existing.merge(&new_token);
+                })
+                .or_insert(new_token);
+        }
+        Ok(())
     }
 
     /// Atomically moves a name-addressed container's session state to a new RID.
