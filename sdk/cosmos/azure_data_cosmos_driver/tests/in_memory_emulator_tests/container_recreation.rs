@@ -35,7 +35,7 @@ use azure_data_cosmos_driver::{
     options::{
         AvailabilityStrategy, DiagnosticsThresholds, DriverOptions, EndToEndOperationLatencyPolicy,
         ExcludedRegions, OperationOptions, OperationOptionsBuilder, PlanOptions, QueryPlanMode,
-        Region,
+        Region, ThrottlingRetryOptionsBuilder,
     },
     CosmosDriver, OperationPlan,
 };
@@ -689,6 +689,230 @@ fn one_failover_retry() -> OperationOptions {
     OperationOptionsBuilder::new()
         .with_max_failover_retry_count(1)
         .build()
+}
+
+fn query_fault(response: CustomResponseBuilder) -> FaultInjectionRuleBuilder {
+    FaultInjectionRuleBuilder::new(
+        "query-retry",
+        FaultInjectionResultBuilder::new()
+            .with_custom_response(response.build())
+            .build(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn hedged_query_returns_wire_throttle_after_both_local_budgets_are_exhausted() {
+    const BODY: &[u8] = br#"{"code":"TooManyRequests","message":"slow down"}"#;
+    for (local_retries, failovers) in [(0, 1), (1, 3)] {
+        let rule = query_fault(
+            CustomResponseBuilder::new(StatusCode::TooManyRequests)
+                .with_header("x-ms-retry-after-ms", "25")
+                .with_body(BODY),
+        );
+        let fixture = HedgedQuery::with_query_fault(rule, None, Vec::new()).await;
+        let options = OperationOptionsBuilder::new()
+            .with_max_failover_retry_count(failovers)
+            .with_throttling_retry_options(
+                ThrottlingRetryOptionsBuilder::new()
+                    .with_max_retry_count(local_retries)
+                    .build(),
+            )
+            .build();
+        let mut plan = fixture.plan(fixture.query(), &options, None).await;
+        fixture.fault.arm();
+        let error = fixture
+            .driver
+            .execute_plan(&mut plan, None, options)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.status().status_code(), StatusCode::TooManyRequests);
+        assert!(error.is_from_wire());
+        let response = error.response().unwrap();
+        assert_eq!(response.headers().retry_after_ms, Some(25));
+        assert_eq!(response.body().clone().single().unwrap().as_ref(), BODY);
+        let diagnostics = error.diagnostics().unwrap();
+        assert_eq!(diagnostics.status(), Some(&error.status()));
+        assert!(diagnostics.hedging_started());
+        assert!(matches!(
+            diagnostics.hedge_diagnostics().unwrap().terminal_state(),
+            HedgeTerminalState::BothTransient {
+                deadline_elapsed: false,
+                ..
+            }
+        ));
+        assert_eq!(fixture.fault.rule.hit_count(), 2 * (1 + local_retries));
+        for region in [Region::EAST_US, Region::WEST_US] {
+            assert_eq!(
+                diagnostics
+                    .requests()
+                    .iter()
+                    .filter(|r| r.region() == Some(&region) && r.status().is_throttled())
+                    .count(),
+                (1 + local_retries) as usize
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hedged_query_capacity_throttles_still_allow_failover() {
+    let rule = query_fault(
+        CustomResponseBuilder::new(StatusCode::TooManyRequests)
+            .with_sub_status(substatus::SYSTEM_RESOURCE_UNAVAILABLE.value()),
+    )
+    .with_hit_limit(2);
+    let fixture = HedgedQuery::with_query_fault(rule, None, Vec::new()).await;
+    let options = OperationOptionsBuilder::new()
+        .with_max_failover_retry_count(2)
+        .with_throttling_retry_options(
+            ThrottlingRetryOptionsBuilder::new()
+                .with_max_retry_count(0)
+                .build(),
+        )
+        .build();
+    let mut plan = fixture.plan(fixture.query(), &options, None).await;
+    fixture.fault.arm();
+    let page = fixture
+        .driver
+        .execute_plan(&mut plan, None, options)
+        .await
+        .unwrap()
+        .unwrap();
+    let diagnostics = page.diagnostics();
+    assert!(diagnostics.hedging_started());
+    let attempts = diagnostics.requests();
+    assert_eq!(attempts.len(), 3);
+    for attempt in &attempts[..2] {
+        assert!(attempt.status().is_throttled());
+        assert_eq!(
+            attempt.status().sub_status(),
+            Some(substatus::SYSTEM_RESOURCE_UNAVAILABLE)
+        );
+    }
+    assert_eq!(
+        attempts[2].execution_context(),
+        ExecutionContext::RegionFailover
+    );
+    assert!(attempts[2].status().is_success());
+}
+
+#[tokio::test(start_paused = true)]
+async fn hedged_query_healthy_alternate_beats_ordinary_throttle_or_retry_with() {
+    for status in [StatusCode::TooManyRequests, StatusCode::from(449u16)] {
+        let rule = query_fault(CustomResponseBuilder::new(status));
+        let fixture = HedgedQuery::with_query_fault(rule, Some(Region::EAST_US), Vec::new()).await;
+        let options = OperationOptionsBuilder::new()
+            .with_throttling_retry_options(
+                ThrottlingRetryOptionsBuilder::new()
+                    .with_max_retry_count(0)
+                    .build(),
+            )
+            .build();
+        let mut plan = fixture.plan(fixture.query(), &options, None).await;
+        fixture.fault.arm();
+        let page = fixture
+            .driver
+            .execute_plan(&mut plan, None, options)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.serving_region(), Some(Region::WEST_US));
+        assert_eq!(page.diagnostics().request_count(), 2);
+        assert_eq!(fixture.fault.rule.hit_count(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hedged_query_retry_with_backs_off_and_retries_only_in_the_primary() {
+    for faults in [2, 3] {
+        let rule = query_fault(CustomResponseBuilder::new(StatusCode::from(449u16)))
+            .with_hit_limit(faults);
+        let fixture = HedgedQuery::with_query_fault(rule, None, Vec::new()).await;
+        let options = one_failover_retry();
+        let mut plan = fixture.plan(fixture.query(), &options, None).await;
+        fixture.fault.arm();
+        let started = tokio::time::Instant::now();
+        let page = fixture
+            .driver
+            .execute_plan(&mut plan, None, options)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(if faults == 2 { 10 } else { 30 }));
+        let diagnostics = page.diagnostics();
+        assert!(diagnostics.hedging_started());
+        let attempts = diagnostics.requests();
+        assert_eq!(attempts.len(), faults as usize + 1);
+        assert!(attempts[..faults as usize]
+            .iter()
+            .all(|r| r.status().is_retry_with()));
+        assert!(attempts.last().unwrap().status().is_success());
+        assert_eq!(attempts[0].region(), Some(&Region::EAST_US));
+        assert_eq!(attempts[1].region(), Some(&Region::WEST_US));
+        assert_eq!(attempts[1].execution_context(), ExecutionContext::Hedging);
+        for retry in &attempts[2..] {
+            assert_eq!(retry.region(), Some(&Region::EAST_US));
+            assert_eq!(retry.execution_context(), ExecutionContext::OperationRetry);
+        }
+    }
+}
+
+#[tokio::test]
+async fn hedged_query_retry_with_stops_at_the_page_deadline() {
+    let rule = query_fault(CustomResponseBuilder::new(StatusCode::from(449u16)));
+    let fixture = HedgedQuery::with_query_fault(rule, None, Vec::new()).await;
+    let mut options = one_failover_retry();
+    let mut plan = fixture.plan(fixture.query(), &options, None).await;
+    fixture.fault.arm();
+    options.end_to_end_latency_policy = Some(Duration::from_secs(1).into());
+    let error = timeout(
+        Duration::from_secs(3),
+        fixture.driver.execute_plan(&mut plan, None, options),
+    )
+    .await
+    .expect("the page deadline must stop retry-with backoff")
+    .unwrap_err();
+    assert_eq!(error.status().status_code(), StatusCode::RequestTimeout);
+    assert_eq!(
+        error.status().sub_status(),
+        Some(substatus::CLIENT_OPERATION_TIMEOUT)
+    );
+    assert!(error.diagnostics().unwrap().hedging_started());
+    assert!(fixture.fault.rule.hit_count() > 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hedged_query_preserves_retry_with_when_its_wait_budget_runs_out() {
+    let rule = query_fault(CustomResponseBuilder::new(StatusCode::from(449u16)));
+    let fixture = HedgedQuery::with_query_fault(rule, None, Vec::new()).await;
+    let options = one_failover_retry();
+    let mut plan = fixture.plan(fixture.query(), &options, None).await;
+    fixture.fault.arm();
+    let started = tokio::time::Instant::now();
+    let error = timeout(
+        Duration::from_secs(31),
+        fixture.driver.execute_plan(&mut plan, None, options),
+    )
+    .await
+    .expect("the retry-with budget must stop the wait")
+    .unwrap_err();
+    assert!(error.status().is_retry_with());
+    assert!(error.is_from_wire());
+    assert!(started.elapsed() >= Duration::from_secs(29));
+    let diagnostics = error.diagnostics().unwrap();
+    assert_eq!(
+        diagnostics.request_count(),
+        fixture.fault.rule.hit_count() as usize
+    );
+    assert_eq!(
+        diagnostics
+            .requests()
+            .iter()
+            .filter(|r| r.region() == Some(&Region::WEST_US))
+            .count(),
+        1
+    );
 }
 
 async fn assert_hedged_query_recovers(

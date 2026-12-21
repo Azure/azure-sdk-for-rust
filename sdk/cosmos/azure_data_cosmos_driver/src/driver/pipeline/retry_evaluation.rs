@@ -405,8 +405,11 @@ fn evaluate_http_outcome(
         return result;
     }
 
-    if let Some(result) = try_handle_retry_with(retry_state, &status) {
-        return result;
+    if let Some((new_state, delay)) = try_handle_retry_with(retry_state, &status) {
+        return (
+            OperationAction::InRegionRetry { new_state, delay },
+            Vec::new(),
+        );
     }
 
     if let Some(result) = try_handle_server_error(operation, endpoint, retry_state, &status) {
@@ -855,10 +858,10 @@ fn try_handle_retry_trigger_group(
 /// * The status is not 449 (falls through to other handlers).
 /// * The cumulative-wait budget would be exceeded by the next retry
 ///   delay (caller surfaces the 449 to the application).
-fn try_handle_retry_with(
+pub(super) fn try_handle_retry_with(
     retry_state: &OperationRetryState,
     status: &CosmosStatus,
-) -> Option<(OperationAction, Vec<LocationEffect>)> {
+) -> Option<(OperationRetryState, std::time::Duration)> {
     if !status.is_retry_with() {
         return None;
     }
@@ -878,15 +881,7 @@ fn try_handle_retry_with(
         return None;
     }
 
-    Some((
-        OperationAction::InRegionRetry {
-            new_state: retry_state.clone().advance_retry_with_delay(delay),
-            delay,
-        },
-        // No location effects — 449 is region-local, the next attempt
-        // must hit the same region.
-        Vec::new(),
-    ))
+    Some((retry_state.clone().advance_retry_with_delay(delay), delay))
 }
 
 /// Handles generic 5xx server errors (and 408 RequestTimeout as a defensive

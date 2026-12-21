@@ -67,6 +67,7 @@ use super::{
     retry_evaluation::{
         build_service_error, build_session_retry_state, evaluate_hedge_leg_effects,
         evaluate_transport_result, is_region_confirming_status, partition_effects_for_deferral,
+        try_handle_retry_with,
     },
 };
 
@@ -972,7 +973,8 @@ pub(crate) async fn execute_operation_pipeline(
         //   The permit is held for the lifetime of the race and released when it
         //   ends, so a refusal here means the client already has as many hedge
         //   races open as it is allowed.
-        if retry_state.failover_retry_count == 0
+        if !retry_state.hedge_already_fired
+            && retry_state.failover_retry_count == 0
             && retry_state.session_token_retry_count == 0
             && !hedging_suppressed_for_attempt(operation, &overrides)
         {
@@ -1043,7 +1045,7 @@ pub(crate) async fn execute_operation_pipeline(
                     partition_key_range_id: retry_state.partition_key_range_id.clone(),
                     location_state_store,
                 };
-                // Session and failover retries after this race must be sequential.
+                // In-region retries leave the session and failover counters at zero.
                 retry_state.hedge_already_fired = true;
                 match execute_hedged(
                     &attempt_ctx,
@@ -1058,13 +1060,16 @@ pub(crate) async fn execute_operation_pipeline(
                 {
                     HedgedRaceResult::Terminal(result) => return result,
                     HedgedRaceResult::BothTransient(race) => {
-                        diagnostics = race.resume(
-                            &mut retry_state,
-                            &location,
-                            location_state_store,
-                            operation,
-                            &routing.endpoint,
-                        )?;
+                        diagnostics = race
+                            .resume(
+                                &mut retry_state,
+                                &location,
+                                location_state_store,
+                                operation,
+                                &routing.endpoint,
+                                deadline,
+                            )
+                            .await?;
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
                         continue;
                     }
@@ -1632,13 +1637,16 @@ pub(crate) async fn execute_operation_pipeline(
                 {
                     HedgedRaceResult::Terminal(result) => return result,
                     HedgedRaceResult::BothTransient(race) => {
-                        diagnostics = race.resume(
-                            &mut retry_state,
-                            &location,
-                            location_state_store,
-                            operation,
-                            &primary_routing.endpoint,
-                        )?;
+                        diagnostics = race
+                            .resume(
+                                &mut retry_state,
+                                &location,
+                                location_state_store,
+                                operation,
+                                &primary_routing.endpoint,
+                                deadline,
+                            )
+                            .await?;
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
                         continue;
                     }
@@ -2811,8 +2819,8 @@ fn should_capture_session_token_from_status(
 /// Maps the current retry counts to the `ExecutionContext` value that the
 /// transport pipeline expects for diagnostics annotation.
 ///
-/// - First attempt (no failover, no session retry) → `Initial`
-/// - Any session retry in progress → `OperationRetry`
+/// - First attempt → `Initial`
+/// - Session or same-region retry → `OperationRetry`
 /// - Otherwise (a failover retry) → `RegionFailover`
 ///
 /// Session-retry takes precedence over failover-retry because in the rare
@@ -2820,12 +2828,14 @@ fn should_capture_session_token_from_status(
 /// session retry (failover counters are not reset on session retry, but the
 /// session retry happens later in the loop).
 fn compute_execution_context(retry_state: &OperationRetryState) -> ExecutionContext {
-    if retry_state.failover_retry_count == 0 && retry_state.session_token_retry_count == 0 {
-        ExecutionContext::Initial
-    } else if retry_state.session_token_retry_count > 0 {
+    if retry_state.session_token_retry_count > 0 {
+        ExecutionContext::OperationRetry
+    } else if retry_state.failover_retry_count > 0 {
+        ExecutionContext::RegionFailover
+    } else if retry_state.retry_with_state.is_some() {
         ExecutionContext::OperationRetry
     } else {
-        ExecutionContext::RegionFailover
+        ExecutionContext::Initial
     }
 }
 
@@ -3359,7 +3369,7 @@ struct AttemptContext<'a> {
 /// `Final` carries the [`TransportResult`] that becomes the operation's
 /// outcome (success or final-classified HTTP error). A transient result lets
 /// the partner finish. Physical query pages retain service errors that can
-/// drive session retry or container recovery when neither leg wins.
+/// drive the appropriate retry or recovery policy when neither leg wins.
 enum HedgeClass {
     Final(Box<TransportResult>),
     Transient(Option<crate::error::CosmosError>),
@@ -3404,6 +3414,10 @@ impl HedgeRacePolicy {
     }
 
     fn classify(self, result: crate::error::Result<TransportResult>) -> HedgeClass {
+        use crate::error::status_codes::{
+            substatus::SYSTEM_RESOURCE_UNAVAILABLE, NAME_CACHE_STALE,
+        };
+
         match result {
             Ok(tr) if self.result_is_final(&tr) => HedgeClass::Final(Box::new(tr)),
             Ok(TransportResult {
@@ -3416,8 +3430,11 @@ impl HedgeRacePolicy {
                     },
                 ..
             }) if matches!(self, Self::RangeQueryPage)
-                && (status == crate::error::status_codes::NAME_CACHE_STALE
-                    || status.is_read_session_not_available()) =>
+                && (status == NAME_CACHE_STALE
+                    || status.is_read_session_not_available()
+                    || status.is_retry_with()
+                    || (status.is_throttled()
+                        && status.sub_status() != Some(SYSTEM_RESOURCE_UNAVAILABLE))) =>
             {
                 HedgeClass::Transient(Some(build_service_error(&status, &cosmos_headers, &body)))
             }
@@ -4101,8 +4118,8 @@ fn deadline_elapsed(deadline: Option<Instant>) -> bool {
 ///   produce so STAGE 7 remains the canonical translation point.
 /// - [`HedgedRaceResult::BothTransient`] — both legs returned transient
 ///   outcomes **and** the deadline has not elapsed. The operation
-///   pipeline uses the session budget when both regions lack the requested
-///   query session. Otherwise it charges the two regions to failover.
+///   pipeline handles matching query throttles, Retry With or session misses
+///   separately from generic two-region failover.
 ///
 /// Without this loop-fallback the hedge-eligible code path would be
 /// strictly *less* resilient than the non-hedged path in multi-region
@@ -4142,18 +4159,28 @@ pub(crate) struct TransientHedgeRace {
 
 impl TransientHedgeRace {
     /// Resumes the ordinary operation loop without starting another hedge.
-    fn resume(
+    async fn resume(
         self,
         state: &mut OperationRetryState,
         location: &LocationSnapshot,
         store: &LocationStateStore,
         operation: &CosmosOperation,
         primary_endpoint: &CosmosEndpoint,
+        deadline: Option<Instant>,
     ) -> crate::error::Result<DiagnosticsContextBuilder> {
         if state.partition_key_range_id.is_none() {
             state.partition_key_range_id = self.partition_key_range_id;
         }
-        let retry = if self.last_error.status().is_read_session_not_available() {
+        let status = self.last_error.status();
+        let retry = if status.is_retry_with() {
+            if let Some((next, delay)) = try_handle_retry_with(state, &status) {
+                *state = next;
+                apply_failover_delay(Some(delay), deadline).await;
+                Ok(())
+            } else {
+                Err(self.last_error)
+            }
+        } else if status.is_read_session_not_available() {
             // Both query legs reported session lag. Advance once, independently of failover.
             if let Some(next) = build_session_retry_state(state) {
                 advance_to_next_attempt(state, next, store, operation, primary_endpoint);
@@ -5194,15 +5221,18 @@ fn transient_outcome_error(
         .build()
 }
 
-/// A stale name is actionable from either leg; session retry requires agreement from both.
+/// Keep the primary service response on agreement, regardless of completion order.
+/// A stale name is actionable from either leg.
 fn query_page_recovery_error(
     primary: Option<crate::error::CosmosError>,
     secondary: Option<crate::error::CosmosError>,
 ) -> Option<crate::error::CosmosError> {
     match (primary, secondary) {
         (Some(p), Some(s))
-            if p.status().is_read_session_not_available()
-                && s.status().is_read_session_not_available() =>
+            if (p.status().is_read_session_not_available()
+                && s.status().is_read_session_not_available())
+                || (p.status().is_throttled() && s.status().is_throttled())
+                || (p.status().is_retry_with() && s.status().is_retry_with()) =>
         {
             Some(p)
         }
@@ -5219,9 +5249,8 @@ fn query_page_recovery_error(
 ///
 /// Returns:
 ///
-/// - [`HedgedRaceResult::Terminal`] with [`application_cancelled_error`]
-///   when the application deadline has elapsed (no remaining time
-///   budget to spend on the failover-loop fallback).
+/// - [`HedgedRaceResult::Terminal`] when the deadline elapsed or both
+///   physical query legs exhausted their ordinary throttle budgets.
 /// - [`HedgedRaceResult::BothTransient`] otherwise, threading
 ///   `parent_diagnostics` back so the surrounding failover loop can
 ///   keep accumulating per-attempt request traces into the same
@@ -5280,6 +5309,21 @@ fn finalize_both_transient(
         );
         HedgedRaceResult::Terminal(Err(application_cancelled_error(parent_diagnostics)))
     } else {
+        // Query throttles have already used their transport retries. Metadata
+        // range-feed throttles use the separate batch path in execute_hedged.
+        let last_error = recovery_error.unwrap_or_else(|| {
+            transient_outcome_error(primary_region.as_ref(), secondary_region.as_ref())
+        });
+        if last_error.status().is_throttled() {
+            return HedgedRaceResult::Terminal(Err(both_transient_budget_error(
+                last_error,
+                parent_diagnostics,
+                strategy_config,
+                primary_region_for_diag,
+                secondary_region_for_diag,
+            )));
+        }
+
         // Non-terminal: the failover loop will run more attempts. Do not
         // stamp HedgeDiagnostics here — a later successful retry would
         // carry a misleading `terminal_state = BothTransient`. Instead,
@@ -5294,9 +5338,7 @@ fn finalize_both_transient(
             "execute_hedged: both legs transient; bubbling up for failover-loop fallback",
         );
         HedgedRaceResult::BothTransient(TransientHedgeRace {
-            last_error: recovery_error.unwrap_or_else(|| {
-                transient_outcome_error(primary_region.as_ref(), secondary_region.as_ref())
-            }),
+            last_error,
             primary_region,
             secondary_region,
             strategy_config,
@@ -13031,6 +13073,46 @@ mod tests {
                 panic!("a stale name must leave the partner eligible to win");
             };
             assert_eq!(error.status(), crate::error::status_codes::NAME_CACHE_STALE);
+        }
+    }
+
+    #[test]
+    fn range_query_retry_policy_requires_matching_ordinary_throttles_or_retry_with() {
+        use super::{query_page_recovery_error, HedgeClass};
+
+        for code in [429, 449] {
+            for policy in [HedgeRacePolicy::Standard, HedgeRacePolicy::Metadata] {
+                assert!(matches!(
+                    policy.classify(Ok(http_result(code, None))),
+                    HedgeClass::Transient(None)
+                ));
+            }
+        }
+        let policy = HedgeRacePolicy::RangeQueryPage;
+        for substatus in [3200, 3210, 3214] {
+            assert!(matches!(
+                policy.classify(Ok(http_result(429, Some(substatus)))),
+                HedgeClass::Final(_)
+            ));
+        }
+        for (primary, secondary) in [
+            ((429, None), (449, None)),
+            ((429, None), (429, Some(3092))),
+            ((429, None), (503, None)),
+            ((449, None), (503, None)),
+            ((449, None), (404, Some(1002))),
+        ] {
+            for ((p, p_sub), (s, s_sub)) in [(primary, secondary), (secondary, primary)] {
+                let HedgeClass::Transient(p) = policy.classify(Ok(http_result(p, p_sub))) else {
+                    panic!("primary must allow a partner");
+                };
+                let HedgeClass::Transient(s) =
+                    policy.classify_secondary(Ok(http_result(s, s_sub)), false)
+                else {
+                    panic!("alternate must allow a partner");
+                };
+                assert!(query_page_recovery_error(p, s).is_none());
+            }
         }
     }
 
