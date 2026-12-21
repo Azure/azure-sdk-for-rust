@@ -333,9 +333,7 @@ fn container_refresh_timeout_error(
     );
     let mut error = crate::error::CosmosError::builder()
         .with_status(status)
-        .with_message(
-            "end-to-end operation timeout exceeded while refreshing the query plan's container",
-        );
+        .with_message("end-to-end operation timeout exceeded while refreshing container metadata");
     if let Some(prior) = prior {
         error = error.with_diagnostics(Arc::new(prior.clone_with_status_after_wait(status, wait)));
     }
@@ -3664,10 +3662,8 @@ impl CosmosDriver {
             let mut operation = plan.operation.as_ref().clone().with_absolute_deadline(absolute_deadline);
             let recovered = match recovery_outcome {
                 ContainerRecreationRecoveryOutcome::NotAttempted if container_recreation_recovery_eligible(&operation, &options) => {
-                    // A concurrent refresh may belong to a caller with a longer deadline.
-                    let refresh = self.try_recover_recreated_container(&mut operation, &options);
                     let wait_started = Instant::now();
-                    let Some(result) = await_planning_or_deadline(refresh, absolute_deadline).await
+                    let Some(result) = self.try_recover_recreated_container(&mut operation, &options).await
                     else {
                         return Err(container_refresh_timeout_error(
                             prior_diagnostics.as_deref(),
@@ -4069,10 +4065,18 @@ impl CosmosDriver {
         if let Some(tracker) = &overrides.container_recreation_recovery_tracker {
             tracker.mark_attempted();
         }
-        if !self
+        let prior_diagnostics = error.diagnostics();
+        let wait_started = Instant::now();
+        let Some(recovered) = self
             .try_recover_recreated_container(&mut operation, options)
-            .await?
-        {
+            .await
+        else {
+            return Err(container_refresh_timeout_error(
+                prior_diagnostics.as_deref(),
+                wait_started.elapsed(),
+            ));
+        };
+        if !recovered? {
             return Err(error);
         }
         // Hedged recovery retries in place after retargeting the operation.
@@ -4080,7 +4084,6 @@ impl CosmosDriver {
         // still authoritative and response capture can learn the replacement.
         overrides.clear_resolved_partition_key_range();
 
-        let prior_diagnostics = error.diagnostics();
         let retry_throughput_control = operation
             .container()
             .map(|_| Self::effective_throughput_control(&effective_options));
@@ -4147,16 +4150,17 @@ impl CosmosDriver {
         }
     }
 
+    /// `None` means this caller's deadline expired, not that the shared refresh failed.
     pub(crate) fn try_recover_recreated_container<'a>(
         &'a self,
         operation: &'a mut CosmosOperation,
         options: &'a OperationOptions,
-    ) -> BoxFuture<'a, crate::error::Result<bool>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Option<crate::error::Result<bool>>> {
+        let absolute_deadline = operation.absolute_deadline();
+        let recovery = async move {
             let Some(previous) = operation.container().cloned() else {
                 return Ok(false);
             };
-            let absolute_deadline = operation.absolute_deadline();
             let Some(resolved) = self
                 .refresh_container_if_recreated_with_deadline(
                     &previous,
@@ -4170,7 +4174,9 @@ impl CosmosDriver {
 
             operation.retarget_container(resolved)?;
             Ok(true)
-        })
+        };
+        // A shared fetch may have started under another caller's longer deadline.
+        Box::pin(await_planning_or_deadline(recovery, absolute_deadline))
     }
 
     async fn adopt_recreated_container(
@@ -4200,8 +4206,15 @@ impl CosmosDriver {
         previous: &ContainerReference,
         options: OperationOptions,
     ) -> crate::error::Result<Option<ContainerReference>> {
-        self.refresh_container_if_recreated_with_deadline(previous, options, None)
+        let deadline = self
+            .operation_options_view(&options)
+            .end_to_end_latency_policy()
+            .map(|policy| Instant::now() + policy.timeout());
+        let refresh =
+            self.refresh_container_if_recreated_with_deadline(previous, options, deadline);
+        await_planning_or_deadline(refresh, deadline)
             .await
+            .unwrap_or_else(|| Err(container_refresh_timeout_error(None, Duration::ZERO)))
             .map_err(crate::error::CosmosError::into_public_error)
     }
 

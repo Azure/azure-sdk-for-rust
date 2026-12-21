@@ -93,7 +93,7 @@ design review.
 | Document point reads (GetItem) | ✅ | ✅ | ✅ |
 | Queries (`QueryItems`) — page-level | ❌ | ✅ | ✅ |
 | `ReadMany` — page-level | ❌ | ✅ | ✅ |
-| Change feed — page-level | ❌ | ✅ | ✅ |
+| Document change feed — page-level | ❌ | ❌ | Deferred |
 | Metadata operations (Database / Container / Offer / Throughput) | ❌ | ✅ | ✅ |
 | Document writes (Create/Replace/Upsert/Delete/Patch) — any topology | ❌ | ❌ | ❌ |
 | Stored procedure execution (`ExecuteJavaScript`) | ❌ | ❌ | 🟡 candidate |
@@ -1177,12 +1177,16 @@ fn is_final_result(status: &CosmosStatus) -> bool {
 | 405 | * | No (final) | Wrong HTTP method |
 | 408 | * | **Yes** | Timeout — another region may be faster |
 | 409 | * | No (final) | Conflict — deterministic |
-| 410 | * | **Yes** | Gone — partition may have moved |
+| 410 | 1002 / 1007 / 1008 | **No for physical query pages** | End the race and return to dataflow for range repair. Other operations retain their ordinary classification. |
+| 410 | 1000 | **Yes** | A healthy partner can win. Otherwise a physical query page returns the stale name for guarded recovery (§14.1). |
+| 410 | other | **Yes** | Gone — partition may have moved |
 | 412 | * | No (final) | Precondition — deterministic |
 | 413 | * | No (final) | Payload too large — same everywhere |
 | 422 | * | No (final) | Unprocessable Entity — payload-level error; same in every region |
-| 429 | 3092 (or none) | **Yes** | Transient capacity pressure — another region may have capacity |
+| 429 | 3092 | **Yes** | Transient capacity pressure; eligible for regional failover after local retries. |
+| 429 | ordinary | **Yes** | Allow a healthy partner to win; preserve the primary throttle as described in §14.1. |
 | 429 | 3200 / 3210 / 3214 | No (final) | RU-budget / hot-partition throttle — account-/partition-wide; racing another region only doubles the load (§7.2.1) |
+| 449 | * | **Yes** | Allow a healthy partner to win; an eligible primary retry uses the same region and its own delay budget. |
 | 451 | * | No (final) | Unavailable For Legal Reasons — policy-level; not regional |
 | 500 | * | **Yes** | Internal error — may be region-specific |
 | 501 | * | No (final) | Not Implemented — protocol-level; no alternate region can serve |
@@ -1207,27 +1211,19 @@ fn is_final_result(status: &CosmosStatus) -> bool {
 
 ### 7.2.1 429 sub-status sensitivity (hedge-spawn eligibility)
 
-The §7.2 table classifies `429 | * | transient` for the purpose of the
-*in-race* outcome decision (`classify_hedge_result`) — i.e. once two legs
-are already running, a 429 from one leg does not terminate the race. That
-blanket rule is **not** the same as the decision to *spawn* a hedge in the
-first place, which is deliberately narrower and sub-status-aware.
+An initial race can launch an alternate at the threshold or after an early
+transient result. Each transport invocation first applies its local throttle
+policy. The table below concerns a different decision: whether a sequential
+retry can be **upgraded** into a race by `maybe_upgrade_to_hedge` (§8).
+Only capacity `429/3092` can trigger that upgrade among throttle responses.
 
-A cross-region hedge is only ever started when the primary attempt
-produces a region-changing retry action (`FailoverRetry` / `SessionRetry`)
-that `maybe_upgrade_to_hedge` then upgrades (§8). For a 429 this happens
-**only** for sub-status `3092` (`SystemResourceUnavailable`), which
-`try_handle_retry_trigger_group` admits to the retry-trigger group. Every
-other 429 sub-status falls through `evaluate_http_outcome` to `Abort` and
-is therefore **never** upgraded into a cross-region hedge:
-
-| 429 sub-status | Constant | Hedge-spawn eligible? | Rationale |
+| 429 sub-status | Constant | Retry upgrade eligible? | Rationale |
 |----------------|----------|-----------------------|-----------|
 | 3092 | `SYSTEM_RESOURCE_UNAVAILABLE` | **Yes** | Transient backend capacity pressure (e.g. high CPU / transient hop saturation); another replica/region can serve immediately. |
 | 3200 | `RU_BUDGET_EXCEEDED` | No (Abort) | Provisioned throughput exhausted. Failing over to another region cannot conjure RU/s and only spreads the throttle; the correct response is in-region backoff, not hedging. |
 | 3210 | `RU_BUDGET_EXCEEDED_FOR_MASTER` | No (Abort) | Control-plane / master-partition RU exhaustion — same reasoning as 3200. |
 | 3214 | `HOT_PARTITION_KEY_THROTTLED` | No (Abort) | A hot logical partition is throttled identically in every region (the same partition key maps to the same logical partition everywhere), so hedging cannot route around it and merely doubles the load on an already-saturated partition. |
-| other | — | No (Abort) | Conservative default: only sub-statuses with a known cross-region benefit may spawn a hedge. |
+| other | — | No (Abort) | An ordinary exhausted throttle alone does not request regional failover. |
 
 This means the "examine the 429 sub-status before hedging" guard already
 exists implicitly via the retry-trigger group — there is no separate
@@ -2325,10 +2321,27 @@ numbering (§13.1 / §13.2 / §13.3) is intentionally not preserved.
 
 ### 14.1 Both Pipelines Return Transient Errors
 
-If both the primary and the alternate return transient errors (e.g., 503
-on both regions), `execute_hedged()` returns the **last** response
-received. The retry logic within each pipeline invocation will have
-already attempted retries before surfacing the error.
+For a physical query page, select recovery by **request role**, not arrival
+order. Until both attempts fail, a healthy partner can still win. A physical
+topology change ends the race immediately (§7.2). The original page deadline
+applies to all backoff, retries and waits for shared container metadata.
+
+After both attempts fail transiently, apply the first matching rule below.
+Unavailable means a service `408`, a retryable `5xx` (including `500`, `502`,
+`503` and `504`), or a connectivity failure after transport retries. It excludes
+client deadlines and cancellation, final `501` and `505` responses, and `429/3092`.
+When the two regions give different retry instructions, follow the primary's
+instruction only. The alternate's `404/1002` does not spend a session retry
+when the primary needs a local `449` retry or returns an ordinary throttle.
+
+| Primary | Alternate | Decision |
+| --- | --- | --- |
+| Either leg reports `410/1000` | Other transient | Return the stale name to the plan coordinator before spending failover slots. Only an eligible fresh plan with no prior progress may rebuild once after a verified change of container identity. |
+| `449` | `449`, ordinary `429`, `404/1002` or unavailable | Retry the primary in-region with the existing Retry With budget. Surface the service error if exhausted. |
+| `404/1002` | `404/1002`, ordinary `429`, `449` or unavailable | Take one session transition. On exhaustion, preserve the session error for guarded recovery and public mapping. |
+| Ordinary `429` | Ordinary `429`, `449` or `404/1002` | Return the primary service throttle with its response body and retry-after metadata. |
+| Ordinary `429` | Unavailable | Allow regional failover to another eligible region. Otherwise return the primary throttle. A later attempt owns its result. |
+| Other transient pairs | Including two `503` responses | Use the ordinary two-slot failover policy; if it cannot advance, return `503/20003`. |
 
 **State-mutation contract.** The `HedgedRaceResult::BothTransient`
 finalizer is the seam where the parent operation's `retry_state`
@@ -2342,12 +2355,10 @@ attempt that observed the same conditions. Specifically:
    `classify_hedge_result` sites. No additional apply happens at the
    `BothTransient` boundary — the marks are already live in the
    shared store by the time the race terminates.
-2. **Hub-region 1002 latch (§9.6.7).** The
-   `observed_session_unavailable` bool surfaced through
-   `BothTransient` is passed to `propagate_hedge_session_unavailable`,
-   which flips `retry_state.hub_region_processing_only` and
-   `Release`-stores `true` on the shared `Arc<AtomicBool>` so the
-   parent's next attempt emits the header.
+2. **Hub-region 1002 latch (§9.6.7).** Dedicated session retries use
+  `build_session_retry_state` once. Only the generic failover path calls
+  `propagate_hedge_session_unavailable`. A multi-write session retry does
+  not require a single-write hub flag.
 3. **PK-range-id capture (§9.5 invariant #5).** The
    `partition_key_range_id` captured non-consumingly from either
    leg's `CosmosResponseHeaders` is written into
@@ -2355,17 +2366,11 @@ attempt that observed the same conditions. Specifically:
    `None`**, before `try_advance_after_both_transient` runs. This
    matches the capture the non-hedged path performs in
    `evaluate_transport_result`.
-4. **Retry-counter accounting.** The retry counters on the parent
-   `retry_state` advance via `try_advance_after_both_transient`
-   exactly as they would for a single failed attempt. The race does
-   not double-charge; each leg's own per-leg retries (§8.4) consumed
-   that leg's budget, and the parent counts the race as one logical
-   attempt.
-
-After this fan-in, control returns to the normal pipeline loop in
-`execute_operation_pipeline` and the next attempt re-evaluates eligibility
-(hedge again, plain attempt, or abort) based on the now-updated
-`retry_state`.
+4. **Retry-counter accounting.** Generic regional failover charges two slots
+  when it advances, one per raced region. Session and in-region retries use
+  their own budgets (Spec 0006), not those slots. Each leg has already used
+  its own transport policy. Subsequent attempts in the same operation loop
+  are sequential, not another hedge.
 
 ### 14.2 Primary Succeeds After the Alternate Hedge Launched
 
@@ -2595,7 +2600,9 @@ operations, stored procedure execution, adaptive threshold tuning.
   `1002`, `1007`, or `1008`) observed on a physical range instead returns control
   to dataflow to refresh the routing map and recover the affected leaf.
 - `ReadMany` — hedged **per page**.
-- Change feed (`ReadFeed`) — hedged **per page**.
+- Document change feed is deferred. Only the cold first page of the partition-key-range
+  metadata feed (`PartitionKeyRange`, `ReadFeed`) is eligible; subsequent pages
+  are pinned to the region that supplied the continuation.
 - Metadata operations: Database / Container / Offer / Throughput
   **reads only**.
 

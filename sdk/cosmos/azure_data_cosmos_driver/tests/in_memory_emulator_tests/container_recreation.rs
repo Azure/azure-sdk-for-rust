@@ -26,7 +26,7 @@ use azure_data_cosmos_driver::{
     },
     in_memory_emulator::{
         ConsistencyLevel, InMemoryEmulatorHttpClient, ReplicationConfig, RequestObserver,
-        VirtualAccountConfig, VirtualRegion,
+        VirtualAccountConfig, VirtualRegion, WriteMode,
     },
     models::{
         AccountReference, ContainerReference, ContinuationToken, CosmosOperation, FeedRange,
@@ -45,6 +45,8 @@ use super::{
     create_item_request, host_recorder::HostRecorder, page_document_values, GATEWAY_URL,
     SESSION_TOKEN,
 };
+
+mod query_retries;
 
 const WEST_GATEWAY_URL: &str = "https://westus.emulator.local";
 const DATABASE_NAME: &str = "recreation-db";
@@ -517,12 +519,14 @@ struct StaleQueryFault {
     rule: Arc<FaultInjectionRule>,
     container_gets: AtomicU32,
     requests: HostRecorder,
+    query_sessions: std::sync::Mutex<Vec<Option<String>>>,
 }
 
 impl StaleQueryFault {
     fn arm(&self) {
         self.container_gets.store(0, Ordering::SeqCst);
         self.requests.clear();
+        self.query_sessions.lock().unwrap().clear();
         self.rule.enable();
     }
 }
@@ -530,6 +534,20 @@ impl StaleQueryFault {
 impl RequestObserver for StaleQueryFault {
     fn on_request(&self, request: &Request) {
         self.requests.on_request(request);
+        if request
+            .headers()
+            .get_optional_str(&azure_core::http::headers::HeaderName::from_static(
+                "x-ms-documentdb-isquery",
+            ))
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            self.query_sessions.lock().unwrap().push(
+                request
+                    .headers()
+                    .get_optional_str(&SESSION_TOKEN)
+                    .map(str::to_owned),
+            );
+        }
         if is_container_get(request) {
             self.container_gets.fetch_add(1, Ordering::SeqCst);
             // An ordinary retry cannot clear the stale response; only a name lookup can.
@@ -564,7 +582,17 @@ impl HedgedQuery {
     async fn with_query_fault(
         rule: FaultInjectionRuleBuilder,
         region: Option<Region>,
+        rules: Vec<Arc<FaultInjectionRule>>,
+    ) -> Self {
+        Self::with_routing(rule, region, rules, WriteMode::Single, false).await
+    }
+
+    async fn with_routing(
+        rule: FaultInjectionRuleBuilder,
+        region: Option<Region>,
         mut rules: Vec<Arc<FaultInjectionRule>>,
+        writes: WriteMode,
+        third_region: bool,
     ) -> Self {
         let mut condition = FaultInjectionConditionBuilder::new()
             .with_operation_type(FaultOperationType::QueryItem);
@@ -577,22 +605,28 @@ impl HedgedQuery {
             rule: rule.clone(),
             container_gets: AtomicU32::new(0),
             requests: HostRecorder::default(),
+            query_sessions: Default::default(),
         });
-        let config = VirtualAccountConfig::new(vec![
+        let mut regions = vec![
             VirtualRegion::new("East US", Url::parse(GATEWAY_URL).unwrap()),
             VirtualRegion::new("West US", Url::parse(WEST_GATEWAY_URL).unwrap()),
-        ])
-        .unwrap()
-        .with_consistency(ConsistencyLevel::Session)
-        .with_replication_config(ReplicationConfig::immediate());
+        ];
+        let mut preferred = vec![Region::EAST_US, Region::WEST_US];
+        if third_region {
+            regions.push(VirtualRegion::new(
+                "Central US",
+                Url::parse("https://centralus.emulator.local").unwrap(),
+            ));
+            preferred.push(Region::CENTRAL_US);
+        }
+        let config = VirtualAccountConfig::new(regions)
+            .unwrap()
+            .with_write_mode(writes)
+            .with_consistency(ConsistencyLevel::Session)
+            .with_replication_config(ReplicationConfig::immediate());
         rules.push(rule);
-        let (emulator, driver, container) = setup_with_config(
-            rules,
-            Some(fault.clone()),
-            config,
-            Some(vec![Region::EAST_US, Region::WEST_US]),
-        )
-        .await;
+        let (emulator, driver, container) =
+            setup_with_config(rules, Some(fault.clone()), config, Some(preferred)).await;
         Self {
             emulator,
             driver,
@@ -973,16 +1007,100 @@ async fn two_stale_name_hedge_legs_rebuild_the_first_page_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn direct_refresh_waiter_times_out_without_cancelling_the_owner() {
+    let metadata = delayed_container_get(Duration::from_secs(4));
+    let (_, driver, container) = setup(metadata.clone()).await;
+    metadata.enable();
+
+    let owner = driver.refresh_container_if_recreated(&container, OperationOptions::default());
+    tokio::pin!(owner);
+    assert!(timeout(Duration::from_millis(500), &mut owner)
+        .await
+        .is_err());
+    assert_eq!(metadata.hit_count(), 1);
+
+    let options = OperationOptionsBuilder::new()
+        .with_end_to_end_latency_policy(Duration::from_secs(1).into())
+        .build();
+    let waiter = driver.refresh_container_if_recreated(&container, options);
+    let error = timeout(Duration::from_millis(1100), waiter)
+        .await
+        .expect("the waiter must use its own timeout")
+        .unwrap_err();
+    assert_eq!(error.status().status_code(), StatusCode::RequestTimeout);
+    assert_eq!(
+        error.status().sub_status(),
+        Some(substatus::CLIENT_OPERATION_TIMEOUT)
+    );
+    assert!(futures::poll!(&mut owner).is_pending());
+    assert!(owner.await.unwrap().is_none());
+    assert_eq!(metadata.hit_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn first_hedged_page_times_out_waiting_for_another_callers_refresh() {
+    for budget in [1, 2] {
+        let metadata = delayed_container_get(Duration::from_secs(4));
+        let fixture = HedgedQuery::with_rules(
+            StatusCode::Gone,
+            substatus::NAME_CACHE_STALE,
+            None,
+            vec![metadata.clone()],
+        )
+        .await;
+        let options = OperationOptionsBuilder::new()
+            .with_max_failover_retry_count(budget)
+            .build();
+        let diagnostics = assert_shared_refresh_timeout(&fixture, &metadata, options, 2).await;
+        assert_eq!(fixture.fault.rule.hit_count(), 2);
+        assert!(diagnostics
+            .requests()
+            .iter()
+            .all(|r| r.status() == &status_codes::NAME_CACHE_STALE));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sequential_retry_after_hedge_respects_waiters_refresh_deadline() {
+    // Only the sequential request sees the stale name; the first two must enter failover.
+    let outage = Arc::new(
+        query_fault(CustomResponseBuilder::new(StatusCode::ServiceUnavailable))
+            .with_condition(
+                FaultInjectionConditionBuilder::new()
+                    .with_operation_type(FaultOperationType::QueryItem)
+                    .build(),
+            )
+            .with_hit_limit(2)
+            .build(),
+    );
     let metadata = delayed_container_get(Duration::from_secs(4));
     let fixture = HedgedQuery::with_rules(
         StatusCode::Gone,
         substatus::NAME_CACHE_STALE,
         None,
-        vec![metadata.clone()],
+        vec![metadata.clone(), outage.clone()],
     )
     .await;
-    let mut options = one_failover_retry();
+    let options = OperationOptionsBuilder::new()
+        .with_max_failover_retry_count(2)
+        .build();
+    let diagnostics = assert_shared_refresh_timeout(&fixture, &metadata, options, 3).await;
+    assert_eq!(outage.hit_count(), 2);
+    assert_eq!(fixture.fault.rule.hit_count(), 1);
+    let attempts = diagnostics.requests();
+    assert_eq!(
+        attempts[2].execution_context(),
+        ExecutionContext::RegionFailover
+    );
+    assert_eq!(attempts[2].status(), &status_codes::NAME_CACHE_STALE);
+}
+
+async fn assert_shared_refresh_timeout(
+    fixture: &HedgedQuery,
+    metadata: &FaultInjectionRule,
+    mut options: OperationOptions,
+    expected_attempts: usize,
+) -> Arc<DiagnosticsContext> {
     let mut plan = fixture.plan(fixture.query(), &options, None).await;
     fixture.fault.arm();
     metadata.enable();
@@ -1009,7 +1127,6 @@ async fn first_hedged_page_times_out_waiting_for_another_callers_refresh() {
     let half_budget = Duration::from_millis(500);
     let page_started = std::time::Instant::now();
     assert!(timeout(half_budget, &mut waiter).await.is_err());
-    assert_eq!(fixture.fault.rule.hit_count(), 2);
 
     // Both query legs finished. Let a measurable part of just the shared wait elapse
     // on the diagnostics clock; keep the deadline and the owner's longer GET virtual.
@@ -1045,19 +1162,16 @@ async fn first_hedged_page_times_out_waiting_for_another_callers_refresh() {
     );
     assert!(diagnostics.hedging_started());
     let attempts = diagnostics.requests();
-    assert_eq!(attempts.len(), 2);
-    assert_eq!(diagnostics.request_count(), 2);
+    assert_eq!(attempts.len(), expected_attempts);
+    assert_eq!(diagnostics.request_count(), expected_attempts);
     assert_eq!(diagnostics.total_request_charge().value(), 0.0);
-    for region in [Region::EAST_US, Region::WEST_US] {
-        assert!(attempts
-            .iter()
-            .any(|attempt| attempt.region() == Some(&region)
-                && attempt.status() == &status_codes::NAME_CACHE_STALE));
-    }
+    assert_eq!(attempts[0].region(), Some(&Region::EAST_US));
+    assert_eq!(attempts[1].region(), Some(&Region::WEST_US));
 
     assert!(owner.await.unwrap().is_none(), "the RID is unchanged");
     assert_eq!(metadata.hit_count(), 1);
     assert_eq!(fixture.fault.container_gets.load(Ordering::SeqCst), 1);
+    diagnostics
 }
 
 #[tokio::test]

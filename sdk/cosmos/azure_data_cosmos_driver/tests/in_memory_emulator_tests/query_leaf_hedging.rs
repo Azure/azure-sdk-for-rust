@@ -27,7 +27,7 @@ use azure_data_cosmos_driver::{
     },
     options::{
         AvailabilityStrategy, DriverOptions, HedgeThreshold, HedgingStrategy, OperationOptions,
-        OperationOptionsBuilder, PlanOptions, QueryPlanMode, Region,
+        OperationOptionsBuilder, PlanOptions, QueryPlanMode, Region, ThrottlingRetryOptionsBuilder,
     },
     test::{
         ConnectionPoolOptions, HttpClientConfig, HttpClientFactory, HttpRequest, HttpResponse,
@@ -54,6 +54,7 @@ enum Alternate {
     Split,
     Merge(u32, u32),
     Lag,
+    Transient(u16, Option<u16>),
 }
 
 #[derive(Debug)]
@@ -96,6 +97,7 @@ impl Drop for InFlight<'_> {
 struct Gateway {
     emulator: InMemoryEmulatorHttpClient,
     trace: Mutex<Trace>,
+    alternate_returned: Notify,
     release_primary: Notify,
 }
 
@@ -224,6 +226,20 @@ impl TransportClient for Gateway {
                     core.headers_mut()
                         .insert(SESSION_TOKEN.clone(), format!("{range}:999#999"));
                 }
+                Alternate::Transient(status, substatus) => {
+                    let mut headers = azure_core::http::headers::Headers::new();
+                    if let Some(substatus) = substatus {
+                        headers.insert(SUBSTATUS.clone(), substatus.to_string());
+                    }
+                    let (guard, _) = leg.expect("a resumed query page");
+                    self.trace.lock().unwrap().attempts[guard.index].returned = true;
+                    self.alternate_returned.notify_one();
+                    return Ok(HttpResponse {
+                        status,
+                        headers,
+                        body: Vec::new(),
+                    });
+                }
                 Alternate::Healthy => {}
             }
         }
@@ -251,7 +267,7 @@ impl TransportClient for Gateway {
                     .get_optional_str(&SESSION_TOKEN)
                     .unwrap()
                     .contains(":999#999"));
-                self.release_primary.notify_one();
+                self.alternate_returned.notify_one();
             }
             let charge = raw
                 .headers()
@@ -262,7 +278,7 @@ impl TransportClient for Gateway {
             self.trace.lock().unwrap().attempts[guard.index].charge = charge;
             if stall {
                 // Lag must leave the primary eligible; a retired range must cancel it.
-                if alternate == Alternate::Lag {
+                if matches!(alternate, Alternate::Lag | Alternate::Transient(..)) {
                     self.release_primary.notified().await;
                 } else {
                     pending::<()>().await;
@@ -297,6 +313,11 @@ async fn drain(
         .with_max_item_count(MaxItemCountHint::Limit(NonZeroU32::new(PAGE_SIZE).unwrap()));
     let options = OperationOptionsBuilder::new()
         .with_availability_strategy(strategy)
+        .with_throttling_retry_options(
+            ThrottlingRetryOptionsBuilder::new()
+                .with_max_retry_count(0)
+                .build(),
+        )
         .build();
     let planning = PlanOptions::default().with_query_plan_mode(QueryPlanMode::GatewayOnly);
     let mut plan = driver
@@ -347,6 +368,7 @@ async fn fixture() -> (
     let gateway = Arc::new(Gateway {
         emulator: InMemoryEmulatorHttpClient::new(config),
         trace: Mutex::default(),
+        alternate_returned: Notify::new(),
         release_primary: Notify::new(),
     });
     let store = gateway.emulator.store();
@@ -603,6 +625,71 @@ async fn alternate_range_gone_after_merge_resumes_only_the_original_slice() {
         .all(|a| a.leaf.0 == merged && a.epk_bounds.as_ref() == Some(&bounds)));
 }
 
+async fn release_after_alternate<T>(
+    gateway: &Gateway,
+    query: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(query);
+    // Poll the query until it is pending after West replied, not just until West sent a request.
+    tokio::select! {
+        biased;
+        _ = &mut query => panic!("the alternate failure must not finish the page"),
+        _ = gateway.alternate_returned.notified() => {}
+    }
+    assert!(gateway
+        .trace
+        .lock()
+        .unwrap()
+        .attempts
+        .iter()
+        .any(|a| a.active && a.host == EAST));
+    gateway.release_primary.notify_one();
+    query.await
+}
+
+#[tokio::test(start_paused = true)]
+async fn resumed_ordered_page_accepts_primary_after_alternate_failure() {
+    for alternate in [
+        Alternate::Lag,
+        Alternate::Transient(429, None),
+        Alternate::Transient(449, None),
+        Alternate::Transient(503, None),
+        Alternate::Transient(410, Some(1000)),
+    ] {
+        let (gateway, driver, container, owners) = fixture().await;
+        gateway.trace.lock().unwrap().alternate = alternate;
+        let rows = tokio::time::timeout(
+            Duration::from_secs(10),
+            release_after_alternate(
+                &gateway,
+                drain(&driver, &container, true, hedging(), FeedRange::full()),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, expected_rows(&owners, None));
+        let trace = gateway.trace.lock().unwrap();
+        let target = trace.stall.as_ref().unwrap();
+        assert!(target.1.is_some());
+        let raced: Vec<_> = trace
+            .attempts
+            .iter()
+            .filter(|a| &a.leaf == target)
+            .collect();
+        assert_eq!(raced.len(), 2);
+        assert_eq!(
+            (raced[0].host.as_str(), raced[1].host.as_str()),
+            (EAST, WEST)
+        );
+        assert_eq!(raced[0].body, raced[1].body);
+        assert_eq!(raced[0].session, raced[1].session);
+        assert!(trace
+            .attempts
+            .iter()
+            .all(|a| a.returned && !a.active && !a.session.contains(":999#")));
+    }
+}
+
 #[tokio::test]
 async fn single_range_plan_ignores_alternate_session_lag() {
     let (gateway, driver, container, owners) = fixture().await;
@@ -620,7 +707,10 @@ async fn single_range_plan_ignores_alternate_session_lag() {
     gateway.trace.lock().unwrap().alternate = Alternate::Lag;
     let rows = tokio::time::timeout(
         Duration::from_secs(10),
-        drain(&driver, &container, false, hedging(), scope),
+        release_after_alternate(
+            &gateway,
+            drain(&driver, &container, false, hedging(), scope),
+        ),
     )
     .await
     .expect("West's 404/1002 must not preempt the healthy primary");
