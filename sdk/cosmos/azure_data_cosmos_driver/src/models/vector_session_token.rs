@@ -144,7 +144,6 @@ impl VectorSessionToken {
     /// `global_lsn` and per-region LSN values.
     ///
     /// Regions present in `other` but missing in `self` are treated as behind.
-    #[allow(dead_code)] // Will be used by PKRange cache resolution
     pub(crate) fn is_as_recent_as(&self, other: &Self) -> bool {
         if self.version > other.version {
             return true;
@@ -281,6 +280,58 @@ pub(crate) enum SessionTokenValue {
 }
 
 impl SessionTokenValue {
+    /// The capture parser tolerates malformed fields that can't establish routing or progress.
+    pub(crate) fn parse_response(value: &str) -> Option<Self> {
+        let parsed = Self::parse(value).ok()?;
+        if parsed.global_lsn() > i64::MAX as u64 {
+            return None;
+        }
+        if let Self::Vector(vector) = &parsed {
+            let mut regions = value.split('#').skip(2);
+            if vector.version < -1
+                || regions.clone().count() != vector.region_progress.len()
+                || regions.any(|field| field.contains("=-") && !field.ends_with("=-1"))
+                || vector
+                    .region_progress
+                    .keys()
+                    .any(|&id| id > i32::MAX as u64)
+            {
+                return None;
+            }
+        }
+        Some(parsed)
+    }
+
+    /// Verifies a single response against a re-scoped caller barrier, independently of capture.
+    pub(crate) fn response_satisfies(response: &str, required: &str) -> bool {
+        let Some((target, required)) = required.split_once(':') else {
+            return false;
+        };
+        let response = match response.split_once(':') {
+            Some((range, value)) if range == target => value,
+            Some(_) => return false,
+            None => response,
+        };
+        match (Self::parse_response(response), Self::parse(required)) {
+            (Some(Self::Simple(actual)), Ok(Self::Simple(required))) => actual >= required,
+            (Some(Self::Vector(actual)), Ok(Self::Vector(required))) => {
+                if actual.version == required.version {
+                    return actual.region_progress.len() == required.region_progress.len()
+                        && actual.is_as_recent_as(&required);
+                }
+                // Across versions only progress in regions common to both topologies is comparable.
+                actual.version > required.version
+                    && actual.region_progress.iter().all(|(region, lsn)| {
+                        required
+                            .region_progress
+                            .get(region)
+                            .is_none_or(|min| lsn >= min)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the global logical sequence number.
     pub(crate) fn global_lsn(&self) -> u64 {
         match self {
@@ -364,6 +415,45 @@ impl fmt::Display for SessionTokenValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_barrier_compares_topologies_and_shared_regions() {
+        let required = "2:1#26#1=20#2=-1";
+        for (response, satisfied) in [
+            ("1#26#1=20#2=-1", true),
+            ("2:1#26#1=20#2=-1", true),
+            ("3:1#26#1=20#2=-1", false),
+            ("1#30#2=0#1=21", true),
+            ("1#25#1=20#2=0", false),
+            ("1#30#1=19#2=0", false),
+            ("1#30#1=20", false),
+            ("1#30#1=20#3=0", false),
+            ("1#30#1=20#2=0#3=0", false),
+            ("1#30#1=19#1=21#2=0", false),
+            ("1#30#1=21#2=-2", false),
+            ("1#30##1=20#2=0", false),
+            ("0#90#1=30#2=0", false),
+            ("2#1#1=20#3=0", true),
+            ("2#99#1=19#3=0", false),
+            ("2#1#3=0", true),
+            ("2#1#3=-2", false),
+            ("2#18446744073709551615", false),
+            ("30", false),
+        ] {
+            assert_eq!(
+                SessionTokenValue::response_satisfies(response, required),
+                satisfied,
+                "{response}"
+            );
+        }
+        assert!(SessionTokenValue::response_satisfies("2:26", "2:26"));
+        assert!(!SessionTokenValue::response_satisfies("25", "2:26"));
+        assert!(!SessionTokenValue::response_satisfies(
+            "18446744073709551615",
+            "2:26"
+        ));
+        assert!(!SessionTokenValue::response_satisfies("1#30", "2:26"));
+    }
 
     /// Helper to build a `VectorSessionToken` for assertions without parsing.
     /// Region LSNs are given as `i64` for terse literals; `-1` (and any

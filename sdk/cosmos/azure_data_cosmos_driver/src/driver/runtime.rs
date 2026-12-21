@@ -627,7 +627,13 @@ impl CosmosDriverRuntimeBuilder {
         self
     }
 
-    #[cfg(all(feature = "fault_injection", feature = "__internal_in_memory_emulator"))]
+    #[cfg(all(
+        feature = "fault_injection",
+        any(
+            feature = "__internal_in_memory_emulator",
+            all(test, feature = "reqwest", feature = "__internal_mocking")
+        )
+    ))]
     pub(crate) fn with_fault_injection_enabled(mut self, enabled: bool) -> Self {
         self.fault_injection_enabled = enabled;
         self

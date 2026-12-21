@@ -277,6 +277,7 @@ impl RntbdResponse {
         let mut item_local_lsn = None;
         let mut transport_request_id = None;
         let mut session_token = None;
+        let mut repeated_session_field = false;
         let mut query_metrics = None;
         let mut index_utilization = None;
         let mut query_execution_info = None;
@@ -347,6 +348,7 @@ impl RntbdResponse {
                         optional_metadata(token.as_u32(), "CurrentReplicaSetSize");
                 }
                 Ok(RntbdResponseToken::PartitionKeyRangeId) => {
+                    repeated_session_field |= partition_key_range_id.is_some();
                     partition_key_range_id = Some(expect_string(token, "PartitionKeyRangeId")?);
                 }
                 Ok(RntbdResponseToken::XpRole) => {
@@ -376,6 +378,7 @@ impl RntbdResponse {
                     transport_request_id = Some(expect_u32(token, "TransportRequestID")?);
                 }
                 Ok(RntbdResponseToken::SessionToken) => {
+                    repeated_session_field |= session_token.is_some();
                     session_token = Some(expect_string(token, "SessionToken")?);
                 }
                 Ok(RntbdResponseToken::QueryMetrics) => {
@@ -447,7 +450,11 @@ impl RntbdResponse {
             quorum_acked_local_lsn,
             item_local_lsn,
             transport_request_id,
-            session_token,
+            session_token: if repeated_session_field {
+                None
+            } else {
+                session_token
+            },
             query_metrics,
             index_utilization,
             query_execution_info,

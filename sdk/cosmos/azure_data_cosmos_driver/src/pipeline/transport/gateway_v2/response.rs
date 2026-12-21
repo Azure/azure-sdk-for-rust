@@ -5,7 +5,10 @@
 
 use azure_core::http::headers::Headers;
 
-use crate::{models::cosmos_headers::response_header_names, pipeline::transport::gateway_v2};
+use crate::{
+    models::cosmos_headers::{response_header_names, response_range_id},
+    pipeline::transport::gateway_v2,
+};
 
 use super::super::cosmos_transport_client::HttpResponse;
 use crate::rntbd_encoding::RntbdResponse;
@@ -124,7 +127,11 @@ pub(crate) fn unwrap_response_for_gateway_v2(
         // partition key range id carried separately. Classic gateway emits
         // `<pkRangeId>:<vector>`, and the backend rejects a bare vector with a
         // terminal 400 on re-supply, so re-compose the composite form here.
-        let composite = match &response.partition_key_range_id {
+        let composite = match response
+            .partition_key_range_id
+            .as_deref()
+            .and_then(response_range_id)
+        {
             Some(pk_range_id) if !token.contains(':') => format!("{pk_range_id}:{token}"),
             _ => token,
         };

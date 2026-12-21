@@ -26,8 +26,9 @@ use crate::{
         pipeline::{
             hedge_budget::HedgeBudget,
             operation_pipeline::{
-                deadline_signal, ContainerRecreationRecoveryOutcome,
-                ContainerRecreationRecoveryTracker, OperationOverrides, RegionPin,
+                deadline_signal, explicit_session_token_needs_scoping,
+                ContainerRecreationRecoveryOutcome, ContainerRecreationRecoveryTracker,
+                OperationOverrides, RegionPin,
             },
         },
         routing::{
@@ -36,7 +37,8 @@ use crate::{
         },
     },
     models::{
-        effective_partition_key::EffectivePartitionKey, AccountEndpoint, AccountReference,
+        cosmos_headers::response_range_id, effective_partition_key::EffectivePartitionKey,
+        vector_session_token::SessionTokenValue, AccountEndpoint, AccountReference,
         ContainerProperties, ContainerReference, ContinuationToken, CosmosOperation,
         CosmosResponseHeaders, DatabaseReference, FeedRange, PartitionKey, ResolvedToken,
         ResourceType, UserAgent, UserAgentFeatureFlags,
@@ -213,6 +215,7 @@ struct DriverRequestExecutor<'a> {
     options: &'a OperationOptions,
     absolute_deadline: Option<Instant>,
     successful_requests: usize,
+    session_correction_sent: Option<Arc<AtomicBool>>,
     container_recreation_recovery_disabled: bool,
     container_recreation_recovery_tracker: Arc<ContainerRecreationRecoveryTracker>,
 }
@@ -356,11 +359,23 @@ impl RequestExecutor for DriverRequestExecutor<'_> {
         &'a mut self,
         operation: &'a CosmosOperation,
         target: RequestTarget,
-        _partition_routing_refresh: PartitionRoutingRefresh,
+        partition_routing_refresh: PartitionRoutingRefresh,
         continuation: Option<String>,
     ) -> BoxFuture<'a, crate::error::Result<PipelineResponse>> {
         let driver = self.driver;
         let mut overrides = request_target_overrides(target, continuation);
+        // A logical leaf retries inline after a 410. Carry only its budget, not the stale barrier.
+        if partition_routing_refresh == PartitionRoutingRefresh::UseCached {
+            self.session_correction_sent = (overrides.logical_partition_key_target
+                && operation.is_read_only()
+                && operation
+                    .request_headers()
+                    .session_token
+                    .as_ref()
+                    .is_some_and(explicit_session_token_needs_scoping))
+            .then(|| Arc::new(AtomicBool::new(false)));
+        }
+        overrides.session_correction_sent = self.session_correction_sent.clone();
         overrides.container_recreation_recovery_disabled =
             self.container_recreation_recovery_disabled;
         overrides.container_recreation_recovery_tracker =
@@ -2701,37 +2716,120 @@ impl CosmosDriver {
             })?
     }
 
-    /// Captures progress immediately and schedules repair only for an initialized map.
-    pub(crate) async fn capture_response_session_token(
+    /// Only verification of a scoped caller barrier needs to wait for routing repair.
+    pub(crate) async fn observe_response_ranges(
         &self,
         operation: &CosmosOperation,
         headers: &CosmosResponseHeaders,
+        capture: bool,
+        mismatch: Option<(&str, &Arc<ContainerRoutingMap>)>,
         options: &OperationOptions,
-    ) -> crate::error::Result<()> {
-        let captured = self
-            .session_manager
-            .capture_session_token(operation, headers);
-        let Some(container) = operation.container().filter(|_| !captured.is_empty()) else {
-            return Ok(());
-        };
-        if let Some(map) = self.pk_range_cache.cached_routing_map(container).await? {
-            let unknown_ranges: Vec<String> = captured
-                .iter()
-                .filter(|id| map.range(id).is_none() && !map.is_gone(id))
-                .map(|id| (*id).to_owned())
-                .collect();
-            if !unknown_ranges.is_empty() {
-                self.pk_range_cache
-                    .schedule_refresh_if_current(
-                        container,
-                        &map,
-                        &unknown_ranges,
-                        self.pk_range_page_fetcher(options.clone(), None),
-                    )
-                    .await;
-            }
+        deadline: Option<Instant>,
+    ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
+        if capture {
+            self.session_manager
+                .capture_session_token(operation, headers);
         }
-        Ok(())
+        let Some(container) = operation.container().filter(|_| {
+            operation
+                .resource_type()
+                .is_partitioned(operation.operation_type())
+        }) else {
+            return Ok(None);
+        };
+        let header = headers
+            .partition_key_range_id
+            .as_deref()
+            .and_then(response_range_id);
+        if header.is_none() && headers.session_token.is_none() {
+            return Ok(None);
+        }
+        let verification = mismatch.map(|(served, original)| (served, original, Instant::now()));
+        let deadline = verification.and_then(|(_, _, observed_at)| {
+            let metadata =
+                observed_at.checked_add(self.transport.load().metadata_request_timeout());
+            deadline.into_iter().chain(metadata).min()
+        });
+        let inspect = async {
+            loop {
+                let Some(map) = self
+                    .pk_range_cache
+                    .cached_map_for_response(container, mismatch.map(|(_, original)| original))
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let unknown = |id: &str| map.range(id).is_none() && !map.is_gone(id);
+                let mut unknown_ranges: Vec<String> = header
+                    .filter(|id| unknown(id))
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                if let Some(token) = &headers.session_token {
+                    // Only validate token evidence for IDs that could trigger a repair.
+                    unknown_ranges.extend(token.as_str().split(',').filter_map(|segment| {
+                        let (id, value) = segment.trim().split_once(':')?;
+                        let id = response_range_id(id)
+                            .filter(|id| Some(*id) != header && unknown(id))?;
+                        SessionTokenValue::parse_response(value).map(|_| id.to_owned())
+                    }));
+                }
+                if mismatch.is_none() && unknown_ranges.is_empty() {
+                    return Ok(None);
+                }
+                if !self.session_manager.is_current(container) {
+                    return Ok(None);
+                }
+                if let Some((_, _, observed_at)) = verification
+                    .filter(|(served, original, _)| Arc::ptr_eq(original, &map) || unknown(served))
+                {
+                    let refreshed = self
+                        .pk_range_cache
+                        .verify_response_range(
+                            container,
+                            &map,
+                            &unknown_ranges,
+                            self.pk_range_page_fetcher(options.clone(), None),
+                            observed_at,
+                            deadline,
+                        )
+                        .await?;
+                    if refreshed.is_some() {
+                        return Ok(refreshed);
+                    }
+                    continue;
+                }
+                if !unknown_ranges.is_empty() {
+                    self.pk_range_cache
+                        .schedule_refresh_if_current(
+                            container,
+                            &map,
+                            &unknown_ranges,
+                            self.pk_range_page_fetcher(options.clone(), None),
+                        )
+                        .await;
+                }
+                return Ok(Some(map));
+            }
+        };
+        if mismatch.is_none() {
+            let result: crate::error::Result<_> = inspect.await;
+            if let Err(error) = result {
+                tracing::warn!(status = %error.status(), "could not inspect cached topology for the response");
+            }
+            return Ok(None);
+        }
+        await_planning_or_deadline(inspect, deadline)
+            .await
+            .ok_or_else(|| {
+                crate::error::CosmosError::builder()
+                    .with_status(crate::models::CosmosStatus::from_parts(
+                        azure_core::http::StatusCode::RequestTimeout,
+                        Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
+                    ))
+                    .with_message("timed out verifying session routing after a response")
+                    .build()
+            })?
     }
 
     /// Builds the page-fetch closure used by the partition-key-range cache.
@@ -3761,6 +3859,7 @@ impl CosmosDriver {
             options,
             absolute_deadline,
             successful_requests: 0,
+            session_correction_sent: None,
             container_recreation_recovery_disabled: plan.container_recreation_recovery_attempted,
             container_recreation_recovery_tracker: Arc::clone(&recovery_tracker),
         };

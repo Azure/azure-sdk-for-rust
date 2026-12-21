@@ -220,7 +220,9 @@ impl CosmosResponse {
     /// Returns the region that actually produced this response, if known.
     ///
     /// When the operation raced two regions, this is the region whose leg won —
-    /// [`HedgeDiagnostics::response_region`]. Otherwise it is the region of the
+    /// [`HedgeDiagnostics::response_region`], unless the driver then re-sent the
+    /// request to correct its session token's partition scope or a partition map
+    /// refresh required to verify that scope failed. Otherwise it is the region of the
     /// final recorded attempt, which on a success path is by construction the
     /// attempt that produced the response.
     ///
@@ -236,6 +238,7 @@ impl CosmosResponse {
         let diagnostics = self.diagnostics_ref();
         match diagnostics
             .hedge_diagnostics()
+            .filter(|_| !diagnostics.hedge_superseded())
             .and_then(|hedge| hedge.response_region())
         {
             Some(region) => Some(region.clone()),

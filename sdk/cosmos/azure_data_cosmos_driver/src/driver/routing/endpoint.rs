@@ -132,6 +132,18 @@ pub(crate) struct LocationIndex {
 }
 
 impl LocationIndex {
+    /// Finds the endpoint that actually served a request in the current routing order.
+    pub(crate) fn for_endpoint(
+        endpoints: &[CosmosEndpoint],
+        endpoint: &CosmosEndpoint,
+        generation: u64,
+    ) -> Option<Self> {
+        endpoints
+            .iter()
+            .position(|candidate| candidate.url() == endpoint.url())
+            .map(|index| Self { index, generation })
+    }
+
     /// Creates an initial index at position 0.
     pub fn initial(generation: u64) -> Self {
         Self {

@@ -66,6 +66,14 @@ impl IntoPkRangeFetchOutcome for crate::error::Result<Option<PkRangeFetchResult>
 struct RoutingMapSnapshot {
     map: Arc<ContainerRoutingMap>,
     refresh_error: Option<crate::error::CosmosError>,
+    response_refresh_started: Option<Instant>,
+}
+
+impl RoutingMapSnapshot {
+    fn verified_after(&self, observed_at: Instant) -> bool {
+        self.response_refresh_started
+            .is_some_and(|start| start > observed_at)
+    }
 }
 
 impl From<ContainerRoutingMap> for RoutingMapSnapshot {
@@ -73,6 +81,7 @@ impl From<ContainerRoutingMap> for RoutingMapSnapshot {
         Self {
             map: Arc::new(map),
             refresh_error: None,
+            response_refresh_started: None,
         }
     }
 }
@@ -81,6 +90,11 @@ type CachedRoutingMap = crate::error::Result<RoutingMapSnapshot>;
 type RoutingMapLookup = crate::error::Result<Option<Arc<ContainerRoutingMap>>>;
 type RoutingMapRefresh = crate::error::Result<Option<RoutingMapSnapshot>>;
 type SharedFill = Shared<BoxFuture<'static, RoutingMapRefresh>>;
+
+enum ResponseRefresh {
+    AlreadyVerified,
+    Pending(SharedFill),
+}
 
 const RESPONSE_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 
@@ -228,14 +242,86 @@ impl PartitionKeyRangeCache {
         if unknown_ranges.is_empty() {
             return;
         }
+        self.register_response_refresh(container, observed, unknown_ranges, None, fetch_pk_ranges)
+            .await;
+    }
+
+    /// A skipped repair or a fill predating the response requires rechecking the published map.
+    pub(crate) async fn verify_response_range<F, Fut>(
+        &self,
+        container: &ContainerReference,
+        observed: &Arc<ContainerRoutingMap>,
+        unknown_ranges: &[String],
+        fetch_pk_ranges: F,
+        observed_at: Instant,
+        deadline: Option<Instant>,
+    ) -> RoutingMapLookup
+    where
+        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
+            + Send
+            + 'static,
+    {
+        let fill = match self
+            .register_response_refresh(
+                container,
+                observed,
+                unknown_ranges,
+                Some(observed_at),
+                fetch_pk_ranges,
+            )
+            .await
+        {
+            Some(ResponseRefresh::AlreadyVerified) => return Ok(Some(Arc::clone(observed))),
+            Some(ResponseRefresh::Pending(fill)) => fill,
+            None => return Ok(None),
+        };
+        let Some(snapshot) = Self::wait_for_fill(fill, deadline).await? else {
+            return Ok(None);
+        };
+        if let Some(error) = snapshot.refresh_error {
+            return Err(error);
+        }
+        if snapshot.verified_after(observed_at)
+            && self
+                .cached_routing_map(container)
+                .await?
+                .is_some_and(|map| Arc::ptr_eq(&map, &snapshot.map))
+        {
+            return Ok(Some(snapshot.map));
+        }
+        Ok(None)
+    }
+
+    async fn register_response_refresh<F, Fut>(
+        &self,
+        container: &ContainerReference,
+        observed: &Arc<ContainerRoutingMap>,
+        unknown_ranges: &[String],
+        verify_since: Option<Instant>,
+        fetch_pk_ranges: F,
+    ) -> Option<ResponseRefresh>
+    where
+        F: Fn(ContainerReference, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = crate::error::Result<Option<PkRangeFetchResult>>>
+            + Send
+            + 'static,
+    {
+        let mut waiter = None;
         self.cache
             .with_entry(container, |entry| {
                 let mut pending = self.pending_fills();
                 // Check under both locks: a cancelled refresh can leave only the retained map.
-                if !matches!(
-                    entry.try_get().as_deref(),
-                    Some(Ok(snapshot)) if Arc::ptr_eq(&snapshot.map, observed)
-                ) {
+                let cached = entry.try_get();
+                let Some(Ok(snapshot)) = cached.as_deref() else {
+                    return;
+                };
+                if !Arc::ptr_eq(&snapshot.map, observed) {
+                    return;
+                }
+                // A delayed waiter can resume after another waiter has completed the recheck.
+                if verify_since.is_some_and(|since| snapshot.verified_after(since)) {
+                    waiter = Some(ResponseRefresh::AlreadyVerified);
                     return;
                 }
                 if pending
@@ -244,12 +330,14 @@ impl PartitionKeyRangeCache {
                 {
                     pending.remove(container);
                 }
-                if response_refresh_is_cooled_down(
-                    &mut self.response_refresh_expirations(),
-                    container,
-                    unknown_ranges,
-                    Instant::now(),
-                ) {
+                if verify_since.is_none()
+                    && response_refresh_is_cooled_down(
+                        &mut self.response_refresh_expirations(),
+                        container,
+                        unknown_ranges,
+                        Instant::now(),
+                    )
+                {
                     return;
                 }
                 if let Some(fill) = pending.get(container).filter(|fill| {
@@ -259,6 +347,9 @@ impl PartitionKeyRangeCache {
                             .as_ref()
                             .is_none_or(|map| Weak::ptr_eq(map, &Arc::downgrade(observed)))
                 }) {
+                    if verify_since.is_some() {
+                        waiter = Some(ResponseRefresh::Pending(fill.result.clone()));
+                    }
                     if let Some(response_ranges) = &fill.response_ranges {
                         response_ranges
                             .lock()
@@ -281,9 +372,13 @@ impl PartitionKeyRangeCache {
                     previous,
                     Some(Arc::new(Mutex::new(unknown_ranges.to_vec()))),
                 );
+                if verify_since.is_some() {
+                    waiter = Some(ResponseRefresh::Pending(fill.result.clone()));
+                }
                 pending.insert(container.clone(), fill);
             })
             .await;
+        waiter
     }
 
     fn pending_fills(
@@ -372,6 +467,7 @@ impl PartitionKeyRangeCache {
                         return Ok(Some(RoutingMapSnapshot {
                             map: Arc::clone(&snapshot.map),
                             refresh_error: None,
+                            response_refresh_started: snapshot.response_refresh_started,
                         }));
                     }
                 }
@@ -860,7 +956,15 @@ impl PartitionKeyRangeCache {
                             .as_deref()
                             .and_then(|result| result.as_ref().ok())
                             .map(|snapshot| Arc::clone(&snapshot.map));
-                        fetch_and_build_routing_map_result(key.clone(), previous, fetch_pk_ranges)
+                        let started = observed.map(|_| Instant::now());
+                        let fetch = fetch_and_build_routing_map_result(key.clone(), previous, fetch_pk_ranges);
+                        async move {
+                            let mut snapshot = fetch.await?;
+                            if snapshot.refresh_error.is_none() {
+                                snapshot.response_refresh_started = started;
+                            }
+                            Ok(snapshot)
+                        }
                     },
                     |result| !matches!(result, Err(error) if is_caller_timeout(error)),
                 )
@@ -925,10 +1029,24 @@ impl PartitionKeyRangeCache {
         &self,
         container: &ContainerReference,
     ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
+        self.cached_map_for_response(container, None).await
+    }
+
+    pub(crate) async fn cached_map_for_response(
+        &self,
+        container: &ContainerReference,
+        observed: Option<&Arc<ContainerRoutingMap>>,
+    ) -> RoutingMapLookup {
         let Some(cached) = self.cache.get(container).await else {
             return Ok(None);
         };
         let snapshot = cached.as_ref().as_ref().map_err(Clone::clone)?;
+        // Dropping a failed continuation replaces the Arc without verifying the ranges.
+        if observed.is_some_and(|map| !Arc::ptr_eq(map, &snapshot.map)) {
+            if let Some(error) = &snapshot.refresh_error {
+                return Err(error.clone());
+            }
+        }
         // An empty fill can be visible briefly before lookup_inner evicts it.
         Ok((!snapshot.map.ranges().is_empty()).then(|| Arc::clone(&snapshot.map)))
     }
@@ -1088,10 +1206,15 @@ where
                         .unwrap_or_else(ContainerRoutingMap::empty),
                 ),
                 refresh_error,
+                response_refresh_started: None,
             });
         }
         return match (previous_routing_map, refresh_error) {
-            (Some(map), refresh_error) => Ok(RoutingMapSnapshot { map, refresh_error }),
+            (Some(map), refresh_error) => Ok(RoutingMapSnapshot {
+                map,
+                refresh_error,
+                response_refresh_started: None,
+            }),
             (None, Some(error)) => Err(error),
             (None, None) => Ok(ContainerRoutingMap::empty().into()),
         };
@@ -1148,6 +1271,7 @@ where
         return match refreshed {
             Ok(refreshed) if refreshed.map.ranges().is_empty() => Ok(RoutingMapSnapshot {
                 map: Arc::new(without_orphaned_continuation(&prev)),
+                response_refresh_started: None,
                 refresh_error: Some(
                     refreshed
                         .refresh_error
@@ -1158,6 +1282,7 @@ where
             Err(error) if is_caller_timeout(&error) => Err(error),
             Err(error) => Ok(RoutingMapSnapshot {
                 map: Arc::new(without_orphaned_continuation(&prev)),
+                response_refresh_started: None,
                 refresh_error: Some(error),
             }),
         };

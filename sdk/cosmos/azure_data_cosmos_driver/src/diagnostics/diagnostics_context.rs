@@ -1701,6 +1701,9 @@ pub(crate) struct DiagnosticsContextBuilder {
     /// `None` when hedging was not selected for this operation.
     hedge_diagnostics: Option<HedgeDiagnostics>,
 
+    /// Set once a session-scope correction is re-sent after the hedge race.
+    hedge_superseded: bool,
+
     /// Every hedge fan-out dispatched by this operation, in dispatch order.
     ///
     /// Recorded by the hedging orchestrator on the *parent* builder before the
@@ -1744,6 +1747,7 @@ impl DiagnosticsContextBuilder {
             #[cfg(feature = "fault_injection")]
             fault_injection_enabled: false,
             hedge_diagnostics: None,
+            hedge_superseded: false,
             hedge_fanouts: Vec::new(),
             hedge_journal: None,
             hedge_leg_id: 0,
@@ -1772,6 +1776,11 @@ impl DiagnosticsContextBuilder {
     /// Sets the hedging diagnostics for this operation.
     pub(crate) fn set_hedge_diagnostics(&mut self, diagnostics: HedgeDiagnostics) {
         self.hedge_diagnostics = Some(diagnostics);
+    }
+
+    /// Stops reporting the race winner as the serving region of a corrected request.
+    pub(crate) fn supersede_hedge_response(&mut self) {
+        self.hedge_superseded = true;
     }
 
     /// Records a cross-region hedge fan-out at the moment the race is dispatched.
@@ -1845,6 +1854,7 @@ impl DiagnosticsContextBuilder {
             #[cfg(feature = "fault_injection")]
             fault_injection_enabled: self.fault_injection_enabled,
             hedge_diagnostics: None,
+            hedge_superseded: false,
             // Fan-out records live on the parent builder only: a leg's own
             // builder is either merged back (winner) or dropped (loser), so
             // recording here would be lost exactly when it matters.
@@ -2300,6 +2310,7 @@ impl DiagnosticsContextBuilder {
             #[cfg(not(feature = "fault_injection"))]
             fault_injection_enabled: false,
             hedge_diagnostics: self.hedge_diagnostics,
+            hedge_superseded: self.hedge_superseded,
             compaction,
             topology_recovery: None,
             #[cfg(test)]
@@ -2459,6 +2470,9 @@ pub struct DiagnosticsContext {
     /// `None` in all other cases (no strategy resolved, strategy
     /// `Disabled`, eligibility check failed, etc.).
     hedge_diagnostics: Option<HedgeDiagnostics>,
+
+    /// Whether a request sent after the hedge race produced the response.
+    hedge_superseded: bool,
 
     /// Test-only override for system usage snapshot, bypassing the CPU monitor.
     #[cfg(test)]
@@ -2647,6 +2661,7 @@ impl DiagnosticsContext {
             patch_tracking_id: None,
             fault_injection_enabled: false,
             hedge_diagnostics: None,
+            hedge_superseded: false,
             #[cfg(test)]
             test_system_usage: None,
             compaction: None,
@@ -2773,6 +2788,31 @@ impl DiagnosticsContext {
     pub fn aggregate_sub_operations(sources: &[Arc<DiagnosticsContext>]) -> Option<Self> {
         let last = sources.last()?;
         let first = sources.iter().min_by_key(|source| source.started_at)?;
+        let duration = sources
+            .iter()
+            .map(|c| c.duration)
+            .fold(Duration::ZERO, |a, b| a.saturating_add(b));
+        Some(last.aggregate_with_identity(sources, first, duration))
+    }
+
+    /// Include nested attempts and charges without counting their elapsed time twice.
+    pub(crate) fn with_nested_operation(self, nested: Arc<Self>) -> Self {
+        // A nested failure that reached the service supplies the error response.
+        let nested_sent = nested.request_count() > 0;
+        let sources = [Arc::new(self), nested];
+        let outer = &sources[0];
+        let mut combined = outer.aggregate_with_identity(&sources, outer, outer.duration);
+        combined.hedge_diagnostics = outer.hedge_diagnostics.clone();
+        combined.hedge_superseded = outer.hedge_superseded || nested_sent;
+        combined
+    }
+
+    fn aggregate_with_identity(
+        &self,
+        sources: &[Arc<Self>],
+        first: &Self,
+        duration: Duration,
+    ) -> Self {
         // Carry each source's operation name down onto the requests it
         // contributed. The aggregate reports a single operation name (the
         // caller-facing one — `patch_item`), so without this the sub-op
@@ -2792,10 +2832,6 @@ impl DiagnosticsContext {
                 })
             })
             .collect();
-        let aggregated_duration = sources
-            .iter()
-            .map(|c| c.duration)
-            .fold(Duration::ZERO, |a, b| a.saturating_add(b));
         // Sum each source's exact total charge (which already accounts for any
         // per-sub-op compaction) rather than re-summing the possibly-compacted
         // concatenated records.
@@ -2807,7 +2843,7 @@ impl DiagnosticsContext {
         // summing the per-source counts keeps `request_count()` exact on the
         // aggregate instead of collapsing to the retained-record count.
         let original_request_count: usize = sources.iter().map(|c| c.request_count()).sum();
-        let cap = last.options.max_request_diagnostics();
+        let cap = self.options.max_request_diagnostics();
 
         // Re-bound the concatenated retained records so the aggregate artifact
         // stays within the cap regardless of how many sub-ops contributed, and
@@ -2932,12 +2968,21 @@ impl DiagnosticsContext {
         );
         let hedging_started = sources.iter().any(|c| c.hedging_started);
         let invalid_utf8_was_recovered = sources.iter().any(|c| c.invalid_utf8_was_recovered);
+        let hedge_source = sources
+            .iter()
+            .rev()
+            .find(|c| {
+                c.hedge_diagnostics
+                    .as_ref()
+                    .is_some_and(|hd| hd.alternate_region().is_some())
+            })
+            .or_else(|| sources.iter().rev().find(|c| c.hedge_diagnostics.is_some()));
 
-        Some(DiagnosticsContext {
-            activity_id: last.activity_id.clone(),
+        DiagnosticsContext {
+            activity_id: self.activity_id.clone(),
             started_at: first.started_at,
             start_time_utc: first.start_time_utc,
-            duration: aggregated_duration,
+            duration,
             requests: Arc::new(requests),
             total_request_charge,
             regions_contacted,
@@ -2946,13 +2991,13 @@ impl DiagnosticsContext {
             total_requested_regions,
             total_responded_regions,
             hedging_started,
-            status: last.status,
+            status: self.status,
             invalid_utf8_was_recovered,
-            options: Arc::clone(&last.options),
-            cpu_monitor: last.cpu_monitor.clone(),
-            machine_id: last.machine_id.clone(),
-            operation_name: last.operation_name.clone(),
-            patch_tracking_id: last.patch_tracking_id,
+            options: Arc::clone(&self.options),
+            cpu_monitor: self.cpu_monitor.clone(),
+            machine_id: self.machine_id.clone(),
+            operation_name: self.operation_name.clone(),
+            patch_tracking_id: self.patch_tracking_id,
             fault_injection_enabled: sources.iter().any(|c| c.fault_injection_enabled),
             // Propagate a representative hedge diagnostics so an aggregated
             // operation (e.g. PATCH, whose internal Read sub-op can itself
@@ -2966,20 +3011,8 @@ impl DiagnosticsContext {
             // sub-op. Limitation: only one representative survives, so if two
             // sub-ops both fanned out to different alternates, `requested_regions`
             // recovers only the representative one's dropped leg.
-            hedge_diagnostics: sources
-                .iter()
-                .rev()
-                .find_map(|c| {
-                    c.hedge_diagnostics
-                        .clone()
-                        .filter(|hd| hd.alternate_region().is_some())
-                })
-                .or_else(|| {
-                    sources
-                        .iter()
-                        .rev()
-                        .find_map(|c| c.hedge_diagnostics.clone())
-                }),
+            hedge_diagnostics: hedge_source.and_then(|c| c.hedge_diagnostics.clone()),
+            hedge_superseded: hedge_source.is_some_and(|c| c.hedge_superseded),
             compaction,
             topology_recovery: {
                 let total = sources
@@ -3000,10 +3033,10 @@ impl DiagnosticsContext {
                 })
             },
             #[cfg(test)]
-            test_system_usage: last.test_system_usage.clone(),
+            test_system_usage: self.test_system_usage.clone(),
             cached_json_detailed: OnceLock::new(),
             cached_json_summary: OnceLock::new(),
-        })
+        }
     }
 
     /// Returns the operation's activity ID.
@@ -3264,6 +3297,10 @@ impl DiagnosticsContext {
         self.hedge_diagnostics.as_ref()
     }
 
+    pub(crate) fn hedge_superseded(&self) -> bool {
+        self.hedge_superseded
+    }
+
     /// Returns the machine identifier, if available.
     ///
     /// On Azure VMs this is `"vmId_{vm-id}"` from IMDS; off Azure it is
@@ -3403,6 +3440,7 @@ impl DiagnosticsContext {
             patch_tracking_id: self.patch_tracking_id,
             fault_injection_enabled: self.fault_injection_enabled,
             hedge_diagnostics: self.hedge_diagnostics.clone(),
+            hedge_superseded: self.hedge_superseded,
             #[cfg(test)]
             test_system_usage: self.test_system_usage.clone(),
             compaction: self.compaction.clone(),
@@ -3739,6 +3777,7 @@ impl Clone for DiagnosticsContext {
             patch_tracking_id: self.patch_tracking_id,
             fault_injection_enabled: self.fault_injection_enabled,
             hedge_diagnostics: self.hedge_diagnostics.clone(),
+            hedge_superseded: self.hedge_superseded,
             compaction: self.compaction.clone(),
             topology_recovery: self.topology_recovery.clone(),
             #[cfg(test)]
@@ -3790,6 +3829,7 @@ impl PartialEq for DiagnosticsContext {
             && self.operation_name == other.operation_name
             && self.patch_tracking_id == other.patch_tracking_id
             && self.hedge_diagnostics == other.hedge_diagnostics
+            && self.hedge_superseded == other.hedge_superseded
             && self.compaction == other.compaction
             && self.topology_recovery == other.topology_recovery
     }
@@ -4074,6 +4114,7 @@ pub(crate) fn percentile_sorted(values: &[u64], p: u8) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::CosmosResponsePayload;
 
     fn make_options() -> Arc<DiagnosticsOptions> {
         Arc::new(DiagnosticsOptions::default())
@@ -4705,6 +4746,70 @@ mod tests {
             "the truncated summary must respect the size budget, was {} bytes",
             summary.len()
         );
+    }
+
+    #[test]
+    fn nested_metadata_does_not_replace_the_outer_identity_or_inflate_duration() {
+        let activity = ActivityId::new_uuid();
+        let mut outer = make_context_with(activity.clone(), |b| {
+            b.set_operation_name("read_item");
+            let read = b.start_test_request(
+                ExecutionContext::Initial,
+                Some(Region::WEST_US),
+                "https://test-west.documents.azure.com",
+            );
+            b.complete_request(read, StatusCode::Ok, None);
+            b.set_hedge_diagnostics(HedgeDiagnostics::primary_won_after_hedge(
+                hedge_config(),
+                Region::WEST_US,
+                Region::EAST_US,
+            ));
+        });
+        outer.duration = Duration::from_millis(510);
+        let serving_region = |diagnostics: DiagnosticsContext| {
+            crate::error::CosmosError::builder()
+                .with_status(CosmosStatus::new(StatusCode::BadRequest))
+                .with_response_parts(CosmosResponsePayload::new(
+                    Vec::new(),
+                    CosmosResponseHeaders::default(),
+                ))
+                .with_diagnostics(Arc::new(diagnostics))
+                .build()
+                .response()
+                .unwrap()
+                .serving_region()
+        };
+        for region in [Some(Region::EAST_US), None] {
+            let mut metadata = make_context_with(ActivityId::new_uuid(), |b| {
+                b.set_operation_name("read_ranges");
+                let request = b.start_test_request(
+                    ExecutionContext::Initial,
+                    region.clone(),
+                    "https://test.documents.azure.com",
+                );
+                b.complete_request(request, StatusCode::BadRequest, None);
+            });
+            metadata.duration = Duration::from_millis(500);
+            let metadata = Arc::new(metadata);
+            // Ordinary aggregation keeps reporting the race winner.
+            let aggregate = DiagnosticsContext::aggregate_sub_operations(&[
+                Arc::new(outer.clone()),
+                Arc::clone(&metadata),
+            ])
+            .unwrap();
+            assert_eq!(serving_region(aggregate), Some(Region::WEST_US));
+            let combined = outer.clone().with_nested_operation(metadata);
+            assert_eq!(combined.duration(), Duration::from_millis(510));
+            assert_eq!(combined.activity_id(), &activity);
+            assert_eq!(combined.operation_name(), Some("read_item"));
+            assert_eq!(combined.requests()[1].operation_name(), Some("read_ranges"));
+            assert_eq!(combined.hedge_diagnostics(), outer.hedge_diagnostics());
+            assert_eq!(serving_region(combined), region);
+        }
+        let unsent = outer
+            .clone()
+            .with_nested_operation(Arc::new(make_context_with(ActivityId::new_uuid(), |_| {})));
+        assert_eq!(serving_region(unsent), Some(Region::WEST_US));
     }
 
     #[test]
