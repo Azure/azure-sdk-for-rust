@@ -1830,18 +1830,27 @@ impl TestRunContext {
         db_client: &DatabaseClient,
         container_id: &str,
     ) -> azure_data_cosmos::Result<ContainerClient> {
+        Self::retry_container_metadata_read(container_id, || async {
+            let container_client = db_client.container_client(container_id, None).await?;
+            container_client.read(None).await?;
+            Ok(container_client)
+        })
+        .await
+    }
+
+    pub(crate) async fn retry_container_metadata_read<T, Fut>(
+        container_id: &str,
+        mut read: impl FnMut() -> Fut,
+    ) -> azure_data_cosmos::Result<T>
+    where
+        Fut: Future<Output = azure_data_cosmos::Result<T>>,
+    {
         const MAX_ATTEMPTS: u32 = 60;
         const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
         for attempt in 0..MAX_ATTEMPTS {
-            let error = match retry_setup_dns("test container readiness", || async {
-                let container_client = db_client.container_client(container_id, None).await?;
-                container_client.read(None).await?;
-                Ok(container_client)
-            })
-            .await
-            {
-                Ok(container_client) => return Ok(container_client),
+            let error = match retry_setup_dns("test container readiness", &mut read).await {
+                Ok(value) => return Ok(value),
                 Err(error) => error,
             };
 

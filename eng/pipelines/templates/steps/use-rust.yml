@@ -28,7 +28,7 @@ parameters:
     default: $(Build.SourcesDirectory)
   - name: ToolsDirectory
     type: string
-    # Optional flat tooling artifact containing Use-Rust.ps1, shared/, and config.toml.template.
+    # Optional flat tooling artifact containing Use-Rust.ps1, shared/, and config.template.toml.
     default: ''
   - name: ToolchainManifest
     type: string
@@ -64,13 +64,19 @@ steps:
 
       $configPath = ([System.IO.Path]::Combine($cargoHome, 'config.toml'))
       Copy-Item `
-        -LiteralPath '${{ coalesce(parameters.ToolsDirectory, format('{0}/eng/templates', parameters.SourcesDir)) }}/config.toml.template' `
+        -LiteralPath '${{ coalesce(parameters.ToolsDirectory, format('{0}/.cargo', parameters.SourcesDir)) }}/config.template.toml' `
         -Destination $configPath `
         -Force
 
       Write-Host "Wrote cargo config to $configPath"
       Get-Content $configPath
       Write-Host "##vso[task.setvariable variable=CargoConfigPath]$configPath"
+
+      # Environment variables take precedence over the repository's .cargo/config.toml. The
+      # `~force-auth` suffix makes cargo send credentials so the feed saves new crates and versions
+      # from crates.io; anonymous requests only see crates the feed has already saved.
+      $index = 'sparse+https://pkgs.dev.azure.com/azure-sdk/public/_packaging/azure-sdk-for-rust-public~force-auth/Cargo/index/'
+      Write-Host "##vso[task.setvariable variable=CARGO_REGISTRIES_AZURE_SDK_FOR_RUST_PUBLIC_INDEX]$index"
     displayName: Configure cargo to use the azure-sdk-for-rust feed
 
   # Workaround issue in public pipelines. Revert when root cause issue is fixed:

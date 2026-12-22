@@ -5,6 +5,7 @@
 
 # Load common ES scripts
 . "$PSScriptRoot\..\..\..\..\eng\common\scripts\common.ps1"
+. ([System.IO.Path]::Combine($PSScriptRoot, 'CosmosSpecConfig.ps1'))
 
 # Work around a temporary issue where Invoke-LoggedCommand, which calls us, needs LASTEXITCODE to be set
 $global:LASTEXITCODE = 0
@@ -479,6 +480,7 @@ if ($env:AZURE_COSMOS_EMULATOR_FLAVOR -in @('inmemory-v1', 'inmemory-v2')) {
 if ($env:AZURE_COSMOS_EMULATOR_FLAVOR -eq 'vnext') {
     . ([System.IO.Path]::Combine($PSScriptRoot, 'CosmosVNext.ps1'))
     Start-CosmosVNext -Gateway $env:AZURE_COSMOS_VNEXT_GATEWAY -Encoding $env:AZURE_COSMOS_VNEXT_ENCODING
+    Set-CosmosSpecEmulatorConfig -Backend emulator-vnext
     return
 }
 
@@ -577,8 +579,7 @@ if ($IsWindows) {
 
     # Set environment variables for the tests
     $env:AZURE_COSMOS_CONNECTION_STRING = "emulator"
-    # Tells Invoke-CosmosSpecTests.ps1 to run cosspec's emulator profile.
-    $env:AZURE_COSMOS_LEGACY_EMULATOR_READY = "1"
+    Set-CosmosSpecEmulatorConfig
     $env:RUSTFLAGS = "$($env:RUSTFLAGS) --cfg=test_category=`"emulator`" --cfg=cosmos_aad_supported"
     Write-Host "RUSTFLAGS set to: $env:RUSTFLAGS"
 
@@ -632,8 +633,7 @@ elseif (Get-Command "docker" -ErrorAction SilentlyContinue) {
 
     # Set environment variables for the tests
     $env:AZURE_COSMOS_CONNECTION_STRING = "emulator"
-    # Tells Invoke-CosmosSpecTests.ps1 to run cosspec's emulator profile.
-    $env:AZURE_COSMOS_LEGACY_EMULATOR_READY = "1"
+    Set-CosmosSpecEmulatorConfig
     $env:RUSTFLAGS = "$($env:RUSTFLAGS) --cfg=test_category=`"emulator`" --cfg=cosmos_aad_supported"
     Write-Host "RUSTFLAGS set to: $env:RUSTFLAGS"
 

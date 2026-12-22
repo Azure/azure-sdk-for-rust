@@ -28,6 +28,8 @@ pub mod partition_merge;
 pub mod partition_range_drain;
 pub mod query_comparison;
 pub mod read_many;
+#[path = "../framework/read_retry.rs"]
+mod read_retry;
 pub mod session_token;
 pub mod topology_parity;
 pub mod user_agent;

@@ -8,14 +8,14 @@ use super::{
     AppendBlobClientCreateResult, AppendBlobClientSealResult, ArchiveStatus,
     BlobClientAcquireLeaseResult, BlobClientBreakLeaseResult, BlobClientChangeLeaseResult,
     BlobClientCreateSnapshotResult, BlobClientDownloadInternalResult,
-    BlobClientGetAccountInfoResult, BlobClientGetPropertiesResult, BlobClientReleaseLeaseResult,
-    BlobClientRenewLeaseResult, BlobClientStartCopyFromUrlResult,
+    BlobClientGetAccountInfoResult, BlobClientGetLayoutResult, BlobClientGetPropertiesResult,
+    BlobClientReleaseLeaseResult, BlobClientRenewLeaseResult, BlobClientStartCopyFromUrlResult,
     BlobContainerClientAcquireLeaseResult, BlobContainerClientBreakLeaseResult,
     BlobContainerClientChangeLeaseResult, BlobContainerClientGetAccountInfoResult,
     BlobContainerClientGetPropertiesResult, BlobContainerClientListBlobsHierarchicalInternalResult,
     BlobContainerClientListBlobsInternalResult, BlobContainerClientReleaseLeaseResult,
-    BlobContainerClientRenewLeaseResult, BlobLayout, BlobServiceClientGetAccountInfoResult,
-    BlobType, BlockBlobClientCommitBlockListResult, BlockBlobClientStageBlockFromUrlResult,
+    BlobContainerClientRenewLeaseResult, BlobServiceClientGetAccountInfoResult, BlobType,
+    BlockBlobClientCommitBlockListResult, BlockBlobClientStageBlockFromUrlResult,
     BlockBlobClientStageBlockResult, BlockBlobClientUploadBlobFromUrlResult,
     BlockBlobClientUploadInternalResult, BlockList, CopyStatus, DownloadHint,
     ImmutabilityPolicyMode, LeaseDuration, LeaseState, LeaseStatus,
@@ -112,7 +112,7 @@ const SNAPSHOT: HeaderName = HeaderName::from_static("x-ms-snapshot");
 const TAG_COUNT: HeaderName = HeaderName::from_static("x-ms-tag-count");
 const VERSION_ID: HeaderName = HeaderName::from_static("x-ms-version-id");
 
-/// Provides access to typed response headers for `AppendBlobClient::append_block_from_url()`
+/// Provides access to typed response headers for [`AppendBlobClient::append_block_from_url()`](crate::generated::clients::AppendBlobClient::append_block_from_url())
 ///
 /// # Examples
 ///
@@ -199,7 +199,7 @@ impl AppendBlobClientAppendBlockFromUrlResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `AppendBlobClient::append_block()`
+/// Provides access to typed response headers for [`AppendBlobClient::append_block()`](crate::generated::clients::AppendBlobClient::append_block())
 ///
 /// # Examples
 ///
@@ -286,7 +286,7 @@ impl AppendBlobClientAppendBlockResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `AppendBlobClient::create()`
+/// Provides access to typed response headers for [`AppendBlobClient::create()`](crate::generated::clients::AppendBlobClient::create())
 ///
 /// # Examples
 ///
@@ -357,7 +357,7 @@ impl AppendBlobClientCreateResultHeaders for Response<AppendBlobClientCreateResu
     }
 }
 
-/// Provides access to typed response headers for `AppendBlobClient::seal()`
+/// Provides access to typed response headers for [`AppendBlobClient::seal()`](crate::generated::clients::AppendBlobClient::seal())
 ///
 /// # Examples
 ///
@@ -404,7 +404,7 @@ impl AppendBlobClientSealResultHeaders for Response<AppendBlobClientSealResult, 
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::acquire_lease()`
+/// Provides access to typed response headers for [`BlobClient::acquire_lease()`](crate::generated::clients::BlobClient::acquire_lease())
 ///
 /// # Examples
 ///
@@ -451,7 +451,7 @@ impl BlobClientAcquireLeaseResultHeaders for Response<BlobClientAcquireLeaseResu
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::break_lease()`
+/// Provides access to typed response headers for [`BlobClient::break_lease()`](crate::generated::clients::BlobClient::break_lease())
 ///
 /// # Examples
 ///
@@ -498,7 +498,7 @@ impl BlobClientBreakLeaseResultHeaders for Response<BlobClientBreakLeaseResult, 
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::change_lease()`
+/// Provides access to typed response headers for [`BlobClient::change_lease()`](crate::generated::clients::BlobClient::change_lease())
 ///
 /// # Examples
 ///
@@ -545,7 +545,7 @@ impl BlobClientChangeLeaseResultHeaders for Response<BlobClientChangeLeaseResult
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::create_snapshot()`
+/// Provides access to typed response headers for [`BlobClient::create_snapshot()`](crate::generated::clients::BlobClient::create_snapshot())
 ///
 /// # Examples
 ///
@@ -604,7 +604,7 @@ impl BlobClientCreateSnapshotResultHeaders for Response<BlobClientCreateSnapshot
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::download_internal()`
+/// Provides access to typed response headers for [`BlobClient::download_internal()`](crate::generated::clients::BlobClient::download_internal())
 ///
 /// # Examples
 ///
@@ -920,7 +920,7 @@ impl BlobClientDownloadInternalResultHeaders for AsyncResponse<BlobClientDownloa
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::get_account_info()`
+/// Provides access to typed response headers for [`BlobClient::get_account_info()`](crate::generated::clients::BlobClient::get_account_info())
 ///
 /// # Examples
 ///
@@ -965,7 +965,359 @@ impl BlobClientGetAccountInfoResultHeaders for Response<BlobClientGetAccountInfo
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::get_properties()`
+/// Provides access to typed response headers for [`BlobClient::get_layout()`](crate::generated::clients::BlobClient::get_layout())
+///
+/// # Examples
+///
+/// ```ignore
+/// use azure_core::{Result, http::StatusCode};
+/// use azure_storage_blob::models::{BlobClientGetLayoutResult, BlobClientGetLayoutResultHeaders};
+/// async fn example() -> Result<()> {
+///     let response: BlobClientGetLayoutResult = unimplemented!();
+///     // Access response headers
+///     if let Some(cache_control) = response.cache_control()? {
+///         println!("cache-control: {:?}", cache_control);
+///     }
+///     if let Some(content_disposition) = response.content_disposition()? {
+///         println!("content-disposition: {:?}", content_disposition);
+///     }
+///     if let Some(content_encoding) = response.content_encoding()? {
+///         println!("content-encoding: {:?}", content_encoding);
+///     }
+///     Ok(())
+/// }
+/// ```
+pub(crate) trait BlobClientGetLayoutResultHeaders: private::Sealed {
+    fn cache_control(&self) -> Result<Option<String>>;
+    fn content_disposition(&self) -> Result<Option<String>>;
+    fn content_encoding(&self) -> Result<Option<String>>;
+    fn content_language(&self) -> Result<Option<String>>;
+    fn content_length(&self) -> Result<Option<u64>>;
+    fn content_md5(&self) -> Result<Option<Vec<u8>>>;
+    fn etag(&self) -> Result<Option<Etag>>;
+    fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
+    fn access_tier(&self) -> Result<Option<String>>;
+    fn access_tier_change_time(&self) -> Result<Option<OffsetDateTime>>;
+    fn access_tier_inferred(&self) -> Result<Option<bool>>;
+    fn archive_status(&self) -> Result<Option<ArchiveStatus>>;
+    fn blob_committed_block_count(&self) -> Result<Option<i32>>;
+    fn blob_content_encoding(&self) -> Result<Option<String>>;
+    fn blob_content_length(&self) -> Result<Option<i64>>;
+    fn blob_content_md5(&self) -> Result<Option<Vec<u8>>>;
+    fn blob_content_type(&self) -> Result<Option<String>>;
+    fn blob_creation_time(&self) -> Result<Option<OffsetDateTime>>;
+    fn is_sealed(&self) -> Result<Option<bool>>;
+    fn blob_sequence_number(&self) -> Result<Option<i64>>;
+    fn blob_type(&self) -> Result<Option<BlobType>>;
+    fn copy_completion_time(&self) -> Result<Option<OffsetDateTime>>;
+    fn destination_snapshot(&self) -> Result<Option<String>>;
+    fn copy_id(&self) -> Result<Option<String>>;
+    fn copy_progress(&self) -> Result<Option<String>>;
+    fn copy_source(&self) -> Result<Option<String>>;
+    fn copy_status(&self) -> Result<Option<CopyStatus>>;
+    fn copy_status_description(&self) -> Result<Option<String>>;
+    fn creation_time(&self) -> Result<Option<OffsetDateTime>>;
+    fn encryption_key_sha256(&self) -> Result<Option<String>>;
+    fn encryption_scope(&self) -> Result<Option<String>>;
+    fn expires_on(&self) -> Result<Option<OffsetDateTime>>;
+    fn immutability_policy_mode(&self) -> Result<Option<ImmutabilityPolicyMode>>;
+    fn immutability_policy_expires_on(&self) -> Result<Option<OffsetDateTime>>;
+    fn is_incremental_copy(&self) -> Result<Option<bool>>;
+    fn is_current_version(&self) -> Result<Option<bool>>;
+    fn last_accessed(&self) -> Result<Option<OffsetDateTime>>;
+    fn duration(&self) -> Result<Option<LeaseDuration>>;
+    fn lease_state(&self) -> Result<Option<LeaseState>>;
+    fn lease_status(&self) -> Result<Option<LeaseStatus>>;
+    fn legal_hold(&self) -> Result<Option<bool>>;
+    fn metadata(&self) -> Result<HashMap<String, String>>;
+    fn object_replication_rules(&self) -> Result<HashMap<String, String>>;
+    fn object_replication_policy_id(&self) -> Result<Option<String>>;
+    fn rehydrate_priority(&self) -> Result<Option<RehydratePriority>>;
+    fn is_server_encrypted(&self) -> Result<Option<bool>>;
+    fn smart_access_tier(&self) -> Result<Option<String>>;
+    fn tag_count(&self) -> Result<Option<i64>>;
+    fn version_id(&self) -> Result<Option<String>>;
+}
+
+impl BlobClientGetLayoutResultHeaders for BlobClientGetLayoutResult {
+    /// The Cache-Control of the blob.
+    fn cache_control(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &CACHE_CONTROL)
+    }
+
+    /// The Content-Disposition of the blob.
+    fn content_disposition(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &CONTENT_DISPOSITION)
+    }
+
+    /// The Content-Encoding of the blob.
+    fn content_encoding(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &CONTENT_ENCODING)
+    }
+
+    /// The Content-Language of the blob.
+    fn content_language(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &CONTENT_LANGUAGE)
+    }
+
+    /// The number of bytes present in the response body.
+    fn content_length(&self) -> Result<Option<u64>> {
+        Headers::get_optional_as(self.headers(), &CONTENT_LENGTH)
+    }
+
+    /// The blob content MD5 hash. Only returned if the full blob is read.
+    fn content_md5(&self) -> Result<Option<Vec<u8>>> {
+        Headers::get_optional_with(self.headers(), &CONTENT_MD5, |h| base64::decode(h.as_str()))
+    }
+
+    /// An opaque identifier for the current state of the resource.
+    fn etag(&self) -> Result<Option<Etag>> {
+        Headers::get_optional_as(self.headers(), &ETAG)
+    }
+
+    /// The date-time that the resource was last modified.
+    fn last_modified(&self) -> Result<Option<OffsetDateTime>> {
+        Headers::get_optional_with(self.headers(), &LAST_MODIFIED, |h| {
+            parse_rfc7231(h.as_str())
+        })
+    }
+
+    /// The access tier of the blob.
+    fn access_tier(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &ACCESS_TIER)
+    }
+
+    /// The time the tier was changed on the blob. This is only returned if the tier on the blob was ever set.
+    fn access_tier_change_time(&self) -> Result<Option<OffsetDateTime>> {
+        Headers::get_optional_with(self.headers(), &ACCESS_TIER_CHANGE_TIME, |h| {
+            parse_rfc7231(h.as_str())
+        })
+    }
+
+    /// Included if the access tier is inferred.
+    fn access_tier_inferred(&self) -> Result<Option<bool>> {
+        Headers::get_optional_as(self.headers(), &ACCESS_TIER_INFERRED)
+    }
+
+    /// Included if the blob rehydrate operation is pending. Indicates the destination tier.
+    fn archive_status(&self) -> Result<Option<ArchiveStatus>> {
+        Headers::get_optional_as(self.headers(), &ARCHIVE_STATUS)
+    }
+
+    /// The number of committed blocks present in the blob.
+    fn blob_committed_block_count(&self) -> Result<Option<i32>> {
+        Headers::get_optional_as(self.headers(), &BLOB_COMMITTED_BLOCK_COUNT)
+    }
+
+    /// The Content-Encoding of the blob.
+    fn blob_content_encoding(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &BLOB_CONTENT_ENCODING)
+    }
+
+    /// The size of the blob in bytes.
+    fn blob_content_length(&self) -> Result<Option<i64>> {
+        Headers::get_optional_as(self.headers(), &BLOB_CONTENT_LENGTH)
+    }
+
+    /// MD5 hash of the full blob content only returned for ranged reads. This is the hash of the complete blob, not just the
+    /// requested range.
+    fn blob_content_md5(&self) -> Result<Option<Vec<u8>>> {
+        Headers::get_optional_with(self.headers(), &BLOB_CONTENT_MD5, |h| {
+            base64::decode(h.as_str())
+        })
+    }
+
+    /// The Content-Type of the blob.
+    fn blob_content_type(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &BLOB_CONTENT_TYPE)
+    }
+
+    /// The date-time the blob was created.
+    fn blob_creation_time(&self) -> Result<Option<OffsetDateTime>> {
+        Headers::get_optional_with(self.headers(), &BLOB_CREATION_TIME, |h| {
+            parse_rfc7231(h.as_str())
+        })
+    }
+
+    /// Whether the blob is sealed.
+    fn is_sealed(&self) -> Result<Option<bool>> {
+        Headers::get_optional_as(self.headers(), &BLOB_SEALED)
+    }
+
+    /// The current sequence number for a page blob.
+    fn blob_sequence_number(&self) -> Result<Option<i64>> {
+        Headers::get_optional_as(self.headers(), &BLOB_SEQUENCE_NUMBER)
+    }
+
+    /// The type of the blob.
+    fn blob_type(&self) -> Result<Option<BlobType>> {
+        Headers::get_optional_as(self.headers(), &BLOB_TYPE)
+    }
+
+    /// If this blob was the destination of a copy, specifies the completion time of the last attempted copy operation.
+    fn copy_completion_time(&self) -> Result<Option<OffsetDateTime>> {
+        Headers::get_optional_with(self.headers(), &COPY_COMPLETION_TIME, |h| {
+            parse_rfc7231(h.as_str())
+        })
+    }
+
+    /// Included if the blob is incremental copy blob or incremental copy snapshot, if x-ms-copy-status is success.
+    fn destination_snapshot(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &COPY_DESTINATION_SNAPSHOT)
+    }
+
+    /// Identifier for this copy operation.
+    fn copy_id(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &COPY_ID)
+    }
+
+    /// If this blob was the destination of a copy, specifies the number of bytes copied and the total bytes in the source.
+    fn copy_progress(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &COPY_PROGRESS)
+    }
+
+    /// If this blob was the destination of a copy, specifies the source URL.
+    fn copy_source(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &COPY_SOURCE)
+    }
+
+    /// Status of the copy operation.
+    fn copy_status(&self) -> Result<Option<CopyStatus>> {
+        Headers::get_optional_as(self.headers(), &COPY_STATUS)
+    }
+
+    /// If this blob was the destination of a copy, specifies the cause of the copy operation failure.
+    fn copy_status_description(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &COPY_STATUS_DESCRIPTION)
+    }
+
+    /// The date-time the blob was created.
+    fn creation_time(&self) -> Result<Option<OffsetDateTime>> {
+        Headers::get_optional_with(self.headers(), &CREATION_TIME, |h| {
+            parse_rfc7231(h.as_str())
+        })
+    }
+
+    /// The SHA-256 hash of the provided encryption key.
+    fn encryption_key_sha256(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &ENCRYPTION_KEY_SHA256)
+    }
+
+    /// Specifies the encryption scope used to encrypt the data.
+    fn encryption_scope(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &ENCRYPTION_SCOPE)
+    }
+
+    /// The date-time this blob will expire.
+    fn expires_on(&self) -> Result<Option<OffsetDateTime>> {
+        Headers::get_optional_with(self.headers(), &EXPIRY_TIME, |h| parse_rfc7231(h.as_str()))
+    }
+
+    /// Indicates the immutability policy mode of the blob.
+    fn immutability_policy_mode(&self) -> Result<Option<ImmutabilityPolicyMode>> {
+        Headers::get_optional_as(self.headers(), &IMMUTABILITY_POLICY_MODE)
+    }
+
+    /// The date-time that indicates the time at which the blob immutability policy will expire.
+    fn immutability_policy_expires_on(&self) -> Result<Option<OffsetDateTime>> {
+        Headers::get_optional_with(self.headers(), &IMMUTABILITY_POLICY_UNTIL_DATE, |h| {
+            parse_rfc7231(h.as_str())
+        })
+    }
+
+    /// Included if the blob is incremental copy blob.
+    fn is_incremental_copy(&self) -> Result<Option<bool>> {
+        Headers::get_optional_as(self.headers(), &INCREMENTAL_COPY)
+    }
+
+    /// Indicates whether this is the current version of the blob.
+    fn is_current_version(&self) -> Result<Option<bool>> {
+        Headers::get_optional_as(self.headers(), &IS_CURRENT_VERSION)
+    }
+
+    /// The date-time value that indicates the time at which the blob was last read or written.
+    fn last_accessed(&self) -> Result<Option<OffsetDateTime>> {
+        Headers::get_optional_with(self.headers(), &LAST_ACCESS_TIME, |h| {
+            parse_rfc7231(h.as_str())
+        })
+    }
+
+    /// Specifies the duration of the lease.
+    fn duration(&self) -> Result<Option<LeaseDuration>> {
+        Headers::get_optional_as(self.headers(), &LEASE_DURATION)
+    }
+
+    /// The lease state of the blob.
+    fn lease_state(&self) -> Result<Option<LeaseState>> {
+        Headers::get_optional_as(self.headers(), &LEASE_STATE)
+    }
+
+    /// The lease status of the blob.
+    fn lease_status(&self) -> Result<Option<LeaseStatus>> {
+        Headers::get_optional_as(self.headers(), &LEASE_STATUS)
+    }
+
+    /// Indicates whether the blob has a legal hold.
+    fn legal_hold(&self) -> Result<Option<bool>> {
+        Headers::get_optional_as(self.headers(), &LEGAL_HOLD)
+    }
+
+    /// The metadata headers.
+    fn metadata(&self) -> Result<HashMap<String, String>> {
+        let mut values = HashMap::new();
+        for h in self.headers().iter() {
+            let name = h.0.as_str();
+            if name.len() > META.len() && name.starts_with(META) {
+                values.insert(name[META.len()..].to_owned(), h.1.as_str().to_owned());
+            }
+        }
+        Ok(values)
+    }
+
+    /// The object replication status headers.
+    fn object_replication_rules(&self) -> Result<HashMap<String, String>> {
+        let mut values = HashMap::new();
+        for h in self.headers().iter() {
+            let name = h.0.as_str();
+            if name.len() > OR.len() && name.starts_with(OR) {
+                values.insert(name[OR.len()..].to_owned(), h.1.as_str().to_owned());
+            }
+        }
+        Ok(values)
+    }
+
+    /// The object replication policy ID.
+    fn object_replication_policy_id(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &OR_POLICY_ID)
+    }
+
+    /// The priority of the rehydration operation.
+    fn rehydrate_priority(&self) -> Result<Option<RehydratePriority>> {
+        Headers::get_optional_as(self.headers(), &REHYDRATE_PRIORITY)
+    }
+
+    /// Indicates whether the contents of the request are successfully encrypted.
+    fn is_server_encrypted(&self) -> Result<Option<bool>> {
+        Headers::get_optional_as(self.headers(), &SERVER_ENCRYPTED)
+    }
+
+    /// The underlying tier of a smart tier blob. Only returned if the blob is in Smart tier.
+    fn smart_access_tier(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &SMART_ACCESS_TIER)
+    }
+
+    /// The number of tags associated with the blob.
+    fn tag_count(&self) -> Result<Option<i64>> {
+        Headers::get_optional_as(self.headers(), &TAG_COUNT)
+    }
+
+    /// The version ID of the blob.
+    fn version_id(&self) -> Result<Option<String>> {
+        Headers::get_optional_as(self.headers(), &VERSION_ID)
+    }
+}
+
+/// Provides access to typed response headers for [`BlobClient::get_properties()`](crate::generated::clients::BlobClient::get_properties())
 ///
 /// # Examples
 ///
@@ -1288,7 +1640,7 @@ impl BlobClientGetPropertiesResultHeaders for Response<BlobClientGetPropertiesRe
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::release_lease()`
+/// Provides access to typed response headers for [`BlobClient::release_lease()`](crate::generated::clients::BlobClient::release_lease())
 ///
 /// # Examples
 ///
@@ -1326,7 +1678,7 @@ impl BlobClientReleaseLeaseResultHeaders for Response<BlobClientReleaseLeaseResu
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::renew_lease()`
+/// Provides access to typed response headers for [`BlobClient::renew_lease()`](crate::generated::clients::BlobClient::renew_lease())
 ///
 /// # Examples
 ///
@@ -1373,7 +1725,7 @@ impl BlobClientRenewLeaseResultHeaders for Response<BlobClientRenewLeaseResult, 
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::start_copy_from_url()`
+/// Provides access to typed response headers for [`BlobClient::start_copy_from_url()`](crate::generated::clients::BlobClient::start_copy_from_url())
 ///
 /// # Examples
 ///
@@ -1434,7 +1786,7 @@ impl BlobClientStartCopyFromUrlResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::acquire_lease()`
+/// Provides access to typed response headers for [`BlobContainerClient::acquire_lease()`](crate::generated::clients::BlobContainerClient::acquire_lease())
 ///
 /// # Examples
 ///
@@ -1483,7 +1835,7 @@ impl BlobContainerClientAcquireLeaseResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::break_lease()`
+/// Provides access to typed response headers for [`BlobContainerClient::break_lease()`](crate::generated::clients::BlobContainerClient::break_lease())
 ///
 /// # Examples
 ///
@@ -1532,7 +1884,7 @@ impl BlobContainerClientBreakLeaseResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::change_lease()`
+/// Provides access to typed response headers for [`BlobContainerClient::change_lease()`](crate::generated::clients::BlobContainerClient::change_lease())
 ///
 /// # Examples
 ///
@@ -1581,7 +1933,7 @@ impl BlobContainerClientChangeLeaseResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::get_account_info()`
+/// Provides access to typed response headers for [`BlobContainerClient::get_account_info()`](crate::generated::clients::BlobContainerClient::get_account_info())
 ///
 /// # Examples
 ///
@@ -1628,7 +1980,7 @@ impl BlobContainerClientGetAccountInfoResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::get_properties()`
+/// Provides access to typed response headers for [`BlobContainerClient::get_properties()`](crate::generated::clients::BlobContainerClient::get_properties())
 ///
 /// # Examples
 ///
@@ -1738,7 +2090,7 @@ impl BlobContainerClientGetPropertiesResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::list_blobs_hierarchical_internal()`
+/// Provides access to typed response headers for [`BlobContainerClient::list_blobs_hierarchical_internal()`](crate::generated::clients::BlobContainerClient::list_blobs_hierarchical_internal())
 ///
 /// # Examples
 ///
@@ -1769,7 +2121,7 @@ impl BlobContainerClientListBlobsHierarchicalInternalResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::list_blobs_internal()`
+/// Provides access to typed response headers for [`BlobContainerClient::list_blobs_internal()`](crate::generated::clients::BlobContainerClient::list_blobs_internal())
 ///
 /// # Examples
 ///
@@ -1798,7 +2150,7 @@ impl BlobContainerClientListBlobsInternalResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::release_lease()`
+/// Provides access to typed response headers for [`BlobContainerClient::release_lease()`](crate::generated::clients::BlobContainerClient::release_lease())
 ///
 /// # Examples
 ///
@@ -1838,7 +2190,7 @@ impl BlobContainerClientReleaseLeaseResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::renew_lease()`
+/// Provides access to typed response headers for [`BlobContainerClient::renew_lease()`](crate::generated::clients::BlobContainerClient::renew_lease())
 ///
 /// # Examples
 ///
@@ -1887,359 +2239,7 @@ impl BlobContainerClientRenewLeaseResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlobClient::get_layout()`
-///
-/// # Examples
-///
-/// ```ignore
-/// use azure_core::{Result, http::{Response, XmlFormat}};
-/// use azure_storage_blob::models::{BlobLayout, BlobLayoutHeaders};
-/// async fn example() -> Result<()> {
-///     let response: Response<BlobLayout, XmlFormat> = unimplemented!();
-///     // Access response headers
-///     if let Some(cache_control) = response.cache_control()? {
-///         println!("cache-control: {:?}", cache_control);
-///     }
-///     if let Some(content_disposition) = response.content_disposition()? {
-///         println!("content-disposition: {:?}", content_disposition);
-///     }
-///     if let Some(content_encoding) = response.content_encoding()? {
-///         println!("content-encoding: {:?}", content_encoding);
-///     }
-///     Ok(())
-/// }
-/// ```
-pub(crate) trait BlobLayoutHeaders: private::Sealed {
-    fn cache_control(&self) -> Result<Option<String>>;
-    fn content_disposition(&self) -> Result<Option<String>>;
-    fn content_encoding(&self) -> Result<Option<String>>;
-    fn content_language(&self) -> Result<Option<String>>;
-    fn content_length(&self) -> Result<Option<u64>>;
-    fn content_md5(&self) -> Result<Option<Vec<u8>>>;
-    fn etag(&self) -> Result<Option<Etag>>;
-    fn last_modified(&self) -> Result<Option<OffsetDateTime>>;
-    fn access_tier(&self) -> Result<Option<String>>;
-    fn access_tier_change_time(&self) -> Result<Option<OffsetDateTime>>;
-    fn access_tier_inferred(&self) -> Result<Option<bool>>;
-    fn archive_status(&self) -> Result<Option<ArchiveStatus>>;
-    fn blob_committed_block_count(&self) -> Result<Option<i32>>;
-    fn blob_content_encoding(&self) -> Result<Option<String>>;
-    fn blob_content_length(&self) -> Result<Option<i64>>;
-    fn blob_content_md5(&self) -> Result<Option<Vec<u8>>>;
-    fn blob_content_type(&self) -> Result<Option<String>>;
-    fn blob_creation_time(&self) -> Result<Option<OffsetDateTime>>;
-    fn is_sealed(&self) -> Result<Option<bool>>;
-    fn blob_sequence_number(&self) -> Result<Option<i64>>;
-    fn blob_type(&self) -> Result<Option<BlobType>>;
-    fn copy_completion_time(&self) -> Result<Option<OffsetDateTime>>;
-    fn destination_snapshot(&self) -> Result<Option<String>>;
-    fn copy_id(&self) -> Result<Option<String>>;
-    fn copy_progress(&self) -> Result<Option<String>>;
-    fn copy_source(&self) -> Result<Option<String>>;
-    fn copy_status(&self) -> Result<Option<CopyStatus>>;
-    fn copy_status_description(&self) -> Result<Option<String>>;
-    fn creation_time(&self) -> Result<Option<OffsetDateTime>>;
-    fn encryption_key_sha256(&self) -> Result<Option<String>>;
-    fn encryption_scope(&self) -> Result<Option<String>>;
-    fn expires_on(&self) -> Result<Option<OffsetDateTime>>;
-    fn immutability_policy_mode(&self) -> Result<Option<ImmutabilityPolicyMode>>;
-    fn immutability_policy_expires_on(&self) -> Result<Option<OffsetDateTime>>;
-    fn is_incremental_copy(&self) -> Result<Option<bool>>;
-    fn is_current_version(&self) -> Result<Option<bool>>;
-    fn last_accessed(&self) -> Result<Option<OffsetDateTime>>;
-    fn duration(&self) -> Result<Option<LeaseDuration>>;
-    fn lease_state(&self) -> Result<Option<LeaseState>>;
-    fn lease_status(&self) -> Result<Option<LeaseStatus>>;
-    fn legal_hold(&self) -> Result<Option<bool>>;
-    fn metadata(&self) -> Result<HashMap<String, String>>;
-    fn object_replication_rules(&self) -> Result<HashMap<String, String>>;
-    fn object_replication_policy_id(&self) -> Result<Option<String>>;
-    fn rehydrate_priority(&self) -> Result<Option<RehydratePriority>>;
-    fn is_server_encrypted(&self) -> Result<Option<bool>>;
-    fn smart_access_tier(&self) -> Result<Option<String>>;
-    fn tag_count(&self) -> Result<Option<i64>>;
-    fn version_id(&self) -> Result<Option<String>>;
-}
-
-impl BlobLayoutHeaders for Response<BlobLayout, XmlFormat> {
-    /// The Cache-Control of the blob.
-    fn cache_control(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &CACHE_CONTROL)
-    }
-
-    /// The Content-Disposition of the blob.
-    fn content_disposition(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &CONTENT_DISPOSITION)
-    }
-
-    /// The Content-Encoding of the blob.
-    fn content_encoding(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &CONTENT_ENCODING)
-    }
-
-    /// The Content-Language of the blob.
-    fn content_language(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &CONTENT_LANGUAGE)
-    }
-
-    /// The number of bytes present in the response body.
-    fn content_length(&self) -> Result<Option<u64>> {
-        Headers::get_optional_as(self.headers(), &CONTENT_LENGTH)
-    }
-
-    /// The blob content MD5 hash. Only returned if the full blob is read.
-    fn content_md5(&self) -> Result<Option<Vec<u8>>> {
-        Headers::get_optional_with(self.headers(), &CONTENT_MD5, |h| base64::decode(h.as_str()))
-    }
-
-    /// An opaque identifier for the current state of the resource.
-    fn etag(&self) -> Result<Option<Etag>> {
-        Headers::get_optional_as(self.headers(), &ETAG)
-    }
-
-    /// The date-time that the resource was last modified.
-    fn last_modified(&self) -> Result<Option<OffsetDateTime>> {
-        Headers::get_optional_with(self.headers(), &LAST_MODIFIED, |h| {
-            parse_rfc7231(h.as_str())
-        })
-    }
-
-    /// The access tier of the blob.
-    fn access_tier(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &ACCESS_TIER)
-    }
-
-    /// The time the tier was changed on the blob. This is only returned if the tier on the blob was ever set.
-    fn access_tier_change_time(&self) -> Result<Option<OffsetDateTime>> {
-        Headers::get_optional_with(self.headers(), &ACCESS_TIER_CHANGE_TIME, |h| {
-            parse_rfc7231(h.as_str())
-        })
-    }
-
-    /// Included if the access tier is inferred.
-    fn access_tier_inferred(&self) -> Result<Option<bool>> {
-        Headers::get_optional_as(self.headers(), &ACCESS_TIER_INFERRED)
-    }
-
-    /// Included if the blob rehydrate operation is pending. Indicates the destination tier.
-    fn archive_status(&self) -> Result<Option<ArchiveStatus>> {
-        Headers::get_optional_as(self.headers(), &ARCHIVE_STATUS)
-    }
-
-    /// The number of committed blocks present in the blob.
-    fn blob_committed_block_count(&self) -> Result<Option<i32>> {
-        Headers::get_optional_as(self.headers(), &BLOB_COMMITTED_BLOCK_COUNT)
-    }
-
-    /// The Content-Encoding of the blob.
-    fn blob_content_encoding(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &BLOB_CONTENT_ENCODING)
-    }
-
-    /// The size of the blob in bytes.
-    fn blob_content_length(&self) -> Result<Option<i64>> {
-        Headers::get_optional_as(self.headers(), &BLOB_CONTENT_LENGTH)
-    }
-
-    /// MD5 hash of the full blob content only returned for ranged reads. This is the hash of the complete blob, not just the
-    /// requested range.
-    fn blob_content_md5(&self) -> Result<Option<Vec<u8>>> {
-        Headers::get_optional_with(self.headers(), &BLOB_CONTENT_MD5, |h| {
-            base64::decode(h.as_str())
-        })
-    }
-
-    /// The Content-Type of the blob.
-    fn blob_content_type(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &BLOB_CONTENT_TYPE)
-    }
-
-    /// The date-time the blob was created.
-    fn blob_creation_time(&self) -> Result<Option<OffsetDateTime>> {
-        Headers::get_optional_with(self.headers(), &BLOB_CREATION_TIME, |h| {
-            parse_rfc7231(h.as_str())
-        })
-    }
-
-    /// Whether the blob is sealed.
-    fn is_sealed(&self) -> Result<Option<bool>> {
-        Headers::get_optional_as(self.headers(), &BLOB_SEALED)
-    }
-
-    /// The current sequence number for a page blob.
-    fn blob_sequence_number(&self) -> Result<Option<i64>> {
-        Headers::get_optional_as(self.headers(), &BLOB_SEQUENCE_NUMBER)
-    }
-
-    /// The type of the blob.
-    fn blob_type(&self) -> Result<Option<BlobType>> {
-        Headers::get_optional_as(self.headers(), &BLOB_TYPE)
-    }
-
-    /// If this blob was the destination of a copy, specifies the completion time of the last attempted copy operation.
-    fn copy_completion_time(&self) -> Result<Option<OffsetDateTime>> {
-        Headers::get_optional_with(self.headers(), &COPY_COMPLETION_TIME, |h| {
-            parse_rfc7231(h.as_str())
-        })
-    }
-
-    /// Included if the blob is incremental copy blob or incremental copy snapshot, if x-ms-copy-status is success.
-    fn destination_snapshot(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &COPY_DESTINATION_SNAPSHOT)
-    }
-
-    /// Identifier for this copy operation.
-    fn copy_id(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &COPY_ID)
-    }
-
-    /// If this blob was the destination of a copy, specifies the number of bytes copied and the total bytes in the source.
-    fn copy_progress(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &COPY_PROGRESS)
-    }
-
-    /// If this blob was the destination of a copy, specifies the source URL.
-    fn copy_source(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &COPY_SOURCE)
-    }
-
-    /// Status of the copy operation.
-    fn copy_status(&self) -> Result<Option<CopyStatus>> {
-        Headers::get_optional_as(self.headers(), &COPY_STATUS)
-    }
-
-    /// If this blob was the destination of a copy, specifies the cause of the copy operation failure.
-    fn copy_status_description(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &COPY_STATUS_DESCRIPTION)
-    }
-
-    /// The date-time the blob was created.
-    fn creation_time(&self) -> Result<Option<OffsetDateTime>> {
-        Headers::get_optional_with(self.headers(), &CREATION_TIME, |h| {
-            parse_rfc7231(h.as_str())
-        })
-    }
-
-    /// The SHA-256 hash of the provided encryption key.
-    fn encryption_key_sha256(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &ENCRYPTION_KEY_SHA256)
-    }
-
-    /// Specifies the encryption scope used to encrypt the data.
-    fn encryption_scope(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &ENCRYPTION_SCOPE)
-    }
-
-    /// The date-time this blob will expire.
-    fn expires_on(&self) -> Result<Option<OffsetDateTime>> {
-        Headers::get_optional_with(self.headers(), &EXPIRY_TIME, |h| parse_rfc7231(h.as_str()))
-    }
-
-    /// Indicates the immutability policy mode of the blob.
-    fn immutability_policy_mode(&self) -> Result<Option<ImmutabilityPolicyMode>> {
-        Headers::get_optional_as(self.headers(), &IMMUTABILITY_POLICY_MODE)
-    }
-
-    /// The date-time that indicates the time at which the blob immutability policy will expire.
-    fn immutability_policy_expires_on(&self) -> Result<Option<OffsetDateTime>> {
-        Headers::get_optional_with(self.headers(), &IMMUTABILITY_POLICY_UNTIL_DATE, |h| {
-            parse_rfc7231(h.as_str())
-        })
-    }
-
-    /// Included if the blob is incremental copy blob.
-    fn is_incremental_copy(&self) -> Result<Option<bool>> {
-        Headers::get_optional_as(self.headers(), &INCREMENTAL_COPY)
-    }
-
-    /// Indicates whether this is the current version of the blob.
-    fn is_current_version(&self) -> Result<Option<bool>> {
-        Headers::get_optional_as(self.headers(), &IS_CURRENT_VERSION)
-    }
-
-    /// The date-time value that indicates the time at which the blob was last read or written.
-    fn last_accessed(&self) -> Result<Option<OffsetDateTime>> {
-        Headers::get_optional_with(self.headers(), &LAST_ACCESS_TIME, |h| {
-            parse_rfc7231(h.as_str())
-        })
-    }
-
-    /// Specifies the duration of the lease.
-    fn duration(&self) -> Result<Option<LeaseDuration>> {
-        Headers::get_optional_as(self.headers(), &LEASE_DURATION)
-    }
-
-    /// The lease state of the blob.
-    fn lease_state(&self) -> Result<Option<LeaseState>> {
-        Headers::get_optional_as(self.headers(), &LEASE_STATE)
-    }
-
-    /// The lease status of the blob.
-    fn lease_status(&self) -> Result<Option<LeaseStatus>> {
-        Headers::get_optional_as(self.headers(), &LEASE_STATUS)
-    }
-
-    /// Indicates whether the blob has a legal hold.
-    fn legal_hold(&self) -> Result<Option<bool>> {
-        Headers::get_optional_as(self.headers(), &LEGAL_HOLD)
-    }
-
-    /// The metadata headers.
-    fn metadata(&self) -> Result<HashMap<String, String>> {
-        let mut values = HashMap::new();
-        for h in self.headers().iter() {
-            let name = h.0.as_str();
-            if name.len() > META.len() && name.starts_with(META) {
-                values.insert(name[META.len()..].to_owned(), h.1.as_str().to_owned());
-            }
-        }
-        Ok(values)
-    }
-
-    /// The object replication status headers.
-    fn object_replication_rules(&self) -> Result<HashMap<String, String>> {
-        let mut values = HashMap::new();
-        for h in self.headers().iter() {
-            let name = h.0.as_str();
-            if name.len() > OR.len() && name.starts_with(OR) {
-                values.insert(name[OR.len()..].to_owned(), h.1.as_str().to_owned());
-            }
-        }
-        Ok(values)
-    }
-
-    /// The object replication policy ID.
-    fn object_replication_policy_id(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &OR_POLICY_ID)
-    }
-
-    /// The priority of the rehydration operation.
-    fn rehydrate_priority(&self) -> Result<Option<RehydratePriority>> {
-        Headers::get_optional_as(self.headers(), &REHYDRATE_PRIORITY)
-    }
-
-    /// Indicates whether the contents of the request are successfully encrypted.
-    fn is_server_encrypted(&self) -> Result<Option<bool>> {
-        Headers::get_optional_as(self.headers(), &SERVER_ENCRYPTED)
-    }
-
-    /// The underlying tier of a smart tier blob. Only returned if the blob is in Smart tier.
-    fn smart_access_tier(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &SMART_ACCESS_TIER)
-    }
-
-    /// The number of tags associated with the blob.
-    fn tag_count(&self) -> Result<Option<i64>> {
-        Headers::get_optional_as(self.headers(), &TAG_COUNT)
-    }
-
-    /// The version ID of the blob.
-    fn version_id(&self) -> Result<Option<String>> {
-        Headers::get_optional_as(self.headers(), &VERSION_ID)
-    }
-}
-
-/// Provides access to typed response headers for `BlobServiceClient::get_account_info()`
+/// Provides access to typed response headers for [`BlobServiceClient::get_account_info()`](crate::generated::clients::BlobServiceClient::get_account_info())
 ///
 /// # Examples
 ///
@@ -2286,7 +2286,7 @@ impl BlobServiceClientGetAccountInfoResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlockBlobClient::commit_block_list()`
+/// Provides access to typed response headers for [`BlockBlobClient::commit_block_list()`](crate::generated::clients::BlockBlobClient::commit_block_list())
 ///
 /// # Examples
 ///
@@ -2367,7 +2367,7 @@ impl BlockBlobClientCommitBlockListResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlockBlobClient::stage_block_from_url()`
+/// Provides access to typed response headers for [`BlockBlobClient::stage_block_from_url()`](crate::generated::clients::BlockBlobClient::stage_block_from_url())
 ///
 /// # Examples
 ///
@@ -2428,7 +2428,7 @@ impl BlockBlobClientStageBlockFromUrlResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlockBlobClient::stage_block()`
+/// Provides access to typed response headers for [`BlockBlobClient::stage_block()`](crate::generated::clients::BlockBlobClient::stage_block())
 ///
 /// # Examples
 ///
@@ -2489,7 +2489,7 @@ impl BlockBlobClientStageBlockResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlockBlobClient::upload_blob_from_url()`
+/// Provides access to typed response headers for [`BlockBlobClient::upload_blob_from_url()`](crate::generated::clients::BlockBlobClient::upload_blob_from_url())
 ///
 /// # Examples
 ///
@@ -2570,7 +2570,7 @@ impl BlockBlobClientUploadBlobFromUrlResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlockBlobClient::upload_internal()`
+/// Provides access to typed response headers for [`BlockBlobClient::upload_internal()`](crate::generated::clients::BlockBlobClient::upload_internal())
 ///
 /// # Examples
 ///
@@ -2651,7 +2651,7 @@ impl BlockBlobClientUploadInternalResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `BlockBlobClient::get_block_list()`
+/// Provides access to typed response headers for [`BlockBlobClient::get_block_list()`](crate::generated::clients::BlockBlobClient::get_block_list())
 ///
 /// # Examples
 ///
@@ -2698,7 +2698,7 @@ impl BlockListHeaders for Response<BlockList, XmlFormat> {
     }
 }
 
-/// Provides access to typed response headers for `PageBlobClient::clear_pages()`
+/// Provides access to typed response headers for [`PageBlobClient::clear_pages()`](crate::generated::clients::PageBlobClient::clear_pages())
 ///
 /// # Examples
 ///
@@ -2759,7 +2759,7 @@ impl PageBlobClientClearPagesResultHeaders for Response<PageBlobClientClearPages
     }
 }
 
-/// Provides access to typed response headers for `PageBlobClient::create()`
+/// Provides access to typed response headers for [`PageBlobClient::create()`](crate::generated::clients::PageBlobClient::create())
 ///
 /// # Examples
 ///
@@ -2830,7 +2830,7 @@ impl PageBlobClientCreateResultHeaders for Response<PageBlobClientCreateResult, 
     }
 }
 
-/// Provides access to typed response headers for `PageBlobClient::resize()`
+/// Provides access to typed response headers for [`PageBlobClient::resize()`](crate::generated::clients::PageBlobClient::resize())
 ///
 /// # Examples
 ///
@@ -2877,7 +2877,7 @@ impl PageBlobClientResizeResultHeaders for Response<PageBlobClientResizeResult, 
     }
 }
 
-/// Provides access to typed response headers for `PageBlobClient::set_sequence_number()`
+/// Provides access to typed response headers for [`PageBlobClient::set_sequence_number()`](crate::generated::clients::PageBlobClient::set_sequence_number())
 ///
 /// # Examples
 ///
@@ -2926,7 +2926,7 @@ impl PageBlobClientSetSequenceNumberResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `PageBlobClient::upload_pages_from_url()`
+/// Provides access to typed response headers for [`PageBlobClient::upload_pages_from_url()`](crate::generated::clients::PageBlobClient::upload_pages_from_url())
 ///
 /// # Examples
 ///
@@ -3007,7 +3007,7 @@ impl PageBlobClientUploadPagesFromUrlResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `PageBlobClient::upload_pages()`
+/// Provides access to typed response headers for [`PageBlobClient::upload_pages()`](crate::generated::clients::PageBlobClient::upload_pages())
 ///
 /// # Examples
 ///
@@ -3088,7 +3088,7 @@ impl PageBlobClientUploadPagesResultHeaders
     }
 }
 
-/// Provides access to typed response headers for `PageBlobClient::list_page_ranges()`
+/// Provides access to typed response headers for [`PageBlobClient::list_page_ranges()`](crate::generated::clients::PageBlobClient::list_page_ranges())
 ///
 /// # Examples
 ///
@@ -3135,7 +3135,7 @@ impl PageListHeaders for Response<PageList, XmlFormat> {
     }
 }
 
-/// Provides access to typed response headers for `BlobContainerClient::get_access_policy()`
+/// Provides access to typed response headers for [`BlobContainerClient::get_access_policy()`](crate::generated::clients::BlobContainerClient::get_access_policy())
 ///
 /// # Examples
 ///
@@ -3188,13 +3188,14 @@ mod private {
         AppendBlobClientCreateResult, AppendBlobClientSealResult, BlobClientAcquireLeaseResult,
         BlobClientBreakLeaseResult, BlobClientChangeLeaseResult, BlobClientCreateSnapshotResult,
         BlobClientDownloadInternalResult, BlobClientGetAccountInfoResult,
-        BlobClientGetPropertiesResult, BlobClientReleaseLeaseResult, BlobClientRenewLeaseResult,
-        BlobClientStartCopyFromUrlResult, BlobContainerClientAcquireLeaseResult,
-        BlobContainerClientBreakLeaseResult, BlobContainerClientChangeLeaseResult,
-        BlobContainerClientGetAccountInfoResult, BlobContainerClientGetPropertiesResult,
+        BlobClientGetLayoutResult, BlobClientGetPropertiesResult, BlobClientReleaseLeaseResult,
+        BlobClientRenewLeaseResult, BlobClientStartCopyFromUrlResult,
+        BlobContainerClientAcquireLeaseResult, BlobContainerClientBreakLeaseResult,
+        BlobContainerClientChangeLeaseResult, BlobContainerClientGetAccountInfoResult,
+        BlobContainerClientGetPropertiesResult,
         BlobContainerClientListBlobsHierarchicalInternalResult,
         BlobContainerClientListBlobsInternalResult, BlobContainerClientReleaseLeaseResult,
-        BlobContainerClientRenewLeaseResult, BlobLayout, BlobServiceClientGetAccountInfoResult,
+        BlobContainerClientRenewLeaseResult, BlobServiceClientGetAccountInfoResult,
         BlockBlobClientCommitBlockListResult, BlockBlobClientStageBlockFromUrlResult,
         BlockBlobClientStageBlockResult, BlockBlobClientUploadBlobFromUrlResult,
         BlockBlobClientUploadInternalResult, BlockList, PageBlobClientClearPagesResult,
@@ -3209,6 +3210,7 @@ mod private {
     impl Sealed for AsyncResponse<BlobClientDownloadInternalResult> {}
     impl Sealed for AsyncResponse<BlobContainerClientListBlobsHierarchicalInternalResult> {}
     impl Sealed for AsyncResponse<BlobContainerClientListBlobsInternalResult> {}
+    impl Sealed for BlobClientGetLayoutResult {}
     impl Sealed for Response<AppendBlobClientAppendBlockFromUrlResult, NoFormat> {}
     impl Sealed for Response<AppendBlobClientAppendBlockResult, NoFormat> {}
     impl Sealed for Response<AppendBlobClientCreateResult, NoFormat> {}
@@ -3229,7 +3231,6 @@ mod private {
     impl Sealed for Response<BlobContainerClientGetPropertiesResult, NoFormat> {}
     impl Sealed for Response<BlobContainerClientReleaseLeaseResult, NoFormat> {}
     impl Sealed for Response<BlobContainerClientRenewLeaseResult, NoFormat> {}
-    impl Sealed for Response<BlobLayout, XmlFormat> {}
     impl Sealed for Response<BlobServiceClientGetAccountInfoResult, NoFormat> {}
     impl Sealed for Response<BlockBlobClientCommitBlockListResult, NoFormat> {}
     impl Sealed for Response<BlockBlobClientStageBlockFromUrlResult, NoFormat> {}

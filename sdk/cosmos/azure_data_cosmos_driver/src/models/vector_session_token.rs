@@ -127,6 +127,11 @@ impl VectorSessionToken {
         })
     }
 
+    /// Returns the partition topology version.
+    pub(crate) fn topology_version(&self) -> i64 {
+        self.version
+    }
+
     /// Returns the global logical sequence number.
     pub(crate) fn global_lsn(&self) -> u64 {
         self.global_lsn

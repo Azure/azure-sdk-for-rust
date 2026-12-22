@@ -46,6 +46,23 @@ pub struct ContainerClient {
 }
 
 impl ContainerClient {
+    /// Refreshes account metadata and regional routing for testing.
+    ///
+    /// Bypasses the regular metadata refresh interval. This unsupported API is
+    /// available only with `__internal_testing` and may change without notice.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if account metadata cannot be fetched or cached.
+    #[cfg(feature = "__internal_testing")]
+    #[doc(hidden)]
+    pub async fn __test_only_refresh_account_metadata(&self) -> crate::Result<()> {
+        self.context
+            .driver
+            .__test_only_refresh_account_metadata()
+            .await
+    }
+
     /// Reads selected items, logical partitions, or feed ranges as unordered pages.
     ///
     /// Duplicate selections are removed. Missing or filtered-out items are
@@ -1287,7 +1304,7 @@ impl ContainerClient {
     /// Older prefix checkpoints that contain a single request's ETag cannot
     /// safely reconstruct per-range positions and are rejected. Unpolled prefix
     /// checkpoints can resume with the original `start_from`.
-    /// New query and change-feed checkpoints use `c2.` and are rejected by
+    /// New change-feed checkpoints use `c2.` and are rejected by
     /// older SDKs that only support `c1.`.
     ///
     /// # AllVersionsAndDeletes limitations

@@ -86,6 +86,7 @@ impl Backend for LiveBackend {
             endpoint: account.endpoint.clone(),
             credential: Self::credential(&account.auth)?,
             emulator_certificates: false,
+            vnext_options: None,
         }))
     }
 }

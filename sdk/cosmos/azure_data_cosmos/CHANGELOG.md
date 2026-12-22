@@ -1,14 +1,18 @@
 # Release History
 
-## 1.2.0-beta.1 (Unreleased)
-
-### Features Added
-
-### Breaking Changes
+## 1.1.2 (2026-12-18)
 
 ### Bugs Fixed
 
-### Other Changes
+- Send caller-supplied single session tokens unchanged and fix compound token handling after partition splits. ([#5778](https://github.com/Azure/azure-sdk-for-rust/pull/5778))
+- Requires `azure_data_cosmos_driver` 1.1.2, which no longer depends on the yanked `azure_data_cosmos_macros` 1.1.0. ([#5824](https://github.com/Azure/azure-sdk-for-rust/pull/5824))
+
+## 1.1.1 (2026-12-07)
+
+### Bugs Fixed
+
+- Fixed automatic and explicit session-token scoping with stale partition topology on both gateways. ([#5742](https://github.com/Azure/azure-sdk-for-rust/pull/5742))
+- Restore `c1.` query checkpoints so queries can resume across SDK 1.0 and 1.1.1, including after resuming a `c2.` query checkpoint from 1.1.0. Change-feed checkpoints remain `c2.`. ([#5715](https://github.com/Azure/azure-sdk-for-rust/pull/5715))
 
 ## 1.1.0 (2026-12-03)
 

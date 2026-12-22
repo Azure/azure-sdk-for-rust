@@ -27,10 +27,10 @@ use super::super::{
 use crate::{
     diagnostics::DiagnosticsContextBuilder,
     models::{
-        effective_partition_key::EffectivePartitionKey, AccountReference, ActivityId,
-        ContainerProperties, ContainerReference, ContinuationToken, CosmosOperation,
-        CosmosResponseHeaders, CosmosStatus, FeedRange, MaxItemCountHint, ResolvedToken,
-        SystemProperties,
+        effective_partition_key::EffectivePartitionKey, query_token_compatibility,
+        AccountReference, ActivityId, ContainerProperties, ContainerReference, ContinuationToken,
+        CosmosOperation, CosmosResponseHeaders, CosmosStatus, FeedRange, MaxItemCountHint,
+        ResolvedToken, SystemProperties,
     },
     options::DiagnosticsOptions,
 };
@@ -453,6 +453,11 @@ async fn drain_one(pipeline: &mut Pipeline, executor: &mut MockRequestExecutor) 
 
 fn round_trip_state(state: PipelineNodeState, op: &CosmosOperation) -> PipelineNodeState {
     let token = ContinuationToken::encode(op, &state).expect("encode succeeds");
+    assert!(token.as_str().starts_with("c1."));
+    assert_eq!(
+        query_token_compatibility::read_query(token.as_str(), "coll_rid"),
+        state
+    );
     let resolved = token.resolve().expect("decode succeeds");
     match resolved {
         ResolvedToken::Client(token_state) => {
@@ -466,6 +471,26 @@ fn round_trip_state(state: PipelineNodeState, op: &CosmosOperation) -> PipelineN
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn ordered_query_has_one_leaf_in_flight() -> crate::error::Result<()> {
+    let mut topology = MockTopologyProvider::new(vec![Ok(vec![
+        resolved("", "80", "pk-left")?,
+        resolved("80", "FF", "pk-right")?,
+    ])]);
+    let mut pipeline =
+        build_streaming_ordered_merge(&order_by_plan(), &mut topology, &order_by_operation(), None)
+            .await?;
+    super::assert_serial_leaf_requests(
+        &mut pipeline,
+        [
+            envelope_page(&[("a", 1)], None),
+            envelope_page(&[("b", 2)], None),
+        ],
+    )
+    .await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn slow_consumer_fetches_only_one_head_page_per_partition() -> crate::error::Result<()> {

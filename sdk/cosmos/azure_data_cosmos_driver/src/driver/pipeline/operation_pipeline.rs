@@ -25,6 +25,7 @@ use crate::{
             partition_endpoint_state::{HealthStatus, PartitionStateUpdate},
             partition_key_range_id::PartitionKeyRangeId,
             remove_probe_succeeded_entry,
+            session_container::ScopingError,
             session_manager::SessionManager,
             AccountEndpointState, CosmosEndpoint, LocationEffect, LocationSnapshot,
             LocationStateStore,
@@ -40,7 +41,7 @@ use crate::{
     },
     options::{
         resolve_effective_consistency, HedgeThreshold, OperationOptions, OperationOptionsView,
-        PartitionTopologyCacheMode, ReadConsistencyStrategy, Region, ResolvedThroughputControl,
+        ReadConsistencyStrategy, Region, ResolvedThroughputControl,
     },
     pipeline::transport::{
         self, is_operation_supported_by_gateway_v2,
@@ -64,8 +65,9 @@ use super::{
     hedging_diagnostics::{HedgeDiagnostics, HedgingStrategyConfig},
     hedging_eligibility::evaluate_hedge_eligibility,
     retry_evaluation::{
-        build_service_error, evaluate_hedge_leg_effects, evaluate_transport_result,
-        is_region_confirming_status, partition_effects_for_deferral,
+        build_service_error, build_session_retry_state, evaluate_hedge_leg_effects,
+        evaluate_transport_result, is_region_confirming_status, partition_effects_for_deferral,
+        try_handle_retry_with,
     },
 };
 
@@ -155,85 +157,21 @@ fn partition_key_range_id_from_overrides(
         .map(|id| PartitionKeyRangeId::from(id.to_owned()))
 }
 
-fn resolve_session_token_for_attempt(
-    session_manager: &SessionManager,
-    operation: &CosmosOperation,
-    transport_mode: TransportMode,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    overrides: &OperationOverrides,
-) -> Option<SessionToken> {
-    let user_token = operation.request_headers().session_token.as_ref();
-    if matches!(transport_mode, TransportMode::Gateway) {
-        return session_manager.resolve_gateway_session_token(
-            operation,
-            user_token,
-            partition_key_range_id.map(PartitionKeyRangeId::as_str),
-            overrides.session_token_routing_map.as_deref(),
-        );
-    }
-    let Some(partition_key_range_id) = partition_key_range_id else {
-        // Unresolved logical requests cannot send cached composites to RNTBD.
-        return if overrides.logical_partition_key_target {
-            user_token.cloned()
-        } else {
-            session_manager.resolve_session_token(operation, user_token, None)
-        };
-    };
-    let partition_key_range_id = partition_key_range_id.as_str();
-    session_manager.resolve_session_token_with_parents(
-        operation,
-        user_token,
-        Some(partition_key_range_id),
-        overrides.effective_partition_key_range_parents(partition_key_range_id),
-    )
-}
-
+#[derive(Clone)]
 enum AttemptSessionToken {
     Resolved(Option<SessionToken>),
-    CannotScope,
-    /// Gateway omits caller progress it cannot safely scope without changing consistency.
-    GatewayScopeUnresolved,
+    CannotScope(ScopingError),
 }
 
 impl AttemptSessionToken {
-    fn apply(
-        self,
-        ctx: &mut TransportRequestContext<'_>,
-        is_read_only: bool,
-    ) -> Option<SessionTokenFallback> {
-        let (token, fallback) = self.resolve(
-            &mut ctx.effective_consistency,
-            &mut ctx.read_consistency_strategy,
-            is_read_only,
-        );
+    fn apply(self, ctx: &mut TransportRequestContext<'_>) -> Option<SessionTokenFallback> {
+        let (token, fallback) = match self {
+            Self::Resolved(token) => (token, None),
+            Self::CannotScope(ScopingError::NoTargetProgress) => (None, None),
+            Self::CannotScope(_) => (None, Some(SessionTokenFallback)),
+        };
         ctx.resolved_session_token = token;
         fallback
-    }
-
-    fn resolve(
-        self,
-        consistency: &mut DefaultConsistencyLevel,
-        strategy: &mut ReadConsistencyStrategy,
-        is_read_only: bool,
-    ) -> (Option<SessionToken>, Option<SessionTokenFallback>) {
-        match self {
-            Self::Resolved(token) => (token, None),
-            Self::CannotScope if strategy.is_session_effective(*consistency) => {
-                *consistency = DefaultConsistencyLevel::Eventual;
-                *strategy = if is_read_only {
-                    ReadConsistencyStrategy::Eventual
-                } else {
-                    ReadConsistencyStrategy::Default
-                };
-                (
-                    None,
-                    Some(SessionTokenFallback::SessionDowngradedToEventual),
-                )
-            }
-            Self::CannotScope | Self::GatewayScopeUnresolved => {
-                (None, Some(SessionTokenFallback::ConsistencyUnchanged))
-            }
-        }
     }
 }
 
@@ -246,49 +184,131 @@ fn set_session_token_header(headers: &mut Headers, token: Option<&SessionToken>)
     }
 }
 
-async fn load_explicit_session_topology(
-    driver: &CosmosDriver,
-    operation: &CosmosOperation,
-    transport_mode: TransportMode,
-    overrides: &mut OperationOverrides,
-    operation_options: &OperationOptions,
+struct SessionTopologyRefresh<'a> {
+    driver: &'a CosmosDriver,
+    options: &'a OperationOptions,
+    manager: &'a SessionManager,
+    state: SessionTopologyRefreshState,
     deadline: Option<Instant>,
-) -> crate::error::Result<()> {
-    let Some(token) = operation.request_headers().session_token.as_ref() else {
-        return Ok(());
-    };
-    if transport_mode != TransportMode::GatewayV2 || !token.as_str().contains(',') {
-        return Ok(());
-    }
-
-    if !SessionManager::is_valid_explicit_token(token) {
-        return Err(crate::error::CosmosError::builder()
-            .with_status(crate::error::status_codes::CLIENT_BAD_REQUEST)
-            .with_message("the explicit compound session token is malformed")
-            .build());
-    }
-
-    let container = operation.container().ok_or_else(|| {
-        crate::error::CosmosError::builder()
-            .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
-            .with_message("cannot scope an explicit compound session token without a container")
-            .build()
-    })?;
-    overrides.session_token_routing_map = driver
-        .load_session_token_routing_map(container, operation_options.clone(), deadline)
-        .await?;
-    Ok(())
 }
 
-fn explicit_session_target_id(
+#[derive(Default)]
+struct SessionTopologyRefreshState {
+    attempted_container_rid: Option<String>,
+}
+
+impl SessionTopologyRefreshState {
+    fn should_attempt(&mut self, container_rid: &str) -> bool {
+        if self.attempted_container_rid.as_deref() == Some(container_rid) {
+            return false;
+        }
+        self.attempted_container_rid = Some(container_rid.to_owned());
+        true
+    }
+}
+
+fn explicit_session_token_needs_scoping(token: &SessionToken) -> bool {
+    token.as_str().contains(',')
+}
+
+impl SessionTopologyRefresh<'_> {
+    async fn prepare(
+        &mut self,
+        operation: &CosmosOperation,
+        partition_key_range_id: Option<&PartitionKeyRangeId>,
+        overrides: &mut OperationOverrides,
+        automatic_resolution_active: bool,
+        session_applicable: bool,
+    ) -> crate::error::Result<AttemptSessionToken> {
+        let prepare = |overrides: &OperationOverrides| {
+            prepare_session_token_for_attempt(
+                self.manager,
+                operation,
+                partition_key_range_id,
+                overrides,
+                automatic_resolution_active,
+                session_applicable,
+            )
+        };
+        let token = prepare(overrides);
+        if !matches!(
+            token,
+            AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+        ) || !operation
+            .resource_type()
+            .is_partitioned(operation.operation_type())
+            || operation.operation_type() == OperationType::QueryPlan
+        {
+            return Ok(token);
+        }
+        let Some(container) = operation.container() else {
+            return Ok(token);
+        };
+        if !self.state.should_attempt(container.rid()) {
+            return Ok(token);
+        }
+        let force_refresh = overrides.session_token_routing_map.is_some();
+        let explicit_bootstrap =
+            !force_refresh && operation.request_headers().session_token.is_some();
+        let lookup = self
+            .driver
+            .load_session_token_routing_map(
+                container,
+                self.options.clone(),
+                self.deadline,
+                force_refresh,
+            )
+            .await
+            .and_then(|map| {
+                map.ok_or_else(|| {
+                    crate::error::CosmosError::builder()
+                        .with_status(crate::error::status_codes::CLIENT_TOPOLOGY_RESOLUTION_FAILED)
+                        .with_message(
+                            "no complete partition map available for session token scoping",
+                        )
+                        .build()
+                })
+            });
+        match lookup {
+            Ok(map) => {
+                overrides.session_token_routing_map = Some(map);
+                return Ok(prepare(overrides));
+            }
+            Err(error) if explicit_bootstrap => return Err(error),
+            Err(error)
+                if matches!(
+                    error.status().sub_status(),
+                    Some(
+                        crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT
+                            | crate::error::status_codes::substatus::CLIENT_FFI_OPERATION_CANCELLED
+                    )
+                ) =>
+            {
+                return Err(error)
+            }
+            // A retry may learn a physical target that the last usable map can still scope.
+            Err(error) => tracing::warn!(%error, "session topology refresh failed"),
+        }
+        Ok(token)
+    }
+}
+
+fn session_target_id(
     operation: &CosmosOperation,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
 ) -> Option<String> {
     let routing_map = overrides.session_token_routing_map.as_deref()?;
-    if let (Some(partition_key), Some(container)) =
-        (operation.partition_key(), operation.container())
-    {
+    if let Some(id) = overrides.partition_key_range_id.as_deref() {
+        return routing_map.range(id).map(|range| range.id.clone());
+    }
+    if let (Some(partition_key), Some(container)) = (
+        overrides
+            .partition_key
+            .as_ref()
+            .or_else(|| operation.partition_key()),
+        operation.container(),
+    ) {
         let definition = container.partition_key_definition();
         if definition.is_complete(partition_key) {
             let epk = EffectivePartitionKey::compute(
@@ -310,155 +330,61 @@ fn explicit_session_target_id(
     routing_map.range(id).map(|range| range.id.clone())
 }
 
-/// Scopes caller compound progress to an attempt's physical range for either gateway.
-///
-/// The transport mode selects only the unsafe-scope policy and Gateway's no-range passthrough.
-fn scope_explicit_compound_token(
-    operation: &CosmosOperation,
-    token: &SessionToken,
-    transport_mode: TransportMode,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    overrides: &OperationOverrides,
-) -> AttemptSessionToken {
-    let gateway = transport_mode == TransportMode::Gateway;
-    let target = explicit_session_target_id(operation, partition_key_range_id, overrides);
-    if gateway
-        && target.is_none()
-        && partition_key_range_id.is_none()
-        && overrides.effective_partition_key_range_id().is_none()
-    {
-        return AttemptSessionToken::Resolved(Some(token.clone()));
-    }
-    let scoped = SessionManager::try_scope_explicit_token(
-        token,
-        target.as_deref(),
-        overrides.session_token_routing_map.as_deref(),
-        gateway,
-    );
-    match (scoped, gateway) {
-        (Ok(scoped), true) => AttemptSessionToken::Resolved(scoped),
-        (Err(_), true) => AttemptSessionToken::GatewayScopeUnresolved,
-        (Ok(Some(scoped)), false) => AttemptSessionToken::Resolved(Some(scoped)),
-        (_, false) => AttemptSessionToken::CannotScope,
-    }
-}
-
 fn prepare_session_token_for_attempt(
     session_manager: &SessionManager,
     operation: &CosmosOperation,
-    transport_mode: TransportMode,
     partition_key_range_id: Option<&PartitionKeyRangeId>,
     overrides: &OperationOverrides,
     automatic_resolution_active: bool,
+    session_applicable: bool,
 ) -> AttemptSessionToken {
     if let Some(token) = operation.request_headers().session_token.as_ref() {
-        if token.as_str().contains(',') {
-            return scope_explicit_compound_token(
-                operation,
-                token,
-                transport_mode,
-                partition_key_range_id,
-                overrides,
-            );
+        if !session_applicable {
+            return AttemptSessionToken::Resolved(None);
         }
-        return AttemptSessionToken::Resolved(Some(token.clone()));
+        if !explicit_session_token_needs_scoping(token) {
+            return AttemptSessionToken::Resolved(Some(token.clone()));
+        }
+    } else if !automatic_resolution_active {
+        return AttemptSessionToken::Resolved(None);
     }
-    AttemptSessionToken::Resolved(
-        automatic_resolution_active
-            .then(|| {
-                resolve_session_token_for_attempt(
-                    session_manager,
-                    operation,
-                    transport_mode,
-                    partition_key_range_id,
-                    overrides,
-                )
-            })
-            .flatten(),
-    )
-}
-
-/// The first response range is shared across hedge legs; each Gateway leg scopes its own request once.
-pub(crate) struct SessionTokenRetryState<'a> {
-    pub(crate) response_range: &'a OnceLock<PartitionKeyRangeId>,
-    operation: &'a CosmosOperation,
-    overrides: &'a OperationOverrides,
-    pending_token: Option<&'a SessionToken>,
-}
-
-impl<'a> SessionTokenRetryState<'a> {
-    fn new(
-        operation: &'a CosmosOperation,
-        overrides: &'a OperationOverrides,
-        prepared_range: Option<&PartitionKeyRangeId>,
-        response_range: &'a OnceLock<PartitionKeyRangeId>,
-    ) -> Option<Self> {
-        if prepared_range.is_some() {
-            return None;
-        }
-        let token = operation.request_headers().session_token.as_ref()?;
-        token.as_str().contains(',').then_some(Self {
-            response_range,
-            operation,
-            overrides,
-            pending_token: Some(token),
-        })
-    }
-
-    pub(crate) fn scope_gateway_request(&mut self, request: &mut TransportRequest) {
-        if request.transport_mode != TransportMode::Gateway {
-            return;
-        }
-        let Some(target) = self.response_range.get() else {
-            return;
-        };
-        let Some(token) = self.pending_token.take() else {
-            return;
-        };
-        let (token, fallback) = scope_explicit_compound_token(
-            self.operation,
-            token,
-            TransportMode::Gateway,
-            Some(target),
-            self.overrides,
-        )
-        .resolve(
-            &mut request.effective_consistency,
-            &mut request.read_consistency_strategy,
-            self.operation.is_read_only(),
-        );
-        set_session_token_header(&mut request.headers, token.as_ref());
-        request.session_token_fallback = fallback;
+    let target = session_target_id(operation, partition_key_range_id, overrides);
+    match session_manager.try_resolve_gateway_session_token(
+        operation,
+        target.as_deref(),
+        overrides.session_token_routing_map.as_deref(),
+    ) {
+        Ok(token) => AttemptSessionToken::Resolved(token),
+        Err(error) => AttemptSessionToken::CannotScope(error),
     }
 }
 
-fn use_classic_gateway(routing: &mut RoutingDecision) {
-    routing.transport_mode = TransportMode::Gateway;
-    routing.selected_url = routing.endpoint.url().clone();
-    routing.endpoint_key = routing.endpoint.endpoint_key();
+fn with_session_preparation_diagnostics(
+    error: crate::error::CosmosError,
+    mut diagnostics: DiagnosticsContextBuilder,
+) -> crate::error::CosmosError {
+    if error.diagnostics_ref().is_some() {
+        return error;
+    }
+    let status = error.status();
+    diagnostics.set_operation_status(status.status_code(), status.sub_status());
+    crate::error::CosmosErrorBuilder::from_error(error)
+        .with_diagnostics(Arc::new(diagnostics.complete()))
+        .build()
 }
 
-fn preserve_logical_session_routing(
-    routing: &mut RoutingDecision,
+fn unresolved_session_response_range<'a>(
     operation: &CosmosOperation,
-    overrides: &OperationOverrides,
-    partition_key_range_id: Option<&PartitionKeyRangeId>,
-    session_manager: &SessionManager,
-    session_resolution_active: bool,
-    lazy_topology: bool,
-) {
-    if lazy_topology
-        && session_resolution_active
-        && overrides.logical_partition_key_target
-        && partition_key_range_id.is_none()
-        && operation.request_headers().session_token.is_none()
-        && session_manager.has_session_token(operation)
-        && matches!(routing.transport_mode, TransportMode::GatewayV2)
-    {
-        // Routing can adopt Gateway 2.0 after cache-only planning. Classic
-        // gateway preserves the composite session until physical identity is known.
-        use_classic_gateway(routing);
-    }
+    prepared_range: Option<&PartitionKeyRangeId>,
+    response_range: &'a OnceLock<PartitionKeyRangeId>,
+) -> Option<&'a OnceLock<PartitionKeyRangeId>> {
+    (prepared_range.is_none()
+        && operation
+            .request_headers()
+            .session_token
+            .as_ref()
+            .is_some_and(explicit_session_token_needs_scoping))
+    .then_some(response_range)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -610,18 +536,6 @@ impl OperationOverrides {
         self.partition_key_range_id
             .as_deref()
             .or(self.resolved_partition_key_range_id.as_deref())
-    }
-
-    /// Parent range IDs for the effective internal logical identity.
-    pub(crate) fn effective_partition_key_range_parents(
-        &self,
-        partition_key_range_id: &str,
-    ) -> &[String] {
-        if self.effective_partition_key_range_id() == Some(partition_key_range_id) {
-            &self.resolved_partition_key_range_parents
-        } else {
-            &[]
-        }
     }
 
     /// Clears generation-specific logical identity while preserving wire routing.
@@ -851,12 +765,6 @@ pub(crate) async fn execute_operation_pipeline(
         )
         && operation_read_consistency_strategy.is_session_effective(account_default_consistency);
     let session_token_capture_active = !session_capturing_disabled;
-    let lazy_topology = driver
-        .options()
-        .partition_failover_options()
-        .partition_topology_cache_mode()
-        == PartitionTopologyCacheMode::Lazy;
-
     // Rule 4 (RCS validation): GlobalStrong is
     // valid only on reads against accounts whose default consistency is Strong.
     // For writes or non-Strong accounts, server-side semantics would not be
@@ -952,6 +860,13 @@ pub(crate) async fn execute_operation_pipeline(
             .or_else(|| configured_request_timeout.map(|t| Instant::now() + t))
     };
 
+    let mut session_topology_refresh = SessionTopologyRefresh {
+        driver,
+        options: operation_options,
+        manager: session_manager,
+        state: SessionTopologyRefreshState::default(),
+        deadline,
+    };
     loop {
         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
 
@@ -967,7 +882,7 @@ pub(crate) async fn execute_operation_pipeline(
         // A pinned attempt (e.g. PartitionKeyRange pages 2..N after a first-page
         // hedge win) bypasses normal region selection and routes straight to the
         // pinned region so the change-feed continuation stays region-consistent.
-        let mut routing = match overrides.pinned_endpoint() {
+        let routing = match overrides.pinned_endpoint() {
             Some(pinned) => {
                 routing_decision_for_pinned_endpoint(pinned, pipeline_type.is_data_plane())
             }
@@ -990,39 +905,26 @@ pub(crate) async fn execute_operation_pipeline(
             attempt_read_consistency_strategy,
             account_default_consistency,
         );
-        let attempt_session_token_resolution_active = !session_capturing_disabled
-            && operation_allows_automatic_session_token_resolution(
+        let attempt_session_token_applicable = operation_allows_automatic_session_token_resolution(
+            operation,
+            location.account.multiple_write_locations_enabled,
+        ) && attempt_read_consistency_strategy
+            .is_session_effective(account_default_consistency);
+        let attempt_session_token_resolution_active =
+            !session_capturing_disabled && attempt_session_token_applicable;
+        let attempt_session_token = match session_topology_refresh
+            .prepare(
                 operation,
-                location.account.multiple_write_locations_enabled,
+                retry_state.partition_key_range_id.as_ref(),
+                &mut overrides,
+                attempt_session_token_resolution_active,
+                attempt_session_token_applicable,
             )
-            && attempt_read_consistency_strategy.is_session_effective(account_default_consistency);
-        let attempt_session_token_capture_active = session_token_capture_active;
-        preserve_logical_session_routing(
-            &mut routing,
-            operation,
-            &overrides,
-            retry_state.partition_key_range_id.as_ref(),
-            session_manager,
-            attempt_session_token_resolution_active,
-            lazy_topology,
-        );
-        load_explicit_session_topology(
-            driver,
-            operation,
-            routing.transport_mode,
-            &mut overrides,
-            operation_options,
-            deadline,
-        )
-        .await?;
-        let attempt_session_token = prepare_session_token_for_attempt(
-            session_manager,
-            operation,
-            routing.transport_mode,
-            retry_state.partition_key_range_id.as_ref(),
-            &overrides,
-            attempt_session_token_resolution_active,
-        );
+            .await
+        {
+            Ok(token) => token,
+            Err(error) => return Err(with_session_preparation_diagnostics(error, diagnostics)),
+        };
 
         // Emit one structured debug record per attempt with the chosen
         // routing decision. Tests and SREs filter on this to verify which
@@ -1071,12 +973,14 @@ pub(crate) async fn execute_operation_pipeline(
         //   The permit is held for the lifetime of the race and released when it
         //   ends, so a refusal here means the client already has as many hedge
         //   races open as it is allowed.
-        if retry_state.failover_retry_count == 0
+        if !retry_state.hedge_already_fired
+            && retry_state.failover_retry_count == 0
             && retry_state.session_token_retry_count == 0
             && !hedging_suppressed_for_attempt(operation, &overrides)
         {
             let admitted = evaluate_hedge_eligibility(
                 operation,
+                &overrides,
                 options,
                 &location.account,
                 &routing,
@@ -1097,16 +1001,9 @@ pub(crate) async fn execute_operation_pipeline(
                 }
             });
             if let Some((upgrade, _hedge_permit)) = admitted {
-                load_explicit_session_topology(
-                    driver,
-                    operation,
-                    upgrade.secondary_routing.transport_mode,
-                    &mut overrides,
-                    operation_options,
-                    deadline,
-                )
-                .await?;
                 let attempt_ctx = AttemptContext {
+                    driver,
+                    operation_options,
                     operation,
                     overrides: &overrides,
                     custom_headers,
@@ -1122,6 +1019,11 @@ pub(crate) async fn execute_operation_pipeline(
                     effective_consistency,
                     read_consistency_strategy,
                     session_manager,
+                    explicit_token: operation
+                        .request_headers()
+                        .session_token
+                        .as_ref()
+                        .map(|_| attempt_session_token),
                     session_token_resolution_active,
                     session_token_capture_active,
                     options,
@@ -1143,13 +1045,7 @@ pub(crate) async fn execute_operation_pipeline(
                     partition_key_range_id: retry_state.partition_key_range_id.clone(),
                     location_state_store,
                 };
-                // Latch the one-race-per-operation cap before dispatch
-                // so the post-`BothTransient` fallback iteration's
-                // STAGE 5b suppresses a second hedge upgrade. The
-                // `BothTransient` handler below preserves this flag
-                // since it mutates only `partition_key_range_id`,
-                // `failover_retry_count`, and `location` on
-                // `retry_state` — see [`OperationRetryState`].
+                // In-region retries leave the session and failover counters at zero.
                 retry_state.hedge_already_fired = true;
                 match execute_hedged(
                     &attempt_ctx,
@@ -1163,59 +1059,16 @@ pub(crate) async fn execute_operation_pipeline(
                 .await
                 {
                     HedgedRaceResult::Terminal(result) => return result,
-                    HedgedRaceResult::BothTransient {
-                        primary_region,
-                        secondary_region,
-                        strategy_config,
-                        primary_region_for_diag,
-                        secondary_region_for_diag,
-                        last_error,
-                        diagnostics: returned_diagnostics,
-                        partition_key_range_id: race_pk_range_id,
-                        observed_session_unavailable: race_observed_1002,
-                    } => {
-                        // Both legs failed with retriable errors; fall back
-                        // into the failover loop against the untried regions.
-                        if !last_error.status().is_throttled() {
-                            tracing::warn!(
-                                activity_id = %activity_id,
-                                primary_region = ?primary_region.as_ref().map(crate::options::Region::as_str),
-                                secondary_region = ?secondary_region.as_ref().map(crate::options::Region::as_str),
-                                "hedge race: both transient on STAGE 2b; attempting failover fallback",
-                            );
-                        }
-                        diagnostics = returned_diagnostics;
-                        // Fold race-observed PK-range-id and 1002 latch back
-                        // into retry_state so the fallback behaves like a
-                        // non-hedged attempt that saw the same conditions.
-                        if retry_state.partition_key_range_id.is_none() {
-                            retry_state.partition_key_range_id = race_pk_range_id;
-                        }
-                        propagate_hedge_session_unavailable(&mut retry_state, race_observed_1002);
-                        if let Err(e) = try_advance_after_both_transient(
-                            &mut retry_state,
-                            &location,
-                            operation.is_read_only(),
-                            primary_region.as_ref(),
-                            secondary_region.as_ref(),
-                            last_error,
-                        ) {
-                            // Budget exhausted: the race is the terminal
-                            // outcome, so stamp the both-transient result
-                            // before grafting diagnostics onto the error.
-                            // `deadline_elapsed = false`: the budget, not
-                            // the deadline, ended the race.
-                            diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
-                                strategy_config,
-                                primary_region_for_diag,
-                                secondary_region_for_diag,
-                                false,
-                            ));
-                            let diagnostics_ctx = Arc::new(diagnostics.complete());
-                            return Err(crate::error::CosmosErrorBuilder::from_error(e)
-                                .with_diagnostics(diagnostics_ctx)
-                                .build());
-                        }
+                    HedgedRaceResult::BothTransient(race) => {
+                        diagnostics = race
+                            .resume(
+                                &mut retry_state,
+                                &location,
+                                &attempt_ctx,
+                                &routing.endpoint,
+                                endpoint_unavailability_ttl,
+                            )
+                            .await?;
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
                         continue;
                     }
@@ -1241,8 +1094,7 @@ pub(crate) async fn execute_operation_pipeline(
                 resolved_session_token: None,
                 throughput_control,
             };
-            let session_token_fallback =
-                attempt_session_token.apply(&mut ctx, operation.is_read_only());
+            let session_token_fallback = attempt_session_token.apply(&mut ctx);
             build_transport_request_with_fault_injection(
                 operation,
                 &overrides,
@@ -1311,9 +1163,8 @@ pub(crate) async fn execute_operation_pipeline(
                 clock: Default::default(),
             },
             &mut diagnostics,
-            SessionTokenRetryState::new(
+            unresolved_session_response_range(
                 operation,
-                &overrides,
                 retry_state.partition_key_range_id.as_ref(),
                 &session_target,
             ),
@@ -1346,21 +1197,14 @@ pub(crate) async fn execute_operation_pipeline(
         // Abort, or a retry action. 409/412 map to Abort, and the Abort
         // variant does not carry headers — capturing after evaluation
         // would silently drop tokens from those responses.
-        if attempt_session_token_capture_active {
-            if let Some(cosmos_headers) = result.cosmos_headers() {
-                if should_capture_session_token_from_status(
-                    cosmos_headers.substatus.as_ref(),
-                    &result.outcome,
-                ) {
-                    session_manager.capture_session_token(operation, cosmos_headers);
-                }
-            }
+        if session_token_capture_active {
+            capture_response_session(driver, operation, operation_options, &result).await;
         }
 
         let cold_capacity_failover =
             overrides.region_pin.is_none() && is_capacity_throttle(&result);
         if is_pk_range_throttle(operation, &result) && !cold_capacity_failover {
-            return finalize_hedge_attempt(Box::new(result), diagnostics);
+            return finalize_hedge_attempt(Box::new(result), diagnostics, None);
         }
 
         if container_recreation_refresh_eligible(
@@ -1380,10 +1224,13 @@ pub(crate) async fn execute_operation_pipeline(
             if let Some(tracker) = &overrides.container_recreation_recovery_tracker {
                 tracker.mark_attempted();
             }
-            match driver
+            let Some(recovery) = driver
                 .try_recover_recreated_container(operation, operation_options)
                 .await
-            {
+            else {
+                return Err(operation_timeout_error(options, diagnostics));
+            };
+            match recovery {
                 Ok(true) => {
                     if !retry_in_place {
                         if let Some(tracker) = &overrides.container_recreation_recovery_tracker {
@@ -1408,11 +1255,10 @@ pub(crate) async fn execute_operation_pipeline(
                             .build());
                     }
                     retry_state.pending_write_effects.clear();
-                    // The container generation changed, so any identity learned
-                    // before recovery is stale. Logical-key routing remains
-                    // valid without it; response-header capture can repopulate
-                    // the new generation's ID.
+                    // The container generation changed, so any identity and
+                    // topology snapshot learned before recovery are stale.
                     retry_state.partition_key_range_id = None;
+                    overrides.clear_resolved_partition_key_range();
                     throughput_control = operation
                         .container()
                         .map(|_| CosmosDriver::effective_throughput_control(options));
@@ -1472,6 +1318,7 @@ pub(crate) async fn execute_operation_pipeline(
             maybe_upgrade_to_hedge(
                 action,
                 operation,
+                &overrides,
                 options,
                 &location.account,
                 location.cross_region_hedging_disabled,
@@ -1539,6 +1386,7 @@ pub(crate) async fn execute_operation_pipeline(
                     result,
                     diagnostics,
                     routing.routing_fallback.is_some(),
+                    routed_query_range_id(operation, &overrides, pipeline_type),
                 );
             }
             OperationAction::FailoverRetry { new_state, delay } => {
@@ -1687,22 +1535,13 @@ pub(crate) async fn execute_operation_pipeline(
                 // triggered the upgrade — racing it again as the hedge's
                 // primary would double-pay RU on a known-bad region.
                 let location = location_state_store.snapshot();
-                let mut primary_routing = resolve_endpoint(
+                let primary_routing = resolve_endpoint(
                     operation,
                     &retry_state,
                     &location,
                     pipeline_type.is_data_plane(),
                     account_name.is_some(),
                     endpoint_unavailability_ttl,
-                );
-                preserve_logical_session_routing(
-                    &mut primary_routing,
-                    operation,
-                    &overrides,
-                    retry_state.partition_key_range_id.as_ref(),
-                    session_manager,
-                    session_token_resolution_active,
-                    lazy_topology,
                 );
                 // Re-evaluate hedge eligibility against the *post-advance*
                 // primary. After `advance_to_next_attempt` rotates the
@@ -1714,6 +1553,7 @@ pub(crate) async fn execute_operation_pipeline(
                 // `hedge_already_fired` since no race actually started.
                 let secondary_routing = match evaluate_hedge_eligibility(
                     operation,
+                    &overrides,
                     options,
                     &location.account,
                     &primary_routing,
@@ -1730,27 +1570,25 @@ pub(crate) async fn execute_operation_pipeline(
                         continue;
                     }
                 };
-                // Stage 7 can transition classic->GatewayV2 after advancing retry state;
-                // preload explicit-token topology before preparing either post-advance leg.
-                load_explicit_session_topology(
-                    driver,
-                    operation,
-                    primary_routing.transport_mode,
-                    &mut overrides,
-                    operation_options,
-                    deadline,
-                )
-                .await?;
-                load_explicit_session_topology(
-                    driver,
-                    operation,
-                    secondary_routing.transport_mode,
-                    &mut overrides,
-                    operation_options,
-                    deadline,
-                )
-                .await?;
+                // Retry advancement may change the target before either hedge leg is prepared.
+                let token = match session_topology_refresh
+                    .prepare(
+                        operation,
+                        retry_state.partition_key_range_id.as_ref(),
+                        &mut overrides,
+                        attempt_session_token_resolution_active,
+                        attempt_session_token_applicable,
+                    )
+                    .await
+                {
+                    Ok(token) => token,
+                    Err(error) => {
+                        return Err(with_session_preparation_diagnostics(error, diagnostics))
+                    }
+                };
                 let attempt_ctx = AttemptContext {
+                    driver,
+                    operation_options,
                     operation,
                     overrides: &overrides,
                     custom_headers,
@@ -1766,6 +1604,11 @@ pub(crate) async fn execute_operation_pipeline(
                     effective_consistency,
                     read_consistency_strategy,
                     session_manager,
+                    explicit_token: operation
+                        .request_headers()
+                        .session_token
+                        .as_ref()
+                        .map(|_| token),
                     session_token_resolution_active,
                     session_token_capture_active,
                     options,
@@ -1795,58 +1638,16 @@ pub(crate) async fn execute_operation_pipeline(
                 .await
                 {
                     HedgedRaceResult::Terminal(result) => return result,
-                    HedgedRaceResult::BothTransient {
-                        primary_region,
-                        secondary_region,
-                        strategy_config,
-                        primary_region_for_diag,
-                        secondary_region_for_diag,
-                        last_error,
-                        diagnostics: returned_diagnostics,
-                        partition_key_range_id: race_pk_range_id,
-                        observed_session_unavailable: race_observed_1002,
-                    } => {
-                        // Both legs returned a retriable failure with
-                        // budget remaining — fall back into the failover
-                        // loop (same shape as the STAGE 2b post-race
-                        // fallback earlier in this function).
-                        if !last_error.status().is_throttled() {
-                            tracing::warn!(
-                                activity_id = %activity_id,
-                                primary_region = ?primary_region.as_ref().map(crate::options::Region::as_str),
-                                secondary_region = ?secondary_region.as_ref().map(crate::options::Region::as_str),
-                                "hedge race: both transient on STAGE 7; attempting failover fallback",
-                            );
-                        }
-                        diagnostics = returned_diagnostics;
-                        // Same fold-back as the STAGE 2b handler above.
-                        if retry_state.partition_key_range_id.is_none() {
-                            retry_state.partition_key_range_id = race_pk_range_id;
-                        }
-                        propagate_hedge_session_unavailable(&mut retry_state, race_observed_1002);
-                        if let Err(e) = try_advance_after_both_transient(
-                            &mut retry_state,
-                            &location,
-                            operation.is_read_only(),
-                            primary_region.as_ref(),
-                            secondary_region.as_ref(),
-                            last_error,
-                        ) {
-                            // Budget exhausted: stamp the both-transient
-                            // result before grafting diagnostics onto the
-                            // error (see STAGE 2b). `deadline_elapsed =
-                            // false`: the budget, not the deadline, ended it.
-                            diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
-                                strategy_config,
-                                primary_region_for_diag,
-                                secondary_region_for_diag,
-                                false,
-                            ));
-                            let diagnostics_ctx = Arc::new(diagnostics.complete());
-                            return Err(crate::error::CosmosErrorBuilder::from_error(e)
-                                .with_diagnostics(diagnostics_ctx)
-                                .build());
-                        }
+                    HedgedRaceResult::BothTransient(race) => {
+                        diagnostics = race
+                            .resume(
+                                &mut retry_state,
+                                &location,
+                                &attempt_ctx,
+                                &primary_routing.endpoint,
+                                endpoint_unavailability_ttl,
+                            )
+                            .await?;
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
                         continue;
                     }
@@ -2941,6 +2742,7 @@ fn build_cosmos_response(
     result: Box<TransportResult>,
     mut diagnostics: DiagnosticsContextBuilder,
     routing_fallback: bool,
+    query_wire_range: Option<&str>,
 ) -> crate::error::Result<CosmosResponse> {
     match result.outcome {
         TransportOutcome::Success {
@@ -2948,6 +2750,14 @@ fn build_cosmos_response(
             cosmos_headers,
             body,
         } => {
+            if let Some(target) = query_wire_range {
+                diagnostics.mark_served_query_page(
+                    cosmos_headers
+                        .partition_key_range_id
+                        .as_deref()
+                        .unwrap_or(target),
+                );
+            }
             diagnostics.set_operation_status(status.status_code(), status.sub_status());
 
             let diagnostics_ctx = Arc::new(diagnostics.complete());
@@ -3010,8 +2820,8 @@ fn should_capture_session_token_from_status(
 /// Maps the current retry counts to the `ExecutionContext` value that the
 /// transport pipeline expects for diagnostics annotation.
 ///
-/// - First attempt (no failover, no session retry) → `Initial`
-/// - Any session retry in progress → `OperationRetry`
+/// - First attempt → `Initial`
+/// - Session or same-region retry → `OperationRetry`
 /// - Otherwise (a failover retry) → `RegionFailover`
 ///
 /// Session-retry takes precedence over failover-retry because in the rare
@@ -3019,12 +2829,14 @@ fn should_capture_session_token_from_status(
 /// session retry (failover counters are not reset on session retry, but the
 /// session retry happens later in the loop).
 fn compute_execution_context(retry_state: &OperationRetryState) -> ExecutionContext {
-    if retry_state.failover_retry_count == 0 && retry_state.session_token_retry_count == 0 {
-        ExecutionContext::Initial
-    } else if retry_state.session_token_retry_count > 0 {
+    if retry_state.session_token_retry_count > 0 {
+        ExecutionContext::OperationRetry
+    } else if retry_state.failover_retry_count > 0 {
+        ExecutionContext::RegionFailover
+    } else if retry_state.retry_with_state.is_some() {
         ExecutionContext::OperationRetry
     } else {
-        ExecutionContext::RegionFailover
+        ExecutionContext::Initial
     }
 }
 
@@ -3266,15 +3078,18 @@ fn advance_to_next_attempt(
 fn enforce_deadline_or_timeout(
     deadline: Option<Instant>,
     options: &OperationOptionsView<'_>,
-    mut diagnostics: DiagnosticsContextBuilder,
+    diagnostics: DiagnosticsContextBuilder,
 ) -> Result<DiagnosticsContextBuilder, crate::error::CosmosError> {
-    let Some(d) = deadline else {
-        return Ok(diagnostics);
-    };
-    if Instant::now() < d {
-        return Ok(diagnostics);
+    if deadline_elapsed(deadline) {
+        return Err(operation_timeout_error(options, diagnostics));
     }
+    Ok(diagnostics)
+}
 
+fn operation_timeout_error(
+    options: &OperationOptionsView<'_>,
+    mut diagnostics: DiagnosticsContextBuilder,
+) -> crate::error::CosmosError {
     let timeout_duration = options
         .end_to_end_latency_policy()
         .map(|p| p.timeout())
@@ -3285,7 +3100,7 @@ fn enforce_deadline_or_timeout(
         Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
     );
     let diagnostics_ctx = Arc::new(diagnostics.complete());
-    Err(crate::error::CosmosError::builder()
+    crate::error::CosmosError::builder()
         .with_status(crate::models::CosmosStatus::from_parts(
             azure_core::http::StatusCode::RequestTimeout,
             Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
@@ -3294,7 +3109,7 @@ fn enforce_deadline_or_timeout(
             "end-to-end operation timeout exceeded ({timeout_duration:?})"
         ))
         .with_diagnostics(diagnostics_ctx)
-        .build())
+        .build()
 }
 
 /// On a successful PPCB probe request, removes the `ProbeCandidate` entry
@@ -3440,12 +3255,19 @@ async fn populate_hub_region_cache_for_hedge_winner(
 fn record_hedge_outcome(
     location_state_store: &LocationStateStore,
     outcome: HedgeOutcome,
+    result: &TransportResult,
     partition: Option<&PartitionKeyRangeId>,
     primary_region: Option<&Region>,
 ) {
     let Some(partition) = partition else {
         return;
     };
+    // A retired range ends the page race, but says nothing about either
+    // region's health. Neither trip nor reset the PPCB counter for it.
+    if matches!(&result.outcome, TransportOutcome::HttpError { status, .. } if status.is_partition_topology_change())
+    {
+        return;
+    }
     match outcome {
         HedgeOutcome::AlternateWin => {
             location_state_store.record_consecutive_hedge_win(partition, primary_region)
@@ -3472,6 +3294,8 @@ pub(crate) enum HedgeOutcome {
 /// Bundles the read-only references that every per-attempt transport
 /// invocation needs.
 struct AttemptContext<'a> {
+    driver: &'a CosmosDriver,
+    operation_options: &'a OperationOptions,
     operation: &'a CosmosOperation,
     /// Per-operation header/body overrides applied by
     /// [`build_transport_request`] (e.g., PK-range-id targeting for
@@ -3499,9 +3323,10 @@ struct AttemptContext<'a> {
     /// rationale as `effective_consistency`.
     read_consistency_strategy: ReadConsistencyStrategy,
     session_manager: &'a SessionManager,
+    /// Both legs use the same explicit scope; automatic progress is resolved per leg.
+    explicit_token: Option<AttemptSessionToken>,
     /// Whether cached session-token resolution is active for this operation.
     session_token_resolution_active: bool,
-    /// Whether the winning response's session token should be captured.
     session_token_capture_active: bool,
     options: &'a OperationOptionsView<'a>,
     throughput_control: Option<ResolvedThroughputControl>,
@@ -3546,79 +3371,165 @@ struct AttemptContext<'a> {
 /// running.
 ///
 /// `Final` carries the [`TransportResult`] that becomes the operation's
-/// outcome (success or final-classified HTTP error). `Transient`
-/// indicates the attempt should be ignored in favor of the other side
-/// (5xx / 429 / 408 / 410 / 404-1002 / 403-with-sub / transport error /
-/// deadline) — when both sides land retriable, the most recent error
-/// is surfaced as the operation error.
+/// outcome (success or final-classified HTTP error). A transient result lets
+/// the partner finish. Physical query pages retain service errors that can
+/// drive the appropriate retry or recovery policy when neither leg wins.
 enum HedgeClass {
     Final(Box<TransportResult>),
-    Transient,
+    Transient(Option<QueryFailure>),
 }
 
-/// Pure classifier for a per-attempt result.
-///
-/// `Err` (e.g. failure constructing the request) and any non-final
-/// TransportOutcome map to `Transient`. A `Success` is always final; an
-/// `HttpError` is final iff [`CosmosStatus::is_final_result`] returns `true` for its
-/// status.
-fn classify_hedge_result(result: crate::error::Result<TransportResult>) -> HedgeClass {
-    match result {
-        Ok(tr) => match &tr.outcome {
-            TransportOutcome::Success { .. } => HedgeClass::Final(Box::new(tr)),
-            TransportOutcome::HttpError { status, .. } => {
-                if status.is_final_result() {
-                    HedgeClass::Final(Box::new(tr))
-                } else {
-                    HedgeClass::Transient
-                }
-            }
-            TransportOutcome::TransportError { .. } | TransportOutcome::DeadlineExceeded { .. } => {
-                HedgeClass::Transient
-            }
-        },
-        Err(_) => HedgeClass::Transient,
+enum QueryFailure {
+    Unavailable,
+    StaleName(crate::error::CosmosError),
+    Throttle(crate::error::CosmosError),
+    RetryWith(crate::error::CosmosError),
+    Session(crate::error::CosmosError),
+}
+
+#[derive(Debug)]
+enum HedgeRecovery {
+    Return(crate::error::CosmosError),
+    InRegion(crate::error::CosmosError),
+    Session(crate::error::CosmosError),
+    Failover(Option<crate::error::CosmosError>),
+}
+
+#[derive(Clone, Copy)]
+enum HedgeRacePolicy {
+    Standard,
+    Metadata,
+    RangeQueryPage,
+}
+
+/// A physical query leaf has a range on the wire, not just a range resolved for session scoping.
+fn routed_query_range_id<'a>(
+    operation: &CosmosOperation,
+    overrides: &'a OperationOverrides,
+    pipeline: PipelineKind,
+) -> Option<&'a str> {
+    if pipeline.is_data_plane()
+        && operation.operation_type() == OperationType::Query
+        && operation.resource_type() == crate::models::ResourceType::Document
+    {
+        overrides.partition_key_range_id.as_deref()
+    } else {
+        None
     }
 }
 
-/// Classifies the SECONDARY (hedge) leg, applying the metadata
-/// primary-authoritative rule.
-///
-/// For the two metadata cache reads the primary region is authoritative: a
-/// hedge may improve latency by winning with a definitive **success**, but it
-/// must never override the primary with a definitive **error** (e.g. a
-/// not-yet-replicated secondary returning `404` for a freshly-created container,
-/// or a `409`/`412`/`429`-final). When `primary_authoritative` is set, a
-/// secondary that produced a `Final` but non-`Success` outcome is therefore
-/// downgraded to [`HedgeClass::Transient`] so the race discards it and awaits
-/// the primary's authoritative outcome. A secondary definitive success still
-/// wins; a secondary transient stays transient. Data-plane hedging passes
-/// `false` and keeps the first-`Final`-wins semantics of
-/// [`classify_hedge_result`].
-///
-/// `hub_only_read` must be set only for a read whose leg sent the
-/// hub-region-processing-only header: its `403/3` means "not the hub here".
-fn classify_secondary_hedge_result(
-    result: crate::error::Result<TransportResult>,
-    primary_authoritative: bool,
-    hub_only_read: bool,
-) -> HedgeClass {
-    match classify_hedge_result(result) {
-        HedgeClass::Final(tr)
-            if primary_authoritative && !matches!(tr.outcome, TransportOutcome::Success { .. }) =>
-        {
-            HedgeClass::Transient
+impl HedgeRacePolicy {
+    fn for_operation(
+        operation: &CosmosOperation,
+        overrides: &OperationOverrides,
+        pipeline: PipelineKind,
+    ) -> Self {
+        if pipeline.is_metadata() {
+            Self::Metadata
+        } else if routed_query_range_id(operation, overrides, pipeline).is_some() {
+            Self::RangeQueryPage
+        } else {
+            Self::Standard
         }
-        HedgeClass::Final(tr)
-            if hub_only_read
-                && matches!(
-                    &tr.outcome,
-                    TransportOutcome::HttpError { status, .. } if status.is_write_forbidden()
-                ) =>
-        {
-            HedgeClass::Transient
+    }
+
+    fn classify(self, result: crate::error::Result<TransportResult>) -> HedgeClass {
+        match result {
+            Ok(tr) if self.result_is_final(&tr) => HedgeClass::Final(Box::new(tr)),
+            Ok(tr) if matches!(self, Self::RangeQueryPage) => {
+                HedgeClass::Transient(query_page_failure(&tr))
+            }
+            _ => HedgeClass::Transient(None),
         }
-        other => other,
+    }
+
+    /// A metadata secondary may win only with a success (e.g. a lagging
+    /// secondary could return 404 for a freshly created container). On a
+    /// read that sent the hub-only header, 403/3 means "not the hub here".
+    fn classify_secondary(
+        self,
+        result: crate::error::Result<TransportResult>,
+        hub_only_read: bool,
+    ) -> HedgeClass {
+        match self.classify(result) {
+            HedgeClass::Final(tr)
+                if matches!(self, Self::Metadata)
+                    && !matches!(tr.outcome, TransportOutcome::Success { .. }) =>
+            {
+                HedgeClass::Transient(None)
+            }
+            HedgeClass::Final(tr)
+                if hub_only_read
+                    && matches!(
+                        &tr.outcome,
+                        TransportOutcome::HttpError { status, .. } if status.is_write_forbidden()
+                    ) =>
+            {
+                HedgeClass::Transient(None)
+            }
+            other => other,
+        }
+    }
+
+    /// A topology response invalidates the page's physical target. Surface it to
+    /// dataflow rather than accepting a page from a region still serving the old range.
+    fn result_is_final(self, tr: &TransportResult) -> bool {
+        match &tr.outcome {
+            TransportOutcome::Success { .. } => true,
+            TransportOutcome::HttpError { status, .. } => {
+                status.is_final_result()
+                    || (matches!(self, Self::RangeQueryPage)
+                        && status.is_partition_topology_change())
+            }
+            TransportOutcome::TransportError { .. } | TransportOutcome::DeadlineExceeded { .. } => {
+                false
+            }
+        }
+    }
+}
+
+fn query_page_failure(result: &TransportResult) -> Option<QueryFailure> {
+    use crate::error::status_codes::{
+        substatus::{CLIENT_FFI_OPERATION_CANCELLED, CLIENT_OPERATION_TIMEOUT},
+        NAME_CACHE_STALE,
+    };
+
+    match &result.outcome {
+        TransportOutcome::TransportError { error, .. }
+            if error.status().sub_status() != Some(CLIENT_OPERATION_TIMEOUT)
+                && transport::recovery::is_connectivity_error(error) =>
+        {
+            Some(QueryFailure::Unavailable)
+        }
+        TransportOutcome::HttpError {
+            status,
+            cosmos_headers,
+            body,
+            ..
+        } => {
+            let error = || build_service_error(status, cosmos_headers, body);
+            if *status == NAME_CACHE_STALE {
+                Some(QueryFailure::StaleName(error()))
+            } else if status.is_read_session_not_available() {
+                Some(QueryFailure::Session(error()))
+            } else if status.is_retry_with() {
+                Some(QueryFailure::RetryWith(error()))
+            } else if status.is_throttled() && !is_capacity_throttle(result) {
+                Some(QueryFailure::Throttle(error()))
+            } else if status.status_code().is_server_error()
+                || (status.is_timeout()
+                    && !matches!(
+                        status.sub_status(),
+                        Some(CLIENT_OPERATION_TIMEOUT | CLIENT_FFI_OPERATION_CANCELLED)
+                    ))
+            {
+                // The race has already filtered final responses, including 501 and 505.
+                Some(QueryFailure::Unavailable)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -3631,17 +3542,6 @@ fn is_capacity_throttle(result: &TransportResult) -> bool {
     matches!(&result.outcome, TransportOutcome::HttpError { status, .. }
         if status.is_throttled()
             && status.sub_status() == Some(crate::error::status_codes::substatus::SYSTEM_RESOURCE_UNAVAILABLE))
-}
-
-/// Non-consuming version of `classify_hedge_result` for the pre-threshold branch.
-fn result_is_final(tr: &TransportResult) -> bool {
-    match &tr.outcome {
-        TransportOutcome::Success { .. } => true,
-        TransportOutcome::HttpError { status, .. } => status.is_final_result(),
-        TransportOutcome::TransportError { .. } | TransportOutcome::DeadlineExceeded { .. } => {
-            false
-        }
-    }
 }
 
 /// Peeks at a hedge-leg's [`TransportResult`] for the partition-key-range-id
@@ -3658,10 +3558,10 @@ fn result_is_final(tr: &TransportResult) -> bool {
 /// `partition.is_none()`) and partition-level overrides could not be
 /// installed for later failures.
 ///
-/// Called at each `classify_hedge_result` site in [`execute_hedged`] to
+/// Called at each post-threshold classification site in [`execute_hedged`] to
 /// accumulate the first non-`None` id observed across either leg, which
 /// is then surfaced via
-/// [`HedgedRaceResult::BothTransient::partition_key_range_id`] for the
+/// [`TransientHedgeRace::partition_key_range_id`] for the
 /// caller to write back into `retry_state` before the loop re-enters.
 fn pk_range_id_from_result(
     result: &crate::error::Result<TransportResult>,
@@ -3702,10 +3602,11 @@ fn pk_range_id_from_result(
 fn finalize_hedge_attempt(
     result: Box<TransportResult>,
     diagnostics: DiagnosticsContextBuilder,
+    query_wire_range: Option<&str>,
 ) -> crate::error::Result<CosmosResponse> {
     match result.outcome {
-        outcome @ TransportOutcome::Success { .. } => {
-            build_cosmos_response(Box::new(TransportResult { outcome }), diagnostics, false)
+        TransportOutcome::Success { .. } => {
+            build_cosmos_response(result, diagnostics, false, query_wire_range)
         }
         TransportOutcome::HttpError {
             status,
@@ -3720,8 +3621,12 @@ fn finalize_hedge_attempt(
                 sub_status = ?status.sub_status(),
                 "non-retriable http error in hedging attempt",
             );
-            let diagnostics_ctx = Arc::new(diagnostics.complete());
             let base = build_service_error(&status, &cosmos_headers, &body);
+            // The last recorded request may be the losing leg.
+            let mut diagnostics = diagnostics;
+            diagnostics
+                .set_operation_status(base.status().status_code(), base.status().sub_status());
+            let diagnostics_ctx = Arc::new(diagnostics.complete());
             Err(crate::error::CosmosErrorBuilder::from_error(base)
                 .with_diagnostics(diagnostics_ctx)
                 .build())
@@ -3788,6 +3693,7 @@ fn finalize_hedge_attempt(
 fn maybe_upgrade_to_hedge<'a>(
     action: OperationAction,
     operation: &CosmosOperation,
+    overrides: &OperationOverrides,
     options: &OperationOptionsView<'_>,
     account_state: &AccountEndpointState,
     cross_region_hedging_disabled: bool,
@@ -3814,6 +3720,7 @@ fn maybe_upgrade_to_hedge<'a>(
 
     match evaluate_hedge_eligibility(
         operation,
+        overrides,
         options,
         account_state,
         primary,
@@ -3884,7 +3791,7 @@ fn maybe_upgrade_to_hedge<'a>(
 ///
 /// - Hedge legs read `shared_hub_region_latch` before their first send.
 ///   Their transport-local retries reuse that header.
-/// - Hedge legs share the first response range for explicit compound-token scoping.
+/// - Hedge legs preserve their prepared session decision across transport retries.
 ///   Only the winning response advances the automatic session cache.
 async fn perform_single_attempt(
     ctx: &AttemptContext<'_>,
@@ -3895,14 +3802,16 @@ async fn perform_single_attempt(
     diagnostics: &mut DiagnosticsContextBuilder,
     session_target: &OnceLock<PartitionKeyRangeId>,
 ) -> crate::error::Result<TransportResult> {
-    let attempt_session_token = prepare_session_token_for_attempt(
-        ctx.session_manager,
-        ctx.operation,
-        routing.transport_mode,
-        ctx.partition_key_range_id.as_ref(),
-        ctx.overrides,
-        ctx.session_token_resolution_active,
-    );
+    let attempt_session_token = ctx.explicit_token.clone().unwrap_or_else(|| {
+        prepare_session_token_for_attempt(
+            ctx.session_manager,
+            ctx.operation,
+            ctx.partition_key_range_id.as_ref(),
+            ctx.overrides,
+            ctx.session_token_resolution_active,
+            ctx.session_token_resolution_active,
+        )
+    });
 
     let mut transport_request = {
         let mut request_ctx = TransportRequestContext {
@@ -3915,8 +3824,7 @@ async fn perform_single_attempt(
             effective_consistency: ctx.effective_consistency,
             read_consistency_strategy: ctx.read_consistency_strategy,
         };
-        let session_token_fallback =
-            attempt_session_token.apply(&mut request_ctx, ctx.operation.is_read_only());
+        let session_token_fallback = attempt_session_token.apply(&mut request_ctx);
         build_transport_request_with_fault_injection(
             ctx.operation,
             ctx.overrides,
@@ -3990,45 +3898,40 @@ async fn perform_single_attempt(
             clock: Default::default(),
         },
         diagnostics,
-        SessionTokenRetryState::new(
+        unresolved_session_response_range(
             ctx.operation,
-            ctx.overrides,
             ctx.partition_key_range_id.as_ref(),
             session_target,
         ),
     )
     .await;
 
-    // Session-token capture deliberately deferred to the winning
-    // branch in `execute_hedged`. Capturing here would advance the
-    // session token off the *losing* leg's response on every race,
-    // which can leak stale state from a region whose mutation the
-    // caller never observes. See `capture_session_token_for_winner`.
+    // Only the winning leg may advance session state.
     Ok(result)
 }
 
-/// Captures the session token from a hedge race's **winning** leg's
-/// response, mirroring the non-hedged STAGE 4b logic without the inline
-/// capture that `perform_single_attempt` used to perform.
-///
-/// Called from each terminal "winner" branch in [`execute_hedged`] (the
-/// pre-threshold primary win, the post-threshold primary win, and the
-/// two alternate-win branches). The loser's headers are intentionally
-/// discarded — advancing the operation's session token from a region
-/// whose response the caller never observes would leak stale state and
-/// violate read-your-writes against the winning region.
-fn capture_session_token_for_winner(ctx: &AttemptContext<'_>, result: &TransportResult) {
-    if !ctx.session_token_capture_active {
-        return;
+async fn capture_session_token_for_winner(ctx: &AttemptContext<'_>, result: &TransportResult) {
+    if ctx.session_token_capture_active {
+        capture_response_session(ctx.driver, ctx.operation, ctx.operation_options, result).await;
     }
-    if let Some(cosmos_headers) = result.cosmos_headers() {
-        if should_capture_session_token_from_status(
-            cosmos_headers.substatus.as_ref(),
-            &result.outcome,
-        ) {
-            ctx.session_manager
-                .capture_session_token(ctx.operation, cosmos_headers);
-        }
+}
+
+async fn capture_response_session(
+    driver: &CosmosDriver,
+    operation: &CosmosOperation,
+    options: &OperationOptions,
+    result: &TransportResult,
+) {
+    let Some(headers) = result.cosmos_headers().filter(|h| {
+        should_capture_session_token_from_status(h.substatus.as_ref(), &result.outcome)
+    }) else {
+        return;
+    };
+    if let Err(error) = driver
+        .capture_response_session_token(operation, headers, options)
+        .await
+    {
+        tracing::warn!(status = %error.status(), "could not inspect cached topology for response session progress");
     }
 }
 
@@ -4259,11 +4162,7 @@ fn deadline_elapsed(deadline: Option<Instant>) -> bool {
 ///   produce so STAGE 7 remains the canonical translation point.
 /// - [`HedgedRaceResult::BothTransient`] — both legs returned transient
 ///   outcomes **and** the deadline has not elapsed. The operation
-///   pipeline must consume the two regions used in the race against
-///   [`OperationRetryState::failover_retry_count`] (incrementing by 2)
-///   and re-enter the loop against the remaining regions. If the budget
-///   is exhausted, `last_error` is surfaced as the operation's terminal
-///   error.
+///   pipeline applies the selected query recovery or generic regional failover.
 ///
 /// Without this loop-fallback the hedge-eligible code path would be
 /// strictly *less* resilient than the non-hedged path in multi-region
@@ -4285,37 +4184,112 @@ pub(crate) enum HedgedRaceResult {
     /// directly to the caller.
     Terminal(crate::error::Result<CosmosResponse>),
 
-    /// Both legs returned `Transient` outcomes without the deadline
-    /// firing. The caller must:
-    ///
-    /// 1. Increment `failover_retry_count` by 2 (the race consumed two
-    ///    regions).
-    /// 2. If the budget is exhausted, return `last_error` as the
-    ///    operation's terminal error.
-    /// 3. Otherwise advance the [`LocationIndex`] past the two consumed
-    ///    regions and `continue` the operation loop.
-    ///
-    /// `primary_region` / `secondary_region` are surfaced via tracing.
-    /// `partition_key_range_id` and `observed_session_unavailable` carry
-    /// state the race observed that the fallback folds back into
-    /// `retry_state` before re-entering.
-    ///
-    /// `strategy_config` and the `*_for_diag` regions are carried so the
-    /// fallback can stamp `HedgeDiagnostics::both_transient` only when the
-    /// failover budget is exhausted (the terminal outcome). They are not
-    /// stamped on the non-terminal path, where a later successful retry
-    /// would otherwise carry a misleading `terminal_state = BothTransient`.
-    BothTransient {
-        primary_region: Option<Region>,
-        secondary_region: Option<Region>,
-        strategy_config: HedgingStrategyConfig,
-        primary_region_for_diag: Region,
-        secondary_region_for_diag: Region,
-        last_error: crate::error::CosmosError,
-        diagnostics: DiagnosticsContextBuilder,
-        partition_key_range_id: Option<PartitionKeyRangeId>,
-        observed_session_unavailable: bool,
-    },
+    BothTransient(TransientHedgeRace),
+}
+
+#[derive(Debug)]
+pub(crate) struct TransientHedgeRace {
+    primary_region: Option<Region>,
+    secondary_region: Option<Region>,
+    strategy_config: HedgingStrategyConfig,
+    primary_region_for_diag: Region,
+    secondary_region_for_diag: Region,
+    recovery: HedgeRecovery,
+    diagnostics: DiagnosticsContextBuilder,
+    partition_key_range_id: Option<PartitionKeyRangeId>,
+    observed_session_unavailable: bool,
+}
+
+impl TransientHedgeRace {
+    /// Resumes the ordinary operation loop without starting another hedge.
+    async fn resume(
+        self,
+        state: &mut OperationRetryState,
+        location: &LocationSnapshot,
+        ctx: &AttemptContext<'_>,
+        primary_endpoint: &CosmosEndpoint,
+        endpoint_unavailability_ttl: Duration,
+    ) -> crate::error::Result<DiagnosticsContextBuilder> {
+        if state.partition_key_range_id.is_none() {
+            state.partition_key_range_id = self.partition_key_range_id;
+        }
+        let primary = self.primary_region.as_ref();
+        let secondary = self.secondary_region.as_ref();
+        let operation = ctx.operation;
+        let store = ctx.location_state_store;
+        let retry = match self.recovery {
+            HedgeRecovery::Return(error) => Err(error),
+            HedgeRecovery::Failover(Some(error))
+                if operation.operation_type() == OperationType::Query =>
+            {
+                // Generic failover can wrap back to an already tried region. Never
+                // restart an exhausted throttle budget there, even via a routing override.
+                let current = store.snapshot();
+                try_advance_after_both_transient(
+                    state,
+                    &current,
+                    true,
+                    primary,
+                    secondary,
+                    error.clone(),
+                )
+                .and_then(|()| {
+                    let next = resolve_endpoint(
+                        operation,
+                        state,
+                        &current,
+                        true,
+                        ctx.account_name.is_some(),
+                        endpoint_unavailability_ttl,
+                    );
+                    match next.endpoint.region() {
+                        Some(region) if Some(region) != primary && Some(region) != secondary => {
+                            Ok(())
+                        }
+                        _ => Err(error),
+                    }
+                })
+            }
+            HedgeRecovery::InRegion(error) => {
+                if let Some((next, delay)) = try_handle_retry_with(state, &error.status()) {
+                    *state = next;
+                    apply_failover_delay(Some(delay), ctx.deadline).await;
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            HedgeRecovery::Session(error) => {
+                if let Some(next) = build_session_retry_state(state) {
+                    advance_to_next_attempt(state, next, store, operation, primary_endpoint);
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            HedgeRecovery::Failover(fallback) => {
+                propagate_hedge_session_unavailable(state, self.observed_session_unavailable);
+                try_advance_after_both_transient(
+                    state,
+                    location,
+                    operation.is_read_only(),
+                    primary,
+                    secondary,
+                    fallback.unwrap_or_else(|| transient_outcome_error(primary, secondary)),
+                )
+            }
+        };
+        match retry {
+            Ok(()) => Ok(self.diagnostics),
+            Err(error) => Err(both_transient_budget_error(
+                error,
+                self.diagnostics,
+                self.strategy_config,
+                self.primary_region_for_diag,
+                self.secondary_region_for_diag,
+            )),
+        }
+    }
 }
 
 /// Applies one hedge leg's `LocationEffect`s to the shared
@@ -4429,7 +4403,7 @@ async fn execute_hedged(
 ) -> HedgedRaceResult {
     let primary_region = primary_routing.endpoint.region().cloned();
     let secondary_region = secondary_routing.endpoint.region().cloned();
-    // Transport responses can identify the range before another hedge leg starts sending.
+    // Transport responses can identify the range for pipeline-level recovery and diagnostics.
     let session_target = ctx
         .partition_key_range_id
         .clone()
@@ -4457,7 +4431,11 @@ async fn execute_hedged(
     // replication-lag race where a not-yet-consistent secondary returns 404/409
     // before a slow-but-good primary). Data-plane hedging keeps first-Final-wins.
     // The metadata pipeline is the only place the two metadata read pairs run.
-    let metadata_primary_authoritative = ctx.pipeline_type.is_metadata();
+    let policy = HedgeRacePolicy::for_operation(ctx.operation, ctx.overrides, ctx.pipeline_type);
+    let query_wire_range = match policy {
+        HedgeRacePolicy::RangeQueryPage => ctx.overrides.partition_key_range_id.as_deref(),
+        _ => None,
+    };
 
     tracing::debug!(
         activity_id = %ctx.activity_id,
@@ -4554,8 +4532,8 @@ async fn execute_hedged(
         Either::Left(((result, diag), _timer)) => {
             // Primary resolved before either timer. Short-circuiting
             // the secondary launch is only safe when the primary's
-            // outcome is **final** (HTTP success or application-classified
-            // error per `CosmosStatus::is_final_result`). A *retriable* outcome
+            // outcome is **final** (including a range page's topology change,
+            // which dataflow must handle). A *retriable* outcome
             // (5xx / 429 / 408 / 410 / 404-1002 / 403-with-sub /
             // transport error / deadline) must still race against the
             // secondary so a healthy alternate region can win —
@@ -4564,7 +4542,7 @@ async fn execute_hedged(
             // performed without the hedge upgrade.
             let primary_was_final = matches!(
                 &result,
-                Ok(tr) if result_is_final(tr),
+                Ok(tr) if policy.result_is_final(tr),
             );
             if primary_was_final {
                 // Zero-overhead happy path — no secondary attempt is
@@ -4603,18 +4581,19 @@ async fn execute_hedged(
                 // though the response now carries the resolved range.
                 let pk_range_id_for_feedback =
                     pk_range_id_from_result(&result).or_else(|| ctx.partition_key_range_id.clone());
+                let tr = result.expect("Ok by primary_was_final guard");
                 record_hedge_outcome(
                     ctx.location_state_store,
                     HedgeOutcome::PrimaryWin,
+                    &tr,
                     pk_range_id_for_feedback.as_ref(),
                     primary_region.as_ref(),
                 );
-                // result is Ok by the `primary_was_final` guard above.
-                let tr = result.expect("Ok by primary_was_final guard");
-                capture_session_token_for_winner(ctx, &tr);
+                capture_session_token_for_winner(ctx, &tr).await;
                 return HedgedRaceResult::Terminal(finalize_hedge_attempt(
                     Box::new(tr),
                     parent_diagnostics,
+                    query_wire_range,
                 ));
             }
             // Primary resolved pre-threshold but transient (or `Err`). Do
@@ -4750,7 +4729,7 @@ async fn execute_hedged(
         (result, diag)
             if result.as_ref().is_ok_and(|throttle| {
                 is_pk_range_throttle(ctx.operation, throttle)
-                    && (!result_is_final(throttle) || !primary_first)
+                    && (!policy.result_is_final(throttle) || !primary_first)
             }) =>
         {
             apply_hedge_leg_effects(
@@ -4797,7 +4776,7 @@ async fn execute_hedged(
             if partner.as_ref().is_some_and(|(result, _)| {
                 result.as_ref().is_ok_and(|result| {
                     is_pk_range_throttle(ctx.operation, result)
-                        && (result_is_final(&throttle) || result_is_final(result))
+                        && (policy.result_is_final(&throttle) || policy.result_is_final(result))
                 })
             }) {
                 let (Ok(partner), partner_diag) = partner.expect("throttled partner completed")
@@ -4819,12 +4798,13 @@ async fn execute_hedged(
                     finalize_hedge_attempt(
                         Box::new(if primary_first { throttle } else { partner }),
                         parent_diagnostics,
+                        query_wire_range,
                     )
                 });
             }
             if partner.as_ref().is_none_or(|(result, _)| {
                 result.as_ref().is_ok_and(|result| {
-                    is_pk_range_throttle(ctx.operation, result) && !result_is_final(result)
+                    is_pk_range_throttle(ctx.operation, result) && !policy.result_is_final(result)
                 })
             }) {
                 parent_diagnostics.merge_hedge_attempt(diag);
@@ -4844,17 +4824,21 @@ async fn execute_hedged(
                     else {
                         unreachable!("throttle is an HTTP error");
                     };
-                    return HedgedRaceResult::BothTransient {
+                    return HedgedRaceResult::BothTransient(TransientHedgeRace {
                         primary_region,
                         secondary_region,
                         strategy_config,
                         primary_region_for_diag,
                         secondary_region_for_diag,
-                        last_error: build_service_error(status, cosmos_headers, body),
+                        recovery: HedgeRecovery::Failover(Some(build_service_error(
+                            status,
+                            cosmos_headers,
+                            body,
+                        ))),
                         diagnostics: parent_diagnostics,
                         partition_key_range_id: None,
                         observed_session_unavailable: false,
-                    };
+                    });
                 }
                 parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
                     strategy_config,
@@ -4865,7 +4849,7 @@ async fn execute_hedged(
                 return HedgedRaceResult::Terminal(if deadline_elapsed(ctx.deadline) {
                     Err(application_cancelled_error(parent_diagnostics))
                 } else {
-                    finalize_hedge_attempt(Box::new(throttle), parent_diagnostics)
+                    finalize_hedge_attempt(Box::new(throttle), parent_diagnostics, query_wire_range)
                 });
             }
             parent_diagnostics.merge_hedge_attempt(diag);
@@ -4904,9 +4888,10 @@ async fn execute_hedged(
                 )
                 .await;
             }
-            match classify_secondary_hedge_result(primary_result, false, false) {
+            match policy.classify(primary_result) {
                 HedgeClass::Final(tr) => {
                     // Primary won post-threshold; drop secondary.
+                    drop(secondary_remaining);
                     parent_diagnostics.set_hedge_diagnostics(
                         HedgeDiagnostics::primary_won_after_hedge(
                             strategy_config,
@@ -4936,15 +4921,20 @@ async fn execute_hedged(
                     record_hedge_outcome(
                         ctx.location_state_store,
                         HedgeOutcome::PrimaryWin,
+                        &tr,
                         captured_pk_range_id
                             .as_ref()
                             .or(ctx.partition_key_range_id.as_ref()),
                         primary_region.as_ref(),
                     );
-                    capture_session_token_for_winner(ctx, &tr);
-                    HedgedRaceResult::Terminal(finalize_hedge_attempt(tr, parent_diagnostics))
+                    capture_session_token_for_winner(ctx, &tr).await;
+                    HedgedRaceResult::Terminal(finalize_hedge_attempt(
+                        tr,
+                        parent_diagnostics,
+                        query_wire_range,
+                    ))
                 }
-                HedgeClass::Transient => {
+                HedgeClass::Transient(primary_error) => {
                     // Primary transient — wait for secondary (observing deadline).
                     let Some((secondary_result, secondary_diag)) =
                         await_attempt_or_deadline_harvest(
@@ -4992,11 +4982,7 @@ async fn execute_hedged(
                         )
                         .await;
                     }
-                    match classify_secondary_hedge_result(
-                        secondary_result,
-                        metadata_primary_authoritative,
-                        hub_only_read,
-                    ) {
+                    match policy.classify_secondary(secondary_result, hub_only_read) {
                         HedgeClass::Final(tr) => {
                             parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::hedge_won(
                                 strategy_config,
@@ -5016,12 +5002,12 @@ async fn execute_hedged(
                             record_hedge_outcome(
                                 ctx.location_state_store,
                                 HedgeOutcome::AlternateWin,
+                                &tr,
                                 captured_pk_range_id
                                     .as_ref()
                                     .or(ctx.partition_key_range_id.as_ref()),
                                 primary_region.as_ref(),
                             );
-                            capture_session_token_for_winner(ctx, &tr);
                             populate_hub_region_cache_for_hedge_winner(
                                 ctx,
                                 &secondary_routing.endpoint,
@@ -5032,12 +5018,14 @@ async fn execute_hedged(
                                     .or(ctx.partition_key_range_id.as_ref()),
                             )
                             .await;
+                            capture_session_token_for_winner(ctx, &tr).await;
                             HedgedRaceResult::Terminal(finalize_hedge_attempt(
                                 tr,
                                 parent_diagnostics,
+                                query_wire_range,
                             ))
                         }
-                        HedgeClass::Transient => {
+                        HedgeClass::Transient(secondary_error) => {
                             // Both legs transient. Delegate to the helper
                             // so the diagnostics-attachment + tracing +
                             // outcome classification stay in one place.
@@ -5056,6 +5044,7 @@ async fn execute_hedged(
                                 parent_diagnostics,
                                 captured_pk_range_id,
                                 race_observed_session_unavailable,
+                                query_page_recovery(primary_error, secondary_error),
                             )
                         }
                     }
@@ -5081,12 +5070,9 @@ async fn execute_hedged(
                 )
                 .await;
             }
-            match classify_secondary_hedge_result(
-                secondary_result,
-                metadata_primary_authoritative,
-                hub_only_read,
-            ) {
+            match policy.classify_secondary(secondary_result, hub_only_read) {
                 HedgeClass::Final(tr) => {
+                    drop(primary_remaining);
                     parent_diagnostics.set_hedge_diagnostics(HedgeDiagnostics::hedge_won(
                         strategy_config,
                         primary_region_for_diag.clone(),
@@ -5114,12 +5100,12 @@ async fn execute_hedged(
                     record_hedge_outcome(
                         ctx.location_state_store,
                         HedgeOutcome::AlternateWin,
+                        &tr,
                         captured_pk_range_id
                             .as_ref()
                             .or(ctx.partition_key_range_id.as_ref()),
                         primary_region.as_ref(),
                     );
-                    capture_session_token_for_winner(ctx, &tr);
                     populate_hub_region_cache_for_hedge_winner(
                         ctx,
                         &secondary_routing.endpoint,
@@ -5130,9 +5116,14 @@ async fn execute_hedged(
                             .or(ctx.partition_key_range_id.as_ref()),
                     )
                     .await;
-                    HedgedRaceResult::Terminal(finalize_hedge_attempt(tr, parent_diagnostics))
+                    capture_session_token_for_winner(ctx, &tr).await;
+                    HedgedRaceResult::Terminal(finalize_hedge_attempt(
+                        tr,
+                        parent_diagnostics,
+                        query_wire_range,
+                    ))
                 }
-                HedgeClass::Transient => {
+                HedgeClass::Transient(secondary_error) => {
                     // Secondary transient — wait for primary (observing deadline).
                     let Some((primary_result, primary_diag)) = await_attempt_or_deadline_harvest(
                         primary_remaining,
@@ -5177,7 +5168,7 @@ async fn execute_hedged(
                         )
                         .await;
                     }
-                    match classify_secondary_hedge_result(primary_result, false, false) {
+                    match policy.classify(primary_result) {
                         HedgeClass::Final(tr) => {
                             parent_diagnostics.set_hedge_diagnostics(
                                 HedgeDiagnostics::primary_won_after_hedge(
@@ -5199,18 +5190,20 @@ async fn execute_hedged(
                             record_hedge_outcome(
                                 ctx.location_state_store,
                                 HedgeOutcome::PrimaryWin,
+                                &tr,
                                 captured_pk_range_id
                                     .as_ref()
                                     .or(ctx.partition_key_range_id.as_ref()),
                                 primary_region.as_ref(),
                             );
-                            capture_session_token_for_winner(ctx, &tr);
+                            capture_session_token_for_winner(ctx, &tr).await;
                             HedgedRaceResult::Terminal(finalize_hedge_attempt(
                                 tr,
                                 parent_diagnostics,
+                                query_wire_range,
                             ))
                         }
-                        HedgeClass::Transient => {
+                        HedgeClass::Transient(primary_error) => {
                             // Both legs transient. Same loop-fallback
                             // semantics as the symmetric Either::Left arm
                             // — see [`finalize_both_transient`].
@@ -5225,6 +5218,7 @@ async fn execute_hedged(
                                 parent_diagnostics,
                                 captured_pk_range_id,
                                 race_observed_session_unavailable,
+                                query_page_recovery(primary_error, secondary_error),
                             )
                         }
                     }
@@ -5249,9 +5243,10 @@ pub(crate) fn operation_allows_automatic_session_token_resolution(
     operation: &CosmosOperation,
     multiple_write_locations_enabled: bool,
 ) -> bool {
-    operation.is_read_only()
-        || operation.operation_type() == OperationType::Batch
-        || multiple_write_locations_enabled
+    operation.operation_type() != OperationType::QueryPlan
+        && (operation.is_read_only()
+            || operation.operation_type() == OperationType::Batch
+            || multiple_write_locations_enabled)
 }
 
 fn global_strong_account_validation_error(
@@ -5310,15 +5305,32 @@ fn transient_outcome_error(
         .build()
 }
 
+/// A stale name from either leg requires guarded plan recovery. Otherwise the
+/// primary owns the retry policy, even if the alternate suggests another one.
+fn query_page_recovery(
+    primary: Option<QueryFailure>,
+    secondary: Option<QueryFailure>,
+) -> HedgeRecovery {
+    use QueryFailure::{RetryWith, Session, StaleName, Throttle, Unavailable};
+
+    match (primary, secondary) {
+        (Some(StaleName(error)), _) | (_, Some(StaleName(error))) => HedgeRecovery::Return(error),
+        (Some(RetryWith(error)), Some(_)) => HedgeRecovery::InRegion(error),
+        (Some(Session(error)), Some(_)) => HedgeRecovery::Session(error),
+        // Only an outage warrants trying another region after the primary exhausted its throttle retries.
+        (Some(Throttle(error)), Some(Unavailable)) => HedgeRecovery::Failover(Some(error)),
+        (Some(Throttle(error)), Some(_)) => HedgeRecovery::Return(error),
+        _ => HedgeRecovery::Failover(None),
+    }
+}
+
 /// Centralizes the diagnostics attachment, structured tracing, and
 /// outcome classification for the **both-legs-transient** terminal
 /// state of [`execute_hedged`]'s Stage 4 race.
 ///
 /// Returns:
 ///
-/// - [`HedgedRaceResult::Terminal`] with [`application_cancelled_error`]
-///   when the application deadline has elapsed (no remaining time
-///   budget to spend on the failover-loop fallback).
+/// - [`HedgedRaceResult::Terminal`] when the deadline elapsed.
 /// - [`HedgedRaceResult::BothTransient`] otherwise, threading
 ///   `parent_diagnostics` back so the surrounding failover loop can
 ///   keep accumulating per-attempt request traces into the same
@@ -5338,11 +5350,7 @@ fn transient_outcome_error(
 /// loop's write-back contract (see the variant docs).
 #[allow(
     clippy::too_many_arguments,
-    reason = "All ten values come from `execute_hedged`'s state and \
-              are passed through to a single helper call site. Bundling \
-              them into a struct would add an indirection without \
-              improving readability — the two-region pairing (raw / \
-              for-diag) is intentional and explicit at the call site."
+    reason = "Both completion orders finalize the same race state and regional diagnostics."
 )]
 fn finalize_both_transient(
     activity_id: &ActivityId,
@@ -5355,6 +5363,7 @@ fn finalize_both_transient(
     mut parent_diagnostics: DiagnosticsContextBuilder,
     partition_key_range_id: Option<PartitionKeyRangeId>,
     observed_session_unavailable: bool,
+    recovery: HedgeRecovery,
 ) -> HedgedRaceResult {
     let deadline_was_elapsed = deadline_elapsed(deadline);
     tracing::warn!(
@@ -5380,12 +5389,7 @@ fn finalize_both_transient(
         );
         HedgedRaceResult::Terminal(Err(application_cancelled_error(parent_diagnostics)))
     } else {
-        // Non-terminal: the failover loop will run more attempts. Do not
-        // stamp HedgeDiagnostics here — a later successful retry would
-        // carry a misleading `terminal_state = BothTransient`. Instead,
-        // carry `strategy_config` and the `*_for_diag` regions on the
-        // variant so the fallback can stamp it only if the failover budget
-        // turns out to be exhausted.
+        // Only stamp a terminal hedge outcome if recovery cannot continue.
         tracing::debug!(
             activity_id = %activity_id,
             primary_region = ?primary_region.as_ref().map(Region::as_str),
@@ -5393,8 +5397,8 @@ fn finalize_both_transient(
             observed_session_unavailable,
             "execute_hedged: both legs transient; bubbling up for failover-loop fallback",
         );
-        HedgedRaceResult::BothTransient {
-            last_error: transient_outcome_error(primary_region.as_ref(), secondary_region.as_ref()),
+        HedgedRaceResult::BothTransient(TransientHedgeRace {
+            recovery,
             primary_region,
             secondary_region,
             strategy_config,
@@ -5403,8 +5407,26 @@ fn finalize_both_transient(
             diagnostics: parent_diagnostics,
             partition_key_range_id,
             observed_session_unavailable,
-        }
+        })
     }
+}
+
+/// The selected error can be from either leg, not necessarily the last recorded attempt.
+fn both_transient_budget_error(
+    error: crate::error::CosmosError,
+    mut diagnostics: DiagnosticsContextBuilder,
+    strategy: HedgingStrategyConfig,
+    primary: Region,
+    secondary: Region,
+) -> crate::error::CosmosError {
+    let status = error.status();
+    diagnostics.set_operation_status(status.status_code(), status.sub_status());
+    diagnostics.set_hedge_diagnostics(HedgeDiagnostics::both_transient(
+        strategy, primary, secondary, false,
+    ));
+    crate::error::CosmosErrorBuilder::from_error(error)
+        .with_diagnostics(Arc::new(diagnostics.complete()))
+        .build()
 }
 
 /// Handles the [`HedgedRaceResult::BothTransient`] outcome of
@@ -5573,13 +5595,13 @@ mod tests {
     use super::{
         build_transport_request, container_recreation_retry_eligible,
         partition_key_range_id_from_overrides, prepare_session_token_for_attempt,
-        resolve_session_token_for_attempt, AttemptSessionToken, OperationOverrides,
+        AttemptSessionToken, HedgeRacePolicy, OperationOverrides, ScopingError,
         TransportRequestContext,
     };
-    #[cfg(feature = "fault_injection")]
-    use crate::options::Region;
     use crate::{
-        diagnostics::ExecutionContext,
+        diagnostics::{
+            ExecutionContext, PipelineKind, TransportHttpVersion, TransportKind, TransportSecurity,
+        },
         driver::{
             cache::ContainerRoutingMap,
             pipeline::components::RoutingDecision,
@@ -5595,7 +5617,7 @@ mod tests {
             DefaultConsistencyLevel, EffectivePartitionKey, FeedRange, ItemReference, PartitionKey,
             PartitionKeyDefinition, PartitionKeyValue, SessionToken, SystemProperties,
         },
-        options::{PriorityLevel, ResolvedThroughputControl},
+        options::{PriorityLevel, ReadConsistencyStrategy, Region, ResolvedThroughputControl},
         pipeline::transport::{
             cosmos_transport_client::HttpRequest, types::TransportMode,
             wrap_request_for_gateway_v2, EndpointKey, GatewayV2Headers,
@@ -5627,12 +5649,16 @@ mod tests {
     }
 
     fn test_container() -> ContainerReference {
+        test_container_with_rid("testcontainer_rid")
+    }
+
+    fn test_container_with_rid(rid: &'static str) -> ContainerReference {
         ContainerReference::new(
             test_account(),
             "testdb",
             "testdb_rid",
             "testcontainer",
-            "testcontainer_rid",
+            rid,
             &test_container_props(),
         )
     }
@@ -5680,6 +5706,10 @@ mod tests {
         let write = CosmosOperation::create_item(item.clone()).with_body(b"{}".to_vec());
         let read = CosmosOperation::read_item(item);
         let batch = CosmosOperation::batch(test_container(), PartitionKey::from("pk1"));
+        let query_plan = CosmosOperation::query_plan(
+            test_container(),
+            std::borrow::Cow::Borrowed(crate::query::SUPPORTED_QUERY_FEATURES),
+        );
 
         assert_eq!(
             super::read_consistency_strategy_for_operation(
@@ -5707,6 +5737,149 @@ mod tests {
         assert!(super::operation_allows_automatic_session_token_resolution(
             &batch, false
         ));
+        assert!(!super::operation_allows_automatic_session_token_resolution(
+            &query_plan,
+            false
+        ));
+    }
+
+    #[test]
+    fn recreated_container_retry_uses_replacement_topology_for_cached_progress() {
+        let old_container = test_container_with_rid("old_rid");
+        let replacement = test_container_with_rid("new_rid");
+        let operation = CosmosOperation::read_item(ItemReference::from_name(
+            &replacement,
+            PartitionKey::from("pk"),
+            "doc1",
+        ));
+        let manager = SessionManager::new();
+        let old_operation = CosmosOperation::read_item(ItemReference::from_name(
+            &old_container,
+            PartitionKey::from("pk"),
+            "doc1",
+        ));
+        capture_session_token(&manager, &old_operation, "0:1#5#1=5");
+        assert!(manager.remap_container(&old_container, &replacement));
+        capture_session_token(&manager, &operation, "0:1#100#1=10,1:1#200#1=20");
+
+        let old_topology = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"FF"}
+        ]));
+        let replacement_topology = test_session_topology(serde_json::json!([
+            {"id":"1","minInclusive":"","maxExclusive":"FF"}
+        ]));
+        let mut overrides = OperationOverrides {
+            logical_partition_key_target: true,
+            resolved_partition_key_range_id: Some("0".to_owned()),
+            partition_key: Some(PartitionKey::from("pk")),
+            session_token_routing_map: Some(old_topology),
+            ..Default::default()
+        };
+        let old_token =
+            prepare_session_token_for_attempt(&manager, &operation, None, &overrides, true, true);
+        assert!(matches!(
+            old_token,
+            AttemptSessionToken::Resolved(Some(ref token)) if token.as_str() == "0:1#100#1=10"
+        ));
+
+        overrides.clear_resolved_partition_key_range();
+        assert!(overrides.resolved_partition_key_range_id.is_none());
+        assert!(overrides.session_token_routing_map.is_none());
+        assert!(matches!(
+            prepare_session_token_for_attempt(&manager, &operation, None, &overrides, true, true,),
+            AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+        ));
+        overrides.session_token_routing_map = Some(replacement_topology);
+
+        for mode in [TransportMode::Gateway, TransportMode::GatewayV2] {
+            let token = prepare_session_token_for_attempt(
+                &manager, &operation, None, &overrides, true, true,
+            );
+            assert_eq!(
+                attempt_session_header(
+                    &operation,
+                    &overrides,
+                    mode,
+                    token,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
+                Some("1:1#200#1=20")
+            );
+        }
+    }
+
+    #[test]
+    fn topology_refresh_is_limited_per_container_generation() {
+        let mut state = super::SessionTopologyRefreshState::default();
+        assert!(state.should_attempt("old_rid"));
+        assert!(!state.should_attempt("old_rid"));
+        assert!(state.should_attempt("new_rid"));
+        assert!(!state.should_attempt("new_rid"));
+    }
+
+    #[test]
+    fn query_plan_does_not_send_session_token_on_either_gateway() {
+        let manager = SessionManager::new();
+        let container = test_container();
+        let token = "0:1#10#1=9";
+        let data_operation =
+            CosmosOperation::query_items(container.clone(), Some(FeedRange::full()))
+                .with_session_token(token);
+        // Models the session-token option promoted to the operation request header.
+        let query_plan_operation = CosmosOperation::query_plan(
+            container,
+            std::borrow::Cow::Borrowed(crate::query::SUPPORTED_QUERY_FEATURES),
+        )
+        .with_body(br#"{"query":"SELECT * FROM c"}"#.to_vec())
+        .with_session_token(token);
+
+        for mode in [TransportMode::Gateway, TransportMode::GatewayV2] {
+            let query_plan_token = prepare_session_token_for_attempt(
+                &manager,
+                &query_plan_operation,
+                None,
+                &OperationOverrides::default(),
+                false,
+                super::operation_allows_automatic_session_token_resolution(
+                    &query_plan_operation,
+                    false,
+                ),
+            );
+            assert_eq!(
+                attempt_session_header(
+                    &query_plan_operation,
+                    &OperationOverrides::default(),
+                    mode,
+                    query_plan_token,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                ),
+                None
+            );
+
+            let data_token = prepare_session_token_for_attempt(
+                &manager,
+                &data_operation,
+                None,
+                &OperationOverrides::default(),
+                false,
+                super::operation_allows_automatic_session_token_resolution(&data_operation, false),
+            );
+            assert_eq!(
+                attempt_session_header(
+                    &data_operation,
+                    &OperationOverrides::default(),
+                    mode,
+                    data_token,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
+                Some(token)
+            );
+        }
     }
 
     #[test]
@@ -5887,7 +6060,7 @@ mod tests {
 
         assert_eq!(overrides.effective_partition_key_range_id(), Some("7"));
         assert_eq!(
-            overrides.effective_partition_key_range_parents("7"),
+            overrides.resolved_partition_key_range_parents.as_slice(),
             &["6".to_string()]
         );
         assert!(headers
@@ -5949,28 +6122,31 @@ mod tests {
         let range = partition_key_range_id_from_overrides(&overrides);
         let routing = test_routing();
         let activity_id = ActivityId::from_string("session-scoping".to_owned());
-        let ctx = TransportRequestContext {
+        let mut ctx = TransportRequestContext {
             routing: &routing,
             activity_id: &activity_id,
             execution_context: ExecutionContext::Initial,
             deadline: None,
             effective_consistency: DefaultConsistencyLevel::Session,
             read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
-            resolved_session_token: resolve_session_token_for_attempt(
-                &manager,
-                &operation,
-                routing.transport_mode,
-                range.as_ref(),
-                &overrides,
-            ),
+            resolved_session_token: None,
             throughput_control: None,
         };
+        prepare_session_token_for_attempt(
+            &manager,
+            &operation,
+            range.as_ref(),
+            &overrides,
+            true,
+            true,
+        )
+        .apply(&mut ctx);
         let request = build_transport_request(&operation, &overrides, None, &ctx).unwrap();
         assert_eq!(
             request.headers.get_optional_str(&HeaderName::from_static(
                 request_header_names::SESSION_TOKEN
             )),
-            Some("1:1#200#1=20"),
+            Some("0:1#100#1=10"),
         );
         assert_eq!(
             request.headers.get_optional_str(&HeaderName::from_static(
@@ -6008,24 +6184,19 @@ mod tests {
             ..Default::default()
         };
         for automatic in [false, true] {
-            for (mode, id, expected) in [
-                (TransportMode::Gateway, "0", "0:1#10#1=9"),
-                (TransportMode::GatewayV2, "0", "0:1#10#1=9"),
-                (TransportMode::GatewayV2, "1", "0:1#10#1=9"),
-                (TransportMode::Gateway, "1", "0:1#10#1=9"),
-            ] {
+            for id in ["0", "1"] {
                 let id = PartitionKeyRangeId::from(id.to_owned());
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
                     &manager,
                     &operation,
-                    mode,
                     Some(&id),
                     &overrides,
                     automatic,
+                    true,
                 ) else {
                     panic!("trusted explicit progress must resolve");
                 };
-                assert_eq!(token.as_str(), expected);
+                assert_eq!(token.as_str(), "0:1#10#1=9");
                 assert_eq!(
                     operation
                         .request_headers()
@@ -6047,7 +6218,7 @@ mod tests {
     }
 
     #[test]
-    fn non_compound_tokens_and_disabled_automatic_resolution_keep_existing_behavior() {
+    fn range_local_tokens_and_disabled_automatic_resolution_keep_existing_behavior() {
         let manager = SessionManager::new();
         let operation = CosmosOperation::read_item(ItemReference::from_name(
             &test_container(),
@@ -6059,10 +6230,10 @@ mod tests {
             prepare_session_token_for_attempt(
                 &manager,
                 &operation,
-                TransportMode::GatewayV2,
                 None,
                 &OperationOverrides::default(),
-                false
+                false,
+                true,
             ),
             AttemptSessionToken::Resolved(None)
         ));
@@ -6074,35 +6245,78 @@ mod tests {
             ]))),
             ..Default::default()
         };
-        for original in ["0:1#10", "opaque", ""] {
+        for original in ["1#120", "opaque", ""] {
             let operation = operation.clone().with_session_token(original);
-            for (mode, range, overrides) in [
-                (
-                    TransportMode::GatewayV2,
-                    None,
-                    &OperationOverrides::default(),
-                ),
-                (TransportMode::Gateway, Some(&range), &gateway_overrides),
+            for (range, overrides) in [
+                (None, &OperationOverrides::default()),
+                (Some(&range), &gateway_overrides),
             ] {
                 let AttemptSessionToken::Resolved(Some(token)) = prepare_session_token_for_attempt(
-                    &manager, &operation, mode, range, overrides, false,
+                    &manager, &operation, range, overrides, false, true,
                 ) else {
-                    panic!("single explicit tokens must keep existing passthrough behavior");
+                    panic!("range-local explicit tokens must keep existing passthrough behavior");
                 };
                 assert_eq!(token.as_str(), original);
             }
         }
     }
 
-    /// Prepares, applies, and builds one Gateway attempt, returning its session header.
+    fn resolve_session_token_for_attempt(
+        manager: &SessionManager,
+        operation: &CosmosOperation,
+        mode: TransportMode,
+        range: Option<&PartitionKeyRangeId>,
+        overrides: &OperationOverrides,
+    ) -> Option<String> {
+        let token =
+            prepare_session_token_for_attempt(manager, operation, range, overrides, true, true);
+        attempt_session_header(
+            operation,
+            overrides,
+            mode,
+            token,
+            DefaultConsistencyLevel::Session,
+            ReadConsistencyStrategy::Default,
+        )
+    }
+
     fn gateway_attempt_session_header(
         manager: &SessionManager,
         operation: &CosmosOperation,
         overrides: &OperationOverrides,
         automatic: bool,
+        expected_consistency: DefaultConsistencyLevel,
+        expected_strategy: ReadConsistencyStrategy,
     ) -> Option<String> {
         let range = partition_key_range_id_from_overrides(overrides);
-        let routing = test_routing();
+        let token = prepare_session_token_for_attempt(
+            manager,
+            operation,
+            range.as_ref(),
+            overrides,
+            automatic,
+            true,
+        );
+        attempt_session_header(
+            operation,
+            overrides,
+            TransportMode::Gateway,
+            token,
+            expected_consistency,
+            expected_strategy,
+        )
+    }
+
+    fn attempt_session_header(
+        operation: &CosmosOperation,
+        overrides: &OperationOverrides,
+        mode: TransportMode,
+        token: AttemptSessionToken,
+        expected_consistency: DefaultConsistencyLevel,
+        expected_strategy: ReadConsistencyStrategy,
+    ) -> Option<String> {
+        let mut routing = test_routing();
+        routing.transport_mode = mode;
         let activity_id = ActivityId::from_string("gateway-explicit-session".to_owned());
         let mut ctx = TransportRequestContext {
             routing: &routing,
@@ -6114,21 +6328,9 @@ mod tests {
             resolved_session_token: None,
             throughput_control: None,
         };
-        prepare_session_token_for_attempt(
-            manager,
-            operation,
-            TransportMode::Gateway,
-            range.as_ref(),
-            overrides,
-            automatic,
-        )
-        .apply(&mut ctx, operation.is_read_only());
-        // Gateway never downgrades consistency for caller progress.
-        assert_eq!(ctx.effective_consistency, DefaultConsistencyLevel::Session);
-        assert_eq!(
-            ctx.read_consistency_strategy,
-            crate::options::ReadConsistencyStrategy::Default
-        );
+        token.apply(&mut ctx);
+        assert_eq!(ctx.effective_consistency, expected_consistency);
+        assert_eq!(ctx.read_consistency_strategy, expected_strategy);
         build_transport_request(operation, overrides, None, &ctx)
             .unwrap()
             .headers
@@ -6150,6 +6352,102 @@ mod tests {
     }
 
     #[test]
+    fn token_fallback_never_changes_consistency_or_read_strategy() {
+        let routing = test_routing();
+        let activity_id = ActivityId::from_string("token-fallback".to_owned());
+        for (consistency, strategy) in [
+            (
+                DefaultConsistencyLevel::Session,
+                ReadConsistencyStrategy::Default,
+            ),
+            (
+                DefaultConsistencyLevel::Eventual,
+                ReadConsistencyStrategy::Session,
+            ),
+            (
+                DefaultConsistencyLevel::Strong,
+                ReadConsistencyStrategy::LatestCommitted,
+            ),
+        ] {
+            let mut ctx = TransportRequestContext {
+                routing: &routing,
+                activity_id: &activity_id,
+                execution_context: ExecutionContext::Initial,
+                deadline: None,
+                effective_consistency: consistency,
+                read_consistency_strategy: strategy,
+                resolved_session_token: Some(SessionToken::new("old".to_owned())),
+                throughput_control: None,
+            };
+            let fallback =
+                AttemptSessionToken::CannotScope(ScopingError::UnsafeScoping).apply(&mut ctx);
+            assert!(ctx.resolved_session_token.is_none());
+            assert_eq!(ctx.effective_consistency, consistency);
+            assert_eq!(ctx.read_consistency_strategy, strategy);
+            assert_eq!(
+                fallback.map(|fallback| fallback.as_str()),
+                Some("session_downgraded_to_eventual")
+            );
+        }
+    }
+
+    #[test]
+    fn no_target_progress_does_not_record_fallback() {
+        let routing = test_routing();
+        let activity_id = ActivityId::from_string("no-target-progress".to_owned());
+        let map = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"80"},
+            {"id":"1","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+
+        for automatic in [false, true] {
+            let manager = SessionManager::new();
+            let query = CosmosOperation::query_items(test_container(), Some(FeedRange::full()));
+            let operation = if automatic {
+                capture_session_token(&manager, &query, "1:1#20#2=19");
+                query
+            } else {
+                query.with_session_token("1:1#20,1:1#21")
+            };
+            let overrides = gateway_range_overrides("0", Some(Arc::clone(&map)));
+            let range = partition_key_range_id_from_overrides(&overrides);
+            let token = prepare_session_token_for_attempt(
+                &manager,
+                &operation,
+                range.as_ref(),
+                &overrides,
+                automatic,
+                true,
+            );
+            assert!(
+                matches!(
+                    &token,
+                    AttemptSessionToken::CannotScope(ScopingError::NoTargetProgress)
+                ),
+                "automatic={automatic}"
+            );
+
+            let mut ctx = TransportRequestContext {
+                routing: &routing,
+                activity_id: &activity_id,
+                execution_context: ExecutionContext::Initial,
+                deadline: None,
+                effective_consistency: DefaultConsistencyLevel::Session,
+                read_consistency_strategy: ReadConsistencyStrategy::Default,
+                resolved_session_token: None,
+                throughput_control: None,
+            };
+            assert!(token.apply(&mut ctx).is_none());
+            assert!(ctx.resolved_session_token.is_none());
+            assert_eq!(ctx.effective_consistency, DefaultConsistencyLevel::Session);
+            assert_eq!(
+                ctx.read_consistency_strategy,
+                ReadConsistencyStrategy::Default
+            );
+        }
+    }
+
+    #[test]
     fn gateway_scopes_explicit_compound_tokens_per_fan_out_range() {
         let original = "0:1#10#1=9,1:1#20#2=19";
         let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()))
@@ -6165,8 +6463,15 @@ mod tests {
             for (id, expected) in [("0", "0:1#10#1=9"), ("1", "1:1#20#2=19")] {
                 let overrides = gateway_range_overrides(id, Some(Arc::clone(&map)));
                 assert_eq!(
-                    gateway_attempt_session_header(&manager, &operation, &overrides, automatic)
-                        .as_deref(),
+                    gateway_attempt_session_header(
+                        &manager,
+                        &operation,
+                        &overrides,
+                        automatic,
+                        DefaultConsistencyLevel::Session,
+                        ReadConsistencyStrategy::Default,
+                    )
+                    .as_deref(),
                     Some(expected),
                     "range {id}, automatic={automatic}"
                 );
@@ -6196,7 +6501,15 @@ mod tests {
         for (id, expected) in [("2", "2:1#10#1=9"), ("3", "3:1#15#1=9#2=12")] {
             let overrides = gateway_range_overrides(id, Some(Arc::clone(&map)));
             assert_eq!(
-                gateway_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
+                gateway_attempt_session_header(
+                    &manager,
+                    &operation,
+                    &overrides,
+                    false,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
                 Some(expected),
                 "range {id}"
             );
@@ -6209,24 +6522,21 @@ mod tests {
             ("0:1#10#1=9,3:1#15#2=12", None),
         ] {
             let operation = operation.clone().with_session_token(token);
-            assert!(matches!(
-                prepare_session_token_for_attempt(
+            assert_eq!(
+                gateway_attempt_session_header(
                     &manager,
                     &operation,
-                    TransportMode::Gateway,
-                    range.as_ref(),
                     &sibling,
                     false,
-                ),
-                AttemptSessionToken::Resolved(_)
-            ));
-            assert_eq!(
-                gateway_attempt_session_header(&manager, &operation, &sibling, false).as_deref(),
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
                 expected,
                 "{token}"
             );
         }
-        // Shared scoping still makes Gateway V2 reject split progress with unknown lineage.
+        // Both gateways preserve target progress despite unrelated retired progress.
         let retired = operation
             .clone()
             .with_session_token("0:1#10#1=9,1:1#20#2=19");
@@ -6234,33 +6544,32 @@ mod tests {
             prepare_session_token_for_attempt(
                 &manager,
                 &retired,
-                TransportMode::GatewayV2,
                 range.as_ref(),
                 &sibling,
                 false,
+                true,
             ),
-            AttemptSessionToken::CannotScope
+            AttemptSessionToken::Resolved(Some(token)) if token.as_str() == "1:1#20#2=19"
         ));
-        // Malformed progress for a split range is still rejected, even outside the target lineage.
-        for token in [
-            "0:future-format,1:1#20",
-            "0:1#10#1=9#1=8,1:1#20",
-            "0:1#10,0:1#20,1:1#30",
+        // Unrelated malformed or duplicate progress cannot veto valid target progress.
+        for (token, expected) in [
+            ("0:future-format,1:1#20", "1:1#20"),
+            ("0:1#10#1=9#1=8,1:1#20", "1:1#20"),
+            ("0:1#10,0:1#20,1:1#30", "1:1#30"),
         ] {
             let malformed = operation.clone().with_session_token(token);
-            assert!(
-                matches!(
-                    prepare_session_token_for_attempt(
-                        &manager,
-                        &malformed,
-                        TransportMode::Gateway,
-                        range.as_ref(),
-                        &sibling,
-                        false,
-                    ),
-                    AttemptSessionToken::GatewayScopeUnresolved
-                ),
-                "{token}"
+            assert_eq!(
+                gateway_attempt_session_header(
+                    &manager,
+                    &malformed,
+                    &sibling,
+                    false,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
+                Some(expected),
+                "{token}",
             );
         }
     }
@@ -6275,16 +6584,15 @@ mod tests {
         let query = CosmosOperation::query_items(test_container(), Some(FeedRange::full()));
         let mut cases = Vec::new();
         for token in [
-            "0:1#10,child:1#30",
-            "0:1#10,0:1#20",
+            "0:1#10,0:20",
             "0:1#10#1=9#1=8,1:1#20",
-            ":1#10,1:1#20",
-            "0:1#10,",
-            "0:1#10,1:future-format",
+            "0:future-format,1:1#20",
+            "0,0:1#10",
         ] {
             cases.push((
                 query.clone().with_session_token(token),
                 gateway_range_overrides("0", Some(Arc::clone(&map))),
+                ScopingError::UnsafeScoping,
             ));
         }
         let valid = query.with_session_token("0:1#10,1:1#20");
@@ -6298,24 +6606,31 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            cases.push((valid.clone(), overrides));
+            cases.push((valid.clone(), overrides, ScopingError::NeedsTopology));
         }
-        for (operation, overrides) in &cases {
+        for (operation, overrides, expected) in &cases {
             for automatic in [false, true] {
                 let range = partition_key_range_id_from_overrides(overrides);
                 assert!(matches!(
                     prepare_session_token_for_attempt(
                         &manager,
                         operation,
-                        TransportMode::Gateway,
                         range.as_ref(),
                         overrides,
                         automatic,
+                        true,
                     ),
-                    AttemptSessionToken::GatewayScopeUnresolved
+                    AttemptSessionToken::CannotScope(reason) if &reason == expected
                 ));
                 assert_eq!(
-                    gateway_attempt_session_header(&manager, operation, overrides, automatic),
+                    gateway_attempt_session_header(
+                        &manager,
+                        operation,
+                        overrides,
+                        automatic,
+                        DefaultConsistencyLevel::Session,
+                        ReadConsistencyStrategy::Default,
+                    ),
                     None
                 );
             }
@@ -6323,7 +6638,44 @@ mod tests {
     }
 
     #[test]
-    fn gateway_keeps_quiet_omission_and_passthrough_without_range() {
+    fn gateway_sends_valid_target_progress_despite_unrelated_invalid_segments() {
+        let manager = SessionManager::new();
+        let map = test_session_topology(serde_json::json!([
+            {"id":"0","minInclusive":"","maxExclusive":"20"},
+            {"id":"1","minInclusive":"20","maxExclusive":"FF"}
+        ]));
+        let overrides = gateway_range_overrides("0", Some(map));
+        for token in [
+            "2:1#7,0:1#99",
+            "1:future-format,0:1#99",
+            "1:1#10,1:1#20,0:1#99",
+            "garbage,0:1#99",
+            ":1#10,0:1#99",
+            "0:1#99,",
+        ] {
+            let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()))
+                .with_session_token(token);
+            capture_session_token(&manager, &operation, "0:1#900");
+            for automatic in [false, true] {
+                assert_eq!(
+                    gateway_attempt_session_header(
+                        &manager,
+                        &operation,
+                        &overrides,
+                        automatic,
+                        DefaultConsistencyLevel::Session,
+                        ReadConsistencyStrategy::Default,
+                    )
+                    .as_deref(),
+                    Some("0:1#99"),
+                    "{token}, automatic={automatic}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gateway_reports_missing_progress_or_unresolved_range() {
         let manager = SessionManager::new();
         let map = test_session_topology(serde_json::json!([
             {"id":"0","minInclusive":"","maxExclusive":"40"},
@@ -6335,23 +6687,30 @@ mod tests {
             .with_session_token(original);
         let overrides = gateway_range_overrides("0", Some(Arc::clone(&map)));
         let range = partition_key_range_id_from_overrides(&overrides);
-        // Valid caller progress without a segment for the target lineage is omitted quietly.
+        // Known progress outside the target lineage is omitted without a fallback diagnostic.
         assert!(matches!(
             prepare_session_token_for_attempt(
                 &manager,
                 &operation,
-                TransportMode::Gateway,
                 range.as_ref(),
                 &overrides,
                 false,
+                true,
             ),
-            AttemptSessionToken::Resolved(None)
+            AttemptSessionToken::CannotScope(ScopingError::NoTargetProgress)
         ));
         assert_eq!(
-            gateway_attempt_session_header(&manager, &operation, &overrides, false),
+            gateway_attempt_session_header(
+                &manager,
+                &operation,
+                &overrides,
+                false,
+                DefaultConsistencyLevel::Session,
+                ReadConsistencyStrategy::Default,
+            ),
             None
         );
-        // Without a physical range, the full caller token passes through as before.
+        // An unresolved physical range cannot select arbitrary caller progress.
         for overrides in [
             OperationOverrides::default(),
             OperationOverrides {
@@ -6360,8 +6719,16 @@ mod tests {
             },
         ] {
             assert_eq!(
-                gateway_attempt_session_header(&manager, &operation, &overrides, false).as_deref(),
-                Some(original)
+                gateway_attempt_session_header(
+                    &manager,
+                    &operation,
+                    &overrides,
+                    false,
+                    DefaultConsistencyLevel::Session,
+                    ReadConsistencyStrategy::Default,
+                )
+                .as_deref(),
+                None
             );
         }
     }
@@ -6379,30 +6746,15 @@ mod tests {
         let overrides = OperationOverrides::default();
         let range = PartitionKeyRangeId::from("0".to_owned());
         for automatic in [false, true] {
-            let initial = prepare_session_token_for_attempt(
-                &manager,
-                &operation,
-                TransportMode::Gateway,
-                None,
-                &overrides,
-                automatic,
-            );
-            assert!(matches!(
-                initial,
-                AttemptSessionToken::Resolved(Some(token)) if token.as_str() == original
-            ));
             // A response can supply physical identity even while the topology cache stays cold.
-            assert!(matches!(
-                prepare_session_token_for_attempt(
-                    &manager,
-                    &operation,
-                    TransportMode::Gateway,
-                    Some(&range),
-                    &overrides,
-                    automatic,
-                ),
-                AttemptSessionToken::GatewayScopeUnresolved
-            ));
+            for id in [None, Some(&range)] {
+                assert!(matches!(
+                    prepare_session_token_for_attempt(
+                        &manager, &operation, id, &overrides, automatic, true
+                    ),
+                    AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+                ));
+            }
         }
         assert_eq!(
             operation
@@ -6413,32 +6765,6 @@ mod tests {
                 .as_str(),
             original
         );
-    }
-
-    #[test]
-    fn unresolved_explicit_scope_is_reported_by_attempt_preparation() {
-        let original = "0:1#10,1:1#20";
-        let operation = CosmosOperation::read_item(ItemReference::from_name(
-            &test_container(),
-            PartitionKey::from("pk"),
-            "item",
-        ))
-        .with_session_token(original);
-        let manager = SessionManager::new();
-        let id = PartitionKeyRangeId::from("0".to_owned());
-        for automatic in [false, true] {
-            assert!(matches!(
-                prepare_session_token_for_attempt(
-                    &manager,
-                    &operation,
-                    TransportMode::GatewayV2,
-                    Some(&id),
-                    &OperationOverrides::default(),
-                    automatic,
-                ),
-                AttemptSessionToken::CannotScope
-            ));
-        }
     }
 
     #[test]
@@ -6458,9 +6784,16 @@ mod tests {
         );
         let prefix =
             FeedRange::for_partition(PartitionKey::from("tenant"), &properties.partition_key);
-        let operation = CosmosOperation::query_items(container, Some(prefix.clone()));
+        let operation = CosmosOperation::query_items(container, Some(prefix.clone()))
+            .with_session_token("7:1#100,8:1#200");
+        let map = test_session_topology(serde_json::json!([
+            {"id":"7","minInclusive":"","maxExclusive":"80"},
+            {"id":"8","minInclusive":"80","maxExclusive":"FF"}
+        ]));
+        let manager = SessionManager::new();
         let overrides = OperationOverrides {
             partition_key_range_id: Some("7".into()),
+            session_token_routing_map: Some(Arc::clone(&map)),
             feed_range: Some(prefix.clone()),
             pkrange_bounds: Some(FeedRange::full()),
             continuation: Some("page-two".into()),
@@ -6474,19 +6807,47 @@ mod tests {
         .collect();
         let activity_id = ActivityId::from_string("hpk-prefix".into());
         for mode in [TransportMode::GatewayV2, TransportMode::Gateway] {
+            // An incomplete logical key alone cannot validate a previously resolved range.
+            let logical = OperationOverrides {
+                logical_partition_key_target: true,
+                resolved_partition_key_range_id: Some("8".into()),
+                session_token_routing_map: Some(Arc::clone(&map)),
+                ..Default::default()
+            };
+            assert!(matches!(
+                prepare_session_token_for_attempt(
+                    &manager,
+                    &operation,
+                    partition_key_range_id_from_overrides(&logical).as_ref(),
+                    &logical,
+                    false,
+                    true,
+                ),
+                AttemptSessionToken::CannotScope(ScopingError::NeedsTopology)
+            ));
             for execution_context in [ExecutionContext::Initial, ExecutionContext::OperationRetry] {
                 let mut routing = test_routing();
                 routing.transport_mode = mode;
-                let context = TransportRequestContext {
+                let mut context = TransportRequestContext {
                     routing: &routing,
                     activity_id: &activity_id,
                     execution_context,
                     deadline: None,
                     effective_consistency: DefaultConsistencyLevel::Session,
                     read_consistency_strategy: crate::options::ReadConsistencyStrategy::Default,
-                    resolved_session_token: Some(SessionToken::new("7:1#100")),
+                    resolved_session_token: None,
                     throughput_control: None,
                 };
+                let fallback = prepare_session_token_for_attempt(
+                    &manager,
+                    &operation,
+                    partition_key_range_id_from_overrides(&overrides).as_ref(),
+                    &overrides,
+                    false,
+                    true,
+                )
+                .apply(&mut context);
+                assert!(fallback.is_none());
                 let request = build_transport_request(
                     &operation,
                     &overrides,
@@ -6553,6 +6914,10 @@ mod tests {
             (TransportMode::Gateway, "1", "1:1#200#1=20"),
         ] {
             let range = PartitionKeyRangeId::from(id.to_owned());
+            let overrides = OperationOverrides {
+                partition_key_range_id: Some(id.to_owned()),
+                ..overrides.clone()
+            };
             let token = resolve_session_token_for_attempt(
                 &manager,
                 &operation,
@@ -6573,12 +6938,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_attempt_resolver_preserves_fallback_when_range_cannot_be_scoped() {
-        let operation = CosmosOperation::read_item(ItemReference::from_name(
-            &test_container(),
-            PartitionKey::from("pk"),
-            "item",
-        ));
+    fn shared_attempt_resolver_omits_progress_when_target_unresolved() {
+        let operation = CosmosOperation::query_items(test_container(), Some(FeedRange::full()));
         let manager = SessionManager::new();
         let composite = "0:1#100#1=10,1:1#200#1=20";
         capture_session_token(&manager, &operation, composite);
@@ -6594,18 +6955,14 @@ mod tests {
             ..Default::default()
         };
         for range in [None, Some(&unknown)] {
-            assert_eq!(
-                resolve_session_token_for_attempt(
-                    &manager,
-                    &operation,
-                    TransportMode::Gateway,
-                    range,
-                    &overrides
-                )
-                .unwrap()
-                .as_str(),
-                composite,
-            );
+            assert!(resolve_session_token_for_attempt(
+                &manager,
+                &operation,
+                TransportMode::Gateway,
+                range,
+                &overrides
+            )
+            .is_none());
             assert!(resolve_session_token_for_attempt(
                 &manager,
                 &operation,
@@ -6618,8 +6975,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_attempt_resolver_preserves_explicit_tokens() {
-        let caller_token = "1:1#300#1=30,0:1#400#1=40";
+    fn shared_attempt_resolver_preserves_explicit_single_tokens() {
+        let caller_token = "1:1#300#1=30";
         let operation = CosmosOperation::read_item(ItemReference::from_name(
             &test_container(),
             PartitionKey::from("pk"),
@@ -6686,26 +7043,23 @@ mod tests {
                 .as_str(),
                 "merged:1#200#1=10#2=20",
             );
+            let different_overrides = OperationOverrides {
+                partition_key_range_id: Some(different.as_str().to_owned()),
+                ..overrides.clone()
+            };
             let token = resolve_session_token_for_attempt(
                 &manager,
                 &operation,
                 mode,
                 Some(&different),
-                &overrides,
+                &different_overrides,
             );
-            assert_eq!(
-                token.as_ref().map(SessionToken::as_str),
-                if mode == TransportMode::Gateway {
-                    Some(composite)
-                } else {
-                    None
-                },
-            );
+            assert!(token.is_none());
         }
     }
 
     #[test]
-    fn gateway_v2_unresolved_logical_target_omits_cached_composite_token() {
+    fn both_gateways_omit_cached_progress_without_topology() {
         let operation = CosmosOperation::read_item(ItemReference::from_name(
             &test_container(),
             PartitionKey::from("pk"),
@@ -6733,7 +7087,7 @@ mod tests {
             None,
             &overrides,
         )
-        .is_some());
+        .is_none());
 
         let explicit = operation
             .clone()
@@ -12735,7 +13089,7 @@ mod tests {
     fn classify_hedge_result_success_is_final() {
         let tr = http_result(200, None);
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12745,7 +13099,7 @@ mod tests {
         // 409 is a final HTTP error — terminates hedging.
         let tr = http_result(409, None);
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12755,9 +13109,290 @@ mod tests {
         // 503 ServiceUnavailable is transient — keeps the other side racing.
         let tr = http_result(503, None);
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
+            super::HedgeClass::Transient(None)
         ));
+    }
+
+    #[test]
+    fn stale_name_is_only_retained_for_physical_query_pages() {
+        for policy in [HedgeRacePolicy::Standard, HedgeRacePolicy::Metadata] {
+            assert!(matches!(
+                policy.classify(Ok(http_result(410, Some(1000)))),
+                super::HedgeClass::Transient(None)
+            ));
+        }
+        for secondary in [false, true] {
+            let result = Ok(http_result(410, Some(1000)));
+            let class = if secondary {
+                HedgeRacePolicy::RangeQueryPage.classify_secondary(result, false)
+            } else {
+                HedgeRacePolicy::RangeQueryPage.classify(result)
+            };
+            let super::HedgeClass::Transient(Some(super::QueryFailure::StaleName(error))) = class
+            else {
+                panic!("a stale name must leave the partner eligible to win");
+            };
+            assert_eq!(error.status(), crate::error::status_codes::NAME_CACHE_STALE);
+        }
+    }
+
+    #[test]
+    fn range_query_retry_policy_keeps_capacity_throttles_on_failover() {
+        use super::{query_page_recovery, HedgeClass, HedgeRecovery};
+
+        for code in [429, 449] {
+            for policy in [HedgeRacePolicy::Standard, HedgeRacePolicy::Metadata] {
+                assert!(matches!(
+                    policy.classify(Ok(http_result(code, None))),
+                    HedgeClass::Transient(None)
+                ));
+            }
+        }
+        let policy = HedgeRacePolicy::RangeQueryPage;
+        for substatus in [3200, 3210, 3214] {
+            assert!(matches!(
+                policy.classify(Ok(http_result(429, Some(substatus)))),
+                HedgeClass::Final(_)
+            ));
+        }
+        for primary in [(429, None), (449, None), (404, Some(1002))] {
+            let secondary = (429, Some(3092));
+            for ((p, p_sub), (s, s_sub)) in [(primary, secondary), (secondary, primary)] {
+                let HedgeClass::Transient(p) = policy.classify(Ok(http_result(p, p_sub))) else {
+                    panic!("primary must allow a partner");
+                };
+                let HedgeClass::Transient(s) =
+                    policy.classify_secondary(Ok(http_result(s, s_sub)), false)
+                else {
+                    panic!("alternate must allow a partner");
+                };
+                assert!(matches!(
+                    query_page_recovery(p, s),
+                    HedgeRecovery::Failover(None)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn range_query_uses_the_primary_retry_hint_even_when_the_alternate_disagrees() {
+        use super::{query_page_recovery, HedgeClass, HedgeRecovery};
+
+        let policy = HedgeRacePolicy::RangeQueryPage;
+        let hints = [(429, None), (449, None), (404, Some(1002))];
+        for (primary, primary_sub) in hints {
+            for (alternate, alternate_sub) in hints {
+                let mut response = http_result(primary, primary_sub);
+                let super::TransportOutcome::HttpError {
+                    cosmos_headers,
+                    status,
+                    ..
+                } = &mut response.outcome
+                else {
+                    panic!("expected a service error");
+                };
+                let expected = *status;
+                cosmos_headers.activity_id = Some(ActivityId::from_static("primary"));
+                let HedgeClass::Transient(p) = policy.classify(Ok(response)) else {
+                    panic!("primary retry hint must leave the alternate eligible");
+                };
+                let HedgeClass::Transient(s) =
+                    policy.classify_secondary(Ok(http_result(alternate, alternate_sub)), false)
+                else {
+                    panic!("alternate retry hint must leave the primary eligible");
+                };
+                let error = match (primary, query_page_recovery(p, s)) {
+                    (429, HedgeRecovery::Return(error))
+                    | (449, HedgeRecovery::InRegion(error))
+                    | (404, HedgeRecovery::Session(error)) => error,
+                    (_, other) => {
+                        panic!("primary {primary}, alternate {alternate}: unexpected {other:?}")
+                    }
+                };
+                assert_eq!(error.status(), expected);
+                // A service error stays WirePending until the operation attaches diagnostics.
+                let error = super::both_transient_budget_error(
+                    error,
+                    test_diagnostics(),
+                    super::HedgingStrategyConfig::new(
+                        super::HedgeThreshold::new(Duration::from_millis(100)).unwrap(),
+                    ),
+                    Region::EAST_US,
+                    Region::WEST_US,
+                );
+                assert!(error.is_from_wire());
+                assert_eq!(
+                    error
+                        .response()
+                        .unwrap()
+                        .headers()
+                        .activity_id
+                        .as_ref()
+                        .unwrap()
+                        .as_str(),
+                    "primary"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn range_query_distinguishes_service_outages_from_deadlines_and_final_errors() {
+        use super::{HedgeClass, QueryFailure};
+        use crate::error::status_codes::substatus;
+
+        let policy = HedgeRacePolicy::RangeQueryPage;
+        for code in [408, 500, 502, 503, 504] {
+            assert!(matches!(
+                policy.classify_secondary(Ok(http_result(code, None)), false),
+                HedgeClass::Transient(Some(QueryFailure::Unavailable))
+            ));
+        }
+        for sub in [
+            substatus::CLIENT_OPERATION_TIMEOUT,
+            substatus::CLIENT_FFI_OPERATION_CANCELLED,
+        ] {
+            assert!(matches!(
+                policy
+                    .classify_secondary(Ok(http_result(408, Some(u32::from(sub.value())))), false),
+                HedgeClass::Transient(None)
+            ));
+        }
+        for code in [501, 505] {
+            assert!(matches!(
+                policy.classify_secondary(Ok(http_result(code, None)), false),
+                HedgeClass::Final(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn unavailable_alternate_keeps_primary_policy_but_not_the_reverse() {
+        use super::{query_page_recovery, HedgeClass, HedgeRecovery};
+        let classify = |code, sub| {
+            let HedgeClass::Transient(failure) =
+                HedgeRacePolicy::RangeQueryPage.classify(Ok(http_result(code, sub)))
+            else {
+                panic!("expected a transient response")
+            };
+            failure
+        };
+        for (code, sub) in [(404, Some(1002)), (429, None), (449, None)] {
+            for outage in [408, 500, 502, 503, 504] {
+                let recovery = query_page_recovery(classify(code, sub), classify(outage, None));
+                assert!(matches!(
+                    (code, recovery),
+                    (404, HedgeRecovery::Session(_))
+                        | (449, HedgeRecovery::InRegion(_))
+                        | (429, HedgeRecovery::Failover(Some(_)))
+                ));
+                assert!(matches!(
+                    query_page_recovery(classify(outage, None), classify(code, sub)),
+                    HedgeRecovery::Failover(None)
+                ));
+            }
+            assert!(matches!(
+                query_page_recovery(classify(code, sub), None),
+                HedgeRecovery::Failover(None)
+            ));
+        }
+        for (code, sub) in [(404, Some(1002)), (429, None), (449, None), (503, None)] {
+            for recovery in [
+                query_page_recovery(classify(410, Some(1000)), classify(code, sub)),
+                query_page_recovery(classify(code, sub), classify(410, Some(1000))),
+            ] {
+                assert!(
+                    matches!(recovery, HedgeRecovery::Return(e) if e.status() == crate::error::status_codes::NAME_CACHE_STALE)
+                );
+            }
+        }
+        for policy in [HedgeRacePolicy::Standard, HedgeRacePolicy::Metadata] {
+            assert!(matches!(
+                policy.classify(Ok(http_result(404, Some(1002)))),
+                super::HedgeClass::Transient(None)
+            ));
+        }
+    }
+
+    #[test]
+    fn topology_410_is_final_only_for_a_wire_range_targeted_document_query() {
+        let query = CosmosOperation::query_items(test_container(), Some(FeedRange::full()));
+        let item = ItemReference::from_name(&test_container(), PartitionKey::from("pk"), "doc");
+        let read = CosmosOperation::read_item(item);
+        let offers = CosmosOperation::query_offers(test_account());
+        let wire_range = OperationOverrides {
+            partition_key_range_id: Some("7".into()),
+            ..Default::default()
+        };
+        let logical = OperationOverrides {
+            resolved_partition_key_range_id: Some("7".into()),
+            logical_partition_key_target: true,
+            ..Default::default()
+        };
+        let topology = http_result(410, Some(1002));
+        for (operation, overrides, expected) in [
+            (&query, &wire_range, true),
+            (&query, &logical, false),
+            (&query, &OperationOverrides::default(), false),
+            (&read, &wire_range, false),
+            (&offers, &wire_range, false),
+        ] {
+            let policy = HedgeRacePolicy::for_operation(
+                operation,
+                overrides,
+                super::PipelineKind::DataPlane,
+            );
+            assert_eq!(policy.result_is_final(&topology), expected);
+        }
+    }
+
+    #[test]
+    fn range_query_page_topology_from_either_leg_preserves_the_service_error() {
+        let policy = HedgeRacePolicy::RangeQueryPage;
+        for substatus in [1002, 1007, 1008] {
+            for primary_topology in [true, false] {
+                // A transient partner, if observed first, must not take the
+                // both-transient path once the other leg reports a stale range.
+                for transient in [
+                    http_result(404, Some(1002)),
+                    http_result(503, None),
+                    http_result(410, Some(1000)),
+                ] {
+                    let partner = if primary_topology {
+                        policy.classify_secondary(Ok(transient), true)
+                    } else {
+                        policy.classify(Ok(transient))
+                    };
+                    assert!(matches!(partner, super::HedgeClass::Transient(_)));
+                }
+                let status = crate::models::CosmosStatus::new(azure_core::http::StatusCode::Gone)
+                    .with_sub_status(substatus);
+                let topology = super::TransportResult::from_http_response(
+                    status,
+                    CosmosResponseHeaders {
+                        partition_key_range_id: Some("7".into()),
+                        ..Default::default()
+                    },
+                    b"retired physical range".to_vec(),
+                );
+                let selected = if primary_topology {
+                    policy.classify(Ok(topology))
+                } else {
+                    policy.classify_secondary(Ok(topology), true)
+                };
+                let super::HedgeClass::Final(result) = selected else {
+                    panic!("a topology response must terminate the page race immediately");
+                };
+                let err = super::finalize_hedge_attempt(result, test_diagnostics(), Some("7"))
+                    .unwrap_err();
+                assert_eq!(err.status(), status);
+                assert_eq!(err.diagnostics().unwrap().effective_status(), Some(status));
+                let headers = err.response().unwrap().headers();
+                assert_eq!(headers.partition_key_range_id.as_deref(), Some("7"));
+                assert!(err.to_string().contains("retired physical range"));
+            }
+        }
     }
 
     // ── classify_secondary_hedge_result (metadata primary-authoritative) ──
@@ -12768,8 +13403,8 @@ mod tests {
         // must NOT win — downgraded to Transient so the primary is awaited.
         let tr = http_result(404, None);
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(tr), true, false),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Metadata.classify_secondary(Ok(tr), false),
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -12778,7 +13413,7 @@ mod tests {
         // Data-plane (primary_authoritative = false) keeps first-Final-wins.
         let tr = http_result(404, None);
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(tr), false, false),
+            HedgeRacePolicy::Standard.classify_secondary(Ok(tr), false),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12789,7 +13424,7 @@ mod tests {
         // (the latency benefit).
         let tr = http_result(200, None);
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(tr), true, false),
+            HedgeRacePolicy::Metadata.classify_secondary(Ok(tr), false),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12798,24 +13433,24 @@ mod tests {
     fn secondary_transient_stays_transient_when_metadata() {
         let tr = http_result(503, None);
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(tr), true, false),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Metadata.classify_secondary(Ok(tr), false),
+            super::HedgeClass::Transient(None)
         ));
     }
 
     #[test]
     fn secondary_write_forbidden_keeps_racing_only_on_hub_only_read() {
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(http_result(403, Some(3))), false, true),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify_secondary(Ok(http_result(403, Some(3))), true),
+            super::HedgeClass::Transient(None)
         ));
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(http_result(403, Some(3))), false, false),
+            HedgeRacePolicy::Standard.classify_secondary(Ok(http_result(403, Some(3))), false),
             super::HedgeClass::Final(_)
         ));
         // Only 403/3 means "not the hub"; other 403s stay final on a hub-only read.
         assert!(matches!(
-            super::classify_secondary_hedge_result(Ok(http_result(403, Some(5))), false, true),
+            HedgeRacePolicy::Standard.classify_secondary(Ok(http_result(403, Some(5))), true),
             super::HedgeClass::Final(_)
         ));
     }
@@ -12972,8 +13607,8 @@ mod tests {
         // 404/1002 ReadSessionNotAvailable is retriable.
         let tr = http_result(404, Some(1002));
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -12982,8 +13617,8 @@ mod tests {
         let tr =
             super::TransportResult::deadline_exceeded(crate::diagnostics::RequestSentStatus::Sent);
         assert!(matches!(
-            super::classify_hedge_result(Ok(tr)),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify(Ok(tr)),
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -12993,8 +13628,8 @@ mod tests {
             .with_message("synthetic build error")
             .build();
         assert!(matches!(
-            super::classify_hedge_result(Err(err)),
-            super::HedgeClass::Transient
+            HedgeRacePolicy::Standard.classify(Err(err)),
+            super::HedgeClass::Transient(None)
         ));
     }
 
@@ -13013,19 +13648,19 @@ mod tests {
     #[test]
     fn result_is_final_success_is_true() {
         let tr = http_result(200, None);
-        assert!(super::result_is_final(&tr));
+        assert!(HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
     fn result_is_final_409_conflict_is_true() {
         let tr = http_result(409, None);
-        assert!(super::result_is_final(&tr));
+        assert!(HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
     fn result_is_final_503_is_false() {
         let tr = http_result(503, None);
-        assert!(!super::result_is_final(&tr));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
@@ -13034,31 +13669,32 @@ mod tests {
         // pre-threshold branch must NOT record PrimaryWin (per the
         // c328cf50 over-correction).
         let tr = http_result(404, Some(1002));
-        assert!(!super::result_is_final(&tr));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
     fn result_is_final_deadline_exceeded_is_false() {
         let tr =
             super::TransportResult::deadline_exceeded(crate::diagnostics::RequestSentStatus::Sent);
-        assert!(!super::result_is_final(&tr));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&tr));
     }
 
     #[test]
     fn result_is_final_429_ru_budget_and_hot_partition_are_final() {
         // RU-budget / hot-partition throttles cannot be relieved by racing a
         // second region, so they short-circuit the race.
-        assert!(super::result_is_final(&http_result(429, Some(3200)))); // RU_BUDGET_EXCEEDED
-        assert!(super::result_is_final(&http_result(429, Some(3210)))); // RU_BUDGET_EXCEEDED_FOR_MASTER
-        assert!(super::result_is_final(&http_result(429, Some(3214)))); // HOT_PARTITION_KEY_THROTTLED
+        assert!(HedgeRacePolicy::Standard.result_is_final(&http_result(429, Some(3200)))); // RU_BUDGET_EXCEEDED
+        assert!(HedgeRacePolicy::Standard.result_is_final(&http_result(429, Some(3210)))); // RU_BUDGET_EXCEEDED_FOR_MASTER
+        assert!(HedgeRacePolicy::Standard.result_is_final(&http_result(429, Some(3214))));
+        // HOT_PARTITION_KEY_THROTTLED
     }
 
     #[test]
     fn result_is_final_429_generic_and_3092_are_transient() {
         // A generic 429 and the transient-capacity 3092 sub-status keep the
         // other leg racing — another region may have spare capacity.
-        assert!(!super::result_is_final(&http_result(429, None)));
-        assert!(!super::result_is_final(&http_result(429, Some(3092))));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&http_result(429, None)));
+        assert!(!HedgeRacePolicy::Standard.result_is_final(&http_result(429, Some(3092))));
     }
 
     /// Cross-check: every `Ok(tr)` shape that `classify_hedge_result`
@@ -13087,9 +13723,9 @@ mod tests {
             super::TransportResult::deadline_exceeded(crate::diagnostics::RequestSentStatus::Sent),
         ];
         for tr in cases {
-            let by_peek = super::result_is_final(&tr);
+            let by_peek = HedgeRacePolicy::Standard.result_is_final(&tr);
             let by_classify = matches!(
-                super::classify_hedge_result(Ok(tr)),
+                HedgeRacePolicy::Standard.classify(Ok(tr)),
                 super::HedgeClass::Final(_)
             );
             assert_eq!(
@@ -13102,12 +13738,55 @@ mod tests {
     // ── finalize_hedge_attempt (Part 4b) ──────────────────────────────
 
     #[test]
+    fn successful_leaf_marks_the_raw_attempt_before_aggregation() {
+        let endpoint = CosmosEndpoint::regional(
+            Region::WEST_US_2,
+            Url::parse("https://acct.example/").unwrap(),
+        );
+        for (target, returned, expected) in [
+            (Some("7"), Some("8"), Some("8")),
+            (Some("7"), None, Some("7")),
+            (None, Some("8"), None),
+        ] {
+            let mut parent = test_diagnostics();
+            let mut primary = parent.clone_for_hedge_attempt();
+            let handle = primary.start_request(
+                ExecutionContext::Initial,
+                PipelineKind::DataPlane,
+                TransportSecurity::Secure,
+                TransportKind::Gateway,
+                TransportHttpVersion::Http2,
+                &endpoint,
+            );
+            let headers = CosmosResponseHeaders {
+                partition_key_range_id: returned.map(str::to_owned),
+                ..Default::default()
+            };
+            let status = crate::models::CosmosStatus::new(azure_core::http::StatusCode::Ok);
+            primary.record_response(handle, status.status_code(), &headers);
+            parent.merge_hedge_attempt(primary);
+            let tr = super::TransportResult::from_http_response(status, headers, Vec::new());
+            let response = super::finalize_hedge_attempt(Box::new(tr), parent, target).unwrap();
+            let diagnostics = response.diagnostics();
+            assert!(!diagnostics.hedging_started());
+            let attempt = serde_json::to_value(&diagnostics.requests()[0]).unwrap();
+            assert_eq!(attempt["partition_key_range_id"].as_str(), expected);
+            assert_eq!(
+                attempt["served_query_page"].as_bool(),
+                expected.map(|_| true)
+            );
+            assert_eq!(attempt["region"], Region::WEST_US_2.as_str());
+        }
+    }
+
+    #[test]
     fn finalize_hedge_attempt_http_error_returns_error_with_status() {
         let tr = Box::new(http_result(409, None));
         let diagnostics = test_diagnostics();
-        let err = super::finalize_hedge_attempt(tr, diagnostics)
+        let err = super::finalize_hedge_attempt(tr, diagnostics, None)
             .expect_err("409 should be surfaced as an error");
         assert_eq!(u16::from(err.status().status_code()), 409);
+        assert_eq!(err.diagnostics().unwrap().status(), Some(&err.status()));
     }
 
     #[test]
@@ -13116,7 +13795,7 @@ mod tests {
             crate::diagnostics::RequestSentStatus::Sent,
         ));
         let diagnostics = test_diagnostics();
-        let err = super::finalize_hedge_attempt(tr, diagnostics)
+        let err = super::finalize_hedge_attempt(tr, diagnostics, None)
             .expect_err("deadline should produce an error");
         assert!(err.to_string().contains("deadline exceeded"));
     }
@@ -13745,15 +14424,19 @@ mod tests {
             test_diagnostics(),
             None,
             false,
+            super::HedgeRecovery::Failover(None),
         );
 
-        let super::HedgedRaceResult::BothTransient {
+        let super::HedgedRaceResult::BothTransient(super::TransientHedgeRace {
             strategy_config: carried_strategy,
             primary_region_for_diag,
             secondary_region_for_diag,
-            mut diagnostics,
+            diagnostics,
+            recovery: super::HedgeRecovery::Failover(None),
+            primary_region,
+            secondary_region,
             ..
-        } = race
+        }) = race
         else {
             panic!("deadline-not-elapsed both-transient must return BothTransient");
         };
@@ -13765,16 +14448,19 @@ mod tests {
         assert_eq!(primary_region_for_diag, primary_for_diag);
         assert_eq!(secondary_region_for_diag, secondary_for_diag);
 
-        // Reproduce the budget-exhausted handler step: stamp the
-        // both-transient hedge result with `deadline_elapsed = false`
-        // (the budget, not the deadline, ended the race).
-        diagnostics.set_hedge_diagnostics(super::HedgeDiagnostics::both_transient(
+        let error = super::both_transient_budget_error(
+            super::transient_outcome_error(primary_region.as_ref(), secondary_region.as_ref()),
+            diagnostics,
             carried_strategy,
             primary_region_for_diag,
             secondary_region_for_diag,
-            false,
-        ));
-        let ctx = diagnostics.complete();
+        );
+        assert_eq!(
+            error.status(),
+            crate::error::status_codes::TRANSPORT_GENERATED_503
+        );
+        let ctx = error.diagnostics().unwrap();
+        assert_eq!(ctx.effective_status(), Some(error.status()));
 
         let hedge = ctx
             .hedge_diagnostics()

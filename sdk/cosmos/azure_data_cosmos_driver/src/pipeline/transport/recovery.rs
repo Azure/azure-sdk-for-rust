@@ -246,7 +246,7 @@ pub(super) fn should_retry_connectivity_failure(
 }
 
 /// Recognizes client-generated connection, I/O, and timeout errors, excluding service responses.
-fn is_connectivity_error(error: &CosmosError) -> bool {
+pub(crate) fn is_connectivity_error(error: &CosmosError) -> bool {
     if error.is_from_wire() {
         return false;
     }

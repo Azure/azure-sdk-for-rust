@@ -12,7 +12,7 @@ pub enum ContentType {
     /// The PKCS#12 file format.
     Pfx,
 
-    /// Any other value not defined in `ContentType`.
+    /// Any other value not defined in [`ContentType`].
     UnknownValue(String),
 }
 
@@ -58,6 +58,6 @@ pub enum DeletionRecoveryLevel {
     /// recovered
     RecoverablePurgeable,
 
-    /// Any other value not defined in `DeletionRecoveryLevel`.
+    /// Any other value not defined in [`DeletionRecoveryLevel`].
     UnknownValue(String),
 }

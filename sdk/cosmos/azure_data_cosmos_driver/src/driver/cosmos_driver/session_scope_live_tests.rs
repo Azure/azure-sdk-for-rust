@@ -10,8 +10,8 @@ use crate::{
     diagnostics::TransportKind,
     driver::CosmosDriverRuntimeBuilder,
     models::{
-        AccountReference, ContainerReference, CosmosOperation, CosmosResponse, ItemReference,
-        PartitionKey,
+        AccountReference, ContainerReference, CosmosOperation, CosmosResponse,
+        CosmosResponseHeaders, ItemReference, PartitionKey,
     },
     options::{
         AvailabilityStrategy, ConnectionPoolOptions, ContentResponseOnWrite, DriverOptions,
@@ -340,7 +340,6 @@ async fn scenarios(account: AccountReference, database: &str) {
         .await
         .unwrap_or_else(|_| panic!("live container unavailable"));
     let keys = keys_for_all_ranges(&eager, &container).await;
-    let all_ids: Vec<_> = keys.keys().cloned().collect();
     seed(&eager, &container, &keys, "eager", false).await;
     eager_recorder.observations.lock().unwrap().clear();
     for (range, key) in &keys {
@@ -364,30 +363,35 @@ async fn scenarios(account: AccountReference, database: &str) {
         .resolve_container(database, "items", OperationOptions::default())
         .await
         .unwrap_or_else(|_| panic!("live lazy container unavailable"));
-    seed(&lazy, &lazy_container, &keys, "lazy", false).await;
+    // Seeding through the reader would warm its topology on multi-write accounts.
+    let (first_range, first_key) = keys.first_key_value().unwrap();
+    let operation = CosmosOperation::read_item(item(&lazy_container, first_key, "eager"));
+    let progress = eager
+        .session_manager
+        .resolve_session_token(&operation, None, None)
+        .expect("writer accumulated session progress");
+    lazy.session_manager.capture_session_token(
+        &operation,
+        &CosmosResponseHeaders {
+            session_token: Some(progress),
+            ..Default::default()
+        },
+    );
     assert_eq!(lazy_recorder.topology_requests.load(Ordering::SeqCst), 0);
     lazy_recorder.observations.lock().unwrap().clear();
-    for key in keys.values() {
-        read(
-            &lazy,
-            CosmosOperation::read_item(item(&lazy_container, key, "lazy")),
-            OperationOptions::default(),
-        )
-        .await;
-        check_observations(&lazy_recorder, "lazy-cold-composite", &all_ids, false);
-    }
-    assert_eq!(lazy_recorder.topology_requests.load(Ordering::SeqCst), 0);
-    let warm_ranges = lazy
-        .resolve_all_partition_key_ranges(&lazy_container, true)
-        .await
-        .unwrap()
-        .expect("explicit topology warm-up failed");
-    assert_eq!(warm_ranges.len(), keys.len());
-    assert!(lazy_recorder.topology_requests.load(Ordering::SeqCst) > 0);
+    read(&lazy, operation.clone(), OperationOptions::default()).await;
+    check_observations(
+        &lazy_recorder,
+        "lazy-cold-scoped",
+        std::slice::from_ref(first_range),
+        false,
+    );
+    let fetches = lazy_recorder.topology_requests.load(Ordering::SeqCst);
+    assert!(fetches > 0);
     for (range, key) in &keys {
         read(
             &lazy,
-            CosmosOperation::read_item(item(&lazy_container, key, "lazy")),
+            CosmosOperation::read_item(item(&lazy_container, key, "eager")),
             OperationOptions::default(),
         )
         .await;
@@ -398,8 +402,10 @@ async fn scenarios(account: AccountReference, database: &str) {
             false,
         );
     }
-    let (range, key) = keys.iter().next().unwrap();
-    let operation = CosmosOperation::read_item(item(&lazy_container, key, "lazy"));
+    assert_eq!(
+        lazy_recorder.topology_requests.load(Ordering::SeqCst),
+        fetches
+    );
     let explicit = lazy
         .session_manager
         .resolve_session_token(&operation, None, None)
@@ -409,7 +415,11 @@ async fn scenarios(account: AccountReference, database: &str) {
     let scoped = explicit
         .as_str()
         .split(',')
-        .find(|segment| segment.split_once(':').is_some_and(|(id, _)| id == range))
+        .find(|segment| {
+            segment
+                .split_once(':')
+                .is_some_and(|(id, _)| id == first_range)
+        })
         .expect("explicit token covers the target range");
     *lazy_recorder.expected_token.lock().unwrap() = Some(scoped.to_owned());
     for disabled in [false, true] {
@@ -429,7 +439,7 @@ async fn scenarios(account: AccountReference, database: &str) {
             } else {
                 "explicit-enabled"
             },
-            std::slice::from_ref(range),
+            std::slice::from_ref(first_range),
             true,
         );
     }
@@ -461,7 +471,7 @@ async fn scenarios(account: AccountReference, database: &str) {
         .await
         .unwrap_or_else(|_| panic!("live disabled container unavailable"));
     seed(&disabled, &disabled_container, &keys, "disabled", true).await;
-    let operation = CosmosOperation::read_item(item(&disabled_container, key, "disabled"));
+    let operation = CosmosOperation::read_item(item(&disabled_container, first_key, "disabled"));
     assert!(disabled
         .session_manager
         .resolve_session_token(&operation, None, None)
@@ -527,7 +537,6 @@ async fn gateway_v2_explicit_session_scope_live() {
             .session_manager
             .resolve_session_token(&operation, None, None)
             .expect("writer accumulated a real compound token");
-        let all_ids: Vec<_> = keys.keys().cloned().collect();
         assert_eq!(range_ids(original.as_str()).len(), keys.len());
         for disabled in [false, true] {
             let (reader, recorder) =
@@ -540,29 +549,9 @@ async fn gateway_v2_explicit_session_scope_live() {
                 session_capturing_disabled: Some(disabled),
                 ..Default::default()
             };
-            *recorder.expected_token.lock().unwrap() = Some(original.as_str().to_owned());
-            read(
-                &reader,
-                CosmosOperation::read_item(item(&container, first_key, "explicit-native"))
-                    .with_session_token(original.clone()),
-                options.clone(),
-            )
-            .await;
-            check_transport_observations(
-                &recorder,
-                "explicit-cold-classic-fallback",
-                &all_ids,
-                true,
-                TransportKind::Gateway,
-            );
             assert_eq!(recorder.topology_requests.load(Ordering::SeqCst), 0);
-            reader
-                .resolve_all_partition_key_ranges(&container, true)
-                .await
-                .unwrap()
-                .unwrap();
-            let fetches = recorder.topology_requests.load(Ordering::SeqCst);
             for (id, key) in &keys {
+                let fetches = recorder.topology_requests.load(Ordering::SeqCst);
                 let expected = original
                     .as_str()
                     .split(',')
@@ -588,7 +577,12 @@ async fn gateway_v2_explicit_session_scope_live() {
                     true,
                     TransportKind::GatewayV2,
                 );
-                assert_eq!(recorder.topology_requests.load(Ordering::SeqCst), fetches);
+                let after = recorder.topology_requests.load(Ordering::SeqCst);
+                if key == first_key {
+                    assert!(after > 0);
+                } else {
+                    assert_eq!(after, fetches);
+                }
                 if disabled {
                     assert!(!reader.session_manager.has_session_token(&operation));
                 }

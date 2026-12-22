@@ -61,27 +61,6 @@ impl SessionManager {
         }
     }
 
-    /// Scopes caller-owned progress using routing metadata, never cached session state.
-    ///
-    /// Returns `Ok(None)` when the target lineage has no progress, or an error when scoping is unsafe.
-    pub(crate) fn try_scope_explicit_token(
-        token: &SessionToken,
-        pk_range_id: Option<&str>,
-        topology: Option<&ContainerRoutingMap>,
-        ignore_retired_ranges: bool,
-    ) -> Result<Option<SessionToken>, ScopingError> {
-        SessionContainer::try_scope_explicit_token(
-            token,
-            pk_range_id,
-            topology,
-            ignore_retired_ranges,
-        )
-    }
-
-    pub(crate) fn is_valid_explicit_token(token: &SessionToken) -> bool {
-        SessionContainer::is_valid_explicit_token(token)
-    }
-
     /// Resolves the session token that should be sent on the next request.
     ///
     /// Resolution order:
@@ -97,6 +76,7 @@ impl SessionManager {
     ///    request), fall back to the full composite cached by container.
     ///
     /// Returns `None` if no token is available or the operation has no container.
+    #[cfg(test)]
     pub(crate) fn resolve_session_token(
         &self,
         operation: &CosmosOperation,
@@ -106,25 +86,30 @@ impl SessionManager {
         self.resolve_session_token_with_parents(operation, user_token, pk_range_id, &[])
     }
 
-    /// Scopes classic Gateway tokens only when topology accounts for all cached progress.
-    pub(crate) fn resolve_gateway_session_token(
+    /// Scopes a caller compound or cached progress. Only an empty cache returns `Ok(None)`.
+    pub(crate) fn try_resolve_gateway_session_token(
         &self,
         operation: &CosmosOperation,
-        user_token: Option<&SessionToken>,
         pk_range_id: Option<&str>,
         topology: Option<&ContainerRoutingMap>,
-    ) -> Option<SessionToken> {
-        if let Some(token) = user_token {
-            return Some(token.clone());
+    ) -> Result<Option<SessionToken>, ScopingError> {
+        if let Some(token) = operation.request_headers().session_token.as_ref() {
+            return SessionContainer::try_scope_explicit_token(token, pk_range_id, topology);
         }
-        self.container.resolve_session_token_for_gateway(
-            operation.container()?,
-            pk_range_id,
-            topology,
-        )
+        let Some(container) = operation.container() else {
+            return Ok(None);
+        };
+        self.container
+            .try_resolve_session_token_for_gateway(container, pk_range_id, topology)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composite_token_build_count(&self) -> u64 {
+        self.container.composite_token_build_count()
     }
 
     /// Checks whether automatic session resolution has any cached token to scope.
+    #[cfg(test)]
     pub(crate) fn has_session_token(&self, operation: &CosmosOperation) -> bool {
         operation
             .container()
@@ -132,6 +117,7 @@ impl SessionManager {
     }
 
     /// Resolves a scoped token, falling back to parent vectors after a split.
+    #[cfg(test)]
     pub(crate) fn resolve_session_token_with_parents(
         &self,
         operation: &CosmosOperation,
@@ -159,22 +145,22 @@ impl SessionManager {
     /// - The operation is NOT a master/metadata resource operation.
     /// - The operation targets a container (has a [`ContainerReference`]).
     /// - The response headers contain a session token.
-    pub(crate) fn capture_session_token(
+    pub(crate) fn capture_session_token<'a>(
         &self,
         operation: &CosmosOperation,
-        headers: &CosmosResponseHeaders,
-    ) {
+        headers: &'a CosmosResponseHeaders,
+    ) -> Vec<&'a str> {
         // Skip capture for master/metadata resource operations. Session tokens
         // from metadata partition replicas should not be used for data reads.
         // For DocumentCollection, only ReadFeed/Query/SqlQuery target master;
         // CRUD operations (Create/Replace/Delete/Read) should still capture.
         if is_reading_from_master(operation.resource_type(), operation.operation_type()) {
-            return;
+            return Vec::new();
         }
 
         let session_token = match &headers.session_token {
             Some(t) => t.as_str(),
-            None => return,
+            None => return Vec::new(),
         };
 
         // Require a resolved ContainerReference for capture. Operations without
@@ -182,10 +168,10 @@ impl SessionManager {
         // the is_reading_from_master check above.
         let container = match operation.container() {
             Some(c) => c,
-            None => return,
+            None => return Vec::new(),
         };
 
-        self.container.set_session_token(container, session_token);
+        self.container.set_session_token(container, session_token)
     }
 
     /// Clears the old RID's cached tokens and moves the logical container name

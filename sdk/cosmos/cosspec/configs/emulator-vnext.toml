@@ -1,0 +1,11 @@
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+
+# Runs specs against both the in-memory and vNext emulators.
+
+[backends.inmemory]
+enabled = true
+
+[backends.emulator-vnext]
+enabled = true
+# endpoint = "https://localhost:8081/"

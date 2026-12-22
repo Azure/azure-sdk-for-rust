@@ -10,12 +10,13 @@ use crate::generated::models::{
     BlobClientCreateSnapshotResult, BlobClientDeleteImmutabilityPolicyOptions,
     BlobClientDeleteOptions, BlobClientDownloadInternalOptions, BlobClientDownloadInternalResult,
     BlobClientGetAccountInfoOptions, BlobClientGetAccountInfoResult, BlobClientGetLayoutOptions,
-    BlobClientGetPropertiesOptions, BlobClientGetPropertiesResult, BlobClientGetTagsOptions,
-    BlobClientReleaseLeaseOptions, BlobClientReleaseLeaseResult, BlobClientRenewLeaseOptions,
-    BlobClientRenewLeaseResult, BlobClientSetImmutabilityPolicyOptions,
-    BlobClientSetLegalHoldOptions, BlobClientSetMetadataOptions, BlobClientSetPropertiesOptions,
-    BlobClientSetTagsOptions, BlobClientSetTierOptions, BlobClientStartCopyFromUrlOptions,
-    BlobClientStartCopyFromUrlResult, BlobClientUndeleteOptions, BlobLayout, BlobTags,
+    BlobClientGetLayoutResult, BlobClientGetPropertiesOptions, BlobClientGetPropertiesResult,
+    BlobClientGetTagsOptions, BlobClientReleaseLeaseOptions, BlobClientReleaseLeaseResult,
+    BlobClientRenewLeaseOptions, BlobClientRenewLeaseResult,
+    BlobClientSetImmutabilityPolicyOptions, BlobClientSetLegalHoldOptions,
+    BlobClientSetMetadataOptions, BlobClientSetPropertiesOptions, BlobClientSetTagsOptions,
+    BlobClientSetTierOptions, BlobClientStartCopyFromUrlOptions, BlobClientStartCopyFromUrlResult,
+    BlobClientUndeleteOptions, BlobTags,
 };
 use azure_core::{
     base64,
@@ -39,7 +40,7 @@ pub struct BlobClient {
     pub(crate) version: String,
 }
 
-/// Options used when creating a `BlobClient`
+/// Options used when creating a [`BlobClient`]
 #[derive(Clone, SafeDebug)]
 pub struct BlobClientOptions {
     /// Allows customization of the client.
@@ -832,14 +833,14 @@ impl BlobClient {
     ///
     /// ## Response Headers
     ///
-    /// The returned [`Response`](azure_core::http::Response) implements the [`BlobLayoutHeaders`] trait, which provides
+    /// The returned [`BlobClientGetLayoutResult`](crate::generated::models::BlobClientGetLayoutResult) implements the [`BlobClientGetLayoutResultHeaders`] trait, which provides
     /// access to response headers. For example:
     ///
     /// ```ignore
-    /// use azure_core::{Result, http::{Response, XmlFormat}};
-    /// use azure_storage_blob::models::{BlobLayout, BlobLayoutHeaders};
+    /// use azure_core::{Result, http::StatusCode};
+    /// use azure_storage_blob::models::{BlobClientGetLayoutResult, BlobClientGetLayoutResultHeaders};
     /// async fn example() -> Result<()> {
-    ///     let response: Response<BlobLayout, XmlFormat> = unimplemented!();
+    ///     let response: BlobClientGetLayoutResult = unimplemented!();
     ///     // Access response headers
     ///     if let Some(cache_control) = response.cache_control()? {
     ///         println!("cache-control: {:?}", cache_control);
@@ -855,62 +856,62 @@ impl BlobClient {
     /// ```
     ///
     /// ### Available headers
-    /// * [`cache_control`()](crate::generated::models::BlobLayoutHeaders::cache_control) - cache-control
-    /// * [`content_disposition`()](crate::generated::models::BlobLayoutHeaders::content_disposition) - content-disposition
-    /// * [`content_encoding`()](crate::generated::models::BlobLayoutHeaders::content_encoding) - content-encoding
-    /// * [`content_language`()](crate::generated::models::BlobLayoutHeaders::content_language) - content-language
-    /// * [`content_length`()](crate::generated::models::BlobLayoutHeaders::content_length) - content-length
-    /// * [`content_md5`()](crate::generated::models::BlobLayoutHeaders::content_md5) - content-md5
-    /// * [`etag`()](crate::generated::models::BlobLayoutHeaders::etag) - etag
-    /// * [`last_modified`()](crate::generated::models::BlobLayoutHeaders::last_modified) - last-modified
-    /// * [`access_tier`()](crate::generated::models::BlobLayoutHeaders::access_tier) - x-ms-access-tier
-    /// * [`access_tier_change_time`()](crate::generated::models::BlobLayoutHeaders::access_tier_change_time) - x-ms-access-tier-change-time
-    /// * [`access_tier_inferred`()](crate::generated::models::BlobLayoutHeaders::access_tier_inferred) - x-ms-access-tier-inferred
-    /// * [`archive_status`()](crate::generated::models::BlobLayoutHeaders::archive_status) - x-ms-archive-status
-    /// * [`blob_committed_block_count`()](crate::generated::models::BlobLayoutHeaders::blob_committed_block_count) - x-ms-blob-committed-block-count
-    /// * [`blob_content_encoding`()](crate::generated::models::BlobLayoutHeaders::blob_content_encoding) - x-ms-blob-content-encoding
-    /// * [`blob_content_length`()](crate::generated::models::BlobLayoutHeaders::blob_content_length) - x-ms-blob-content-length
-    /// * [`blob_content_md5`()](crate::generated::models::BlobLayoutHeaders::blob_content_md5) - x-ms-blob-content-md5
-    /// * [`blob_content_type`()](crate::generated::models::BlobLayoutHeaders::blob_content_type) - x-ms-blob-content-type
-    /// * [`blob_creation_time`()](crate::generated::models::BlobLayoutHeaders::blob_creation_time) - x-ms-blob-creation-time
-    /// * [`is_sealed`()](crate::generated::models::BlobLayoutHeaders::is_sealed) - x-ms-blob-sealed
-    /// * [`blob_sequence_number`()](crate::generated::models::BlobLayoutHeaders::blob_sequence_number) - x-ms-blob-sequence-number
-    /// * [`blob_type`()](crate::generated::models::BlobLayoutHeaders::blob_type) - x-ms-blob-type
-    /// * [`copy_completion_time`()](crate::generated::models::BlobLayoutHeaders::copy_completion_time) - x-ms-copy-completion-time
-    /// * [`destination_snapshot`()](crate::generated::models::BlobLayoutHeaders::destination_snapshot) - x-ms-copy-destination-snapshot
-    /// * [`copy_id`()](crate::generated::models::BlobLayoutHeaders::copy_id) - x-ms-copy-id
-    /// * [`copy_progress`()](crate::generated::models::BlobLayoutHeaders::copy_progress) - x-ms-copy-progress
-    /// * [`copy_source`()](crate::generated::models::BlobLayoutHeaders::copy_source) - x-ms-copy-source
-    /// * [`copy_status`()](crate::generated::models::BlobLayoutHeaders::copy_status) - x-ms-copy-status
-    /// * [`copy_status_description`()](crate::generated::models::BlobLayoutHeaders::copy_status_description) - x-ms-copy-status-description
-    /// * [`creation_time`()](crate::generated::models::BlobLayoutHeaders::creation_time) - x-ms-creation-time
-    /// * [`encryption_key_sha256`()](crate::generated::models::BlobLayoutHeaders::encryption_key_sha256) - x-ms-encryption-key-sha256
-    /// * [`encryption_scope`()](crate::generated::models::BlobLayoutHeaders::encryption_scope) - x-ms-encryption-scope
-    /// * [`expires_on`()](crate::generated::models::BlobLayoutHeaders::expires_on) - x-ms-expiry-time
-    /// * [`immutability_policy_mode`()](crate::generated::models::BlobLayoutHeaders::immutability_policy_mode) - x-ms-immutability-policy-mode
-    /// * [`immutability_policy_expires_on`()](crate::generated::models::BlobLayoutHeaders::immutability_policy_expires_on) - x-ms-immutability-policy-until-date
-    /// * [`is_incremental_copy`()](crate::generated::models::BlobLayoutHeaders::is_incremental_copy) - x-ms-incremental-copy
-    /// * [`is_current_version`()](crate::generated::models::BlobLayoutHeaders::is_current_version) - x-ms-is-current-version
-    /// * [`last_accessed`()](crate::generated::models::BlobLayoutHeaders::last_accessed) - x-ms-last-access-time
-    /// * [`duration`()](crate::generated::models::BlobLayoutHeaders::duration) - x-ms-lease-duration
-    /// * [`lease_state`()](crate::generated::models::BlobLayoutHeaders::lease_state) - x-ms-lease-state
-    /// * [`lease_status`()](crate::generated::models::BlobLayoutHeaders::lease_status) - x-ms-lease-status
-    /// * [`legal_hold`()](crate::generated::models::BlobLayoutHeaders::legal_hold) - x-ms-legal-hold
-    /// * [`metadata`()](crate::generated::models::BlobLayoutHeaders::metadata) - x-ms-meta
-    /// * [`object_replication_rules`()](crate::generated::models::BlobLayoutHeaders::object_replication_rules) - x-ms-or
-    /// * [`object_replication_policy_id`()](crate::generated::models::BlobLayoutHeaders::object_replication_policy_id) - x-ms-or-policy-id
-    /// * [`rehydrate_priority`()](crate::generated::models::BlobLayoutHeaders::rehydrate_priority) - x-ms-rehydrate-priority
-    /// * [`is_server_encrypted`()](crate::generated::models::BlobLayoutHeaders::is_server_encrypted) - x-ms-server-encrypted
-    /// * [`smart_access_tier`()](crate::generated::models::BlobLayoutHeaders::smart_access_tier) - x-ms-smart-access-tier
-    /// * [`tag_count`()](crate::generated::models::BlobLayoutHeaders::tag_count) - x-ms-tag-count
-    /// * [`version_id`()](crate::generated::models::BlobLayoutHeaders::version_id) - x-ms-version-id
+    /// * [`cache_control`()](crate::generated::models::BlobClientGetLayoutResultHeaders::cache_control) - cache-control
+    /// * [`content_disposition`()](crate::generated::models::BlobClientGetLayoutResultHeaders::content_disposition) - content-disposition
+    /// * [`content_encoding`()](crate::generated::models::BlobClientGetLayoutResultHeaders::content_encoding) - content-encoding
+    /// * [`content_language`()](crate::generated::models::BlobClientGetLayoutResultHeaders::content_language) - content-language
+    /// * [`content_length`()](crate::generated::models::BlobClientGetLayoutResultHeaders::content_length) - content-length
+    /// * [`content_md5`()](crate::generated::models::BlobClientGetLayoutResultHeaders::content_md5) - content-md5
+    /// * [`etag`()](crate::generated::models::BlobClientGetLayoutResultHeaders::etag) - etag
+    /// * [`last_modified`()](crate::generated::models::BlobClientGetLayoutResultHeaders::last_modified) - last-modified
+    /// * [`access_tier`()](crate::generated::models::BlobClientGetLayoutResultHeaders::access_tier) - x-ms-access-tier
+    /// * [`access_tier_change_time`()](crate::generated::models::BlobClientGetLayoutResultHeaders::access_tier_change_time) - x-ms-access-tier-change-time
+    /// * [`access_tier_inferred`()](crate::generated::models::BlobClientGetLayoutResultHeaders::access_tier_inferred) - x-ms-access-tier-inferred
+    /// * [`archive_status`()](crate::generated::models::BlobClientGetLayoutResultHeaders::archive_status) - x-ms-archive-status
+    /// * [`blob_committed_block_count`()](crate::generated::models::BlobClientGetLayoutResultHeaders::blob_committed_block_count) - x-ms-blob-committed-block-count
+    /// * [`blob_content_encoding`()](crate::generated::models::BlobClientGetLayoutResultHeaders::blob_content_encoding) - x-ms-blob-content-encoding
+    /// * [`blob_content_length`()](crate::generated::models::BlobClientGetLayoutResultHeaders::blob_content_length) - x-ms-blob-content-length
+    /// * [`blob_content_md5`()](crate::generated::models::BlobClientGetLayoutResultHeaders::blob_content_md5) - x-ms-blob-content-md5
+    /// * [`blob_content_type`()](crate::generated::models::BlobClientGetLayoutResultHeaders::blob_content_type) - x-ms-blob-content-type
+    /// * [`blob_creation_time`()](crate::generated::models::BlobClientGetLayoutResultHeaders::blob_creation_time) - x-ms-blob-creation-time
+    /// * [`is_sealed`()](crate::generated::models::BlobClientGetLayoutResultHeaders::is_sealed) - x-ms-blob-sealed
+    /// * [`blob_sequence_number`()](crate::generated::models::BlobClientGetLayoutResultHeaders::blob_sequence_number) - x-ms-blob-sequence-number
+    /// * [`blob_type`()](crate::generated::models::BlobClientGetLayoutResultHeaders::blob_type) - x-ms-blob-type
+    /// * [`copy_completion_time`()](crate::generated::models::BlobClientGetLayoutResultHeaders::copy_completion_time) - x-ms-copy-completion-time
+    /// * [`destination_snapshot`()](crate::generated::models::BlobClientGetLayoutResultHeaders::destination_snapshot) - x-ms-copy-destination-snapshot
+    /// * [`copy_id`()](crate::generated::models::BlobClientGetLayoutResultHeaders::copy_id) - x-ms-copy-id
+    /// * [`copy_progress`()](crate::generated::models::BlobClientGetLayoutResultHeaders::copy_progress) - x-ms-copy-progress
+    /// * [`copy_source`()](crate::generated::models::BlobClientGetLayoutResultHeaders::copy_source) - x-ms-copy-source
+    /// * [`copy_status`()](crate::generated::models::BlobClientGetLayoutResultHeaders::copy_status) - x-ms-copy-status
+    /// * [`copy_status_description`()](crate::generated::models::BlobClientGetLayoutResultHeaders::copy_status_description) - x-ms-copy-status-description
+    /// * [`creation_time`()](crate::generated::models::BlobClientGetLayoutResultHeaders::creation_time) - x-ms-creation-time
+    /// * [`encryption_key_sha256`()](crate::generated::models::BlobClientGetLayoutResultHeaders::encryption_key_sha256) - x-ms-encryption-key-sha256
+    /// * [`encryption_scope`()](crate::generated::models::BlobClientGetLayoutResultHeaders::encryption_scope) - x-ms-encryption-scope
+    /// * [`expires_on`()](crate::generated::models::BlobClientGetLayoutResultHeaders::expires_on) - x-ms-expiry-time
+    /// * [`immutability_policy_mode`()](crate::generated::models::BlobClientGetLayoutResultHeaders::immutability_policy_mode) - x-ms-immutability-policy-mode
+    /// * [`immutability_policy_expires_on`()](crate::generated::models::BlobClientGetLayoutResultHeaders::immutability_policy_expires_on) - x-ms-immutability-policy-until-date
+    /// * [`is_incremental_copy`()](crate::generated::models::BlobClientGetLayoutResultHeaders::is_incremental_copy) - x-ms-incremental-copy
+    /// * [`is_current_version`()](crate::generated::models::BlobClientGetLayoutResultHeaders::is_current_version) - x-ms-is-current-version
+    /// * [`last_accessed`()](crate::generated::models::BlobClientGetLayoutResultHeaders::last_accessed) - x-ms-last-access-time
+    /// * [`duration`()](crate::generated::models::BlobClientGetLayoutResultHeaders::duration) - x-ms-lease-duration
+    /// * [`lease_state`()](crate::generated::models::BlobClientGetLayoutResultHeaders::lease_state) - x-ms-lease-state
+    /// * [`lease_status`()](crate::generated::models::BlobClientGetLayoutResultHeaders::lease_status) - x-ms-lease-status
+    /// * [`legal_hold`()](crate::generated::models::BlobClientGetLayoutResultHeaders::legal_hold) - x-ms-legal-hold
+    /// * [`metadata`()](crate::generated::models::BlobClientGetLayoutResultHeaders::metadata) - x-ms-meta
+    /// * [`object_replication_rules`()](crate::generated::models::BlobClientGetLayoutResultHeaders::object_replication_rules) - x-ms-or
+    /// * [`object_replication_policy_id`()](crate::generated::models::BlobClientGetLayoutResultHeaders::object_replication_policy_id) - x-ms-or-policy-id
+    /// * [`rehydrate_priority`()](crate::generated::models::BlobClientGetLayoutResultHeaders::rehydrate_priority) - x-ms-rehydrate-priority
+    /// * [`is_server_encrypted`()](crate::generated::models::BlobClientGetLayoutResultHeaders::is_server_encrypted) - x-ms-server-encrypted
+    /// * [`smart_access_tier`()](crate::generated::models::BlobClientGetLayoutResultHeaders::smart_access_tier) - x-ms-smart-access-tier
+    /// * [`tag_count`()](crate::generated::models::BlobClientGetLayoutResultHeaders::tag_count) - x-ms-tag-count
+    /// * [`version_id`()](crate::generated::models::BlobClientGetLayoutResultHeaders::version_id) - x-ms-version-id
     ///
-    /// [`BlobLayoutHeaders`]: crate::generated::models::BlobLayoutHeaders
+    /// [`BlobClientGetLayoutResultHeaders`]: crate::generated::models::BlobClientGetLayoutResultHeaders
     #[tracing::function("Storage.Blob.BlobClient.getLayout")]
     pub(crate) fn get_layout(
         &self,
         options: Option<BlobClientGetLayoutOptions<'_>>,
-    ) -> Result<PageIterator<Response<BlobLayout, XmlFormat>>> {
+    ) -> Result<PageIterator<BlobClientGetLayoutResult>> {
         let options = options.unwrap_or_default().into_owned();
         let pipeline = self.pipeline.clone();
         let mut first_url = self.endpoint.clone();
@@ -997,9 +998,15 @@ impl BlobClient {
                             }),
                         )
                         .await?;
+                    if [204].contains(&u16::from(rsp.status())) {
+                        return Ok(PagerResult::Done {
+                            response: BlobClientGetLayoutResult::NoContent(rsp.into()),
+                        });
+                    }
                     let (status, headers, body) = rsp.deconstruct();
                     let res: BlobClientGetLayoutPage = xml::from_xml(&body)?;
-                    let rsp = RawResponse::from_bytes(status, headers, body).into();
+                    let rsp = RawResponse::from_bytes(status, headers, body);
+                    let rsp = BlobClientGetLayoutResult::Ok(rsp.into());
                     Ok(match res.next_marker {
                         Some(next_marker) if !next_marker.is_empty() => PagerResult::More {
                             response: rsp,

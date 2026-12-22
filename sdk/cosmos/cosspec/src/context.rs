@@ -88,6 +88,7 @@ pub struct SpecContext {
     harness: OnceCell<CosmosClient>,
     resources: Mutex<Vec<ResourceRecord>>,
     cleanups: Mutex<Vec<Cleanup>>,
+    region_restores: Mutex<Vec<Arc<dyn BackendAccount>>>,
     shared: Mutex<Vec<String>>,
 }
 
@@ -113,6 +114,7 @@ impl SpecContext {
             harness: OnceCell::new(),
             resources: Mutex::default(),
             cleanups: Mutex::default(),
+            region_restores: Mutex::default(),
             shared: Mutex::default(),
         }
     }
@@ -274,12 +276,36 @@ impl SpecContext {
         self.shared.lock().unwrap().push(container.to_owned());
     }
 
-    /// Deletes exclusive resources (unless `--no-cleanup`) and checks that no
-    /// shared container, or its items, was modified.
+    pub(crate) fn on_teardown_restore_regions(&self, account: Arc<dyn BackendAccount>) {
+        let mut accounts = self.region_restores.lock().unwrap();
+        if !accounts
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &account))
+        {
+            accounts.push(account);
+        }
+    }
+
+    /// Restores regions, deletes exclusive resources (unless `--no-cleanup`),
+    /// and checks that no shared container, or its items, was modified.
     ///
-    /// Every deletion is attempted even if an earlier one fails. A shared
-    /// container violation is reported ahead of a deletion error.
+    /// Every restoration and deletion is attempted even if an earlier one fails.
+    /// A shared container violation is reported ahead of a teardown error.
     pub(crate) async fn finish(&self) -> SpecResult {
+        let accounts = std::mem::take(&mut *self.region_restores.lock().unwrap());
+        let restored = crate::pool::attempt_all(accounts.iter().map(|account| async move {
+            let control = account
+                .region_control()
+                .ok_or_else(|| InvalidConfiguration("the backend has no region control".into()))?;
+            crate::pool::attempt_all(
+                account
+                    .regions()
+                    .iter()
+                    .map(|(_, region)| control.set_online(region)),
+            )
+            .await
+        }))
+        .await;
         let mut cleanups = std::mem::take(&mut *self.cleanups.lock().unwrap());
         if !crate::pool::cleanup() {
             cleanups.clear();
@@ -322,7 +348,7 @@ impl SpecContext {
                 .into());
             }
         }
-        deleted
+        crate::pool::attempt_all([restored, deleted].into_iter().map(std::future::ready)).await
     }
 }
 
@@ -356,8 +382,61 @@ impl Inject for HttpTap {
 
 #[cfg(test)]
 mod tests {
-    use super::{modifies_shared, HttpRecord, OperationType, ResourceType};
-    use std::time::Instant;
+    use super::{
+        modifies_shared, Capability, HttpRecord, Inject, OperationType, ParamKind, RegionAlias,
+        ResourceType, ServiceProfile, SpecContext, SpecDescriptor, SpecResult,
+    };
+    use crate::{
+        backend::{Backend, InMemoryBackend},
+        pool,
+        runner::ParamDescriptor,
+        ExclusiveAccount,
+    };
+    use std::{sync::Arc, time::Instant};
+
+    #[tokio::test]
+    async fn finish_restores_regions_before_deleting_resources() -> SpecResult {
+        static SPEC: SpecDescriptor = SpecDescriptor {
+            function: "finish_restores_regions_before_deleting_resources",
+            module: module_path!(),
+            id: None,
+            summary: "",
+            file: file!(),
+            line: line!(),
+            service_profiles: &[ServiceProfile::MultiRead, ServiceProfile::MultiWrite],
+            requires: &[Capability::AccountIsolation, Capability::RegionControl],
+            known_issue: None,
+            params: &[ParamDescriptor {
+                name: "account",
+                kind: ParamKind::ExclusiveAccount,
+                profile: None,
+            }],
+            run: |_| Box::pin(async { Ok(()) }),
+        };
+        let backend: Arc<dyn Backend> = Arc::new(InMemoryBackend::default());
+        for &profile in SPEC.service_profiles {
+            let cell = pool::cell(&backend, profile).await?;
+            let ctx = Arc::new(SpecContext::new(cell, &SPEC, profile));
+            let account = ExclusiveAccount::inject(&ctx, 0).await?;
+            account
+                .take_region_offline(RegionAlias::PrimaryReadWrite)
+                .await?;
+            let backend_account = ctx.region_restores.lock().unwrap()[0].clone();
+
+            ctx.finish().await?;
+
+            let client = ctx.harness_client(backend_account.as_ref()).await?;
+            assert_eq!(
+                backend_account
+                    .provisioner()
+                    .list_databases(&client)
+                    .await?,
+                Vec::<String>::new(),
+                "{profile}"
+            );
+        }
+        Ok(())
+    }
 
     fn record(
         url: &str,

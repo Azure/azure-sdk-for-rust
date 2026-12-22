@@ -5,6 +5,8 @@
 
 #[path = "binary_order_by/fixtures.rs"]
 mod fixtures;
+#[path = "../framework/read_retry.rs"]
+mod read_retry;
 
 use crate::framework::{self, TestClient, TestOptions, TestRunContext};
 use azure_core::{
@@ -19,8 +21,8 @@ use azure_data_cosmos::{
         IndexingPolicy, ThroughputProperties,
     },
     options::{
-        BinaryEncodingOptions, ConnectionPoolOptions, MaxItemCountHint, QueryOptions,
-        QueryPlanMode, Region,
+        BinaryEncodingOptions, ConnectionPoolOptions, ExcludedRegions, MaxItemCountHint,
+        QueryOptions, QueryPlanMode, ReadContainerOptions, Region,
     },
     AccountReference, CosmosClient, CosmosRuntime, RoutingStrategy,
 };
@@ -41,6 +43,7 @@ use azure_data_cosmos_driver::{
 };
 use fixtures::{cases, compare, items_with_count, values, LiveItem, QueryCase, FIXTURE_SEED};
 use futures::{stream, StreamExt, TryStreamExt};
+use read_retry::{connection_failure, retry_if, retry_read};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::{
@@ -236,7 +239,10 @@ fn items() -> Vec<LiveItem> {
     items_with_count(ITEM_COUNT)
 }
 
-async fn build_sdk_client(connection: &ConnectionString, binary: bool) -> TestResult<CosmosClient> {
+async fn build_sdk_client(
+    connection: &ConnectionString,
+    binary: bool,
+) -> azure_data_cosmos::Result<CosmosClient> {
     let runtime = CosmosRuntime::builder()
         .with_connection_pool(
             ConnectionPoolOptions::builder()
@@ -245,7 +251,7 @@ async fn build_sdk_client(connection: &ConnectionString, binary: bool) -> TestRe
         )
         .build()
         .await?;
-    Ok(CosmosClient::builder()
+    CosmosClient::builder()
         .with_runtime(runtime)
         .with_binary_encoding_options(BinaryEncodingOptions::new().with_enabled(binary))
         .build(
@@ -255,7 +261,7 @@ async fn build_sdk_client(connection: &ConnectionString, binary: bool) -> TestRe
             ),
             RoutingStrategy::ProximityTo(Region::EAST_US),
         )
-        .await?)
+        .await
 }
 
 async fn create_container(
@@ -284,6 +290,46 @@ async fn create_container(
             Some(ThroughputProperties::manual(THROUGHPUT)),
         )
         .await?)
+}
+
+async fn ready_fixture_container(
+    client: &CosmosClient,
+    database: &str,
+    name: &str,
+) -> TestResult<ContainerClient> {
+    let (_, regions) = client
+        .cached_account_regions_for_testing()
+        .await
+        .ok_or("missing account topology for fixture readiness")?;
+    require(!regions.is_empty(), "account has no readable regions")?;
+    let database = client.database_client(database);
+    let container = TestRunContext::retry_container_metadata_read(name, || {
+        database.container_client(name, None)
+    })
+    .await?;
+    // A successful collection GET in the hub does not prove a failover region is ready for seeding.
+    for region in &regions {
+        let excluded = regions
+            .iter()
+            .filter(|r| *r != region)
+            .cloned()
+            .collect::<ExcludedRegions>();
+        let options = ReadContainerOptions::default().with_operation_options(
+            OperationOptionsBuilder::new()
+                .with_excluded_regions(excluded)
+                .build(),
+        );
+        let response = TestRunContext::retry_container_metadata_read(name, || {
+            container.read(Some(options.clone()))
+        })
+        .await?;
+        let contacted = response.diagnostics().regions_contacted();
+        require(
+            contacted.as_slice() == std::slice::from_ref(region),
+            format!("readiness probe for '{name}' expected {region}, contacted {contacted:?}"),
+        )?;
+    }
+    Ok(container)
 }
 
 async fn driver_container(
@@ -454,32 +500,51 @@ async fn check_driver_output(
 
 async fn run_sdk_case(
     container: &ContainerClient,
-    connection: &ConnectionString,
-    database: &str,
-    name: &str,
     case: &QueryCase,
     settings: RunSettings,
+    fresh_container: impl AsyncFn() -> azure_data_cosmos::Result<ContainerClient>,
 ) -> TestResult<Vec<Value>> {
-    if case.whole_document {
-        run_sdk_typed::<LiveItem>(container, connection, database, name, case, settings).await
-    } else {
-        run_sdk_typed::<Value>(container, connection, database, name, case, settings).await
-    }
-}
-
-async fn run_sdk_typed<T: DeserializeOwned + Serialize + Send + 'static>(
-    container: &ContainerClient,
-    connection: &ConnectionString,
-    database: &str,
-    name: &str,
-    case: &QueryCase,
-    settings: RunSettings,
-) -> TestResult<Vec<Value>> {
+    // The seeded fixture is immutable. Discard every page of a failed iteration before retrying.
+    let (actual, count, resumes) = retry_if(
+        async || {
+            if case.whole_document {
+                run_sdk_typed::<LiveItem>(container, case, settings, &fresh_container).await
+            } else {
+                run_sdk_typed::<Value>(container, case, settings, &fresh_container).await
+            }
+        },
+        |error| error.downcast_ref().is_some_and(connection_failure),
+    )
+    .await?;
     let RunSettings {
         mode,
         page_size,
         resume,
         binary,
+    } = settings;
+    require(
+        matches!(resume, Resume::Never) || resumes > 0,
+        format!("{}: requested SDK resume was not exercised", case.name),
+    )?;
+    compare(actual.clone(), case, "SDK")?;
+    println!(
+        "sdk case={} plan={mode:?} binary={binary} page_size={page_size} resume={resume:?} resumes={resumes} items={} pages={count}",
+        case.name, case.expected.len(),
+    );
+    Ok(actual)
+}
+
+async fn run_sdk_typed<T: DeserializeOwned + Serialize + Send + 'static>(
+    container: &ContainerClient,
+    case: &QueryCase,
+    settings: RunSettings,
+    fresh_container: &impl AsyncFn() -> azure_data_cosmos::Result<ContainerClient>,
+) -> TestResult<(Vec<Value>, u32, u32)> {
+    let RunSettings {
+        mode,
+        page_size,
+        resume,
+        ..
     } = settings;
     let mut container = container.clone();
     let options = QueryOptions::default()
@@ -514,11 +579,7 @@ async fn run_sdk_typed<T: DeserializeOwned + Serialize + Send + 'static>(
             let token = pages.to_continuation_token()?;
             drop(pages);
             if matches!(resume, Resume::FreshRuntime) {
-                let client = build_sdk_client(connection, binary).await?;
-                container = client
-                    .database_client(database)
-                    .container_client(name, None)
-                    .await?;
+                container = fresh_container().await?;
             }
             pages = container
                 .query_items::<T>(
@@ -531,16 +592,7 @@ async fn run_sdk_typed<T: DeserializeOwned + Serialize + Send + 'static>(
             resumes += 1;
         }
     }
-    require(
-        matches!(resume, Resume::Never) || resumes > 0,
-        format!("{}: requested SDK resume was not exercised", case.name),
-    )?;
-    compare(actual.clone(), case, "SDK")?;
-    println!(
-        "sdk case={} plan={mode:?} binary={binary} page_size={page_size} resume={resume:?} resumes={resumes} items={} pages={count}",
-        case.name, case.expected.len(),
-    );
-    Ok(actual)
+    Ok((actual, count, resumes))
 }
 
 #[tokio::test]
@@ -567,25 +619,20 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
     let modes = planning_modes(selected_mode.as_deref())?;
     TestClient::run_with_unique_db(
         async |context, database| {
+            let database_name = context.db_name();
             // Bypass libtest capture so a cancelled job still identifies its resources.
             writeln!(
                 stderr(),
                 "Owned live validation database: {} on {}",
-                context.db_name(),
+                database_name,
                 context.client().endpoint().origin().ascii_serialization()
             )?;
             let _ = create_container(context, database, "order-by-text").await?;
             let _ = create_container(context, database, "order-by-binary").await?;
-            let text_client = build_sdk_client(&connection, false).await?;
-            let binary_client = build_sdk_client(&connection, true).await?;
-            let text = text_client
-                .database_client(context.db_name())
-                .container_client("order-by-text", None)
-                .await?;
-            let binary = binary_client
-                .database_client(context.db_name())
-                .container_client("order-by-binary", None)
-                .await?;
+            let text_client = retry_read(async || build_sdk_client(&connection, false).await).await?;
+            let binary_client = retry_read(async || build_sdk_client(&connection, true).await).await?;
+            let text = ready_fixture_container(&text_client, &database_name, "order-by-text").await?;
+            let binary = ready_fixture_container(&binary_client, &database_name, "order-by-binary").await?;
             let fixture = items();
             stream::iter(fixture.iter().rev().map(|item| {
                 let text = &text;
@@ -603,13 +650,13 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
             let binary_pages = Arc::new(AtomicU64::new(0));
             let (text_driver, text_ref) = driver_container(
                 &connection,
-                &context.db_name(),
+                &database_name,
                 "order-by-text",
                 text_binary_pages.clone(),
             ).await?;
             let (binary_driver, binary_ref) = driver_container(
                 &connection,
-                &context.db_name(),
+                &database_name,
                 "order-by-binary",
                 binary_pages.clone(),
             ).await?;
@@ -620,7 +667,6 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
                 "paired containers have different physical range boundaries",
             )?;
             let query_cases = cases(&fixture);
-            let database_name = context.db_name();
             let sources = [
                 (false, &text, "order-by-text"),
                 (true, &binary, "order-by-binary"),
@@ -636,6 +682,10 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
                     let database_name = &database_name;
                     async move {
                         for &(binary, container, name) in sources {
+                            let fresh_container = async || {
+                                let client = build_sdk_client(connection, binary).await?;
+                                client.database_client(database_name).container_client(name, None).await
+                            };
                             for page_size in [1, PAGE_SIZE, 64] {
                                 let settings = RunSettings {
                                     mode,
@@ -644,7 +694,7 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
                                     resume: Resume::Never,
                                 };
                                 let expected = run_sdk_case(
-                                    container, connection, database_name, name, case, settings,
+                                    container, case, settings, &fresh_container,
                                 ).await?;
                                 let resume_page_size = if case.name.starts_with("distinct-") {
                                     1
@@ -654,8 +704,7 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
                                 if case.resume && page_size == resume_page_size {
                                     for resume in [Resume::Repeated, Resume::FreshRuntime] {
                                         let actual = run_sdk_case(
-                                            container, connection, database_name, name, case,
-                                            RunSettings { resume, ..settings },
+                                            container, case, RunSettings { resume, ..settings }, &fresh_container,
                                         ).await?;
                                         require(
                                             actual == expected,
@@ -709,11 +758,12 @@ async fn live_binary_order_by_matches_text_across_physical_ranges() -> TestResul
             println!("observed_binary_wire_query_pages={observed}");
             Ok(())
         },
-        Some(
-            TestOptions::new()
-                .with_gateway_v2_disabled(true)
-                .with_timeout(Duration::from_secs(1800)),
-        ),
+        Some(TestOptions {
+            disable_throttle_replay: true,
+            gateway_v2_disabled: true,
+            timeout: Some(Duration::from_secs(1800)),
+            ..Default::default()
+        }),
     )
     .await
 }
@@ -726,6 +776,224 @@ mod tests {
     use azure_core::Bytes;
     use azure_data_cosmos::options::QueryPlanMode;
     use serde_json::json;
+
+    #[cfg(feature = "__internal_in_memory_emulator")]
+    mod readiness {
+        use super::super::{
+            read_retry::outage::{connection_fault, recover},
+            ready_fixture_container, run_sdk_case, QueryCase, Resume, RunSettings, TestResult,
+        };
+        use azure_core::{
+            credentials::Secret,
+            http::{Context, StatusCode},
+        };
+        use azure_data_cosmos::{
+            diagnostics::{CosmosOperationContext, DiagnosticsContext, DiagnosticsHandler},
+            fault_injection::{
+                CustomResponseBuilder, FaultInjectionConditionBuilder, FaultInjectionResultBuilder,
+                FaultInjectionRule, FaultInjectionRuleBuilder, FaultOperationType,
+            },
+            options::{AvailabilityStrategy, OperationOptionsBuilder, QueryPlanMode, Region},
+            AccountReference, CosmosClient, CosmosError, CosmosRuntimeBuilder, RoutingStrategy,
+        };
+        use azure_data_cosmos_driver::{
+            error::status_codes::substatus::COLLECTION_CREATE_IN_PROGRESS,
+            in_memory_emulator::{InMemoryEmulatorHttpClient, VirtualAccountConfig, VirtualRegion},
+        };
+        use serde_json::json;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct FailAfterFirstPage {
+            pages: AtomicUsize,
+            fault: Arc<FaultInjectionRule>,
+        }
+
+        impl DiagnosticsHandler for FailAfterFirstPage {
+            fn handle(&self, _: &DiagnosticsContext, cx: &Context<'_>) {
+                if cx.value::<CosmosOperationContext>().is_some_and(|op| {
+                    op.operation_name() == Some("query_items")
+                        && op.returned_item_count() == Some(1)
+                }) && self.pages.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    self.fault.enable();
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn order_by_discards_partial_results_on_connection_failure() -> TestResult {
+            let east = "https://eastus2.emulator.local";
+            let emulator = Arc::new(InMemoryEmulatorHttpClient::new(VirtualAccountConfig::new(
+                vec![VirtualRegion::new("East US 2", east.parse()?)],
+            )?));
+            emulator.store().create_database("db");
+            emulator
+                .store()
+                .create_container("db", "fixture", "/pk".into());
+            let fault = connection_fault(FaultOperationType::QueryItem);
+            fault.disable();
+            let handler = Arc::new(FailAfterFirstPage {
+                pages: AtomicUsize::new(0),
+                fault: fault.clone(),
+            });
+            let account = AccountReference::with_authentication_key(
+                east.parse()?,
+                Secret::new("dGVzdGtleQ=="),
+            );
+            let open = async |rule| {
+                let runtime = CosmosRuntimeBuilder::from(
+                    emulator.runtime_builder_with_fault_rules(vec![rule]),
+                )
+                .build()
+                .await?;
+                let client = CosmosClient::builder()
+                    .with_runtime(runtime)
+                    .with_diagnostics_handler(handler.clone())
+                    .build(
+                        account.clone(),
+                        RoutingStrategy::ProximityTo(Region::EAST_US_2),
+                    )
+                    .await?;
+                client
+                    .database_client("db")
+                    .container_client("fixture", None)
+                    .await
+            };
+            let container = open(fault.clone()).await?;
+            for rank in [2, 1, 3] {
+                let id = rank.to_string();
+                container
+                    .create_item("x", &id, json!({"id": id, "pk": "x", "rank": rank}), None)
+                    .await?;
+            }
+            let case = QueryCase {
+                name: "ranks",
+                query: "SELECT VALUE c.rank FROM c ORDER BY c.rank",
+                expected: vec![json!(1), json!(2), json!(3)],
+                tied: false,
+                resume: true,
+                whole_document: false,
+            };
+            let settings = RunSettings {
+                mode: QueryPlanMode::GatewayOnly,
+                binary: false,
+                page_size: 1,
+                resume: Resume::Never,
+            };
+            let no_reopen = async || panic!("unexpected fresh client");
+            let uninterrupted =
+                recover(&fault, run_sdk_case(&container, &case, settings, no_reopen)).await?;
+            // One discarded page, then all three pages from the new iterator.
+            assert_eq!(handler.pages.load(Ordering::SeqCst), 4);
+            assert_eq!(uninterrupted, case.expected);
+
+            let repeated = RunSettings {
+                resume: Resume::Repeated,
+                ..settings
+            };
+            assert_eq!(
+                run_sdk_case(&container, &case, repeated, no_reopen).await?,
+                uninterrupted
+            );
+            let discovery = connection_fault(FaultOperationType::MetadataReadDatabaseAccount);
+            let fresh = RunSettings {
+                resume: Resume::FreshRuntime,
+                ..settings
+            };
+            let resumed = recover(
+                &discovery,
+                run_sdk_case(&container, &case, fresh, async || {
+                    open(discovery.clone()).await
+                }),
+            )
+            .await?;
+            assert_eq!(handler.pages.load(Ordering::SeqCst), 4 + 3 + 4);
+            assert_eq!(resumed, uninterrupted);
+            Ok(())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn fixture_readiness_retries_cold_and_regional_propagation_only() -> TestResult {
+            let metadata_404 = |id, region, substatus| {
+                Arc::new(
+                    FaultInjectionRuleBuilder::new(
+                        id,
+                        FaultInjectionResultBuilder::new()
+                            .with_custom_response(
+                                CustomResponseBuilder::new(StatusCode::NotFound)
+                                    .with_sub_status(substatus)
+                                    .build(),
+                            )
+                            .build(),
+                    )
+                    .with_condition(
+                        FaultInjectionConditionBuilder::new()
+                            .with_operation_type(FaultOperationType::MetadataReadContainer)
+                            .with_region(region)
+                            .build(),
+                    )
+                    .with_hit_limit(1)
+                    .build(),
+                )
+            };
+            let provisioning = COLLECTION_CREATE_IN_PROGRESS.value();
+            let cold = metadata_404("cold-lookup", Region::EAST_US_2, provisioning);
+            let satellite = metadata_404("satellite-read", Region::WEST_US_3, provisioning);
+            let missing = metadata_404("missing", Region::WEST_US_3, 0);
+            missing.disable();
+            let east = "https://eastus2.emulator.local";
+            let emulator = Arc::new(InMemoryEmulatorHttpClient::new(VirtualAccountConfig::new(
+                vec![
+                    VirtualRegion::new("East US 2", east.parse()?),
+                    VirtualRegion::new("West US 3", "https://westus3.emulator.local".parse()?),
+                ],
+            )?));
+            emulator.store().create_database("db");
+            emulator
+                .store()
+                .create_container("db", "fixture", "/pk".into());
+            let runtime =
+                CosmosRuntimeBuilder::from(emulator.runtime_builder_with_fault_rules(vec![
+                    cold.clone(),
+                    satellite.clone(),
+                    missing.clone(),
+                ]))
+                .build()
+                .await?;
+            let client = CosmosClient::builder()
+                .with_runtime(runtime)
+                // Surface the cold metadata fault to the fixture instead of hedging it to the satellite.
+                .with_default_operation_options(
+                    OperationOptionsBuilder::new()
+                        .with_availability_strategy(AvailabilityStrategy::Disabled)
+                        .build(),
+                )
+                .build(
+                    AccountReference::with_authentication_key(
+                        east.parse()?,
+                        Secret::new("dGVzdGtleQ=="),
+                    ),
+                    RoutingStrategy::ProximityTo(Region::EAST_US_2),
+                )
+                .await?;
+            ready_fixture_container(&client, "db", "fixture").await?;
+            assert_eq!(cold.hit_count(), 1);
+            assert_eq!(satellite.hit_count(), 1);
+            missing.enable();
+            let Err(error) = ready_fixture_container(&client, "db", "fixture").await else {
+                panic!("plain 404 must fail fixture setup");
+            };
+            assert_eq!(
+                error.downcast::<CosmosError>()?.status().status_code(),
+                StatusCode::NotFound
+            );
+            assert_eq!(missing.hit_count(), 1);
+            Ok(())
+        }
+    }
 
     #[test]
     fn planning_mode_selection_preserves_full_default_matrix_and_rejects_invalid_values() {

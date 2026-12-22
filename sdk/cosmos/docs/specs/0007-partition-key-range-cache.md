@@ -66,29 +66,24 @@ physical partition identity. Cache-only lookup does not wait for an in-progress
 metadata fetch. Missing optional topology leaves gateway routing by logical key
 unchanged.
 
-Network-backed resolution remains necessary for eligible per-partition circuit
-breaking or automatic failover, and for Gateway 2.0 automatic session-token
-scoping when a cached token must be sent. The decision uses effective routing
-flags, read/write eligibility, region count, transport availability, and session
-options. Explicit session tokens retain their existing precedence. PPCB is
+Network-backed planning remains necessary for eligible per-partition circuit
+breaking or automatic failover. The decision uses effective routing flags,
+read/write eligibility, and region count. PPCB is
 enabled by default, so lazy mode can still load topology for a multi-region
 point read.
 
-Session-scoping demand considers eligible read/write destinations and effective
-region exclusions. If routing adopts Gateway 2.0 after cache-only resolution,
-an unresolved logical request with an automatic session token stays on classic
-Gateway so it can send the composite token. This also applies to retry and
-hedge routing; subsequent pages can resolve identity for Gateway 2.0 normally.
-An explicit compound token is different: when an attempt actually selects
-Gateway 2.0, lazy mode loads topology on demand to scope it. Required load failures
-propagate. If the lookup succeeds but topology is empty or the token cannot be
-safely scoped, the attempt omits the token and downgrades Session consistency to
-Eventual, without a read-your-writes guarantee. Non-session consistency settings
-are preserved. Classic-only attempts and single-range explicit tokens do not
-cause this lookup.
+Only automatic and compound (comma-separated) caller tokens need session topology.
+Single caller tokens pass through unchanged, even with a range prefix. See
+[session consistency](https://github.com/Azure/azure-sdk-for-rust/blob/main/sdk/cosmos/docs/specs/0026-session-consistency.md#4-request-path--token-resolution)
+for vector selection and fallback diagnostics.
+Missing target-lineage progress allows one deadline-bound lookup or refresh per pipeline call,
+shared by retries and hedges; usable progress avoids refresh despite unrelated IDs.
+The initial map is required for caller compounds but best effort for automatic progress.
+A failed refresh preserves the last map for retries. Omission never changes consistency.
+Cancellation and exhausted end-to-end deadlines still fail.
 
-The same decision applies during planning and before each page, using current
-feature and session state. Optional logical-identity recovery invalidates stale
+Session-only loading happens in the operation pipeline, not during planning.
+Optional logical-identity recovery invalidates stale
 topology without fetching it; required topology recovery retains its refresh
 behavior. Cross-partition and prefix queries, fan-out change feed, explicit
 range resolution, and eager container construction continue to load topology.
@@ -513,6 +508,15 @@ future work. HTTP 429
 retries retain the same page and honor bounded backoff; batch diagnostics are
 discarded before the next retry. Non-429 failures keep the existing bounded
 pipeline retries, cold-recovery rules, and previous-map fallback.
+
+An accepted response token ID neither listed nor marked gone in an initialized map
+schedules a background incremental refresh. Concurrent responses for the same
+snapshot share one fill without waiting. Forced lookups can join it; ordinary reads
+can use the published map. A stale observation cannot replace a newer snapshot,
+and inspecting a response never populates a cold lazy map. After a successful
+refresh that still leaves a reported range unknown, a one-second cooldown for that
+container and range suppresses repeated response-triggered repairs. Failed refreshes
+and required lookups are not suppressed; invalidation clears the cooldown.
 
 The cache owns an abort handle for each pending fill. Invalidating a container
 aborts that fill; dropping the cache aborts all remaining fills. The external

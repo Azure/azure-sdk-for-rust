@@ -32,6 +32,8 @@ extends:
   template: /eng/pipelines/templates/stages/archetype-sdk-client.yml
   parameters:
     ServiceDirectory: cosmos
+    TriggeringPaths:
+    - /sdk/cosmos/azure_data_cosmos_emulator/
     # Existing live legs need ~63-65 min, while partition merge may spend up to
     # 150 min waiting for split, ARM merge, and topology convergence after setup.
     TestTimeoutInMinutes: 180

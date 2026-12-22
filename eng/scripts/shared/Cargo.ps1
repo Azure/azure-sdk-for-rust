@@ -35,6 +35,52 @@ function Get-CargoMetadata() {
   cargo metadata --no-deps --format-version 1 --manifest-path "$RepoRoot/Cargo.toml" | ConvertFrom-Json -Depth 100 -AsHashtable
 }
 
+function Get-CargoPublishMetadata($Package) {
+  $directory = [System.IO.Path]::GetDirectoryName($Package.manifest_path)
+  $readme = if ($Package.readme) {
+    Get-Content -Raw -LiteralPath ([System.IO.Path]::Combine($directory, $Package.readme))
+  }
+
+  # Cargo metadata defaults to crates.io, but the publish API's null registry means the destination registry.
+  # Keep dependencies on their original registries when mirroring a crates.io package to the dev feed.
+  $dependencies = @(
+    foreach ($dependency in $Package.dependencies) {
+      @{
+        name = $dependency.name
+        version_req = $dependency.req
+        features = @($dependency.features)
+        optional = $dependency.optional
+        default_features = $dependency.uses_default_features
+        target = $dependency.target
+        kind = $dependency.kind ? $dependency.kind : 'normal'
+        registry = $dependency.registry ? $dependency.registry : 'https://github.com/rust-lang/crates.io-index'
+        explicit_name_in_toml = $dependency.rename
+      }
+    }
+  )
+
+  return @{
+    name = $Package.name
+    vers = $Package.version
+    deps = $dependencies
+    features = $Package.features
+    authors = @($Package.authors)
+    description = $Package.description
+    documentation = $Package.documentation
+    homepage = $Package.homepage
+    readme = $readme
+    readme_file = $Package.readme
+    keywords = @($Package.keywords)
+    categories = @($Package.categories)
+    license = $Package.license
+    license_file = $Package.license_file
+    repository = $Package.repository
+    badges = @{}
+    links = $Package.links
+    rust_version = $Package.rust_version
+  }
+}
+
 function Test-ShouldPackDependency(
   $dependency,
   $dependencyPackage
@@ -71,6 +117,104 @@ function Test-CargoPackagePublishable(
   $Package
 ) {
   return $null -eq $Package.publish
+}
+
+function Test-CargoPackageTestOnly(
+  $Package
+) {
+  $metadata = $Package.metadata
+  if (!$metadata -or !$metadata.Contains('azsdk')) {
+    return $false
+  }
+  if ($metadata.azsdk -isnot [System.Collections.IDictionary]) {
+    throw "Package '$($Package.name)' metadata.azsdk must be a table."
+  }
+  if (!$metadata.azsdk.Contains('test-only')) {
+    return $false
+  }
+
+  $testOnly = $metadata.azsdk['test-only']
+  if ($testOnly -isnot [bool]) {
+    throw "Package '$($Package.name)' metadata.azsdk.test-only must be a boolean."
+  }
+  if ($testOnly -and ($null -eq $Package.publish -or @($Package.publish).Count -ne 0)) {
+    throw "Test-only package '$($Package.name)' must set publish = false."
+  }
+
+  return $testOnly
+}
+
+function Get-CargoPackageValidationGraph(
+  $Packages
+) {
+  $graph = @{}
+  $nodesByName = @{}
+  foreach ($package in $Packages) {
+    $node = @{
+      Package = $package
+      Publishable = Test-CargoPackagePublishable $package
+      TestOnly = Test-CargoPackageTestOnly $package
+      Dependents = [System.Collections.Generic.List[object]]::new()
+    }
+    $graph[[System.IO.Path]::GetFullPath($package.manifest_path)] = $node
+    $nodesByName[$package.name] = $node
+  }
+
+  foreach ($node in $graph.Values) {
+    foreach ($dependency in $node.Package.dependencies) {
+      $isLocal = [bool]$dependency['path']
+      $dependencyNode = if ($isLocal) {
+        $manifest = [System.IO.Path]::GetFullPath(
+          [System.IO.Path]::Combine($dependency['path'], 'Cargo.toml'))
+        $graph[$manifest]
+      }
+      else {
+        $nodesByName[$dependency.name]
+      }
+      if ($dependencyNode) {
+        $dependencyNode.Dependents.Add(@{
+          Node = $node
+          Local = $isLocal
+          Kind = $dependency.kind
+        })
+      }
+    }
+  }
+
+  return $graph
+}
+
+function Get-CargoPackageDependents(
+  [string] $ManifestPath,
+  $Graph,
+  [switch] $TestOnly
+) {
+  $manifest = [System.IO.Path]::GetFullPath($ManifestPath)
+  $visited = [System.Collections.Generic.HashSet[string]]::new()
+  $pending = [System.Collections.Generic.Stack[object]]::new()
+  $pending.Push($Graph[$manifest])
+  $null = $visited.Add($manifest)
+  while ($pending.Count) {
+    foreach ($edge in $pending.Pop().Dependents) {
+      if ($TestOnly) {
+        if (!$edge.Local) {
+          continue
+        }
+      }
+      elseif ($null -ne $edge.Kind -or !$edge.Node.Publishable) {
+        continue
+      }
+      $node = $edge.Node
+      $manifest = [System.IO.Path]::GetFullPath($node.Package.manifest_path)
+      if (!$visited.Add($manifest)) {
+        continue
+      }
+      $pending.Push($node)
+      if (!$TestOnly -or $node.TestOnly) {
+        $node.Package
+      }
+    }
+  }
 }
 
 function Get-PackagesFromPackageInfo($packageInfoDirectory) {

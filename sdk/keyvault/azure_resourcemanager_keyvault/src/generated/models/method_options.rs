@@ -37,7 +37,7 @@ pub struct KeyVaultKeysClientListOptions<'a> {
 }
 
 impl KeyVaultKeysClientListOptions<'_> {
-    /// Transforms this [`KeyVaultKeysClientListOptions`] into a new `KeyVaultKeysClientListOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultKeysClientListOptions`] into a new [`KeyVaultKeysClientListOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultKeysClientListOptions<'static> {
         KeyVaultKeysClientListOptions {
             method_options: PagerOptions {
@@ -56,7 +56,7 @@ pub struct KeyVaultKeysClientListVersionsOptions<'a> {
 }
 
 impl KeyVaultKeysClientListVersionsOptions<'_> {
-    /// Transforms this [`KeyVaultKeysClientListVersionsOptions`] into a new `KeyVaultKeysClientListVersionsOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultKeysClientListVersionsOptions`] into a new [`KeyVaultKeysClientListVersionsOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultKeysClientListVersionsOptions<'static> {
         KeyVaultKeysClientListVersionsOptions {
             method_options: PagerOptions {
@@ -75,7 +75,7 @@ pub struct KeyVaultMHSMPrivateEndpointConnectionsClientBeginDeleteOptions<'a> {
 }
 
 impl KeyVaultMHSMPrivateEndpointConnectionsClientBeginDeleteOptions<'_> {
-    /// Transforms this [`KeyVaultMHSMPrivateEndpointConnectionsClientBeginDeleteOptions`] into a new `KeyVaultMHSMPrivateEndpointConnectionsClientBeginDeleteOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultMHSMPrivateEndpointConnectionsClientBeginDeleteOptions`] into a new [`KeyVaultMHSMPrivateEndpointConnectionsClientBeginDeleteOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(
         self,
     ) -> KeyVaultMHSMPrivateEndpointConnectionsClientBeginDeleteOptions<'static> {
@@ -103,7 +103,7 @@ pub struct KeyVaultMHSMPrivateEndpointConnectionsClientListByResourceOptions<'a>
 }
 
 impl KeyVaultMHSMPrivateEndpointConnectionsClientListByResourceOptions<'_> {
-    /// Transforms this [`KeyVaultMHSMPrivateEndpointConnectionsClientListByResourceOptions`] into a new `KeyVaultMHSMPrivateEndpointConnectionsClientListByResourceOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultMHSMPrivateEndpointConnectionsClientListByResourceOptions`] into a new [`KeyVaultMHSMPrivateEndpointConnectionsClientListByResourceOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(
         self,
     ) -> KeyVaultMHSMPrivateEndpointConnectionsClientListByResourceOptions<'static> {
@@ -138,7 +138,7 @@ pub struct KeyVaultMHSMRegionsClientListByResourceOptions<'a> {
 }
 
 impl KeyVaultMHSMRegionsClientListByResourceOptions<'_> {
-    /// Transforms this [`KeyVaultMHSMRegionsClientListByResourceOptions`] into a new `KeyVaultMHSMRegionsClientListByResourceOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultMHSMRegionsClientListByResourceOptions`] into a new [`KeyVaultMHSMRegionsClientListByResourceOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultMHSMRegionsClientListByResourceOptions<'static> {
         KeyVaultMHSMRegionsClientListByResourceOptions {
             method_options: PagerOptions {
@@ -178,7 +178,7 @@ pub struct KeyVaultManagedHsmKeysClientListOptions<'a> {
 }
 
 impl KeyVaultManagedHsmKeysClientListOptions<'_> {
-    /// Transforms this [`KeyVaultManagedHsmKeysClientListOptions`] into a new `KeyVaultManagedHsmKeysClientListOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultManagedHsmKeysClientListOptions`] into a new [`KeyVaultManagedHsmKeysClientListOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultManagedHsmKeysClientListOptions<'static> {
         KeyVaultManagedHsmKeysClientListOptions {
             method_options: PagerOptions {
@@ -197,7 +197,7 @@ pub struct KeyVaultManagedHsmKeysClientListVersionsOptions<'a> {
 }
 
 impl KeyVaultManagedHsmKeysClientListVersionsOptions<'_> {
-    /// Transforms this [`KeyVaultManagedHsmKeysClientListVersionsOptions`] into a new `KeyVaultManagedHsmKeysClientListVersionsOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultManagedHsmKeysClientListVersionsOptions`] into a new [`KeyVaultManagedHsmKeysClientListVersionsOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultManagedHsmKeysClientListVersionsOptions<'static> {
         KeyVaultManagedHsmKeysClientListVersionsOptions {
             method_options: PagerOptions {
@@ -216,7 +216,7 @@ pub struct KeyVaultManagedHsmsClientBeginCreateOrUpdateOptions<'a> {
 }
 
 impl KeyVaultManagedHsmsClientBeginCreateOrUpdateOptions<'_> {
-    /// Transforms this [`KeyVaultManagedHsmsClientBeginCreateOrUpdateOptions`] into a new `KeyVaultManagedHsmsClientBeginCreateOrUpdateOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultManagedHsmsClientBeginCreateOrUpdateOptions`] into a new [`KeyVaultManagedHsmsClientBeginCreateOrUpdateOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultManagedHsmsClientBeginCreateOrUpdateOptions<'static> {
         KeyVaultManagedHsmsClientBeginCreateOrUpdateOptions {
             method_options: PollerOptions {
@@ -235,7 +235,7 @@ pub struct KeyVaultManagedHsmsClientBeginDeleteOptions<'a> {
 }
 
 impl KeyVaultManagedHsmsClientBeginDeleteOptions<'_> {
-    /// Transforms this [`KeyVaultManagedHsmsClientBeginDeleteOptions`] into a new `KeyVaultManagedHsmsClientBeginDeleteOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultManagedHsmsClientBeginDeleteOptions`] into a new [`KeyVaultManagedHsmsClientBeginDeleteOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultManagedHsmsClientBeginDeleteOptions<'static> {
         KeyVaultManagedHsmsClientBeginDeleteOptions {
             method_options: PollerOptions {
@@ -254,7 +254,7 @@ pub struct KeyVaultManagedHsmsClientBeginPurgeDeletedOptions<'a> {
 }
 
 impl KeyVaultManagedHsmsClientBeginPurgeDeletedOptions<'_> {
-    /// Transforms this [`KeyVaultManagedHsmsClientBeginPurgeDeletedOptions`] into a new `KeyVaultManagedHsmsClientBeginPurgeDeletedOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultManagedHsmsClientBeginPurgeDeletedOptions`] into a new [`KeyVaultManagedHsmsClientBeginPurgeDeletedOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultManagedHsmsClientBeginPurgeDeletedOptions<'static> {
         KeyVaultManagedHsmsClientBeginPurgeDeletedOptions {
             method_options: PollerOptions {
@@ -273,7 +273,7 @@ pub struct KeyVaultManagedHsmsClientBeginUpdateOptions<'a> {
 }
 
 impl KeyVaultManagedHsmsClientBeginUpdateOptions<'_> {
-    /// Transforms this [`KeyVaultManagedHsmsClientBeginUpdateOptions`] into a new `KeyVaultManagedHsmsClientBeginUpdateOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultManagedHsmsClientBeginUpdateOptions`] into a new [`KeyVaultManagedHsmsClientBeginUpdateOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultManagedHsmsClientBeginUpdateOptions<'static> {
         KeyVaultManagedHsmsClientBeginUpdateOptions {
             method_options: PollerOptions {
@@ -316,7 +316,7 @@ pub struct KeyVaultManagedHsmsClientListByResourceGroupOptions<'a> {
 }
 
 impl KeyVaultManagedHsmsClientListByResourceGroupOptions<'_> {
-    /// Transforms this [`KeyVaultManagedHsmsClientListByResourceGroupOptions`] into a new `KeyVaultManagedHsmsClientListByResourceGroupOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultManagedHsmsClientListByResourceGroupOptions`] into a new [`KeyVaultManagedHsmsClientListByResourceGroupOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultManagedHsmsClientListByResourceGroupOptions<'static> {
         KeyVaultManagedHsmsClientListByResourceGroupOptions {
             method_options: PagerOptions {
@@ -339,7 +339,7 @@ pub struct KeyVaultManagedHsmsClientListBySubscriptionOptions<'a> {
 }
 
 impl KeyVaultManagedHsmsClientListBySubscriptionOptions<'_> {
-    /// Transforms this [`KeyVaultManagedHsmsClientListBySubscriptionOptions`] into a new `KeyVaultManagedHsmsClientListBySubscriptionOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultManagedHsmsClientListBySubscriptionOptions`] into a new [`KeyVaultManagedHsmsClientListBySubscriptionOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultManagedHsmsClientListBySubscriptionOptions<'static> {
         KeyVaultManagedHsmsClientListBySubscriptionOptions {
             method_options: PagerOptions {
@@ -359,7 +359,7 @@ pub struct KeyVaultManagedHsmsClientListDeletedOptions<'a> {
 }
 
 impl KeyVaultManagedHsmsClientListDeletedOptions<'_> {
-    /// Transforms this [`KeyVaultManagedHsmsClientListDeletedOptions`] into a new `KeyVaultManagedHsmsClientListDeletedOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultManagedHsmsClientListDeletedOptions`] into a new [`KeyVaultManagedHsmsClientListDeletedOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultManagedHsmsClientListDeletedOptions<'static> {
         KeyVaultManagedHsmsClientListDeletedOptions {
             method_options: PagerOptions {
@@ -385,7 +385,7 @@ pub struct KeyVaultNetworkSecurityPerimeterConfigurationsClientListConfiguration
 }
 
 impl KeyVaultNetworkSecurityPerimeterConfigurationsClientListConfigurationsOptions<'_> {
-    /// Transforms this [`KeyVaultNetworkSecurityPerimeterConfigurationsClientListConfigurationsOptions`] into a new `KeyVaultNetworkSecurityPerimeterConfigurationsClientListConfigurationsOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultNetworkSecurityPerimeterConfigurationsClientListConfigurationsOptions`] into a new [`KeyVaultNetworkSecurityPerimeterConfigurationsClientListConfigurationsOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(
         self,
     ) -> KeyVaultNetworkSecurityPerimeterConfigurationsClientListConfigurationsOptions<'static>
@@ -414,7 +414,7 @@ pub struct KeyVaultOperationsClientListOptions<'a> {
 }
 
 impl KeyVaultOperationsClientListOptions<'_> {
-    /// Transforms this [`KeyVaultOperationsClientListOptions`] into a new `KeyVaultOperationsClientListOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultOperationsClientListOptions`] into a new [`KeyVaultOperationsClientListOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultOperationsClientListOptions<'static> {
         KeyVaultOperationsClientListOptions {
             method_options: PagerOptions {
@@ -433,7 +433,7 @@ pub struct KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions<'a> {
 }
 
 impl KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions<'_> {
-    /// Transforms this [`KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions`] into a new `KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions`] into a new [`KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions<'static> {
         KeyVaultPrivateEndpointConnectionsClientBeginDeleteOptions {
             method_options: PollerOptions {
@@ -459,7 +459,7 @@ pub struct KeyVaultPrivateEndpointConnectionsClientListByResourceOptions<'a> {
 }
 
 impl KeyVaultPrivateEndpointConnectionsClientListByResourceOptions<'_> {
-    /// Transforms this [`KeyVaultPrivateEndpointConnectionsClientListByResourceOptions`] into a new `KeyVaultPrivateEndpointConnectionsClientListByResourceOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultPrivateEndpointConnectionsClientListByResourceOptions`] into a new [`KeyVaultPrivateEndpointConnectionsClientListByResourceOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(
         self,
     ) -> KeyVaultPrivateEndpointConnectionsClientListByResourceOptions<'static> {
@@ -511,7 +511,7 @@ pub struct KeyVaultSecretsClientListOptions<'a> {
 }
 
 impl KeyVaultSecretsClientListOptions<'_> {
-    /// Transforms this [`KeyVaultSecretsClientListOptions`] into a new `KeyVaultSecretsClientListOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultSecretsClientListOptions`] into a new [`KeyVaultSecretsClientListOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultSecretsClientListOptions<'static> {
         KeyVaultSecretsClientListOptions {
             method_options: PagerOptions {
@@ -538,7 +538,7 @@ pub struct KeyVaultVaultsClientBeginCreateOrUpdateOptions<'a> {
 }
 
 impl KeyVaultVaultsClientBeginCreateOrUpdateOptions<'_> {
-    /// Transforms this [`KeyVaultVaultsClientBeginCreateOrUpdateOptions`] into a new `KeyVaultVaultsClientBeginCreateOrUpdateOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultVaultsClientBeginCreateOrUpdateOptions`] into a new [`KeyVaultVaultsClientBeginCreateOrUpdateOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultVaultsClientBeginCreateOrUpdateOptions<'static> {
         KeyVaultVaultsClientBeginCreateOrUpdateOptions {
             method_options: PollerOptions {
@@ -557,7 +557,7 @@ pub struct KeyVaultVaultsClientBeginPurgeDeletedOptions<'a> {
 }
 
 impl KeyVaultVaultsClientBeginPurgeDeletedOptions<'_> {
-    /// Transforms this [`KeyVaultVaultsClientBeginPurgeDeletedOptions`] into a new `KeyVaultVaultsClientBeginPurgeDeletedOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultVaultsClientBeginPurgeDeletedOptions`] into a new [`KeyVaultVaultsClientBeginPurgeDeletedOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultVaultsClientBeginPurgeDeletedOptions<'static> {
         KeyVaultVaultsClientBeginPurgeDeletedOptions {
             method_options: PollerOptions {
@@ -607,7 +607,7 @@ pub struct KeyVaultVaultsClientListByResourceGroupOptions<'a> {
 }
 
 impl KeyVaultVaultsClientListByResourceGroupOptions<'_> {
-    /// Transforms this [`KeyVaultVaultsClientListByResourceGroupOptions`] into a new `KeyVaultVaultsClientListByResourceGroupOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultVaultsClientListByResourceGroupOptions`] into a new [`KeyVaultVaultsClientListByResourceGroupOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultVaultsClientListByResourceGroupOptions<'static> {
         KeyVaultVaultsClientListByResourceGroupOptions {
             method_options: PagerOptions {
@@ -630,7 +630,7 @@ pub struct KeyVaultVaultsClientListBySubscriptionOptions<'a> {
 }
 
 impl KeyVaultVaultsClientListBySubscriptionOptions<'_> {
-    /// Transforms this [`KeyVaultVaultsClientListBySubscriptionOptions`] into a new `KeyVaultVaultsClientListBySubscriptionOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultVaultsClientListBySubscriptionOptions`] into a new [`KeyVaultVaultsClientListBySubscriptionOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultVaultsClientListBySubscriptionOptions<'static> {
         KeyVaultVaultsClientListBySubscriptionOptions {
             method_options: PagerOptions {
@@ -650,7 +650,7 @@ pub struct KeyVaultVaultsClientListDeletedOptions<'a> {
 }
 
 impl KeyVaultVaultsClientListDeletedOptions<'_> {
-    /// Transforms this [`KeyVaultVaultsClientListDeletedOptions`] into a new `KeyVaultVaultsClientListDeletedOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultVaultsClientListDeletedOptions`] into a new [`KeyVaultVaultsClientListDeletedOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultVaultsClientListDeletedOptions<'static> {
         KeyVaultVaultsClientListDeletedOptions {
             method_options: PagerOptions {
@@ -672,7 +672,7 @@ pub struct KeyVaultVaultsClientListOptions<'a> {
 }
 
 impl KeyVaultVaultsClientListOptions<'_> {
-    /// Transforms this [`KeyVaultVaultsClientListOptions`] into a new `KeyVaultVaultsClientListOptions` that owns the underlying data, cloning it if necessary.
+    /// Transforms this [`KeyVaultVaultsClientListOptions`] into a new [`KeyVaultVaultsClientListOptions`] that owns the underlying data, cloning it if necessary.
     pub fn into_owned(self) -> KeyVaultVaultsClientListOptions<'static> {
         KeyVaultVaultsClientListOptions {
             method_options: PagerOptions {

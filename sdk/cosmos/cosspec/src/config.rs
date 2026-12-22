@@ -3,21 +3,26 @@
 
 //! Run configuration: which backends to run, and which service profiles on each.
 //!
-//! A run reads its configuration from the TOML file passed with `--config <path>`.
-//! Without one, it uses [`SpecConfig::default`]: every service profile on the
-//! in-memory emulator.
+//! A run reads its configuration from the TOML file passed with `--config <path>`,
+//! or from the file named by `COSSPEC_CONFIG` when the option isn't supplied.
+//! Without either, it uses [`SpecConfig::default()`]: every service profile on
+//! the in-memory emulator. An unreadable or invalid configured file fails the run.
 //!
 //! The backends are well known, so each has its own table under `[backends]`.
 //! `enabled` turns a backend on or off; only `inmemory` is on by default. Each
 //! backend's `profiles.<Profile>` tables hold that profile's settings, and a
 //! profile's own `enabled` (default `true`) turns it off without removing it.
-//! Enabled backends run in a fixed order: `inmemory`, `emulator`, then `live`.
+//! Enabled backends run in a fixed order: `inmemory`, `emulator`,
+//! `emulator-vnext`, then `live`.
 //!
 //! ```toml
 //! [backends.inmemory.profiles.MultiRead]
 //! enabled = false                    # every other profile still runs
 //!
 //! [backends.emulator]
+//! enabled = true                     # SingleRegion only
+//!
+//! [backends.emulator-vnext]
 //! enabled = true                     # SingleRegion only
 //!
 //! [backends.live]
@@ -41,7 +46,9 @@ use crate::{
 use azure_core::credentials::Secret;
 use azure_data_cosmos::options::Region;
 use serde::Deserialize;
-use std::{collections::BTreeMap, fmt, path::Path, sync::Arc};
+use std::{collections::BTreeMap, ffi::OsStr, fmt, path::Path, sync::Arc};
+
+pub(crate) const CONFIG_ENV: &str = "COSSPEC_CONFIG";
 
 /// The command-line option that names the configuration file.
 pub const CONFIG_ARG: &str = "--config";
@@ -63,6 +70,16 @@ pub struct SpecConfig {
 }
 
 impl SpecConfig {
+    pub(crate) fn load_selected(
+        cli: Option<&Path>,
+        environment: Option<&OsStr>,
+    ) -> SpecResult<Self> {
+        match cli.or_else(|| environment.map(Path::new)) {
+            Some(path) => Self::load(path),
+            None => Ok(Self::default()),
+        }
+    }
+
     /// Reads and validates a TOML configuration file.
     pub fn load(path: &Path) -> SpecResult<Self> {
         let text = std::fs::read_to_string(path)
@@ -84,9 +101,14 @@ impl SpecConfig {
     /// someone enables them.
     pub fn validate(&self) -> SpecResult {
         let backends = &self.backends;
-        backends.emulator.validate()?;
+        backends.emulator.validate("emulator")?;
+        backends.emulator_vnext.validate("emulator-vnext")?;
         backends.live.validate()?;
-        if !(backends.inmemory.enabled || backends.emulator.enabled || backends.live.enabled) {
+        if !(backends.inmemory.enabled
+            || backends.emulator.enabled
+            || backends.emulator_vnext.enabled
+            || backends.live.enabled)
+        {
             return Err("every backend is disabled; set `enabled = true` on one".into());
         }
         Ok(())
@@ -101,6 +123,9 @@ impl SpecConfig {
         }
         if config.emulator.enabled {
             backends.push(Arc::new(EmulatorBackend::new(&config.emulator)));
+        }
+        if config.emulator_vnext.enabled {
+            backends.push(Arc::new(EmulatorBackend::new_vnext(&config.emulator_vnext)));
         }
         if config.live.enabled {
             backends.push(Arc::new(LiveBackend::new(&config.live)));
@@ -119,6 +144,9 @@ pub struct BackendsConfig {
     /// A running Azure Cosmos DB Emulator (Windows or Linux). Disabled by default.
     #[serde(default)]
     pub emulator: EmulatorConfig,
+    /// A running vNext Azure Cosmos DB Emulator. Disabled by default.
+    #[serde(default, rename = "emulator-vnext")]
+    pub emulator_vnext: EmulatorConfig,
     /// Existing live Azure Cosmos DB accounts, one per service profile. Disabled by default.
     #[serde(default)]
     pub live: LiveConfig,
@@ -201,14 +229,14 @@ impl EmulatorConfig {
         }
     }
 
-    fn validate(&self) -> SpecResult {
+    fn validate(&self, backend: &str) -> SpecResult {
         if let Some(other) = self
             .profiles
             .keys()
             .find(|p| **p != ServiceProfile::SingleRegion)
         {
             return Err(format!(
-                "the emulator backend only provides SingleRegion, but [backends.emulator.profiles.{other}] was configured"
+                "the {backend} backend only provides SingleRegion, but [backends.{backend}.profiles.{other}] was configured"
             )
             .into());
         }
@@ -218,7 +246,7 @@ impl EmulatorConfig {
             .is_err()
         {
             return Err(format!(
-                "emulator endpoint '{}' is not a valid account endpoint",
+                "{backend} endpoint '{}' is not a valid account endpoint",
                 self.endpoint()
             )
             .into());
@@ -341,7 +369,7 @@ impl fmt::Debug for LiveAuth {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveAuth, Region, RegionAlias, ServiceProfile, SpecConfig};
+    use super::{LiveAuth, OsStr, Region, RegionAlias, ServiceProfile, SpecConfig};
 
     fn kinds(config: &SpecConfig) -> Vec<&'static str> {
         config
@@ -361,6 +389,40 @@ mod tests {
     }
 
     #[test]
+    fn config_selection_prefers_cli_then_environment_then_default() {
+        let directory =
+            std::env::temp_dir().join(format!("cosspec config {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let cli = directory.join("cli.toml");
+        let environment = directory.join("environment.toml");
+        std::fs::write(&cli, "").unwrap();
+        std::fs::write(
+            &environment,
+            "[backends.inmemory]\nenabled = false\n[backends.emulator]\nenabled = true",
+        )
+        .unwrap();
+        assert_eq!(
+            kinds(&SpecConfig::load_selected(None, None).unwrap()),
+            ["inmemory"]
+        );
+        assert_eq!(
+            kinds(&SpecConfig::load_selected(None, Some(environment.as_os_str())).unwrap()),
+            ["emulator"]
+        );
+        assert_eq!(
+            kinds(&SpecConfig::load_selected(Some(&cli), Some(environment.as_os_str())).unwrap()),
+            ["inmemory"]
+        );
+        std::fs::write(&environment, "invalid config").unwrap();
+        assert!(SpecConfig::load_selected(None, Some(environment.as_os_str())).is_err());
+        assert!(SpecConfig::load_selected(Some(&cli), Some(environment.as_os_str())).is_ok());
+        std::fs::remove_file(&environment).unwrap();
+        assert!(SpecConfig::load_selected(None, Some(environment.as_os_str())).is_err());
+        assert!(SpecConfig::load_selected(None, Some(OsStr::new(""))).is_err());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn parses_every_backend() {
         let config = SpecConfig::parse(
             r#"
@@ -368,6 +430,9 @@ mod tests {
             enabled = false
 
             [backends.emulator]
+            enabled = true
+
+            [backends.emulator-vnext]
             enabled = true
 
             [backends.live]
@@ -388,12 +453,16 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(kinds(&config), ["inmemory", "emulator", "live"]);
+        assert_eq!(
+            kinds(&config),
+            ["inmemory", "emulator", "emulator-vnext", "live"]
+        );
         let backends = config.backends().unwrap();
         assert!(!backends[0].profiles().contains(&ServiceProfile::MultiRead));
         assert_eq!(backends[1].profiles(), [ServiceProfile::SingleRegion]);
+        assert_eq!(backends[2].profiles(), [ServiceProfile::SingleRegion]);
         assert_eq!(
-            backends[2].profiles(),
+            backends[3].profiles(),
             [ServiceProfile::SingleRegion, ServiceProfile::MultiRead]
         );
         assert_eq!(
@@ -409,6 +478,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kinds(&config), ["emulator"]);
+        let config = SpecConfig::parse(
+            "[backends.inmemory]\nenabled = false\n[backends.emulator-vnext]\nenabled = true\n",
+        )
+        .unwrap();
+        assert_eq!(kinds(&config), ["emulator-vnext"]);
         // Configured but not enabled: the live backend doesn't run.
         let config = SpecConfig::parse(
             r#"
@@ -426,13 +500,19 @@ mod tests {
 
     #[test]
     fn emulator_rejects_profiles_other_than_single_region() {
-        let error = SpecConfig::parse("[backends.emulator.profiles.MultiRead]\n").unwrap_err();
-        assert!(error.to_string().contains("only provides SingleRegion"));
-        let config = SpecConfig::parse(
-            "[backends.emulator]\nenabled = true\n[backends.emulator.profiles.SingleRegion]\nenabled = false\n",
-        )
-        .unwrap();
-        assert!(config.backends.emulator.profiles().is_empty());
+        for backend in ["emulator", "emulator-vnext"] {
+            let error = SpecConfig::parse(&format!("[backends.{backend}.profiles.MultiRead]\n"))
+                .unwrap_err();
+            assert!(error.to_string().contains("only provides SingleRegion"));
+            assert!(error
+                .to_string()
+                .contains(&format!("[backends.{backend}.profiles.MultiRead]")));
+            let config = SpecConfig::parse(&format!(
+                "[backends.inmemory]\nenabled = false\n[backends.{backend}]\nenabled = true\n[backends.{backend}.profiles.SingleRegion]\nenabled = false\n",
+            ))
+            .unwrap();
+            assert!(config.backends().unwrap()[0].profiles().is_empty());
+        }
     }
 
     #[test]

@@ -18,9 +18,9 @@ use azure_data_cosmos_driver::{
         DatabaseReference, ItemReference, PartitionKey, PartitionKeyValue,
     },
     options::{
-        AvailabilityStrategy, ConnectionPoolOptions, DriverOptions, ExcludedRegions,
-        OperationOptions, OperationOptionsBuilder, PartitionFailoverOptions, Region,
-        ServerCertificateValidation,
+        AvailabilityStrategy, ConnectionPoolOptions, DriverOptions, DriverOptionsBuilder,
+        ExcludedRegions, OperationOptions, OperationOptionsBuilder, PartitionFailoverOptions,
+        Region, ServerCertificateValidation,
     },
     CosmosDriver, SubStatusCode,
 };
@@ -36,6 +36,9 @@ use super::env::{
     GATEWAY_V2_MULTI_REGION_ENDPOINT_ENV_VAR, GATEWAY_V2_MULTI_REGION_KEY_ENV_VAR,
 };
 use super::resource_manager::{resource_manager_from_env, ResourceManager};
+
+#[path = "../../../test_support/metadata_setup.rs"]
+mod metadata_setup;
 
 /// Applies the runtime-level test defaults every framework-built
 /// [`CosmosDriverRuntime`] shares.
@@ -891,6 +894,11 @@ impl DriverTestRunContext {
     /// queries, change feed) can build a driver carrying the same
     /// region and fault-injection configuration as the helpers.
     pub fn driver_options(&self) -> Result<DriverOptions, Box<dyn Error>> {
+        Ok(self.driver_options_builder()?.build())
+    }
+
+    /// Returns the same settings before build so a test can attach a transport observer.
+    pub fn driver_options_builder(&self) -> Result<DriverOptionsBuilder, Box<dyn Error>> {
         let mut builder = DriverOptions::builder(self.client.account.clone());
         if !self.client.preferred_regions.is_empty() {
             builder = builder.with_preferred_regions(self.client.preferred_regions.clone());
@@ -903,7 +911,7 @@ impl DriverTestRunContext {
             builder =
                 builder.with_fault_injection_rules(self.client.fault_injection_rules.clone())?;
         }
-        Ok(builder.build())
+        Ok(builder)
     }
 
     async fn driver(&self) -> Result<Arc<CosmosDriver>, Box<dyn Error>> {
@@ -994,7 +1002,8 @@ impl DriverTestRunContext {
             ));
         }
 
-        self.create_database_data_plane(db_name).await
+        self.create_database_with_options(db_name, metadata_setup::options())
+            .await
     }
 
     /// Executes the driver database-create operation directly.
@@ -1006,15 +1015,22 @@ impl DriverTestRunContext {
         &self,
         db_name: &str,
     ) -> Result<DatabaseReference, Box<dyn Error>> {
+        self.create_database_with_options(db_name, OperationOptions::default())
+            .await
+    }
+
+    async fn create_database_with_options(
+        &self,
+        db_name: &str,
+        options: OperationOptions,
+    ) -> Result<DatabaseReference, Box<dyn Error>> {
         let driver = self.driver().await?;
 
         let body = format!(r#"{{"id": "{}"}}"#, db_name);
         let operation = CosmosOperation::create_database(self.client.account.clone())
             .with_body(body.into_bytes());
 
-        let result = driver
-            .execute_singleton_operation(operation, OperationOptions::default())
-            .await;
+        let result = driver.execute_singleton_operation(operation, options).await;
         let result = match result {
             Err(error) if error.status().status_code() == StatusCode::Conflict => {
                 return Ok(DatabaseReference::from_name(
@@ -1147,7 +1163,7 @@ impl DriverTestRunContext {
                     let driver = driver.clone();
                     async move {
                         driver
-                            .execute_singleton_operation(operation, OperationOptions::default())
+                            .execute_singleton_operation(operation, metadata_setup::options())
                             .await
                             .map_err(Into::into)
                     }
@@ -1198,7 +1214,7 @@ impl DriverTestRunContext {
         let mut last_err_msg: Option<String> = None;
         for _ in 0..12 {
             match driver
-                .resolve_container_by_name(db_name, container_name, OperationOptions::default())
+                .resolve_container_by_name(db_name, container_name, metadata_setup::options())
                 .await
             {
                 Ok(container) => {
@@ -1654,8 +1670,8 @@ mod tests {
     #[cfg(all(feature = "fault_injection", feature = "__internal_in_memory_emulator"))]
     use azure_data_cosmos_driver::{
         fault_injection::{
-            FaultInjectionConditionBuilder, FaultInjectionErrorType, FaultInjectionResultBuilder,
-            FaultInjectionRuleBuilder, FaultOperationType,
+            CustomResponseBuilder, FaultInjectionConditionBuilder, FaultInjectionErrorType,
+            FaultInjectionResultBuilder, FaultInjectionRuleBuilder, FaultOperationType,
         },
         in_memory_emulator::{
             ConsistencyLevel, InMemoryEmulatorHttpClient, ReplicationConfig, VirtualAccountConfig,
@@ -1849,6 +1865,65 @@ mod tests {
         .unwrap();
         assert_eq!(attempts, 2);
         assert_eq!(start.elapsed(), Duration::from_millis(500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg(all(feature = "fault_injection", feature = "__internal_in_memory_emulator"))]
+    async fn fixture_container_resolution_bounds_throttling_and_preserves_errors() {
+        for (status, limit, expected_hits, recovers) in [
+            (StatusCode::TooManyRequests, 10, 10, true),
+            (StatusCode::TooManyRequests, 20, 19, false),
+            (StatusCode::BadRequest, 20, 1, false),
+        ] {
+            let hub = Url::parse("https://eastus.emulator.local").unwrap();
+            let config =
+                VirtualAccountConfig::new(vec![VirtualRegion::new("East US", hub.clone())])
+                    .unwrap();
+            let emulator = Arc::new(InMemoryEmulatorHttpClient::new(config));
+            let mut response = CustomResponseBuilder::new(status);
+            if status == StatusCode::TooManyRequests {
+                response = response
+                    .with_sub_status(3200)
+                    .with_header("x-ms-retry-after-ms", "4000");
+            }
+            let rule = Arc::new(
+                FaultInjectionRuleBuilder::new(
+                    "fixture-metadata",
+                    FaultInjectionResultBuilder::new()
+                        .with_custom_response(response.build())
+                        .build(),
+                )
+                .with_condition(
+                    FaultInjectionConditionBuilder::new()
+                        .with_operation_type(FaultOperationType::MetadataReadContainer)
+                        .build(),
+                )
+                .with_hit_limit(limit)
+                .build(),
+            );
+            let runtime = emulator
+                .runtime_builder_with_fault_rules(vec![rule.clone()])
+                .build()
+                .await
+                .unwrap();
+            let context = DriverTestRunContext::new(DriverTestClient {
+                runtime,
+                account: AccountReference::with_account_key(hub, "ZW11bGF0b3Ita2V5"),
+                resource_manager: None,
+                preferred_regions: vec![Region::EAST_US],
+                fault_injection_rules: Vec::new(),
+                partition_failover_options: None,
+            });
+            let database = context.create_database("fixture").await.unwrap();
+            let result = context.create_container(&database, "items", "/pk").await;
+            assert_eq!(rule.hit_count(), expected_hits);
+            if recovers {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().downcast::<CosmosError>().unwrap();
+                assert_eq!(error.status().status_code(), status);
+            }
+        }
     }
 
     #[tokio::test]

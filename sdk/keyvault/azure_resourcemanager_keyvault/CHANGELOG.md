@@ -6,6 +6,9 @@
 
 ### Breaking Changes
 
+- `KeyVaultManagedHsmsClient::get()` and `KeyVaultPrivateEndpointConnectionsClient::get()` now return result enums that distinguish HTTP 200 responses with a model from HTTP 204 responses without a body.
+- Implementations of `KeyVaultServer` no longer need to implement every child server trait. Override the `as_*` accessors for the child clients used by your fake.
+
 ### Bugs Fixed
 
 ### Other Changes

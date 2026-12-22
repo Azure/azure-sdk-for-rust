@@ -12,7 +12,7 @@ use crate::{
 use async_trait::async_trait;
 use azure_core::credentials::{Secret, TokenCredential};
 use azure_data_cosmos::{
-    options::{ConnectionPoolOptions, ServerCertificateValidation},
+    options::{BinaryEncodingOptions, ConnectionPoolOptions, ServerCertificateValidation},
     AccountEndpoint, AccountReference, CosmosClient, CosmosClientBuilder, CosmosRuntime,
     RoutingStrategy,
 };
@@ -34,6 +34,21 @@ impl fmt::Debug for Credential {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VNextOptions {
+    gateway_v2_disabled: bool,
+    binary_encoding: bool,
+}
+
+impl VNextOptions {
+    pub fn from_test_categories(gateway_v1: bool, gateway_v2: bool, binary: bool) -> Option<Self> {
+        (gateway_v1 || gateway_v2).then_some(Self {
+            gateway_v2_disabled: gateway_v1,
+            binary_encoding: binary,
+        })
+    }
+}
+
 /// An existing account. It's never created or deleted by the run; only the
 /// databases and containers in it are.
 #[derive(Debug)]
@@ -45,6 +60,32 @@ pub(super) struct EndpointAccount {
     pub routing: RoutingStrategy,
     /// Accept the emulator's self-signed certificate.
     pub emulator_certificates: bool,
+    pub vnext_options: Option<VNextOptions>,
+}
+
+impl EndpointAccount {
+    fn client_options(
+        &self,
+    ) -> SpecResult<(Option<ConnectionPoolOptions>, Option<BinaryEncodingOptions>)> {
+        let pool = if self.emulator_certificates || self.vnext_options.is_some() {
+            let mut builder = ConnectionPoolOptions::builder();
+            if self.emulator_certificates {
+                builder = builder.with_server_certificate_validation(
+                    ServerCertificateValidation::RequiredUnlessEmulator,
+                );
+            }
+            if let Some(vnext) = self.vnext_options {
+                builder = builder.with_gateway_v2_disabled(vnext.gateway_v2_disabled);
+            }
+            Some(builder.build()?)
+        } else {
+            None
+        };
+        let encoding = self
+            .vnext_options
+            .map(|vnext| BinaryEncodingOptions::new().with_enabled(vnext.binary_encoding));
+        Ok((pool, encoding))
+    }
 }
 
 #[async_trait]
@@ -63,17 +104,16 @@ impl BackendAccount for EndpointAccount {
 
     async fn client(&self, options: ClientOptions) -> SpecResult<CosmosClient> {
         let mut builder = CosmosClientBuilder::new();
-        if self.emulator_certificates {
-            let pool = ConnectionPoolOptions::builder()
-                .with_server_certificate_validation(
-                    ServerCertificateValidation::RequiredUnlessEmulator,
-                )
-                .build()?;
+        let (pool, encoding) = self.client_options()?;
+        if let Some(pool) = pool {
             let runtime = CosmosRuntime::builder()
                 .with_connection_pool(pool)
                 .build()
                 .await?;
             builder = builder.with_runtime(runtime);
+        }
+        if let Some(encoding) = encoding {
+            builder = builder.with_binary_encoding_options(encoding);
         }
         if let Some(observer) = options.observer {
             builder = builder.with_transport_observer(observer);
@@ -95,5 +135,57 @@ impl BackendAccount for EndpointAccount {
 
     fn provisioner(&self) -> &dyn Provisioner {
         &ControlPlaneProvisioner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Credential, EndpointAccount, VNextOptions};
+    use crate::{RegionMap, ServiceProfile, SpecResult};
+    use azure_core::credentials::Secret;
+    use azure_data_cosmos::{options::Region, RoutingStrategy};
+
+    fn account(
+        emulator_certificates: bool,
+        vnext_options: Option<VNextOptions>,
+    ) -> EndpointAccount {
+        EndpointAccount {
+            profile: ServiceProfile::SingleRegion,
+            regions: RegionMap::new(ServiceProfile::SingleRegion, |_| {
+                Some(Region::SOUTH_CENTRAL_US)
+            })
+            .unwrap(),
+            endpoint: "https://localhost:8081/".into(),
+            credential: Credential::Key(Secret::new("test-key")),
+            routing: RoutingStrategy::ProximityTo(Region::SOUTH_CENTRAL_US),
+            emulator_certificates,
+            vnext_options,
+        }
+    }
+
+    #[test]
+    fn vnext_matrix_controls_connection_and_encoding_options() -> SpecResult {
+        for gateway_v1 in [true, false] {
+            for binary in [true, false] {
+                let options = VNextOptions::from_test_categories(gateway_v1, !gateway_v1, binary);
+                let (pool, encoding) = account(true, options).client_options()?;
+                assert_eq!(pool.unwrap().gateway_v2_disabled(), gateway_v1);
+                assert_eq!(encoding.unwrap().enabled, binary);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_matrix_backends_retain_sdk_encoding_and_runtime_defaults() -> SpecResult {
+        for binary in [true, false] {
+            let options = VNextOptions::from_test_categories(false, false, binary);
+            for emulator in [true, false] {
+                let (pool, encoding) = account(emulator, options).client_options()?;
+                assert_eq!(pool.is_some(), emulator);
+                assert!(encoding.is_none());
+            }
+        }
+        Ok(())
     }
 }

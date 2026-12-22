@@ -888,7 +888,8 @@ async fn query_resume_survives_mid_query_split() -> Result<(), Box<dyn Error>> {
         .ok_or_else(|| std::io::Error::other("expected at least one page before splitting"))??;
     collected.extend(first_page.into_items());
     let token = pages.to_continuation_token()?;
-    let raw = token.as_str().to_owned();
+    assert!(token.as_str().starts_with("c1."));
+    let raw = format!("c2.{}", token.as_str().strip_prefix("c1.").unwrap());
     drop(pages);
     let mut continuation = Some(ContinuationToken::from_string(raw));
 
@@ -916,6 +917,7 @@ async fn query_resume_survives_mid_query_split() -> Result<(), Box<dyn Error>> {
         let page = page?;
         collected.extend(page.into_items());
         let token = pages.to_continuation_token()?;
+        assert!(token.as_str().starts_with("c1."));
         let raw = token.as_str().to_owned();
         drop(pages);
         continuation = Some(ContinuationToken::from_string(raw));
@@ -1583,6 +1585,7 @@ async fn drain_resume(
         items.extend(page.into_items());
 
         let token = pages.to_continuation_token()?;
+        assert!(token.as_str().starts_with("c1."));
         let raw = token.as_str().to_owned();
         drop(pages);
         continuation = Some(ContinuationToken::from_string(raw));

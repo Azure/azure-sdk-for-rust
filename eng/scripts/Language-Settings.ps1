@@ -8,6 +8,7 @@ $PackageRepositoryUri = "https://crates.io/crates"
 $SupportsTestResourcesDotenv = $true
 
 . (Join-Path $EngCommonScriptsDir "Helpers" "PSModule-Helpers.ps1")
+. ([System.IO.Path]::Combine($PSScriptRoot, 'shared', 'common.ps1'))
 
 # Channel aliases used throughout scripts to pin channels.
 # Lazy-initialized static property accessors cache values on first access.
@@ -92,6 +93,25 @@ function GetExistingPackageVersions ($PackageName, $GroupId = $null) {
   }
 }
 
+# Reuse shared CI initialization for validation packages that aren't release artifacts.
+class RustPackageProps : PackageProps {
+  RustPackageProps([string] $name, [string] $version, [string] $directoryPath, [string] $serviceDirectory) :
+    base($name, $version, $directoryPath, $serviceDirectory) {
+    # YAML template expressions aren't concrete PR matrix entries.
+    $this.CIParameters['CIMatrixConfigs'] = @(
+      $this.CIParameters['CIMatrixConfigs'] | Where-Object { $_.Contains('Path') }
+    )
+  }
+
+  [PSCustomObject] GetCIYmlForArtifact() {
+    $ci = ([PackageProps] $this).GetCIYmlForArtifact()
+    if ($ci -and $null -eq $ci.ArtifactConfig) {
+      $ci.ArtifactConfig = @{}
+    }
+    return $ci
+  }
+}
+
 function Get-AllPackageInfoFromRepo ([string] $ServiceDirectory) {
   $allPackageProps = @()
   Push-Location $RepoRoot
@@ -102,19 +122,21 @@ function Get-AllPackageInfoFromRepo ([string] $ServiceDirectory) {
       $searchPath = Join-Path $searchPath $ServiceDirectory -Resolve
     }
 
-    # Enumerate publishable workspace packages in the selected service directory.
-    # Internal test helper crates should set `publish = false` in their Cargo.toml
-    # so package discovery does not need to special-case names.
-    $packages = Invoke-LoggedCommand "cargo metadata --format-version 1 --no-deps" -GroupOutput
-    | ConvertFrom-Json -AsHashtable
-    | Select-Object -ExpandProperty packages
-    | Where-Object {
-      $_.manifest_path.StartsWith($searchPath) `
-        -and ($null -eq $_.publish)
-    }
+    $allPackages = @(Get-CargoPackages)
+    $validationGraph = Get-CargoPackageValidationGraph -Packages $allPackages
+    $packages = @(
+      foreach ($package in $allPackages) {
+        $testOnly = Test-CargoPackageTestOnly $package
+        if ($package.manifest_path.StartsWith("$searchPath$([System.IO.Path]::DirectorySeparatorChar)") -and
+          ((Test-CargoPackagePublishable $package) -or $testOnly)) {
+          $package.TestOnly = $testOnly
+          $package
+        }
+      }
+    )
 
     if (!$packages) {
-      LogWarning "No publishable packages found in service directory: $ServiceDirectory"
+      LogWarning "No publishable or test-only packages found in service directory: $ServiceDirectory"
       return @()
     }
 
@@ -129,7 +151,6 @@ function Get-AllPackageInfoFromRepo ([string] $ServiceDirectory) {
       }
 
       $package.DirectoryPath = Split-Path $package.manifest_path -Parent
-      $package.DependentPackages = @()
       $packageManifests[$package.name] = $package
     }
   }
@@ -137,37 +158,11 @@ function Get-AllPackageInfoFromRepo ([string] $ServiceDirectory) {
     Pop-Location
   }
 
-  # Invert the manifest dependency graph
   foreach ($package in $packageManifests.Values) {
-    foreach ($dependency in $package.dependencies | Where-Object { $null -eq $_.kind }) {
-      $dependencyManifest = $packageManifests[$dependency.name]
-      if ($dependencyManifest) {
-        $dependencyManifest.DependentPackages += $package
-      }
-    }
-  }
-
-  # Flatten the dependency graph recursively
-  function GetDependentPackages($package, $dependantPackages) {
-    if (!$dependantPackages) {
-      $dependantPackages = @()
-    }
-
-    foreach ($dependency in $package.DependentPackages) {
-      if ($dependantPackages.Contains($dependency)) {
-        continue
-      }
-      $dependantPackages += $dependency
-      [array]$dependantPackages = GetDependentPackages $dependency $dependantPackages
-    }
-
-    return $dependantPackages;
-  }
-
-  foreach ($package in $packageManifests.Values) {
-    $pkgProp = [PackageProps]::new($package.name, $package.version, $package.DirectoryPath, $package.ServiceDirectoryName)
+    $pkgProp = [RustPackageProps]::new($package.name, $package.version, $package.DirectoryPath, $package.ServiceDirectoryName)
     $pkgProp.IsNewSdk = $true
     $pkgProp.ArtifactName = $package.name
+    $pkgProp | Add-Member -NotePropertyName TestOnly -NotePropertyValue $package.TestOnly
 
     if ($package.name -match "^azure_resourcemanager_") {
       $pkgProp.SdkType = "mgmt"
@@ -176,7 +171,14 @@ function Get-AllPackageInfoFromRepo ([string] $ServiceDirectory) {
       $pkgProp.SdkType = "client"
     }
 
-    $pkgProp.AdditionalValidationPackages = GetDependentPackages $package | Select-Object -ExpandProperty DirectoryPath
+    $dependents = @(
+      Get-CargoPackageDependents -ManifestPath $package.manifest_path -Graph $validationGraph
+      Get-CargoPackageDependents -ManifestPath $package.manifest_path -Graph $validationGraph -TestOnly
+    )
+    $pkgProp.AdditionalValidationPackages = @(
+      $dependents | Where-Object { $packageManifests.ContainsKey($_.name) } |
+        ForEach-Object { Split-Path $_.manifest_path -Parent } | Sort-Object -Unique
+    )
 
     $allPackageProps += $pkgProp
   }
@@ -187,7 +189,40 @@ function Get-AllPackageInfoFromRepo ([string] $ServiceDirectory) {
 function Get-rust-AdditionalValidationPackagesFromPackageSet ($packagesWithChanges, $diff, $allPackageProperties) {
   $additionalPackages = @()
 
-  [array]$allChangedFiles = ($diff.ChangedFiles + $diff.DeletedFiles) | ForEach-Object { $_ -replace '\\', '/' }
+  [array]$allChangedFiles = Update-TargetedFilesForExclude `
+    -TargetedFiles ($diff.ChangedFiles + $diff.DeletedFiles) -ExcludePaths $diff.ExcludePaths |
+    ForEach-Object { $_ -replace '\\', '/' }
+  $changedPaths = @($allChangedFiles | ForEach-Object {
+      [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($RepoRoot, $_)).Replace('\', '/')
+    })
+  $allPackages = @(Get-CargoPackages)
+  $propertiesByName = @{}
+  foreach ($package in $allPackageProperties) {
+    $propertiesByName[$package.Name] = $package
+  }
+
+  # Unpublished helpers aren't directly selectable, but their dependents still need validation.
+  $validationGraph = $null
+  foreach ($package in $allPackages) {
+    if ($propertiesByName.ContainsKey($package.name)) {
+      continue
+    }
+    $directory = (Split-Path $package.manifest_path -Parent).Replace('\', '/')
+    $changed = $changedPaths | Where-Object { $_.StartsWith("$directory/", [System.StringComparison]::Ordinal) }
+    if (!$changed) {
+      continue
+    }
+    if (!$validationGraph) {
+      $validationGraph = Get-CargoPackageValidationGraph -Packages $allPackages
+    }
+    foreach ($dependent in (Get-CargoPackageDependents -ManifestPath $package.manifest_path -Graph $validationGraph -TestOnly)) {
+      $property = $propertiesByName[$dependent.name]
+      if ($property -and $packagesWithChanges -notcontains $property -and $additionalPackages -notcontains $property) {
+        $property.IncludedForValidation = $true
+        $additionalPackages += $property
+      }
+    }
+  }
 
   # If Cargo.lock is changed, add azure_core and typespec_client_core packages to validation set
   if ($allChangedFiles -contains "Cargo.lock") {
@@ -205,8 +240,9 @@ function Get-rust-AdditionalValidationPackagesFromPackageSet ($packagesWithChang
   [array]$serviceFiles = $allChangedFiles | Where-Object { $_ -match "^sdk/.+/" }
 
   # remove files that target any specific package
-  foreach ($package in $allPackageProperties) {
-    $packagePathPattern = "^$( [Regex]::Escape($package.DirectoryPath.Replace('\', '/')) )/"
+  foreach ($package in $allPackages) {
+    $directory = (Split-Path $package.manifest_path -Parent).Replace('\', '/')
+    $packagePathPattern = "^$( [Regex]::Escape($directory) )/"
     $serviceFiles = $serviceFiles | Where-Object { "$RepoRoot/$_".Replace('\', '/') -notmatch $packagePathPattern }
   }
 

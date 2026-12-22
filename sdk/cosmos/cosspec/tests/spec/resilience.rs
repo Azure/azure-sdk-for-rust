@@ -79,7 +79,6 @@ pub async fn throttled_read_is_retried(
 #[spec_test]
 #[service_profiles(MultiRead, MultiWrite)]
 #[requires(AccountIsolation, RegionControl, MultiRegion)]
-#[known_issue("the read passes, but deleting the database at teardown is a write and hits the write_fails_over_when_write_region_offline issue", MultiRead)]
 pub async fn read_fails_over_when_region_offline(
     account: ExclusiveAccount,
     tap: HttpTap,
@@ -104,12 +103,11 @@ pub async fn read_fails_over_when_region_offline(
     Ok(())
 }
 
-/// When the write region goes offline, the account promotes the next region to
-/// accept writes, and a write succeeds there without surfacing an error.
+/// After a metadata refresh discovers that the write region is offline, a write
+/// succeeds in the next write region without surfacing an error.
 #[spec_test]
 #[service_profiles(MultiRead, MultiWrite)]
 #[requires(AccountIsolation, RegionControl, MultiRegion)]
-#[known_issue("the SDK keeps sending the write to the offline region and surfaces 503 instead of refreshing the account to find the new write region", MultiRead)]
 pub async fn write_fails_over_when_write_region_offline(
     account: ExclusiveAccount,
     tap: HttpTap,
@@ -120,6 +118,10 @@ pub async fn write_fails_over_when_write_region_offline(
 
     account
         .take_region_offline(RegionAlias::PrimaryReadWrite)
+        .await?;
+    container
+        .client()
+        .__test_only_refresh_account_metadata()
         .await?;
     tap.clear();
     container

@@ -26,8 +26,7 @@ use crate::{
         pipeline::{
             hedge_budget::HedgeBudget,
             operation_pipeline::{
-                deadline_signal, operation_allows_automatic_session_token_resolution,
-                read_consistency_strategy_for_operation, ContainerRecreationRecoveryOutcome,
+                deadline_signal, ContainerRecreationRecoveryOutcome,
                 ContainerRecreationRecoveryTracker, OperationOverrides, RegionPin,
             },
         },
@@ -39,8 +38,8 @@ use crate::{
     models::{
         effective_partition_key::EffectivePartitionKey, AccountEndpoint, AccountReference,
         ContainerProperties, ContainerReference, ContinuationToken, CosmosOperation,
-        DatabaseReference, FeedRange, PartitionKey, ResolvedToken, ResourceType, UserAgent,
-        UserAgentFeatureFlags,
+        CosmosResponseHeaders, DatabaseReference, FeedRange, PartitionKey, ResolvedToken,
+        ResourceType, UserAgent, UserAgentFeatureFlags,
     },
     options::{
         ConnectionPoolOptions, DriverOptions, OperationOptions, OperationOptionsView,
@@ -48,7 +47,6 @@ use crate::{
         ResolvedThroughputControl, ThrottlingRetryOptions,
     },
     pipeline::transport::{
-        is_operation_supported_by_gateway_v2,
         recovery::{
             ThrottleRetryPolicy, ThrottleRetryProgress, METADATA_MAX_PER_RETRY_DELAY,
             METADATA_MAX_THROTTLE_ATTEMPTS, METADATA_MAX_THROTTLE_WAIT,
@@ -306,6 +304,40 @@ fn is_container_recreation_status(status: &crate::error::CosmosStatus) -> bool {
         || (status.status_code() == azure_core::http::StatusCode::Gone
             && status.sub_status() == Some(crate::error::status_codes::substatus::NAME_CACHE_STALE))
         || status.is_read_session_not_available()
+}
+
+fn with_recovery_diagnostics(
+    error: crate::error::CosmosError,
+    prior: Option<&Arc<DiagnosticsContext>>,
+) -> crate::error::CosmosError {
+    let Some(prior) = prior else { return error };
+    let combined = match error.diagnostics() {
+        Some(current) => {
+            DiagnosticsContext::aggregate_sub_operations(&[Arc::clone(prior), current])
+                .expect("two diagnostic contexts are nonempty")
+        }
+        None => prior.clone_with_status(error.status()),
+    };
+    crate::error::CosmosErrorBuilder::from_error(error)
+        .with_diagnostics(Arc::new(combined))
+        .build()
+}
+
+fn container_refresh_timeout_error(
+    prior: Option<&DiagnosticsContext>,
+    wait: Duration,
+) -> crate::error::CosmosError {
+    let status = crate::error::CosmosStatus::from_parts(
+        azure_core::http::StatusCode::RequestTimeout,
+        Some(crate::error::status_codes::substatus::CLIENT_OPERATION_TIMEOUT),
+    );
+    let mut error = crate::error::CosmosError::builder()
+        .with_status(status)
+        .with_message("end-to-end operation timeout exceeded while refreshing container metadata");
+    if let Some(prior) = prior {
+        error = error.with_diagnostics(Arc::new(prior.clone_with_status_after_wait(status, wait)));
+    }
+    error.build()
 }
 
 fn container_recreation_recovery_eligible(
@@ -2294,6 +2326,20 @@ impl CosmosDriver {
             .collect()
     }
 
+    /// Refreshes account metadata and regional routing without waiting for the
+    /// regular refresh interval. This unsupported API is for testing only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if account metadata cannot be fetched or cached.
+    #[cfg(feature = "__internal_testing")]
+    #[doc(hidden)]
+    pub async fn __test_only_refresh_account_metadata(&self) -> crate::error::Result<()> {
+        self.location_state_store
+            .refresh_account_properties_inner(None)
+            .await
+    }
+
     /// Test-only API. Forces `per_partition_automatic_failover_enabled = true`
     /// on the driver's partition state.
     #[cfg(any(test, feature = "__internal_testing"))]
@@ -2658,7 +2704,7 @@ impl CosmosDriver {
             .cloned()
     }
 
-    /// Loads the routing map needed for session-token resolution before planning.
+    /// Loads session topology without masking failed refreshes with a cached map.
     ///
     /// The lookup remains bounded by the operation's absolute deadline.
     pub(crate) async fn load_session_token_routing_map(
@@ -2666,10 +2712,11 @@ impl CosmosDriver {
         container: &ContainerReference,
         operation_options: OperationOptions,
         absolute_deadline: Option<Instant>,
+        force_refresh: bool,
     ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
-        let lookup = self.pk_range_cache.try_lookup_shared(
+        let lookup = self.pk_range_cache.try_lookup_shared_for_session(
             container,
-            false,
+            force_refresh,
             self.pk_range_page_fetcher(operation_options, absolute_deadline),
             absolute_deadline,
         );
@@ -2688,6 +2735,39 @@ impl CosmosDriver {
             })?
     }
 
+    /// Captures progress immediately and schedules repair only for an initialized map.
+    pub(crate) async fn capture_response_session_token(
+        &self,
+        operation: &CosmosOperation,
+        headers: &CosmosResponseHeaders,
+        options: &OperationOptions,
+    ) -> crate::error::Result<()> {
+        let captured = self
+            .session_manager
+            .capture_session_token(operation, headers);
+        let Some(container) = operation.container().filter(|_| !captured.is_empty()) else {
+            return Ok(());
+        };
+        if let Some(map) = self.pk_range_cache.cached_routing_map(container).await? {
+            let unknown_ranges: Vec<String> = captured
+                .iter()
+                .filter(|id| map.range(id).is_none() && !map.is_gone(id))
+                .map(|id| (*id).to_owned())
+                .collect();
+            if !unknown_ranges.is_empty() {
+                self.pk_range_cache
+                    .schedule_refresh_if_current(
+                        container,
+                        &map,
+                        &unknown_ranges,
+                        self.pk_range_page_fetcher(options.clone(), None),
+                    )
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
     /// Builds the page-fetch closure used by the partition-key-range cache.
     ///
     /// Cold reads are hedge-eligible. Continuation reads use the cached region
@@ -2696,7 +2776,7 @@ impl CosmosDriver {
     /// published, so cancellation preserves both halves of the cached state.
     fn pk_range_page_fetcher(
         &self,
-        options: OperationOptions,
+        mut options: OperationOptions,
         _absolute_deadline: Option<Instant>,
     ) -> impl Fn(
         ContainerReference,
@@ -2705,6 +2785,8 @@ impl CosmosDriver {
            + Send
            + Sync
            + 'static {
+        // The shared metadata read must not inherit a data request's read strategy.
+        options.read_consistency_strategy = Some(ReadConsistencyStrategy::Default);
         let drain_pin = Arc::new(Mutex::new(None::<PkRangeDrainPin>));
         let driver = self.self_weak.clone();
         move |container, continuation| {
@@ -3575,59 +3657,47 @@ impl CosmosDriver {
             }
             plan.container_recreation_recovery_attempted = true;
 
-            let mut operation = plan.operation.as_ref().clone();
+            let prior_diagnostics = error.diagnostics();
+            let recovery_error = |err| with_recovery_diagnostics(err, prior_diagnostics.as_ref());
+            let mut operation = plan.operation.as_ref().clone().with_absolute_deadline(absolute_deadline);
             let recovered = match recovery_outcome {
-                ContainerRecreationRecoveryOutcome::NotAttempted => {
-                    container_recreation_recovery_eligible(&operation, &options)
-                        && self
-                            .try_recover_recreated_container(&mut operation, &options)
-                            .await?
+                ContainerRecreationRecoveryOutcome::NotAttempted if container_recreation_recovery_eligible(&operation, &options) => {
+                    let wait_started = Instant::now();
+                    let Some(result) = self.try_recover_recreated_container(&mut operation, &options).await
+                    else {
+                        return Err(container_refresh_timeout_error(
+                            prior_diagnostics.as_deref(),
+                            wait_started.elapsed(),
+                        ));
+                    };
+                    result.map_err(recovery_error)?
                 }
                 ContainerRecreationRecoveryOutcome::PlanRebuildRequired => {
-                    self.canonicalize_operation_container(&mut operation).await?
+                    self.canonicalize_operation_container(&mut operation).await.map_err(recovery_error)?
                 }
-                ContainerRecreationRecoveryOutcome::Attempted => false,
+                ContainerRecreationRecoveryOutcome::NotAttempted | ContainerRecreationRecoveryOutcome::Attempted => false,
             };
             if !recovered {
                 return Err(error);
             }
 
-            let prior_diagnostics = error.diagnostics();
             let replacement_container = operation.container().cloned();
             let plan_options = plan.plan_options.clone();
             let persistent_deadline = plan.operation.absolute_deadline();
-            let operation = operation.with_absolute_deadline(absolute_deadline);
             *plan = self
                 .plan_operation_resolved(operation, &options, None, &plan_options, None)
-                .await?;
+                .await.map_err(recovery_error)?;
             plan.reset_replan_deadlines(persistent_deadline);
             plan.container_recreation_recovery_attempted = true;
             let (retry_result, retry_successes, _) = self
                 .execute_plan_once(plan, replacement_container, &options, absolute_deadline)
                 .await;
-            let retry_result = match retry_result {
-                Ok(Some(response)) => Ok(Some(match prior_diagnostics {
+            let retry_result = retry_result.map_err(recovery_error).map(|response| {
+                response.map(|response| match prior_diagnostics {
                     Some(prior) => response.with_aggregated_prior_diagnostics(&[prior]),
                     None => response,
-                })),
-                Ok(None) => Ok(None),
-                Err(retry_error) => {
-                    let combined = match (prior_diagnostics, retry_error.diagnostics()) {
-                        (Some(prior), Some(current)) => {
-                            DiagnosticsContext::aggregate_sub_operations(&[prior, current])
-                                .map(Arc::new)
-                        }
-                        (Some(prior), None) => Some(prior),
-                        (None, Some(current)) => Some(current),
-                        (None, None) => None,
-                    };
-                    let mut builder = crate::error::CosmosErrorBuilder::from_error(retry_error);
-                    if let Some(diagnostics) = combined {
-                        builder = builder.with_diagnostics(diagnostics);
-                    }
-                    Err(builder.build())
-                }
-            };
+                })
+            });
             if retry_successes > 0 || matches!(&retry_result, Ok(Some(_))) {
                 plan.has_progressed = true;
             }
@@ -3661,7 +3731,7 @@ impl CosmosDriver {
     async fn uses_cache_only_topology(
         &self,
         operation: &CosmosOperation,
-        options: &OperationOptions,
+        _options: &OperationOptions,
     ) -> bool {
         if self
             .options
@@ -3691,84 +3761,8 @@ impl CosmosDriver {
             return false;
         }
 
-        let explicit_session_token = operation.request_headers().session_token.is_some()
-            || options.custom_headers.as_ref().is_some_and(|headers| {
-                headers.contains_key(&azure_core::http::headers::HeaderName::from_static(
-                    crate::models::request_header_names::SESSION_TOKEN,
-                ))
-            });
-        if explicit_session_token {
-            return true;
-        }
-
-        let effective = self.operation_options_view(options);
-        if effective
-            .session_capturing_disabled()
-            .copied()
-            .unwrap_or(false)
-            || !operation_allows_automatic_session_token_resolution(
-                operation,
-                location.account.multiple_write_locations_enabled,
-            )
-            || self.runtime.connection_pool().gateway_v2_disabled()
-            || self
-                .location_state_store
-                .global_database_account_name()
-                .is_none()
-            || !uses_dataplane_pipeline(operation.resource_type(), operation.operation_type())
-            || !is_operation_supported_by_gateway_v2(
-                operation.resource_type(),
-                operation.operation_type(),
-                operation.request_headers().full_fidelity_feed,
-                operation.resource_reference().is_rid_addressed(),
-            )
-            || !location
-                .account
-                .preferred_endpoints(operation.is_read_only())
-                .iter()
-                .chain(
-                    location
-                        .account
-                        .preferred_write_endpoints
-                        .iter()
-                        .filter(|_| operation.prefers_write_endpoints_for_read()),
-                )
-                .filter(|endpoint| {
-                    !endpoint.region().is_some_and(|region| {
-                        effective
-                            .excluded_regions()
-                            .is_some_and(|excluded| excluded.iter().any(|r| r == region))
-                    })
-                })
-                .any(|endpoint| endpoint.uses_gateway_v2(true))
-        {
-            return true;
-        }
-
-        let Some(properties) = self
-            .runtime
-            .account_metadata_cache()
-            .get(&AccountEndpoint::from(self.account()))
-            .await
-        else {
-            tracing::debug!(
-                "account consistency unavailable; retaining session topology resolution"
-            );
-            return false;
-        };
-        let strategy = read_consistency_strategy_for_operation(
-            operation,
-            effective
-                .read_consistency_strategy()
-                .copied()
-                .unwrap_or(ReadConsistencyStrategy::Default),
-        );
-        let default_consistency = properties.user_consistency_policy.default_consistency_level;
-        // Write-endpoint verification reads can fall back to default consistency.
-        !(strategy.is_session_effective(default_consistency)
-            || (operation.prefers_write_endpoints_for_read()
-                && ReadConsistencyStrategy::Default.is_session_effective(default_consistency)))
-            || !self.session_manager.has_session_token(operation)
+        // Session-only topology loading belongs to the pipeline's shared refresh budget.
+        true
     }
 
     async fn execute_plan_once(
@@ -4060,15 +4054,8 @@ impl CosmosDriver {
             .diagnostics()
             .is_some_and(|diagnostics| diagnostics.hedge_diagnostics().is_some());
         let recreation_signal = is_container_recreation_status(&error.status());
-        if hedged
-            && recreation_signal
-            && overrides.requires_plan_rebuild_after_container_recreation()
-        {
-            if let Some(tracker) = &overrides.container_recreation_recovery_tracker {
-                tracker.mark_plan_rebuild_required();
-            }
-            return Err(error);
-        }
+        // A routed leaf cannot replay in place. Leave its tracker unchanged: the plan
+        // coordinator must refresh by name unless a replacement was already verified.
         if !hedged
             || !recreation_signal
             || !hedged_container_recreation_recovery_eligible(&operation, &overrides, options)
@@ -4078,10 +4065,18 @@ impl CosmosDriver {
         if let Some(tracker) = &overrides.container_recreation_recovery_tracker {
             tracker.mark_attempted();
         }
-        if !self
+        let prior_diagnostics = error.diagnostics();
+        let wait_started = Instant::now();
+        let Some(recovered) = self
             .try_recover_recreated_container(&mut operation, options)
-            .await?
-        {
+            .await
+        else {
+            return Err(container_refresh_timeout_error(
+                prior_diagnostics.as_deref(),
+                wait_started.elapsed(),
+            ));
+        };
+        if !recovered? {
             return Err(error);
         }
         // Hedged recovery retries in place after retargeting the operation.
@@ -4089,7 +4084,6 @@ impl CosmosDriver {
         // still authoritative and response capture can learn the replacement.
         overrides.clear_resolved_partition_key_range();
 
-        let prior_diagnostics = error.diagnostics();
         let retry_throughput_control = operation
             .container()
             .map(|_| Self::effective_throughput_control(&effective_options));
@@ -4156,16 +4150,17 @@ impl CosmosDriver {
         }
     }
 
+    /// `None` means this caller's deadline expired, not that the shared refresh failed.
     pub(crate) fn try_recover_recreated_container<'a>(
         &'a self,
         operation: &'a mut CosmosOperation,
         options: &'a OperationOptions,
-    ) -> BoxFuture<'a, crate::error::Result<bool>> {
-        Box::pin(async move {
+    ) -> BoxFuture<'a, Option<crate::error::Result<bool>>> {
+        let absolute_deadline = operation.absolute_deadline();
+        let recovery = async move {
             let Some(previous) = operation.container().cloned() else {
                 return Ok(false);
             };
-            let absolute_deadline = operation.absolute_deadline();
             let Some(resolved) = self
                 .refresh_container_if_recreated_with_deadline(
                     &previous,
@@ -4179,7 +4174,9 @@ impl CosmosDriver {
 
             operation.retarget_container(resolved)?;
             Ok(true)
-        })
+        };
+        // A shared fetch may have started under another caller's longer deadline.
+        Box::pin(await_planning_or_deadline(recovery, absolute_deadline))
     }
 
     async fn adopt_recreated_container(
@@ -4209,8 +4206,15 @@ impl CosmosDriver {
         previous: &ContainerReference,
         options: OperationOptions,
     ) -> crate::error::Result<Option<ContainerReference>> {
-        self.refresh_container_if_recreated_with_deadline(previous, options, None)
+        let deadline = self
+            .operation_options_view(&options)
+            .end_to_end_latency_policy()
+            .map(|policy| Instant::now() + policy.timeout());
+        let refresh =
+            self.refresh_container_if_recreated_with_deadline(previous, options, deadline);
+        await_planning_or_deadline(refresh, deadline)
             .await
+            .unwrap_or_else(|| Err(container_refresh_timeout_error(None, Duration::ZERO)))
             .map_err(crate::error::CosmosError::into_public_error)
     }
 
@@ -6854,7 +6858,7 @@ mod tests {
         assert_eq!(overrides.feed_range, Some(range));
         assert_eq!(overrides.pkrange_bounds, Some(pkrange));
         assert_eq!(
-            overrides.effective_partition_key_range_parents("merged"),
+            overrides.resolved_partition_key_range_parents.as_slice(),
             &["parent".to_string()]
         );
         Ok(())
@@ -8514,10 +8518,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            assert_eq!(
-                driver.uses_cache_only_topology(&read, &options).await,
-                !advertised || disabled
-            );
+            assert!(driver.uses_cache_only_topology(&read, &options).await);
 
             for operation_options in [
                 OperationOptions {
@@ -8525,7 +8526,9 @@ mod tests {
                     ..Default::default()
                 },
                 OperationOptions {
-                    read_consistency_strategy: Some(ReadConsistencyStrategy::Eventual),
+                    read_consistency_strategy: Some(
+                        crate::options::ReadConsistencyStrategy::Eventual,
+                    ),
                     ..Default::default()
                 },
             ] {

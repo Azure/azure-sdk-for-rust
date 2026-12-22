@@ -6,9 +6,9 @@
 //! These tests require a storage account that supports the session feature.
 //!
 //! Create Session and the requests that use its session should share one
-//! transport. Tests that inject a [`ContainerSessionProvider`] pass
-//! `shared_transport()` to both the provider and the clients; a self-created
-//! provider already inherits the client's transport.
+//! transport. Tests that inject a [`TokenCredentialSessionCache`] pass
+//! `shared_transport()` to both the cache and the clients; a self-created
+//! cache already inherits the client's transport.
 
 mod common;
 
@@ -29,8 +29,8 @@ use azure_storage_blob::{
         BlobClientDownloadOptions, BlobClientGetPropertiesResultHeaders,
         BlockBlobClientUploadOptions, BlockListType,
     },
-    BlobClient, BlobClientOptions, BlobServiceClient, BlobServiceClientOptions,
-    ContainerSessionProvider, SessionMode, SessionOptions, SessionProvider,
+    BlobClient, BlobClientOptions, BlobServiceClient, BlobServiceClientOptions, SessionCache,
+    SessionMode, SessionOptions, TokenCredentialSessionCache,
 };
 use common::{ClientOptionsExt, StorageAccount};
 use serial_test::serial;
@@ -44,7 +44,7 @@ use std::{
 };
 
 /// Counts how eligible and ineligible requests were authenticated. A single
-/// instance is shared across the client and its session provider, so it also
+/// instance is shared across the client and its session cache, so it also
 /// observes Create Session requests.
 #[derive(Debug, Default)]
 struct SessionAuthCounts {
@@ -188,7 +188,7 @@ async fn session_service_client(
     )
 }
 
-/// A transport shared by the session provider and the clients that use its
+/// A transport shared by the session cache and the clients that use its
 /// sessions, so Create Session and the subsequent downloads reuse one pool.
 /// Decompression stays off to match the storage client defaults.
 fn shared_transport() -> Transport {
@@ -198,12 +198,12 @@ fn shared_transport() -> Transport {
 }
 
 /// Builds a session-enabled `BlobServiceClient` that reuses the shared
-/// `provider`, with `counting` attached so its downloads are observed.
-fn shared_provider_client(
+/// `cache`, with `counting` attached so its downloads are observed.
+fn shared_cache_client(
     recording: &Recording,
     account_name: &str,
     transport: Transport,
-    provider: Arc<dyn SessionProvider>,
+    cache: Arc<dyn SessionCache>,
     counting: Arc<SessionAuthCountingPolicy>,
 ) -> azure_core::Result<BlobServiceClient> {
     let mut options = BlobServiceClientOptions::default().with_per_try_policy(counting);
@@ -216,7 +216,7 @@ fn shared_provider_client(
     options.session_options = Some(SessionOptions {
         mode: SessionMode::Enabled,
         account_name: Some(account_name.to_string()),
-        session_provider: Some(provider),
+        session_cache: Some(cache),
     });
     BlobServiceClient::new(
         Url::parse(&endpoint)?,
@@ -369,7 +369,7 @@ async fn sessions_are_cached_per_container(ctx: TestContext) -> Result<(), Box<d
 
 #[recorded::test(live)]
 #[serial(blob_session)]
-async fn shared_provider_reuses_session_across_clients(
+async fn shared_cache_reuses_session_across_clients(
     ctx: TestContext,
 ) -> Result<(), Box<dyn Error>> {
     let recording = ctx.recording();
@@ -383,36 +383,35 @@ async fn shared_provider_reuses_session_across_clients(
         .as_str()
         .to_string();
 
-    // One provider owns the single session cache; its own service client is
-    // observed by the shared counter so its Create Session call is counted.
+    // The shared counter observes the cache's service client so Create Session calls are counted.
     let transport = shared_transport();
-    let mut provider_options =
+    let mut cache_options =
         BlobServiceClientOptions::default().with_per_try_policy(counting.clone());
     let endpoint = common::recorded_test_setup(
         recording,
         StorageAccount::Standard,
-        &mut provider_options.client_options,
+        &mut cache_options.client_options,
     );
-    provider_options.client_options.transport = Some(transport.clone());
-    let provider: Arc<dyn SessionProvider> = Arc::new(ContainerSessionProvider::new(
+    cache_options.client_options.transport = Some(transport.clone());
+    let cache: Arc<dyn SessionCache> = Arc::new(TokenCredentialSessionCache::new(
         &Url::parse(&endpoint)?,
         recording.credential(),
-        Some(provider_options),
+        Some(cache_options),
     )?);
 
-    // Two independent clients share the one provider (and its cache).
-    let client1 = shared_provider_client(
+    // Two independent clients share the same session cache.
+    let client1 = shared_cache_client(
         recording,
         &account_name,
         transport.clone(),
-        provider.clone(),
+        cache.clone(),
         counting.clone(),
     )?;
-    let client2 = shared_provider_client(
+    let client2 = shared_cache_client(
         recording,
         &account_name,
         transport.clone(),
-        provider.clone(),
+        cache.clone(),
         counting.clone(),
     )?;
 
@@ -450,7 +449,7 @@ async fn shared_provider_reuses_session_across_clients(
             bearer_get: 0,
             non_get_session: 0,
         },
-        "two clients sharing a provider should reuse one session without bearer fallback"
+        "two clients sharing a cache should reuse one session without bearer fallback"
     );
 
     container.delete(None).await?;

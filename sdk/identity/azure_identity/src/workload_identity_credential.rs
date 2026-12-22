@@ -230,8 +230,8 @@ mod tests {
         http::{
             headers::{HeaderName, Headers},
             policies::{Policy, PolicyResult},
-            AsyncRawResponse, ClientOptions, Context, HttpClient, Method, RawResponse, Request,
-            StatusCode, Transport, Url,
+            AsyncRawResponse, ClientOptions, Context, HttpClient, RawResponse, Request, StatusCode,
+            Transport,
         },
         Bytes,
     };
@@ -520,25 +520,50 @@ mod tests {
 
     #[recorded::test(live)]
     async fn live() -> azure_core::Result<()> {
-        let ip = env::var("IDENTITY_AKS_IP").expect("IDENTITY_AKS_IP");
+        let kubeconfig = env::var_os("IDENTITY_AKS_KUBECONFIG").expect("IDENTITY_AKS_KUBECONFIG");
+        let pod = env::var("IDENTITY_AKS_POD_NAME").expect("IDENTITY_AKS_POD_NAME");
         let storage_name = env::var("IDENTITY_STORAGE_NAME_USER_ASSIGNED")
             .expect("IDENTITY_STORAGE_NAME_USER_ASSIGNED");
 
         let url =
-            format!("http://{ip}:8080/api?test=workload-identity&storage-name={storage_name}");
-        let u = Url::parse(&url).expect("valid URL");
-        let client = azure_core::http::new_http_client(None);
-        let req = Request::new(u, Method::Get);
-
-        let res = client.execute_request(&req).await.expect("response");
-        let status = res.status();
-        let body = res
-            .into_body()
-            .collect_string()
+            format!("http://127.0.0.1:8080/api?test=workload-identity&storage-name={storage_name}");
+        let mut command = tokio::process::Command::new("kubectl");
+        command
+            .arg("--kubeconfig")
+            .arg(kubeconfig)
+            .args([
+                "--namespace",
+                "default",
+                "exec",
+                "--pod-running-timeout=5s",
+                &format!("pod/{pod}"),
+                "--",
+                "curl",
+                "--silent",
+                "--show-error",
+                "--noproxy",
+                "*",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "20",
+                "--write-out",
+                "\n%{http_code}",
+                &url,
+            ])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
-            .expect("body content");
-
-        assert_eq!(StatusCode::Ok, status, "Test app responded with '{body}'");
+            .expect("kubectl exec timed out")
+            .expect("failed to start kubectl");
+        let status = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && status.trim_end().rsplit('\n').next() == Some("200"),
+            "AKS workload identity probe failed ({}): stdout={:?}, stderr={:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(2048)]),
+            String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(2048)]),
+        );
 
         Ok(())
     }
