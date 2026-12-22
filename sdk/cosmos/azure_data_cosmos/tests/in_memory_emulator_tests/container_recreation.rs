@@ -54,14 +54,23 @@ struct RecordingObserver {
 #[derive(Default)]
 struct RecordingDiagnosticsHandler {
     completions: AtomicUsize,
-    last_request_count: AtomicUsize,
+    last: Mutex<Option<DiagnosticsContext>>,
+}
+
+impl RecordingDiagnosticsHandler {
+    fn last(&self) -> DiagnosticsContext {
+        self.last
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("expected a completion")
+    }
 }
 
 impl DiagnosticsHandler for RecordingDiagnosticsHandler {
     fn handle(&self, diagnostics: &DiagnosticsContext, _context: &Context<'_>) {
+        *self.last.lock().unwrap() = Some(diagnostics.clone());
         self.completions.fetch_add(1, Ordering::SeqCst);
-        self.last_request_count
-            .store(diagnostics.request_count(), Ordering::SeqCst);
     }
 }
 
@@ -479,10 +488,7 @@ async fn long_lived_client_recovers_across_supported_operations() {
         "throughput recreation recovery must dispatch one completion"
     );
     assert_eq!(
-        harness
-            .diagnostics_handler
-            .last_request_count
-            .load(Ordering::SeqCst),
+        harness.diagnostics_handler.last().request_count(),
         2,
         "the completion must retain both offer-query requests"
     );
@@ -616,10 +622,7 @@ async fn changed_definition_recovers_supported_operations_once() {
         .expect("replacement container has dedicated throughput");
     assert_eq!(throughput.throughput(), Some(900));
     assert_eq!(
-        harness
-            .diagnostics_handler
-            .last_request_count
-            .load(Ordering::SeqCst),
+        harness.diagnostics_handler.last().request_count(),
         2,
         "throughput recovery must retain the stale and replacement offer queries"
     );
@@ -740,6 +743,99 @@ async fn patch_restarts_after_container_recreation() {
         .unwrap();
     let patched: TestItem = response.into_model().unwrap();
     assert_eq!(patched, item("patch", 2));
+}
+
+#[cfg(feature = "fault_injection")]
+#[tokio::test]
+async fn throughput_refresh_timeout_reports_wait_and_failure_once() {
+    use azure_data_cosmos::options::{OperationOptionsBuilder, ThroughputOptions};
+    use azure_data_cosmos_driver::{
+        error::status_codes::substatus,
+        fault_injection::{
+            FaultInjectionConditionBuilder, FaultInjectionResultBuilder, FaultInjectionRuleBuilder,
+            FaultOperationType,
+        },
+    };
+    use std::time::{Duration, Instant};
+
+    let rule = Arc::new(
+        FaultInjectionRuleBuilder::new(
+            "delayed-throughput-refresh",
+            FaultInjectionResultBuilder::new()
+                .with_delay(Duration::from_secs(3))
+                .build(),
+        )
+        .with_condition(
+            FaultInjectionConditionBuilder::new()
+                .with_operation_type(FaultOperationType::MetadataReadContainer)
+                .build(),
+        )
+        .build(),
+    );
+    rule.disable();
+    let harness = Harness::new_with_runtime("/pk".into(), 400, |emulator| {
+        emulator.runtime_builder_with_fault_rules(vec![rule.clone()])
+    })
+    .await;
+    harness.recreate().await;
+    rule.enable();
+
+    // Both callers find no offer for the old RID. Only the first owns the metadata GET.
+    let owner = harness.container.read_throughput(None);
+    tokio::pin!(owner);
+    while rule.hit_count() == 0 {
+        tokio::select! {
+            result = &mut owner => panic!("refresh completed before the delayed GET: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+    }
+    let timeout = Duration::from_secs(1);
+    for replace in [false, true] {
+        let options = ThroughputOptions::default().with_operation_options(
+            OperationOptionsBuilder::new()
+                .with_end_to_end_latency_policy(timeout.into())
+                .build(),
+        );
+        let handler = &harness.diagnostics_handler;
+        let before = handler.completions.load(Ordering::SeqCst);
+        let start = Instant::now();
+        let error = if replace {
+            harness
+                .container
+                .begin_replace_throughput(ThroughputProperties::manual(800), Some(options))
+                .await
+                .err()
+                .expect("lookup must time out before replacement")
+        } else {
+            harness
+                .container
+                .read_throughput(Some(options))
+                .await
+                .unwrap_err()
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(error.status().status_code(), StatusCode::RequestTimeout);
+        assert_eq!(
+            error.status().sub_status(),
+            Some(substatus::CLIENT_OPERATION_TIMEOUT)
+        );
+        assert_eq!(handler.completions.load(Ordering::SeqCst), before + 1);
+        let reported = handler.last();
+        let diagnostics = error.diagnostics().unwrap();
+        assert_eq!(reported.status(), Some(&error.status()));
+        assert_eq!(diagnostics.status(), reported.status());
+        assert_eq!(diagnostics.duration(), reported.duration());
+        assert!((timeout..=elapsed).contains(&reported.duration()));
+        assert_eq!(reported.request_count(), 1);
+        let requests = reported.requests();
+        assert_eq!(requests[0].status().status_code(), StatusCode::Ok);
+        assert_eq!(
+            reported.total_request_charge(),
+            requests[0].request_charge()
+        );
+    }
+    assert_eq!(rule.hit_count(), 1);
+    assert_eq!(owner.await.unwrap().unwrap().throughput(), Some(400));
 }
 
 #[cfg(feature = "fault_injection")]

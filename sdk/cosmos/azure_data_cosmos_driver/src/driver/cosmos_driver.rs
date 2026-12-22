@@ -908,9 +908,8 @@ impl CosmosDriver {
         (diagnostics, transport_security)
     }
 
-    /// Builds the diagnostics envelope surfaced when the outer planning
-    /// deadline cancels nested query-plan or topology work.
-    fn new_planning_diagnostics(
+    /// Builds diagnostics for a caller deadline outside the transport pipeline.
+    fn new_timeout_diagnostics(
         &self,
         account: &AccountReference,
         operation_name: Option<&'static str>,
@@ -4206,15 +4205,24 @@ impl CosmosDriver {
         previous: &ContainerReference,
         options: OperationOptions,
     ) -> crate::error::Result<Option<ContainerReference>> {
-        let deadline = self
+        let timeout = self
             .operation_options_view(&options)
             .end_to_end_latency_policy()
-            .map(|policy| Instant::now() + policy.timeout());
+            .map(|policy| policy.timeout());
+        // Charge the wait to this caller, but not the shared fetch's requests or RU.
+        let diagnostics = timeout.map(|_| self.new_timeout_diagnostics(previous.account(), None));
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let refresh =
             self.refresh_container_if_recreated_with_deadline(previous, options, deadline);
         await_planning_or_deadline(refresh, deadline)
             .await
-            .unwrap_or_else(|| Err(container_refresh_timeout_error(None, Duration::ZERO)))
+            .unwrap_or_else(|| {
+                let wait = diagnostics.map(DiagnosticsContextBuilder::complete);
+                Err(container_refresh_timeout_error(
+                    wait.as_ref(),
+                    Duration::ZERO,
+                ))
+            })
             .map_err(crate::error::CosmosError::into_public_error)
     }
 
@@ -4629,7 +4637,7 @@ impl CosmosDriver {
             None => {
                 return Err(planning_timeout_error(
                     planning_timeout,
-                    self.new_planning_diagnostics(
+                    self.new_timeout_diagnostics(
                         planning_account
                             .as_ref()
                             .expect("a planning deadline always captures an account"),
@@ -5948,7 +5956,7 @@ mod tests {
             CosmosDriver::new(runtime, DriverOptions::builder(test_account()).build()).unwrap();
         let operation =
             CosmosOperation::read_database(DatabaseReference::from_name(test_account(), "testdb"));
-        let diagnostics = driver.new_planning_diagnostics(
+        let diagnostics = driver.new_timeout_diagnostics(
             operation.resource_reference().account(),
             operation.db_operation_name(),
         );
