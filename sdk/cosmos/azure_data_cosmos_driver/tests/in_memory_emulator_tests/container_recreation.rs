@@ -584,7 +584,7 @@ impl HedgedQuery {
         region: Option<Region>,
         rules: Vec<Arc<FaultInjectionRule>>,
     ) -> Self {
-        Self::with_routing(rule, region, rules, WriteMode::Single, false).await
+        Self::with_routing(rule, region, rules, WriteMode::Single, &[]).await
     }
 
     async fn with_routing(
@@ -592,7 +592,7 @@ impl HedgedQuery {
         region: Option<Region>,
         mut rules: Vec<Arc<FaultInjectionRule>>,
         writes: WriteMode,
-        third_region: bool,
+        extra_regions: &[Region],
     ) -> Self {
         let mut condition = FaultInjectionConditionBuilder::new()
             .with_operation_type(FaultOperationType::QueryItem);
@@ -612,12 +612,12 @@ impl HedgedQuery {
             VirtualRegion::new("West US", Url::parse(WEST_GATEWAY_URL).unwrap()),
         ];
         let mut preferred = vec![Region::EAST_US, Region::WEST_US];
-        if third_region {
+        for region in extra_regions {
             regions.push(VirtualRegion::new(
-                "Central US",
-                Url::parse("https://centralus.emulator.local").unwrap(),
+                region.display_name(),
+                Url::parse(&format!("https://{}.emulator.local", region.as_str())).unwrap(),
             ));
-            preferred.push(Region::CENTRAL_US);
+            preferred.push(region.clone());
         }
         let config = VirtualAccountConfig::new(regions)
             .unwrap()

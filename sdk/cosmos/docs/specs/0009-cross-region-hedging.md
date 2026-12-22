@@ -2340,8 +2340,13 @@ when the primary needs a local `449` retry or returns an ordinary throttle.
 | `449` | `449`, ordinary `429`, `404/1002` or unavailable | Retry the primary in-region with the existing Retry With budget. Surface the service error if exhausted. |
 | `404/1002` | `404/1002`, ordinary `429`, `449` or unavailable | Take one session transition. On exhaustion, preserve the session error for guarded recovery and public mapping. |
 | Ordinary `429` | Ordinary `429`, `449` or `404/1002` | Return the primary service throttle with its response body and retry-after metadata. |
-| Ordinary `429` | Unavailable | Allow regional failover to another eligible region. Otherwise return the primary throttle. A later attempt owns its result. |
+| Ordinary `429` | Unavailable | Fail over only to an unused eligible region. If none is available, return the primary throttle. After failover starts, return the latest attempt's error when no eligible region remains. |
 | Other transient pairs | Including two `503` responses | Use the ordinary two-slot failover policy; if it cannot advance, return `503/20003`. |
+
+After an ordinary primary throttle and an unavailable alternate, exclude both
+raced regions and each subsequent region left on failover for the rest of that
+page. Neither a routing override nor a fallback to the hub may restart an
+exhausted throttle budget. These exclusions do not affect other pages.
 
 **State-mutation contract.** The `HedgedRaceResult::BothTransient`
 finalizer is the seam where the parent operation's `retry_state`

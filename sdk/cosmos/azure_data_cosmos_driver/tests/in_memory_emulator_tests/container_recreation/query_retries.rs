@@ -29,18 +29,21 @@ use azure_data_cosmos_driver::{
 use super::{query_fault, recreate_and_seed, seed_in_partition, HedgedQuery, GATEWAY_URL, ITEM_ID};
 
 fn west_failure(fault: Fault) -> Arc<FaultInjectionRule> {
-    west_query_rule(FaultInjectionRuleBuilder::new(
-        "west-query-fault",
-        FaultInjectionResultBuilder::new().with_error(fault).build(),
-    ))
+    regional_query_rule(
+        Region::WEST_US,
+        FaultInjectionRuleBuilder::new(
+            "west-query-fault",
+            FaultInjectionResultBuilder::new().with_error(fault).build(),
+        ),
+    )
 }
 
-fn west_query_rule(rule: FaultInjectionRuleBuilder) -> Arc<FaultInjectionRule> {
+fn regional_query_rule(region: Region, rule: FaultInjectionRuleBuilder) -> Arc<FaultInjectionRule> {
     Arc::new(
         rule.with_condition(
             FaultInjectionConditionBuilder::new()
                 .with_operation_type(FaultOperationType::QueryItem)
-                .with_region(Region::WEST_US)
+                .with_region(region)
                 .build(),
         )
         .build(),
@@ -187,7 +190,7 @@ async fn mixed_throttle_preserves_wire_response_unless_an_outage_allows_failover
                 Some(Region::EAST_US),
                 vec![west.clone()],
                 WriteMode::Single,
-                true,
+                &[Region::CENTRAL_US],
             )
             .await;
             let mut options = retry_options(budget, local);
@@ -242,9 +245,10 @@ async fn service_timeout_or_server_error_on_alternate_preserves_primary_policy()
             Fault::ReadSessionNotAvailable,
             Fault::TooManyRequests,
         ] {
-            let west = west_query_rule(query_fault(CustomResponseBuilder::new(StatusCode::from(
-                alternate,
-            ))));
+            let west = regional_query_rule(
+                Region::WEST_US,
+                query_fault(CustomResponseBuilder::new(StatusCode::from(alternate))),
+            );
             let east = if primary == Fault::TooManyRequests {
                 primary_throttle()
             } else {
@@ -318,7 +322,7 @@ async fn mixed_throttle_and_dual_outage_can_both_reach_a_third_region() {
             Some(Region::EAST_US),
             vec![west_failure(Fault::ServiceUnavailable)],
             WriteMode::Single,
-            true,
+            &[Region::CENTRAL_US],
         )
         .await;
         let options = retry_options(2, 0);
@@ -341,24 +345,115 @@ async fn mixed_throttle_and_dual_outage_can_both_reach_a_third_region() {
     }
 }
 
+fn central_outage() -> Arc<FaultInjectionRule> {
+    regional_query_rule(
+        Region::CENTRAL_US,
+        query_fault(
+            CustomResponseBuilder::new(StatusCode::ServiceUnavailable)
+                .with_header("x-ms-activity-id", "central-outage"),
+        ),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_throttle_does_not_restart_after_third_region_outage() {
+    for (options, east_attempts) in [
+        (retry_options(3, 0), 1),
+        (retry_options(3, 1), 2),
+        (retry_options(10, 1), 2),
+        (OperationOptions::default(), 19),
+    ] {
+        let central = central_outage();
+        let west = west_failure(Fault::ServiceUnavailable);
+        let fixture = HedgedQuery::with_routing(
+            primary_throttle(),
+            Some(Region::EAST_US),
+            vec![west.clone(), central.clone()],
+            WriteMode::Single,
+            &[Region::CENTRAL_US],
+        )
+        .await;
+        let mut plan = fixture.plan(fixture.query(), &options, None).await;
+        fixture.fault.arm();
+        let error = fixture
+            .driver
+            .execute_plan(&mut plan, None, options)
+            .await
+            .unwrap_err();
+        assert_eq!(fixture.fault.rule.hit_count(), east_attempts);
+        assert_eq!(west.hit_count(), 1);
+        assert_eq!(central.hit_count(), 1);
+        assert!(error.is_from_wire());
+        assert_eq!(error.status().status_code(), StatusCode::ServiceUnavailable);
+        assert_eq!(
+            error
+                .response()
+                .unwrap()
+                .headers()
+                .activity_id
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "central-outage"
+        );
+        let diag = error.diagnostics().unwrap();
+        assert_eq!(diag.status(), Some(&error.status()));
+        assert_eq!(diag.request_count(), east_attempts as usize + 2);
+        let attempts = diag.requests();
+        let last = attempts.last().unwrap();
+        assert_eq!(last.region(), Some(&Region::CENTRAL_US));
+        assert_eq!(last.execution_context(), ExecutionContext::RegionFailover);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_throttle_can_reach_a_fourth_region_after_third_region_outage() {
+    let fixture = HedgedQuery::with_routing(
+        primary_throttle(),
+        Some(Region::EAST_US),
+        vec![west_failure(Fault::ServiceUnavailable), central_outage()],
+        WriteMode::Single,
+        &[Region::CENTRAL_US, Region::EAST_US_2],
+    )
+    .await;
+    let options = retry_options(3, 0);
+    let mut plan = fixture.plan(fixture.query(), &options, None).await;
+    fixture.fault.arm();
+    let page = fixture
+        .driver
+        .execute_plan(&mut plan, None, options)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.serving_region(), Some(Region::EAST_US_2));
+    assert_eq!(
+        page.diagnostics()
+            .requests()
+            .iter()
+            .map(|attempt| attempt.region().cloned())
+            .collect::<Vec<_>>(),
+        [
+            Region::EAST_US,
+            Region::WEST_US,
+            Region::CENTRAL_US,
+            Region::EAST_US_2
+        ]
+        .map(Some)
+    );
+}
+
 #[tokio::test]
 async fn mixed_throttle_does_not_mask_a_later_definitive_error() {
-    let central = Arc::new(
-        query_fault(CustomResponseBuilder::new(StatusCode::Conflict))
-            .with_condition(
-                FaultInjectionConditionBuilder::new()
-                    .with_operation_type(FaultOperationType::QueryItem)
-                    .with_region(Region::CENTRAL_US)
-                    .build(),
-            )
-            .build(),
+    let central = regional_query_rule(
+        Region::CENTRAL_US,
+        query_fault(CustomResponseBuilder::new(StatusCode::Conflict)),
     );
     let fixture = HedgedQuery::with_routing(
         primary_throttle(),
         Some(Region::EAST_US),
         vec![west_failure(Fault::ServiceUnavailable), central.clone()],
         WriteMode::Single,
-        true,
+        &[Region::CENTRAL_US],
     )
     .await;
     let options = retry_options(2, 0);
@@ -419,7 +514,7 @@ async fn mixed_session_retry_on_multi_write_does_not_require_a_hub_latch() {
             Some(Region::EAST_US),
             if hedge { vec![west] } else { Vec::new() },
             WriteMode::Multi,
-            true,
+            &[Region::CENTRAL_US],
         )
         .await;
         let mut options = retry_options(1, 0);
