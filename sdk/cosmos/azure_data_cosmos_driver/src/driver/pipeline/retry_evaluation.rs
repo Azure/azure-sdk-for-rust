@@ -1229,7 +1229,7 @@ fn synthesize_cross_partition_query_status(status: CosmosStatus, body: &[u8]) ->
     }
 }
 
-fn build_transport_error(
+pub(super) fn build_transport_error(
     status: &CosmosStatus,
     error: crate::error::CosmosError,
 ) -> crate::error::CosmosError {

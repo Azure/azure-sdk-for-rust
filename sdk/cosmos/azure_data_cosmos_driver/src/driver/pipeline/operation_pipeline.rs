@@ -65,9 +65,9 @@ use super::{
     hedging_diagnostics::{HedgeDiagnostics, HedgingStrategyConfig},
     hedging_eligibility::evaluate_hedge_eligibility,
     retry_evaluation::{
-        build_service_error, build_session_retry_state, evaluate_hedge_leg_effects,
-        evaluate_transport_result, is_region_confirming_status, partition_effects_for_deferral,
-        try_handle_retry_with,
+        build_service_error, build_session_retry_state, build_transport_error,
+        evaluate_hedge_leg_effects, evaluate_transport_result, is_region_confirming_status,
+        partition_effects_for_deferral, try_handle_retry_with,
     },
 };
 
@@ -699,6 +699,7 @@ pub(crate) async fn execute_operation_pipeline(
     #[cfg(not(feature = "fault_injection"))]
     let fault_injection_enabled = false;
     let mut container_recreation_retry_attempted = false;
+    let mut throttle_failover: Option<Box<QueryThrottleFailover>> = None;
     let location_snapshot = location_state_store.snapshot();
     let max_failover_retries = options.max_failover_retry_count().copied().unwrap_or(3);
     let max_failover_retries = if operation.resource_type() == ResourceType::PartitionKeyRange {
@@ -895,6 +896,16 @@ pub(crate) async fn execute_operation_pipeline(
                 endpoint_unavailability_ttl,
             ),
         };
+        // Normal routing falls back to the hub when every region is excluded.
+        // For this page that would give an exhausted region a fresh retry budget.
+        if let Some(fallback) = throttle_failover.take_if(|_| {
+            routing
+                .endpoint
+                .region()
+                .is_none_or(|region| retry_state.excluded_regions.contains(region))
+        }) {
+            return Err(fallback.terminal_error(diagnostics));
+        }
         let attempt_read_consistency_strategy =
             if operation.prefers_write_endpoints_for_read() && routing.routing_fallback.is_some() {
                 ReadConsistencyStrategy::Default
@@ -1066,7 +1077,7 @@ pub(crate) async fn execute_operation_pipeline(
                                 &location,
                                 &attempt_ctx,
                                 &routing.endpoint,
-                                endpoint_unavailability_ttl,
+                                &mut throttle_failover,
                             )
                             .await?;
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
@@ -1282,6 +1293,9 @@ pub(crate) async fn execute_operation_pipeline(
         }
 
         // ── STAGE 5: Evaluate result → action ──────────────────────────
+        if let Some(fallback) = throttle_failover.as_mut() {
+            fallback.record_attempt(&result);
+        }
         let (action, effects) =
             evaluate_transport_result(operation, &routing.endpoint, result, &retry_state);
 
@@ -1406,6 +1420,11 @@ pub(crate) async fn execute_operation_pipeline(
                     operation,
                     &routing.endpoint,
                 );
+                if throttle_failover.is_some() {
+                    retry_state
+                        .excluded_regions
+                        .extend(routing.endpoint.region().cloned());
+                }
                 diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
             }
             OperationAction::InRegionRetry { new_state, delay } => {
@@ -1645,7 +1664,7 @@ pub(crate) async fn execute_operation_pipeline(
                                 &location,
                                 &attempt_ctx,
                                 &primary_routing.endpoint,
-                                endpoint_unavailability_ttl,
+                                &mut throttle_failover,
                             )
                             .await?;
                         diagnostics = enforce_deadline_or_timeout(deadline, options, diagnostics)?;
@@ -4200,6 +4219,45 @@ pub(crate) struct TransientHedgeRace {
     observed_session_unavailable: bool,
 }
 
+/// Terminal result if the next query failover cannot reach an unused region.
+struct QueryThrottleFailover {
+    error: crate::error::CosmosError,
+    hedge: Option<HedgeDiagnostics>,
+}
+
+impl QueryThrottleFailover {
+    fn record_attempt(&mut self, result: &TransportResult) {
+        // Once another region responds, the original hedge no longer owns the result.
+        self.hedge = None;
+        self.error = match &result.outcome {
+            TransportOutcome::HttpError {
+                status,
+                cosmos_headers,
+                body,
+                ..
+            } => build_service_error(status, cosmos_headers, body),
+            TransportOutcome::TransportError { status, error, .. } => {
+                build_transport_error(status, error.clone())
+            }
+            TransportOutcome::Success { .. } | TransportOutcome::DeadlineExceeded { .. } => return,
+        };
+    }
+
+    fn terminal_error(
+        self,
+        mut diagnostics: DiagnosticsContextBuilder,
+    ) -> crate::error::CosmosError {
+        if let Some(hedge) = self.hedge {
+            diagnostics.set_hedge_diagnostics(hedge);
+        }
+        let status = self.error.status();
+        diagnostics.set_operation_status(status.status_code(), status.sub_status());
+        crate::error::CosmosErrorBuilder::from_error(self.error)
+            .with_diagnostics(Arc::new(diagnostics.complete()))
+            .build()
+    }
+}
+
 impl TransientHedgeRace {
     /// Resumes the ordinary operation loop without starting another hedge.
     async fn resume(
@@ -4208,7 +4266,7 @@ impl TransientHedgeRace {
         location: &LocationSnapshot,
         ctx: &AttemptContext<'_>,
         primary_endpoint: &CosmosEndpoint,
-        endpoint_unavailability_ttl: Duration,
+        throttle_failover: &mut Option<Box<QueryThrottleFailover>>,
     ) -> crate::error::Result<DiagnosticsContextBuilder> {
         if state.partition_key_range_id.is_none() {
             state.partition_key_range_id = self.partition_key_range_id;
@@ -4222,32 +4280,28 @@ impl TransientHedgeRace {
             HedgeRecovery::Failover(Some(error))
                 if operation.operation_type() == OperationType::Query =>
             {
-                // Generic failover can wrap back to an already tried region. Never
-                // restart an exhausted throttle budget there, even via a routing override.
-                let current = store.snapshot();
                 try_advance_after_both_transient(
                     state,
-                    &current,
+                    &store.snapshot(),
                     true,
                     primary,
                     secondary,
                     error.clone(),
                 )
-                .and_then(|()| {
-                    let next = resolve_endpoint(
-                        operation,
-                        state,
-                        &current,
-                        true,
-                        ctx.account_name.is_some(),
-                        endpoint_unavailability_ttl,
-                    );
-                    match next.endpoint.region() {
-                        Some(region) if Some(region) != primary && Some(region) != secondary => {
-                            Ok(())
-                        }
-                        _ => Err(error),
-                    }
+                .map(|()| {
+                    // Routing and partition overrides both honor these page-local exclusions.
+                    state
+                        .excluded_regions
+                        .extend(primary.into_iter().chain(secondary).cloned());
+                    *throttle_failover = Some(Box::new(QueryThrottleFailover {
+                        error,
+                        hedge: Some(HedgeDiagnostics::both_transient(
+                            self.strategy_config,
+                            self.primary_region_for_diag.clone(),
+                            self.secondary_region_for_diag.clone(),
+                            false,
+                        )),
+                    }));
                 })
             }
             HedgeRecovery::InRegion(error) => {
