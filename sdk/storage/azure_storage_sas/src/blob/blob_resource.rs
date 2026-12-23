@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+use crate::common::ensure_no_newline;
+
 /// A blob resource for user delegation SAS.
 ///
 /// By default targets a base blob (`sr=b`). A snapshot timestamp or version ID
@@ -53,6 +55,18 @@ impl BlobResource {
     /// version ID in this slot for a version SAS (`sr=bv`).
     pub(crate) fn snapshot_or_version_time(&self) -> Option<&str> {
         self.snapshot.as_deref().or(self.version_id.as_deref())
+    }
+
+    pub(crate) fn validate(&self) -> azure_core::Result<()> {
+        ensure_no_newline("container", &self.container)?;
+        ensure_no_newline("blob", &self.blob)?;
+        if let Some(v) = &self.snapshot {
+            ensure_no_newline("snapshot", v)?;
+        }
+        if let Some(v) = &self.version_id {
+            ensure_no_newline("version", v)?;
+        }
+        Ok(())
     }
 }
 
