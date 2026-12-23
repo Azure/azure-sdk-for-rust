@@ -5,7 +5,7 @@
 ### Features Added
 
 - Cross-region hedging now races individual partition pages of cross-partition queries, including `ORDER BY`. A slow page can incur an additional request charge. ([#5633](https://github.com/Azure/azure-sdk-for-rust/pull/5633))
-- Item queries now send hierarchical partition key prefixes to both gateways so the service can use the index to filter results.
+- Item queries now send hierarchical partition key prefixes to both gateways so the service can use the index to filter results. ([#5836](https://github.com/Azure/azure-sdk-for-rust/pull/5836))
 
 ### Breaking Changes
 
