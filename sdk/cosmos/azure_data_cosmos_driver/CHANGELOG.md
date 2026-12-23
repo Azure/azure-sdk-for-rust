@@ -10,7 +10,7 @@
 
 ### Bugs Fixed
 
-- Avoid redundant range filters that can increase request charges when SQL already limits the query to the requested partition keys.
+- Avoid redundant range filters that can increase request charges when SQL already limits the query to the requested partition keys. ([#5835](https://github.com/Azure/azure-sdk-for-rust/pull/5835))
 
 ### Other Changes
 
