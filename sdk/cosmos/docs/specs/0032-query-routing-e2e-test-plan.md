@@ -29,22 +29,13 @@ behavior.
 
 ## Implementation prerequisites
 
-The current Rust SDK rejects cross-partition aggregates. Complete-PK aggregate
-queries are executable, but partial-HPK, FeedRange, and full-container `COUNT`
-qualification is blocked until the query pipeline supports distributed
-aggregates or a service-side aggregate execution path. The blocked cells must
-be reported as prerequisites, not skipped and counted as passes.
-
-Rust also does not yet emit the PPK HTTP header or RNTBD token. Tier A PPK
-carrier tests and Q2–Q4 are blocked until public partial-HPK query scope is
-projected to those wire carriers together with full-prefix EPK fallback.
-Tier A PPK result tests additionally require
-hosted-emulator HTTP parsing, V2 token decoding, and backend HPK-prefix and
-PPK-plus-EPK-R intersection semantics. Verify prefix enforcement with
+The driver supports distributed `COUNT` and emits PPK on both gateways.
+The in-memory emulator exercises the EPK fallback. Testing PPK enforcement
+independently requires a backend that honors PPK and PPK-plus-EPK-R
+intersection semantics. Verify prefix enforcement with
 `SELECT * FROM c` with PPK plus its full-prefix fallback, with nonmatching
 prefixes on the same physical partition. Also use raw PPK-only requests to
 verify that a PPK-capable backend enforces PPK independently of the fallback.
-These prerequisites are independent of distributed aggregate support.
 
 A current Gateway V2 service bug rewrites backend filters and can block PPK
 efficiency qualification even when the SDK sends correct full-prefix bounds.
@@ -401,8 +392,7 @@ Do not treat this as an unconstrained cross-product.
 | Q10 | `SELECT * FROM c`                                     | Disjoint FeedRange         | Disjoint from `abc` cohort | Manifest range IDs; no `abc` | EPK-R                    |
 | Q11 | `SELECT * FROM c`                                     | One-EPK FeedRange          | Immediate successor        | Exact EPK IDs                | EPK-R                    |
 
-Q1–Q4 are blocked where they require cross-partition aggregate support. Q2–Q4
-also require PPK carrier support. Q5 and Q7–Q11 provide immediate
+Q5 and Q7–Q11 provide
 routing/result coverage without client-side aggregation. Q6a is the HPK
 complete-key case; Q6b is the Hash V1/V2 complete-key case.
 
