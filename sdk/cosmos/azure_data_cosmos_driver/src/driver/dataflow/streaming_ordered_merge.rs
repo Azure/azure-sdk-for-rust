@@ -873,6 +873,7 @@ pub(super) fn build_children(
     directions: &[SortOrder],
     prior_continuation: Option<String>,
     prior_boundary: Option<&ValueBoundary>,
+    plan_ranges: &[FeedRange],
 ) -> crate::error::Result<Vec<ChildStream>> {
     let unchanged = resolved.len() == 1
         && resolved[0].range.min_inclusive() == scope.min_inclusive()
@@ -949,7 +950,8 @@ pub(super) fn build_children(
             resolved_range.partition_key_range_id.clone(),
             resolved_range.parents.clone(),
             resolved_range.range.clone(),
-        );
+        )
+        .with_query_routing(plain_operation.target(), plan_ranges);
         let child = match prior_boundary {
             None => ChildStream::fresh(
                 owned,
@@ -3230,7 +3232,7 @@ mod tests {
             resolved_range("80", "FF", "pk-right")?,
         ];
         let boundary = scalar_boundary(5.0, "c");
-        let children = build_children(&resolved, &scope, &op, ASC, None, Some(&boundary))
+        let children = build_children(&resolved, &scope, &op, ASC, None, Some(&boundary), &[])
             .expect("scalar boundary resumes across a split");
         assert_eq!(children.len(), 2);
         for child in &children {
@@ -3256,7 +3258,7 @@ mod tests {
         // Post-merge: the saved [00,80) sub-range is now served by [00,FF).
         let resolved = vec![resolved_range("", "FF", "pk-merged")?];
         let boundary = scalar_boundary(5.0, "c");
-        let children = build_children(&resolved, &scope, &op, ASC, None, Some(&boundary))
+        let children = build_children(&resolved, &scope, &op, ASC, None, Some(&boundary), &[])
             .expect("a merged (widened) physical range clips to the saved scope");
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].range, scope);

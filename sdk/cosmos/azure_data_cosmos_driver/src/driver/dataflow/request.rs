@@ -37,8 +37,10 @@ pub(crate) enum RequestTarget {
     /// An EPK slice that must be queried inside a broader physical partition key range
     /// (assuming the cached topology remains valid).
     EffectivePartitionKeyRange {
-        /// EPK range scoped by this request, when narrower than `partition_key_range`.
+        /// Owned work for checkpoints and topology recovery, even when SQL enforces it.
         range: Option<FeedRange>,
+        /// SQL and the caller's scope enforce the entire owned window.
+        sql_enforced: bool,
         /// Partition key range ID containing `range`.
         partition_key_range_id: String,
         /// Ancestors whose session vectors can seed this range after a split.
@@ -104,10 +106,42 @@ impl RequestTarget {
 
         Self::EffectivePartitionKeyRange {
             range,
+            sql_enforced: false,
             partition_key_range_id,
             partition_key_range_parents,
             partition_key_range,
         }
+    }
+
+    /// Only elide a filter for the sole complete plan window on this partition.
+    /// Co-located IN values, explicit ranges, and independent checkpoints
+    /// still need their own filters.
+    pub(super) fn with_query_routing(
+        mut self,
+        scope: Option<&FeedRange>,
+        plan_ranges: &[FeedRange],
+    ) -> Self {
+        let Self::EffectivePartitionKeyRange {
+            range: Some(owned),
+            partition_key_range: physical,
+            sql_enforced,
+            ..
+        } = &mut self
+        else {
+            return self;
+        };
+        if scope.is_some_and(|s| !s.is_logical_partition() && !physical.is_subset_of(s)) {
+            return self;
+        }
+        let first = plan_ranges.partition_point(|r| r.max_exclusive() <= physical.min_inclusive());
+        if let [plan, rest @ ..] = &plan_ranges[first..] {
+            *sql_enforced = rest
+                .first()
+                .is_none_or(|r| r.min_inclusive() >= physical.max_exclusive())
+                && owned.min_inclusive() == plan.min_inclusive().max(physical.min_inclusive())
+                && owned.max_exclusive() == plan.max_exclusive().min(physical.max_exclusive());
+        }
+        self
     }
 
     /// Returns the EPK slice owned by this request target, if any.
@@ -515,12 +549,20 @@ impl Request {
                     ))
                 })?;
 
-                let target = RequestTarget::effective_partition_key_range_with_parents(
+                // A split cannot introduce a second SQL window into a child.
+                // A wider replacement after a merge can, so keep its filter.
+                let inherit_sql = matches!(&self.target, RequestTarget::EffectivePartitionKeyRange {
+                    sql_enforced: true, partition_key_range, ..
+                } if resolved_range.is_subset_of(partition_key_range));
+                let mut target = RequestTarget::effective_partition_key_range_with_parents(
                     owned_range,
                     partition_key_range_id,
                     parents,
                     resolved_range,
                 );
+                if inherit_sql {
+                    target = target.with_query_routing(self.operation.target(), std::slice::from_ref(range));
+                }
 
                 Ok(Box::new(Request::new(
                     self.operation.clone(),
@@ -1057,6 +1099,39 @@ mod tests {
     }
 
     // ── Topology rewrite scenarios ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn sql_window_keeps_ownership_through_split_and_filters_after_merge() -> crate::Result<()>
+    {
+        let window = FeedRange::new("20".try_into()?, "60".try_into()?)?;
+        let target = effective_partition_key_range_target("20", "60", "0", "", "80")?
+            .with_query_routing(None, &[window]);
+        let children = apply_topology_round(
+            vec![build_request(request_spec(target, Some("page")))],
+            &[
+                physical_partition("", "40", "1")?,
+                physical_partition("40", "80", "2")?,
+            ],
+        )
+        .await;
+        assert_eq!(children.len(), 2);
+        assert!(children.iter().all(|child| matches!(
+            child.target(),
+            RequestTarget::EffectivePartitionKeyRange {
+                sql_enforced: true,
+                ..
+            }
+        )));
+        let merged = apply_topology_round(children, &[physical_partition("", "80", "3")?]).await;
+        assert_eq!(
+            merged.iter().map(snapshot_request).collect::<Vec<_>>(),
+            [
+                effective_partition_key_request("20", "40", "3", "", "80", Some("page"))?,
+                effective_partition_key_request("40", "60", "3", "", "80", Some("page"))?,
+            ]
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn topology_rewrite_handles_simple_split() -> crate::error::Result<()> {

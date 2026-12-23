@@ -869,7 +869,8 @@ async fn build_streaming_ordered_merge_inner(
     };
 
     let mut children = Vec::new();
-
+    let ranges = scoped_query_ranges(query_plan, operation, scope_range)?;
+    let windows = independent_query_windows(&ranges);
     if let Some(saved_ranges) = saved_ranges {
         for saved in saved_ranges {
             // A matching fingerprint already proves the scope is unchanged, so
@@ -904,21 +905,23 @@ async fn build_streaming_ordered_merge_inner(
                 &directions,
                 saved.server_continuation,
                 saved.boundary.as_ref(),
+                windows,
             )?;
             children.append(&mut range_children);
         }
     } else {
-        for feed_range in scoped_query_ranges(query_plan, operation, scope_range)? {
+        for feed_range in &ranges {
             let resolved = topology_provider
-                .resolve_ranges(&feed_range, PartitionRoutingRefresh::UseCached)
+                .resolve_ranges(feed_range, PartitionRoutingRefresh::UseCached)
                 .await?;
             let mut range_children = streaming_ordered_merge::build_children(
                 &resolved,
-                &feed_range,
+                feed_range,
                 &plain_operation,
                 &directions,
                 None,
                 None,
+                windows,
             )?;
             children.append(&mut range_children);
         }
@@ -1376,6 +1379,19 @@ fn scoped_query_ranges(
     Ok(ranges)
 }
 
+// Only use binary search to prove a filter redundant when the plan supplies
+// ordered, disjoint windows. Otherwise retain the original per-leaf filters.
+fn independent_query_windows(ranges: &[FeedRange]) -> &[FeedRange] {
+    if ranges
+        .windows(2)
+        .all(|pair| pair[0].max_exclusive() <= pair[1].min_inclusive())
+    {
+        ranges
+    } else {
+        &[]
+    }
+}
+
 async fn resolve_fresh_targets(
     query_plan: &QueryPlan,
     topology_provider: &mut dyn TopologyProvider,
@@ -1383,20 +1399,19 @@ async fn resolve_fresh_targets(
     scope_range: Option<&FeedRange>,
 ) -> crate::error::Result<Vec<RequestTarget>> {
     let mut targets = Vec::new();
-    for feed_range in scoped_query_ranges(query_plan, operation, scope_range)? {
+    let ranges = scoped_query_ranges(query_plan, operation, scope_range)?;
+    let windows = independent_query_windows(&ranges);
+    for feed_range in &ranges {
         let resolved = topology_provider
-            .resolve_ranges(&feed_range, PartitionRoutingRefresh::UseCached)
+            .resolve_ranges(feed_range, PartitionRoutingRefresh::UseCached)
             .await?;
         if resolved.is_empty() {
             return Err(empty_query_ranges());
         }
         for resolved_range in resolved {
-            // Clip the resolved partition to the query range (for an equality
-            // point this is the narrow `[X, successor(X))` window, emitted as a
-            // `start`/`end-epk` pair alongside `partitionkeyrangeid`).
             let range =
-                intersect_feed_ranges(&resolved_range.range, &feed_range).ok_or_else(|| {
-                    topology_range_not_overlapping_error(&resolved_range.range, &feed_range)
+                intersect_feed_ranges(&resolved_range.range, feed_range).ok_or_else(|| {
+                    topology_range_not_overlapping_error(&resolved_range.range, feed_range)
                 })?;
 
             let target = RequestTarget::effective_partition_key_range_with_parents(
@@ -1405,7 +1420,7 @@ async fn resolve_fresh_targets(
                 resolved_range.parents,
                 resolved_range.range,
             );
-            targets.push(target);
+            targets.push(target.with_query_routing(scope_range, windows));
         }
     }
     Ok(targets)
@@ -1439,9 +1454,11 @@ async fn plan_resume_from_saved_snapshot(
 ) -> crate::error::Result<Vec<Box<dyn PipelineNode>>> {
     let mut nodes: Vec<Box<dyn PipelineNode>> = Vec::new();
     let mut coverage: Vec<Vec<FeedRange>> = vec![Vec::new(); saved.active_tokens.len()];
-    for feed_range in scoped_query_ranges(query_plan, operation, operation.target())? {
+    let ranges = scoped_query_ranges(query_plan, operation, operation.target())?;
+    let windows = independent_query_windows(&ranges);
+    for feed_range in &ranges {
         let resolved = topology_provider
-            .resolve_ranges(&feed_range, PartitionRoutingRefresh::UseCached)
+            .resolve_ranges(feed_range, PartitionRoutingRefresh::UseCached)
             .await?;
         if resolved.is_empty() {
             return Err(empty_query_ranges());
@@ -1450,8 +1467,8 @@ async fn plan_resume_from_saved_snapshot(
         for resolved_range in resolved {
             // Clip the resolved partition to the query range.
             let leaf_scope =
-                intersect_feed_ranges(&resolved_range.range, &feed_range).ok_or_else(|| {
-                    topology_range_not_overlapping_error(&resolved_range.range, &feed_range)
+                intersect_feed_ranges(&resolved_range.range, feed_range).ok_or_else(|| {
+                    topology_range_not_overlapping_error(&resolved_range.range, feed_range)
                 })?;
 
             // Clip to "at or above cursor". Drop leaves entirely below.
@@ -1507,7 +1524,8 @@ async fn plan_resume_from_saved_snapshot(
                     resolved_range.partition_key_range_id.clone(),
                     resolved_range.parents.clone(),
                     resolved_range.range.clone(),
-                );
+                )
+                .with_query_routing(operation.target(), windows);
                 nodes.push(Box::new(Request::new(
                     Arc::clone(operation),
                     target,
@@ -1526,7 +1544,8 @@ async fn plan_resume_from_saved_snapshot(
                     resolved_range.partition_key_range_id.clone(),
                     resolved_range.parents.clone(),
                     resolved_range.range.clone(),
-                );
+                )
+                .with_query_routing(operation.target(), windows);
                 nodes.push(Box::new(Request::new(Arc::clone(operation), target, None)));
             }
         }
@@ -1588,16 +1607,8 @@ async fn plan_resume_from_saved_snapshot(
 /// partition key with an equality / `IN` predicate (issue #4574) — a *point*
 /// `[X, X]` per value — and a normal half-open `[min, max)` range otherwise.
 ///
-/// Any closed upper bound is made exclusive by advancing it to its successor,
-/// so a point `[X, X]` becomes the non-empty half-open range `[X, successor(X))`
-/// and a closed range `[a, b]` becomes `[a, successor(b))`. Both then flow
-/// through the normal `[min, max)` routing (scope intersection, topology
-/// resolution, per-partition EPK-window emit) instead of collapsing to the empty
-/// set (which panicked, #4574) or being special-cased to whole-partition
-/// routing. Emitting the narrow `[X, successor(X))` window as a `start`/`end-epk`
-/// pair alongside `partitionkeyrangeid` (with
-/// `x-ms-read-key-type: EffectivePartitionKeyRange`, #4729) is honored by the
-/// gateway and matches the normalize-to-EPK-range model the .NET SDK uses.
+/// A point `[X, X]` becomes `[X, successor(X))` for routing and checkpoints.
+/// Only independently scoped windows need a corresponding backend filter.
 ///
 /// `normalized_len` is the container's full EPK width in bytes (see
 /// [`normalized_epk_len`](crate::models::effective_partition_key::normalized_epk_len)).
@@ -2528,53 +2539,32 @@ mod tests {
             .iter()
             .map(|&(min, max, pk_range_id)| (min, max, pk_range_id, min, max))
             .collect::<Vec<_>>();
-        assert_drain_requests_with_partitions(pipeline, &expected)
+        assert_drain_requests_with_partitions(pipeline, &expected, false)
     }
 
     fn assert_drain_requests_with_partitions(
         pipeline: Pipeline,
         expected: &[ExpectedDrainRequestWithPartition<'_>],
+        sql_enforced: bool,
     ) -> crate::error::Result<()> {
-        let drain = pipeline
-            .into_root()
-            .downcast::<SequentialDrain>()
-            .expect("expected SequentialDrain root");
-        let children = drain.into_children();
-        assert_eq!(
-            children.len(),
-            expected.len(),
-            "expected {} request nodes, got {}",
-            expected.len(),
-            children.len(),
-        );
-        for (child, &(min, max, pk_range_id, partition_min, partition_max)) in
-            children.into_iter().zip(expected)
-        {
-            let request = child
-                .downcast::<Request>()
-                .expect("expected Request child node");
-            assert_eq!(
-                *request.target(),
-                RequestTarget::effective_partition_key_range(
-                    FeedRange::new(
-                        EffectivePartitionKey::try_from(min)?,
-                        EffectivePartitionKey::try_from(max)?,
-                    )?,
-                    pk_range_id.to_string(),
-                    FeedRange::new(
-                        EffectivePartitionKey::try_from(partition_min)?,
-                        EffectivePartitionKey::try_from(partition_max)?,
-                    )?,
-                ),
-                "mismatch for pk range {pk_range_id}"
-            );
-        }
-        Ok(())
+        let expected = expected
+            .iter()
+            .map(|&(min, max, id, low, high)| (min, max, id, low, high, None))
+            .collect::<Vec<_>>();
+        assert_drain_targets(pipeline, &expected, sql_enforced)
     }
 
     fn assert_drain_requests_with_partitions_and_continuation(
         pipeline: Pipeline,
         expected: &[ExpectedDrainRequestWithContinuation<'_>],
+    ) -> crate::error::Result<()> {
+        assert_drain_targets(pipeline, expected, false)
+    }
+
+    fn assert_drain_targets(
+        pipeline: Pipeline,
+        expected: &[ExpectedDrainRequestWithContinuation<'_>],
+        sql_enforced: bool,
     ) -> crate::error::Result<()> {
         let drain = pipeline
             .into_root()
@@ -2595,20 +2585,18 @@ mod tests {
             let request = child
                 .downcast::<Request>()
                 .expect("expected Request child node");
+            let owned = FeedRange::new(min.try_into()?, max.try_into()?)?;
+            let physical = FeedRange::new(partition_min.try_into()?, partition_max.try_into()?)?;
+            assert_eq!(request.feed_range(), Some(&owned));
             assert_eq!(
                 *request.target(),
-                RequestTarget::effective_partition_key_range(
-                    FeedRange::new(
-                        EffectivePartitionKey::try_from(min)?,
-                        EffectivePartitionKey::try_from(max)?,
-                    )?,
-                    pk_range_id.to_string(),
-                    FeedRange::new(
-                        EffectivePartitionKey::try_from(partition_min)?,
-                        EffectivePartitionKey::try_from(partition_max)?,
-                    )?,
-                ),
-                "mismatch for pk range {pk_range_id}"
+                RequestTarget::EffectivePartitionKeyRange {
+                    range: (owned != physical).then_some(owned),
+                    sql_enforced,
+                    partition_key_range_id: pk_range_id.to_owned(),
+                    partition_key_range_parents: vec![],
+                    partition_key_range: physical,
+                }
             );
 
             let expected_state = PipelineNodeState::Request {
@@ -2793,18 +2781,16 @@ mod tests {
         let pipeline = build_sequential_drain(&plan, &mut topology, &Arc::new(op), None)
             .await
             .unwrap();
-        assert_drain_requests_with_partitions(pipeline, &[("20", "80", "pkrange-wide", "", "FF")])
+        assert_drain_requests_with_partitions(
+            pipeline,
+            &[("20", "80", "pkrange-wide", "", "FF")],
+            true,
+        )
     }
 
     #[tokio::test]
-    async fn closed_point_query_range_emits_epk_window() -> crate::error::Result<()> {
-        // Regression for issues #4574 / #4638: an equality / `IN` predicate on
-        // the partition key makes the gateway return a *closed* point range
-        // `[X, X]` (isMinInclusive == isMaxInclusive == true). Option B: the
-        // planner normalizes it to the half-open window `[X, successor(X))` and
-        // emits it as a `start`/`end-epk` pair scoped to the owning partition
-        // (with `x-ms-read-key-type: EffectivePartitionKeyRange`, #4729). The
-        // empty-intersection panic is avoided because `min != max`.
+    async fn closed_point_keeps_checkpoint_window_without_backend_filter(
+    ) -> crate::error::Result<()> {
         let point = QueryRange {
             min: "30".to_string(),
             max: "30".to_string(),
@@ -2827,6 +2813,7 @@ mod tests {
         assert_drain_requests_with_partitions(
             pipeline,
             &[("30", s30.as_str(), "pkrange-0", "", "FF")],
+            true,
         )
     }
 
@@ -2874,11 +2861,12 @@ mod tests {
                 ("30", s30.as_str(), "pkrange-0", "", "FF"),
                 ("50", s50.as_str(), "pkrange-0", "", "FF"),
             ],
+            false,
         )
     }
 
     #[tokio::test]
-    async fn in_predicate_points_across_partitions_emit_one_window_each() -> crate::error::Result<()>
+    async fn in_predicate_points_on_separate_partitions_need_no_filters() -> crate::error::Result<()>
     {
         // `WHERE c.pk IN (@a, @b)` where the values live in different
         // partitions: each point normalizes to its own `[X, successor(X))`
@@ -2919,6 +2907,7 @@ mod tests {
                 ("20", s20.as_str(), "pkrange-left", "", "80"),
                 ("C0", sc0.as_str(), "pkrange-right", "80", "FF"),
             ],
+            true,
         )
     }
 
@@ -3116,6 +3105,7 @@ mod tests {
                 ("20", "40", "pkrange-1", "00", "40"),
                 ("40", "60", "pkrange-2", "40", "80"),
             ],
+            false,
         )
     }
 
@@ -4397,9 +4387,10 @@ mod tests {
         let sc0 = EffectivePartitionKey::try_from("C0")?
             .normalized_successor(16)
             .to_hex();
-        assert_drain_requests_with_partitions_and_continuation(
+        assert_drain_targets(
             pipeline,
             &[("C0", sc0.as_str(), "pk-right", "80", "FF", None)],
+            true,
         )
     }
 
