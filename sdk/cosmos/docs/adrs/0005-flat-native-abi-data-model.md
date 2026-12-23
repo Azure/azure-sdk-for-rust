@@ -1,6 +1,6 @@
 # ADR-0005 — Use flat owned data at the native ABI
 
-**Status:** Accepted
+**Status:** Accepted; ABI evolution consequence superseded by ADR-0017 (`adrs/0017-native-abi-evolution.md`) on PR merge
 **Date:** 2026-08-31
 
 ## Context
