@@ -375,7 +375,14 @@ fn cursor_rejects_snapshot_from_other_runtime_before_admission() {
     let snapshot = other.snapshot(&cosmos_operation_options_default());
     let request = cursor_request(&fixture, snapshot);
     let mut status = CosmosErrorCode::CosmosErrorCodeSuccess.as_status_code();
-    let operation = cosmos_cursor_open_submit(fixture.driver, &request, queue, 42, &mut status);
+    let operation = cosmos_cursor_open_submit(
+        fixture.driver,
+        &request,
+        ptr::null(),
+        queue,
+        42,
+        &mut status,
+    );
     assert!(operation.is_null());
     assert_eq!(
         status,
@@ -411,7 +418,14 @@ fn cursor_enforces_admission_deadline_at_open_and_between_pages() {
         }
         let request = cursor_request(&fixture, snapshot);
         let mut status = CosmosErrorCode::CosmosErrorCodeSuccess.as_status_code();
-        let operation = cosmos_cursor_open_submit(fixture.driver, &request, queue, 42, &mut status);
+        let operation = cosmos_cursor_open_submit(
+            fixture.driver,
+            &request,
+            ptr::null(),
+            queue,
+            42,
+            &mut status,
+        );
         assert!(!operation.is_null());
         // SAFETY: open must retain its own copy before returning.
         unsafe {
