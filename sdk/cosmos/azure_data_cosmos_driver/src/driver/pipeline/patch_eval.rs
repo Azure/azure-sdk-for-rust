@@ -647,6 +647,32 @@ mod tests {
     }
 
     #[test]
+    fn increment_missing_leaf_fails_without_creating_field() {
+        let original = json!({"nested": {}});
+        let mut doc = original.clone();
+        let err =
+            apply_patch_ops(&mut doc, &[PatchOperation::increment("/nested/n", 1i64)]).unwrap_err();
+        assert_eq!(err, PatchEvalError::MissingTarget("/nested/n".into()));
+        assert_eq!(doc, original);
+    }
+
+    #[test]
+    fn increment_int_overflow_fails_without_changing_value() {
+        let original = json!({"n": i64::MAX});
+        let mut doc = original.clone();
+        let err = apply_patch_ops(&mut doc, &[PatchOperation::increment("/n", 1i64)]).unwrap_err();
+        assert_eq!(
+            err,
+            PatchEvalError::TypeMismatch {
+                expected: "i64 (within range)",
+                actual: "i64 (overflow)",
+                path: "/n".into(),
+            }
+        );
+        assert_eq!(doc, original);
+    }
+
+    #[test]
     fn increment_float_on_int_promotes_to_float() {
         let doc = json!({"n": 2});
         let out = apply(doc, &[PatchOperation::increment("/n", 0.5f64)]).unwrap();
