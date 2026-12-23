@@ -10,6 +10,8 @@
 
 ### Bugs Fixed
 
+- Avoid redundant range filters that can increase request charges when SQL already limits the query to the requested partition keys.
+
 ### Other Changes
 
 ## 1.1.2 (2026-12-18)

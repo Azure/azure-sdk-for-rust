@@ -264,10 +264,8 @@ async fn query_full_container_sql(container: &ContainerClient, query: Query) -> 
 /// #4574 / #4638 — a full-key equality predicate in a *cross-partition* query
 /// (`FeedScope::full_container`, no partition scope) makes the gateway query
 /// plan return a closed point EPK range `[X, X]` for the 3-component key.
-/// Option B normalizes it to `[X, normalized_successor(X))`, zero-extending to
-/// the full MultiHash width (`3 * 16` bytes) before the increment (Ashley's
-/// "normalizedHpkLength(x) + 1 with trailing 0s"), and routes it as a
-/// `start`/`end-epk` window with `x-ms-read-key-type: EffectivePartitionKeyRange`.
+/// The planner normalizes it to `[X, normalized_successor(X))` at the full
+/// MultiHash width for routing and relies on SQL for filtering.
 /// Exactly the one matching row must return — no empty-intersection panic (the
 /// #4574 regression) and no over/under-fetch.
 #[tokio::test]
@@ -296,9 +294,8 @@ async fn hpk_query_full_key_equality_cross_partition() {
 }
 
 /// #4574 / #4638 — a full-key equality whose value hashes into a partition that
-/// also holds *other* rows must still return only the matching row. This guards
-/// the Option B window against widening back to the whole partition: the narrow
-/// `[X, normalized_successor(X))` EPK window filters out the co-resident rows.
+/// also holds *other* rows must still return only the matching row without a
+/// redundant backend EPK filter.
 #[tokio::test]
 async fn hpk_query_full_key_equality_excludes_colocated_rows() {
     let container = setup_hpk_container().await;
