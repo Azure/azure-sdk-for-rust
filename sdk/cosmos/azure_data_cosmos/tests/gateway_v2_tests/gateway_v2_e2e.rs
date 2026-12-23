@@ -1821,7 +1821,7 @@ struct GwV2HpkItem {
     value: i64,
 }
 
-/// Checks full-key reads and resumed prefix queries in every region over both gateways.
+/// Checks full-key reads, resumed prefix queries, and prefix counts over both gateways.
 #[tokio::test]
 #[cfg_attr(
     not(any(
@@ -1982,6 +1982,21 @@ pub async fn gateway_v2_hpk_full_and_partial_partition_key_round_trip(
                     .await?;
                     actual.sort();
                     assert_eq!(actual, expected, "{region:?}/{transport:?}");
+                    let mut pages = container
+                        .query_items::<i64>(
+                            "SELECT VALUE COUNT(1) FROM c",
+                            FeedScope::partition((tenant.to_owned(), "user-0")),
+                            Some(QueryOptions::default().with_operation_options(operation.clone())),
+                        )
+                        .await?
+                        .into_pages();
+                    let mut counts = Vec::new();
+                    while let Some(page) = pages.next().await {
+                        let page = page?;
+                        assert_transport_kind(&page.diagnostics(), transport);
+                        counts.extend(page.into_items());
+                    }
+                    assert_eq!(counts, [2], "{tenant}/{region:?}/{transport:?}");
                 }
             }
         }
