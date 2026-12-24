@@ -1,0 +1,20 @@
+{
+  "name": "azure-sdk-review-evals",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test harness.test.mjs",
+    "fixture": "node harness.mjs prepare",
+    "compare": "node harness.mjs compare"
+  },
+  "dependencies": {
+    "@mixmark-io/domino": "2.3.0",
+    "@microsoft/copilot-sdk": "2.0.15",
+    "@microsoft/vally": "0.23.0",
+    "@microsoft/vally-cli": "0.23.0",
+    "turndown": "7.2.2"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  }
+}
