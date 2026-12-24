@@ -10,10 +10,7 @@ use azure_core::{
     error::{Error, ErrorKind},
     http::{
         headers::{Headers, CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE},
-        policies::{
-            auth::{Authorizer, OnChallenge, OnRequest},
-            Policy, PolicyResult,
-        },
+        policies::auth::{Authorizer, OnChallenge, OnRequest},
         Body, Context, Request, Url,
     },
     Result,
@@ -78,20 +75,6 @@ impl KeyVaultAuthorizer {
 }
 
 #[async_trait]
-impl Policy for KeyVaultAuthorizer {
-    // Fail before retries; the authentication callbacks also check for later URL changes.
-    async fn send(
-        &self,
-        ctx: &Context,
-        request: &mut Request,
-        next: &[Arc<dyn Policy>],
-    ) -> PolicyResult {
-        self.validate_request_origin(request)?;
-        next[0].send(ctx, request, &next[1..]).await
-    }
-}
-
-#[async_trait]
 impl OnRequest for KeyVaultAuthorizer {
     /// Runs on each request before it is sent.
     ///
@@ -148,6 +131,7 @@ impl OnChallenge for KeyVaultAuthorizer {
         authorizer: &dyn Authorizer,
         headers: &Headers,
     ) -> Result<()> {
+        // Challenge retries do not invoke on_request again.
         self.validate_request_origin(request)?;
         let challenge = headers.get_str(&WWW_AUTHENTICATE)?;
         let scope = KeyVaultAuthorizer::parse_scope_from_challenge(challenge)?;

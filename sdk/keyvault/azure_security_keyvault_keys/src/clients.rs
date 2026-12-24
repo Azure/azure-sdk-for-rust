@@ -68,7 +68,7 @@ impl KeyClient {
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(credential, Vec::<String>::new())
                 .with_on_request(authorizer.clone())
-                .with_on_challenge(authorizer.clone())
+                .with_on_challenge(authorizer)
                 .with_options((&options.client_options).into()),
         );
         Ok(Self {
@@ -78,7 +78,7 @@ impl KeyClient {
                 option_env!("CARGO_PKG_NAME"),
                 option_env!("CARGO_PKG_VERSION"),
                 options.client_options,
-                vec![authorizer],
+                Vec::new(),
                 vec![auth_policy],
                 None,
             ),

@@ -71,7 +71,7 @@ impl SecretClient {
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(credential, Vec::<String>::new())
                 .with_on_request(authorizer.clone())
-                .with_on_challenge(authorizer.clone())
+                .with_on_challenge(authorizer)
                 .with_options((&options.client_options).into()),
         );
         Ok(Self {
@@ -81,7 +81,7 @@ impl SecretClient {
                 option_env!("CARGO_PKG_NAME"),
                 option_env!("CARGO_PKG_VERSION"),
                 options.client_options,
-                vec![authorizer],
+                Vec::new(),
                 vec![auth_policy],
                 None,
             ),
@@ -122,48 +122,31 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn fresh_pager_rejects_other_origins_before_transport() -> Result<()> {
-        for verify_challenge_resource in [true, false] {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let transport = Transport::new(Arc::new(MockHttpClient::new({
-                let calls = Arc::clone(&calls);
-                move |_| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    panic!("cross-origin requests must not reach the transport");
-                }
-            })));
-            let client = SecretClient::new(
-                "https://example.vault.azure.net",
-                MockCredential::new()?,
-                Some(SecretClientOptions {
-                    verify_challenge_resource: Some(verify_challenge_resource),
-                    client_options: ClientOptions {
-                        transport: Some(transport),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            )?;
-
-            for continuation in [
-                PagerContinuation::Link("https://other.vault.azure.net/secrets".parse().unwrap()),
-                PagerContinuation::Token("https://other.vault.azure.net/secrets".to_string()),
-            ] {
-                let mut pager = client
-                    .list_secret_properties(Some(continuation_options(continuation)))?
-                    .into_pages();
-                let err = pager.try_next().await.expect_err("origin must be rejected");
-                assert!(matches!(err.kind(), ErrorKind::Other));
-                assert!(err.to_string().contains("origin"));
-            }
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
+    async fn assert_other_origins_rejected(client: &SecretClient) -> Result<()> {
+        for continuation in [
+            PagerContinuation::Link("https://other.vault.azure.net/secrets".parse()?),
+            PagerContinuation::Token("https://other.vault.azure.net/secrets".to_string()),
+            PagerContinuation::Link("https://example.vault.azure.net:8443/secrets".parse()?),
+        ] {
+            let mut pager = client
+                .list_secret_properties(Some(continuation_options(continuation)))?
+                .into_pages();
+            let err = pager.try_next().await.expect_err("origin must be rejected");
+            assert!(matches!(err.kind(), ErrorKind::Other));
+            assert!(err.into_inner().unwrap().to_string().contains("origin"));
         }
         Ok(())
     }
 
     #[tokio::test]
-    async fn warmed_pager_rejects_other_origins_without_sending_authorization() -> Result<()> {
+    async fn pager_rejects_other_origins_before_and_after_authentication() -> Result<()> {
+        for verify_challenge_resource in [true, false] {
+            check_pager_origin(verify_challenge_resource).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_pager_origin(verify_challenge_resource: bool) -> Result<()> {
         let calls = Arc::new(AtomicUsize::new(0));
         let transport = Transport::new(Arc::new(MockHttpClient::new({
             let calls = Arc::clone(&calls);
@@ -200,6 +183,7 @@ mod tests {
             "https://example.vault.azure.net",
             MockCredential::new()?,
             Some(SecretClientOptions {
+                verify_challenge_resource: Some(verify_challenge_resource),
                 client_options: ClientOptions {
                     transport: Some(transport),
                     ..Default::default()
@@ -208,22 +192,23 @@ mod tests {
             }),
         )?;
 
+        assert_other_origins_rejected(&client).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
         let mut pager = client.list_secret_properties(None)?.into_pages();
         assert!(pager.try_next().await?.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        for continuation in [
-            PagerContinuation::Link("https://other.vault.azure.net/secrets".parse().unwrap()),
-            PagerContinuation::Token("https://other.vault.azure.net/secrets".to_string()),
-        ] {
-            let mut pager = client
-                .list_secret_properties(Some(continuation_options(continuation)))?
-                .into_pages();
-            let err = pager.try_next().await.expect_err("origin must be rejected");
-            assert!(matches!(err.kind(), ErrorKind::Other));
-            assert!(err.to_string().contains("origin"));
-        }
+        assert_other_origins_rejected(&client).await?;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let same_origin =
+            PagerContinuation::Link("https://example.vault.azure.net:443/secrets?page=2".parse()?);
+        let mut resumed = client
+            .list_secret_properties(Some(continuation_options(same_origin)))?
+            .into_pages();
+        assert!(resumed.try_next().await?.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         Ok(())
     }
 
