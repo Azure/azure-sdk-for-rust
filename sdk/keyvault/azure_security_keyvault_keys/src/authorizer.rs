@@ -119,6 +119,7 @@ impl OnRequest for KeyVaultAuthorizer {
             let challenge = self.challenge.read().await;
             if let Some(cached) = challenge.as_ref() {
                 cached.verify_origin(request.url())?;
+                // Release the read lock before awaiting credential I/O.
                 Some(cached.scope.clone())
             } else {
                 None
@@ -236,6 +237,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     };
+    use tokio::sync::Notify;
 
     #[derive(Clone, Debug)]
     struct MockCredential {
@@ -276,6 +278,29 @@ mod tests {
                     azure_core::error::ErrorKind::Credential,
                     "no more mock tokens",
                 )
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct BlockingCredential {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl TokenCredential for BlockingCredential {
+        async fn get_token(
+            &self,
+            scopes: &[&str],
+            _: Option<TokenRequestOptions<'_>>,
+        ) -> azure_core::Result<AccessToken> {
+            assert_eq!(scopes, ["https://a.b/.default"]);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(AccessToken {
+                token: Secret::new("token".to_string()),
+                expires_on: OffsetDateTime::now_utc() + Duration::seconds(3600),
             })
         }
     }
@@ -568,6 +593,70 @@ mod tests {
             let challenge = authorizer.challenge.read().await;
             assert_eq!(challenge.as_ref().unwrap().scope, "updated");
         }
+    }
+
+    #[tokio::test]
+    async fn credential_io_does_not_hold_the_challenge_read_lock() {
+        let authorizer = KeyVaultAuthorizer::new(true);
+        let url = Url::parse("https://vault.a.b/").unwrap();
+        authorizer
+            .cache_challenge(&url, "https://a.b/.default".to_string())
+            .await
+            .unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let credential = Arc::new(BlockingCredential {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let auth_policy: Arc<dyn Policy> = Arc::new(
+            BearerTokenAuthorizationPolicy::new(credential, Vec::<String>::new())
+                .with_on_request(authorizer.clone()),
+        );
+        let transport = Transport::new(Arc::new(MockHttpClient::new(|_| {
+            async {
+                Ok(AsyncRawResponse::from_bytes(
+                    StatusCode::Ok,
+                    Headers::new(),
+                    Bytes::new(),
+                ))
+            }
+            .boxed()
+        })));
+        let pipeline = Pipeline::new(
+            option_env!("CARGO_PKG_NAME"),
+            option_env!("CARGO_PKG_VERSION"),
+            azure_core::http::ClientOptions {
+                transport: Some(transport),
+                ..Default::default()
+            },
+            Vec::new(),
+            vec![auth_policy],
+            None,
+        );
+        let task = tokio::spawn(async move {
+            let mut request = Request::new(url, Method::Get);
+            pipeline.send(&Context::default(), &mut request, None).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("credential should be called");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            authorizer.cache_challenge(
+                &Url::parse("https://vault.a.b/").unwrap(),
+                "https://updated.a.b/.default".to_string(),
+            ),
+        )
+        .await
+        .expect("credential I/O must not retain the challenge read lock")
+        .unwrap();
+        release.notify_one();
+        assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::Ok);
+        assert_eq!(
+            authorizer.challenge.read().await.as_ref().unwrap().scope,
+            "https://updated.a.b/.default"
+        );
     }
 
     #[tokio::test]
