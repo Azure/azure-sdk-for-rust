@@ -6,6 +6,8 @@
 
 ### Breaking Changes
 
+- Requests, including resumed paging, now reject URLs whose origin differs from the configured Key Vault endpoint.
+
 ### Bugs Fixed
 
 ### Other Changes
