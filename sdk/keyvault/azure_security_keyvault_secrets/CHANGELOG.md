@@ -6,7 +6,7 @@
 
 ### Breaking Changes
 
-- Requests, including resumed paging, now reject URLs whose origin differs from the configured Key Vault or Managed HSM endpoint.
+- Requests, including resumed paging, now reject URLs whose origin differs from the configured Key Vault endpoint.
 
 ### Bugs Fixed
 

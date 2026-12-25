@@ -303,6 +303,16 @@ mod tests {
                 true,
             ),
             (
+                "https://my-hsm.managedhsm.usgovcloudapi.net",
+                "https://my-hsm.managedhsm.usgovcloudapi.net/keys",
+                true,
+            ),
+            (
+                "https://my-hsm.managedhsm.azure.cn",
+                "https://my-hsm.managedhsm.azure.cn/keys",
+                true,
+            ),
+            (
                 "https://private.example:8443",
                 "https://private.example:8443/keys",
                 true,

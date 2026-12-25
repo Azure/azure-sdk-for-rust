@@ -153,6 +153,12 @@ mod tests {
             move |req| {
                 assert_eq!(req.url().host_str(), Some("example.vault.azure.net"));
                 let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                if attempt >= 2 {
+                    assert!(req
+                        .url()
+                        .query_pairs()
+                        .any(|(k, v)| k == "page" && v == "2"));
+                }
                 let authorized = req.headers().get_str(&AUTHORIZATION).is_ok();
                 async move {
                     if attempt == 0 {
@@ -172,7 +178,11 @@ mod tests {
                         Ok(AsyncRawResponse::from_bytes(
                             StatusCode::Ok,
                             Headers::new(),
-                            Bytes::from_static(br#"{"value":[]}"#),
+                            if attempt == 1 {
+                                Bytes::from_static(br#"{"value":[],"nextLink":"https://example.vault.azure.net/secrets?page=2"}"#)
+                            } else {
+                                Bytes::from_static(br#"{"value":[{"id":"https://example.vault.azure.net/secrets/second"}]}"#)
+                            },
                         ))
                     }
                 }
@@ -207,8 +217,12 @@ mod tests {
         let mut resumed = client
             .list_secret_properties(Some(continuation_options(same_origin)))?
             .into_pages();
-        assert!(resumed.try_next().await?.is_some());
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        for pages in [&mut pager, &mut resumed] {
+            let page = pages.try_next().await?.expect("second page").into_model()?;
+            assert_eq!(page.value.len(), 1);
+            assert!(pages.try_next().await?.is_none());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
         Ok(())
     }
 

@@ -55,7 +55,8 @@ impl CertificateClient {
     ///
     /// # Arguments
     ///
-    /// * `endpoint` - Service host. Requests, including paging continuations, must use the same scheme, host, and port.
+    /// * `endpoint` - Service host. Paging continuations and certificate operation targets
+    ///   must use the same scheme, host, and port as the endpoint.
     /// * `credential` - An implementation of [`TokenCredential`](azure_core::credentials::TokenCredential) that can provide an
     ///   Entra ID token to use when authenticating.
     /// * `options` - Optional configuration for the client.
