@@ -190,7 +190,7 @@ impl PartitionKeyRangeCache {
     }
 
     /// Shares the fill but surfaces refresh errors even when the previous map is retained.
-    pub(crate) async fn try_lookup_shared_for_session<F, Fut>(
+    pub(crate) async fn try_lookup_shared_strict<F, Fut>(
         &self,
         container: &ContainerReference,
         force_refresh: bool,
@@ -1409,8 +1409,7 @@ mod tests {
                         )
                     }
                 };
-                let session =
-                    cache.try_lookup_shared_for_session(&container, true, fail.clone(), None);
+                let session = cache.try_lookup_shared_strict(&container, true, fail.clone(), None);
                 let routing = cache.try_lookup_shared(&container, true, fail, None);
                 pin_mut!(session, routing);
                 if session_first {
@@ -1440,7 +1439,7 @@ mod tests {
                 assert_eq!(retained.ranges(), previous.ranges());
                 assert_eq!(retained.change_feed_next_if_none_match, None);
                 let cached = cache
-                    .try_lookup_shared_for_session(
+                    .try_lookup_shared_strict(
                         &container,
                         false,
                         |_, _| async {
@@ -1454,7 +1453,7 @@ mod tests {
                 assert!(Arc::ptr_eq(&cached, &retained));
             }
             let recovered = cache
-                .try_lookup_shared_for_session(&container, true, test_fetch, None)
+                .try_lookup_shared_strict(&container, true, test_fetch, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1480,7 +1479,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
         let error = cache
-            .try_lookup_shared_for_session(
+            .try_lookup_shared_strict(
                 &container,
                 true,
                 move |_, continuation| {

@@ -662,15 +662,12 @@ async fn resolve_partition_key_ranges_for_key_force_refresh_reflects_split() {
 }
 
 #[tokio::test]
-async fn resolve_all_partition_key_ranges_returns_none_on_persistent_fetch_failure() {
+async fn resolve_all_partition_key_ranges_preserves_not_found_after_deletion() {
     // Resolve a real container, then delete it out from under the cached
     // reference (without recreating it, unlike the name-cache-refresh
     // scenarios in `container_recreation.rs`). Every subsequent `/pkranges`
     // request now hits a genuinely nonexistent container and fails with a
-    // plain 404 that the driver cannot recover from. This exercises the
-    // fail-open contract of `resolve_all_partition_key_ranges`: a persistent
-    // fetch failure must be reported as `Ok(None)`, never as a
-    // successful-but-empty `Vec` and never as a propagated error.
+    // plain 404 that discovery should report to the caller.
     let emulator = build_emulator(None);
     let store = emulator.store();
     store.create_database(DATABASE_NAME);
@@ -699,13 +696,13 @@ async fn resolve_all_partition_key_ranges_returns_none_on_persistent_fetch_failu
         "container must actually be deleted for the fetch to fail"
     );
 
-    let result = driver
+    let error = driver
         .resolve_all_partition_key_ranges(&container, false)
         .await
-        .expect("a fetch failure must not surface as a driver error");
+        .expect_err("discovery should preserve the service error");
 
-    assert!(
-        result.is_none(),
-        "an unresolvable container must yield Ok(None), never an empty-but-successful Vec"
+    assert_eq!(
+        error.status().status_code(),
+        azure_core::http::StatusCode::NotFound
     );
 }

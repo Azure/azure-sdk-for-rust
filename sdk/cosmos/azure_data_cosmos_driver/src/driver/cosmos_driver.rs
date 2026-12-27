@@ -2714,7 +2714,7 @@ impl CosmosDriver {
         absolute_deadline: Option<Instant>,
         force_refresh: bool,
     ) -> crate::error::Result<Option<Arc<ContainerRoutingMap>>> {
-        let lookup = self.pk_range_cache.try_lookup_shared_for_session(
+        let lookup = self.pk_range_cache.try_lookup_shared_strict(
             container,
             force_refresh,
             self.pk_range_page_fetcher(operation_options, absolute_deadline),
@@ -4955,11 +4955,13 @@ impl CosmosDriver {
     /// is `true`, the cached routing map is refreshed from the service before
     /// returning results.
     ///
-    /// Returns `Ok(None)` if no routing map is available, unless a configured deadline expires.
+    /// Returns `Ok(None)` if the service returns no usable routing map.
     ///
     /// # Errors
     ///
-    /// Returns `408/CLIENT_OPERATION_TIMEOUT` if a configured deadline expires during topology resolution.
+    /// Returns the service error if discovery fails, even when a cached map remains
+    /// available for ordinary routing. Returns `408/CLIENT_OPERATION_TIMEOUT` if a
+    /// configured deadline expires during topology resolution.
     ///
     pub async fn resolve_all_partition_key_ranges(
         &self,
@@ -4967,8 +4969,19 @@ impl CosmosDriver {
         force_refresh: bool,
     ) -> crate::error::Result<Option<Vec<crate::models::partition_key_range::PartitionKeyRange>>>
     {
+        let options = OperationOptions::default();
+        let deadline = self
+            .operation_options_view(&options)
+            .end_to_end_latency_policy()
+            .map(|policy| Instant::now() + policy.timeout());
         let routing_map = self
-            .lookup_partition_topology(container, force_refresh, OperationOptions::default())
+            .pk_range_cache
+            .try_lookup_shared_strict(
+                container,
+                force_refresh,
+                self.pk_range_page_fetcher(options, deadline),
+                deadline,
+            )
             .await?;
 
         let Some(routing_map) = routing_map else {
