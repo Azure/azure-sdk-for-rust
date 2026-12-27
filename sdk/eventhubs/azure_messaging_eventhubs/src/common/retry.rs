@@ -586,7 +586,6 @@ mod tests {
             Arc,
         },
     };
-    use tracing::info;
 
     #[recorded::test]
     async fn test_retry_success_on_first_attempt(_ctx: TestContext) -> Result<(), EventHubsError> {
@@ -668,9 +667,10 @@ mod tests {
             }
         };
 
-        let result = recover_with_backoff(
+        // Keep the elapsed-time budget independent of CI and tracing latency.
+        let clock = ManualClock::new();
+        let result = recover_with_policy(
             || async {
-                info!("Attempting operation. {}", attempts.load(Ordering::SeqCst));
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                 match attempt {
                     0 => Err(String::from("please retry")),
@@ -688,6 +688,11 @@ mod tests {
             is_retryable,
             None,
             None::<()>,
+            RecoveryPolicy {
+                delivery_wait: None,
+                log_context: RecoveryLogContext::default(),
+                clock: &*clock,
+            },
         )
         .await;
 
