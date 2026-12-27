@@ -189,7 +189,7 @@ async fn batch_sends_when_the_next_event_does_not_fit() {
     let mut h = harness(
         &["0"],
         Config {
-            max_message_size: 2500,
+            max_message_size: 1500,
             ..Default::default()
         },
     )
@@ -1335,7 +1335,7 @@ async fn only_one_send_is_in_flight_for_a_partition() {
     let mut h = harness(
         &["0"],
         Config {
-            max_message_size: 2500,
+            max_message_size: 1500,
             ..Default::default()
         },
     )
@@ -2181,7 +2181,7 @@ mod telemetry {
 
     #[tokio::test]
     async fn overflowing_a_batch_creates_one_scope_and_callback_per_batch() {
-        let observation = observation(false, 2500);
+        let observation = observation(false, 1500);
         let (reports, mut receiver) = mpsc::unbounded();
         let client = BufferedProducerClient::builder()
             .with_max_wait_time(azure_core::time::Duration::seconds(60))
