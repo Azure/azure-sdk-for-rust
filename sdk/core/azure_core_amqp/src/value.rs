@@ -6,9 +6,9 @@ use std::borrow::Borrow;
 
 #[cfg(feature = "ffi")]
 use crate::error::Result;
-#[cfg(feature = "ffi")]
-use crate::fe2o3::error::Fe2o3SerializationError;
 #[cfg(all(feature = "ffi", feature = "fe2o3_amqp"))]
+use crate::fe2o3::error::Fe2o3SerializationError;
+#[cfg(feature = "ffi")]
 use crate::{Deserializable, Serializable};
 use std::time::SystemTime;
 
