@@ -21,13 +21,7 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// # Arguments
 ///
 /// * `options` - Optional configuration for the [`Client`](::reqwest::Client).
-///   Automatic decompression is enabled if `reqwest_gzip` or `reqwest_deflate` are enabled.
-///   Client libraries can disable this without impacting other client libraries by disabling it
-///   when calling this function.
-#[cfg_attr(
-    not(any(feature = "reqwest_gzip", feature = "reqwest_deflate")),
-    allow(unused_variables)
-)]
+///   Set `automatic_decompression` to `false` to preserve encoded response bodies.
 pub fn new_reqwest_client(options: Option<super::HttpClientOptions>) -> Arc<dyn HttpClient> {
     debug!("creating an http client using `reqwest`");
     let options = options.unwrap_or_default();
@@ -38,10 +32,6 @@ pub fn new_reqwest_client(options: Option<super::HttpClientOptions>) -> Arc<dyn 
     //
     // Due to the significant performance impact when disabling connection pooling,
     // it is enabled here by default. See the `azure_core` troubleshooting guide to disable pooling.
-    #[cfg_attr(
-        not(any(feature = "reqwest_gzip", feature = "reqwest_deflate")),
-        allow(unused_mut)
-    )]
     let mut builder = ::reqwest::ClientBuilder::new()
         // TODO: Support configuration options (https://github.com/Azure/azure-sdk-for-rust/issues/4217)
         .connect_timeout(DEFAULT_CONNECTION_TIMEOUT)
@@ -51,14 +41,9 @@ pub fn new_reqwest_client(options: Option<super::HttpClientOptions>) -> Arc<dyn 
         // simplifies the client logic.
         .redirect(::reqwest::redirect::Policy::none());
 
-    #[cfg(feature = "reqwest_gzip")]
-    {
-        builder = builder.gzip(options.automatic_decompression);
-    }
-
-    #[cfg(feature = "reqwest_deflate")]
-    {
-        builder = builder.deflate(options.automatic_decompression);
+    if !options.automatic_decompression {
+        // Cargo can enable reqwest decoders through other dependencies.
+        builder = builder.no_gzip().no_deflate().no_brotli().no_zstd();
     }
 
     let client = builder.build().expect("failed to build `reqwest` client");
