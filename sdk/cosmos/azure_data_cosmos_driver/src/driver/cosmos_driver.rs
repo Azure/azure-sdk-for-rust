@@ -8558,7 +8558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lazy_topology_honors_account_ppcb_enablement_and_incident_override() {
+    async fn lazy_topology_honors_disabled_breaker_and_incident_override() {
         for override_enabled in [None, Some(false), Some(true)] {
             let runtime = CosmosDriverRuntimeBuilder::new().build().await.unwrap();
             let mut failover = PartitionFailoverOptions::builder()
@@ -8570,7 +8570,7 @@ mod tests {
             let driver = CosmosDriver::new(
                 runtime,
                 DriverOptions::builder(test_account())
-                    .with_partition_failover_options(failover.build().unwrap())
+                    .with_partition_failover_options(failover.build_from_env(&|_| None).unwrap())
                     .build(),
             )
             .unwrap();
@@ -8595,7 +8595,7 @@ mod tests {
                 driver
                     .uses_cache_only_topology(&read, &OperationOptions::default())
                     .await,
-                override_enabled == Some(false)
+                !override_enabled.unwrap_or(false)
             );
         }
     }

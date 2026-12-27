@@ -113,26 +113,22 @@ impl PartitionFailoverOptions {
     /// Returns whether the per-partition circuit breaker (PPCB) is enabled
     /// via driver options.
     ///
-    /// The effective in-driver value is `enabled_via_options ||
-    /// account_property_enable_per_partition_failover_behavior`, so PPCB still
-    /// turns on when the account property is set even if this flag is `false`
-    /// — unless the internal incident kill switch
-    /// (`AZURE_COSMOS_PPCB_ENABLED_OVERRIDE`) is set, which wins over both.
+    /// The `AZURE_COSMOS_PPCB_ENABLED_OVERRIDE` environment variable takes
+    /// precedence over this option. The account's automatic failover setting
+    /// doesn't affect the circuit breaker.
     pub fn circuit_breaker_enabled(&self) -> bool {
         self.circuit_breaker_enabled
+    }
+
+    pub(crate) fn effective_circuit_breaker_enabled(&self) -> bool {
+        self.circuit_breaker_enabled_override()
+            .unwrap_or_else(|| self.circuit_breaker_enabled())
     }
 
     /// Returns the per-partition circuit breaker (PPCB) incident kill switch,
     /// if set via the `AZURE_COSMOS_PPCB_ENABLED_OVERRIDE` environment variable.
     ///
-    /// When `Some(_)`, this value is **authoritative**: it overrides every
-    /// other source of PPCB enablement — the base
-    /// [`circuit_breaker_enabled`](Self::circuit_breaker_enabled) option **and**
-    /// the account property `enable_per_partition_failover_behavior`. It exists
-    /// as a process-wide operational safety valve so an operator can force PPCB
-    /// on or off fleet-wide during a livesite incident without a code change or
-    /// redeploy. `None` (the default) defers to the normal
-    /// `option || account property` resolution.
+    /// When set, overrides [`Self::circuit_breaker_enabled`] for this process.
     ///
     /// Read once when the driver runtime is built, not per request; flipping it
     /// mid-incident requires a process restart.
@@ -195,10 +191,8 @@ impl PartitionFailoverOptions {
 ///   `Eager`, which is strongly recommended.
 /// - `AZURE_COSMOS_PPCB_ENABLED`: Enables PPCB via driver options (default:
 ///   `true`).
-/// - `AZURE_COSMOS_PPCB_ENABLED_OVERRIDE`: Incident kill switch that wins over
-///   **every** other source of PPCB enablement — the base option **and** the
-///   account property `enable_per_partition_failover_behavior`. Inert unless
-///   set; intended for fleet-wide livesite incident response without a code
+/// - `AZURE_COSMOS_PPCB_ENABLED_OVERRIDE`: Overrides the circuit breaker
+///   option for fleet-wide incident response without a code
 ///   change. Boolean values are parsed leniently (`true`/`false`, `1`/`0`,
 ///   `yes`/`no`, `on`/`off`, case-insensitive).
 /// - `AZURE_COSMOS_PPCB_READ_FAILURE_THRESHOLD`: Read failure count before
@@ -264,9 +258,8 @@ impl PartitionFailoverOptionsBuilder {
     /// Enables or disables the per-partition circuit breaker (PPCB) via
     /// driver options. Defaults to `true`.
     ///
-    /// PPCB still turns on when the account property
-    /// `enable_per_partition_failover_behavior` is set on the server, even
-    /// if this value is `false`.
+    /// The `AZURE_COSMOS_PPCB_ENABLED_OVERRIDE` environment variable takes
+    /// precedence over this option.
     pub fn with_circuit_breaker_enabled(mut self, value: bool) -> Self {
         self.circuit_breaker_enabled = Some(value);
         self
@@ -391,8 +384,7 @@ impl PartitionFailoverOptionsBuilder {
 
         // Incident kill switch — lenient bool, builder wins over env, and an
         // unrecognized env value is ignored (treated as unset) so a typo can't
-        // silently flip the switch the wrong way. Authoritative over both the
-        // base option and the account property; applied in `LocationStateStore`.
+        // silently flip the switch the wrong way.
         let circuit_breaker_enabled_override = parse_optional_bool_from_env(
             self.circuit_breaker_enabled_override,
             "AZURE_COSMOS_PPCB_ENABLED_OVERRIDE",
