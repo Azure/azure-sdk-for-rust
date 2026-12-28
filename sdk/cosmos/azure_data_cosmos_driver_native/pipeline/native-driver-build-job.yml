@@ -110,6 +110,12 @@ jobs:
         env:
           GOTOOLCHAIN: local
 
+      - pwsh: >
+          $(pipelineDir)/New-NativeDriverSbom.ps1
+          -TargetId $(TargetId)
+          -ArtifactRoot $(Build.ArtifactStagingDirectory)/native
+        displayName: Component SBOM $(TargetId)
+
       - template: /eng/common/pipelines/templates/steps/publish-1es-artifact.yml
         parameters:
           ArtifactName: native-$(TargetId)

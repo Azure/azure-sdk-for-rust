@@ -104,6 +104,7 @@ extends:
                   $(pipelineDir)/New-GoModules.ps1
                   -ArtifactRoot $(Pipeline.Workspace)/native
                   -OutputRoot   $(Build.ArtifactStagingDirectory)/azure-cosmos-driver
+                  -IncludeTargetSbom:$${{ and(ne(variables['System.TeamProject'], 'public'), ne(variables['Build.Reason'], 'PullRequest')) }}
                 displayName: Emit Go modules with root archives
               - pwsh: |
                   $root = "$(Build.ArtifactStagingDirectory)/azure-cosmos-driver"

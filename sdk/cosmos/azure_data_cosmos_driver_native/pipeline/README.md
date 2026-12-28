@@ -80,11 +80,13 @@ libraries for .NET, Java, and Python remain outside the release matrix.
 | `New-NativeJobMatrix.ps1` | Converts the canonical target list into the standard Azure Pipelines matrix-generator format. |
 | `Build-NativeMatrix.ps1` | Verifies Microsoft Rust, builds each static library, and writes schema 4 release metadata. |
 | `Test-NativeLink.ps1` | Cross-links a minimal Go/cgo program against each target archive before publication. |
+| `New-NativeDriverSbom.ps1` | Writes an SPDX 2.3 inventory of Cargo runtime candidates and identified Rust toolchain components, cross-checked against the target archive. |
 | `Test-NativeRelease.ps1` | Validates version agreement, the annotated source tag, and pre-1.0 patch FFI compatibility. |
 | `New-GoModules.ps1` | Creates the `Azure/azure-cosmos-driver` directory layout, Go module files, cgo linker files, headers, and static libraries. |
 | `Test-GoModuleConsumer.ps1` | Builds direct and vendored Go consumers that call `cosmos_version()` from a generated host module. |
 | `Prepare-GoDriverPullRequest.ps1` | Verifies the artifact, synchronizes the downstream generated roots, validates the Go modules, and stages the changes. |
 | `tests/New-GoModules.Tests.ps1` | Verifies that Go module generation rejects mixed, mislabeled, or modified target artifacts. |
+| `tests/New-NativeDriverSbom.Tests.ps1` | Verifies component SBOM contents and rejection of archives that disagree with the Cargo graph or build metadata. |
 | `tests/Prepare-GoDriverPullRequest.Tests.ps1` | Verifies that downstream synchronization removes retired generated files without modifying hand-maintained files. |
 | `tests/Test-GoModuleConsumer.Tests.ps1` | Verifies direct and vendored consumer command flow and symbol-call source generation. |
 | `tests/Test-NativeLink.Tests.ps1` | Verifies target metadata checks and Go link-smoke command wiring. |
@@ -142,7 +144,7 @@ manager, pinned Microsoft Rust channel, exact RustInstaller package, manager and
 Cargo versions, invoked and installer compiler paths, selected sysroot,
 complete `rustc -Vv` output and compiler commit, target triple, and linker
 command, resolved path, and version output. `New-GoModules.ps1` rejects missing
-or mixed toolchain identities before writing schema 2 `provenance.json`. The
+or mixed toolchain identities before writing `provenance.json`. The
 link smoke test remains toolchain-neutral so third-party builds can validate
 compatible artifacts; the Microsoft Rust policy applies only at the governed
 production build and publication boundaries.
@@ -171,6 +173,20 @@ validation for each module definition and the Linux AMD64 module, and opens a
 draft pull request. The target repository's branch rules require review and
 code-owner approval before merge.
 
+Internal non-PR builds use `New-GoModules.ps1 -IncludeTargetSbom`. This
+requires all three documents per target. The two 1ES manifests are copied
+unchanged so their hashes match the combined SBOM's external references.
+`New-NativeDriverSbom.ps1` generates the third document before target
+publication from the locked normal Cargo dependency graph (excluding proc
+macros) and archive evidence. Missing license declarations fail generation.
+`licenseConcluded` remains `NOASSERTION`: neither license clearance nor exact
+linker retention can be inferred from the graph.
+
+`-NoticeRoot` optionally supplies `<module_path>/NOTICE.txt` for every selected
+module. It is not enabled by the pipeline. Either switch selects provenance
+schema 3, which binds each evidence file by SHA-256. With neither switch the
+exporter retains schema 2.
+
 Each generated module has a flat native layout:
 
 ```text
@@ -178,6 +194,10 @@ Each generated module has a flat native layout:
 ├── go.mod
 ├── link_<goos>_<goarch>.go
 ├── azurecosmosdriver.h
+├── sbom.spdx.json                 (with -IncludeTargetSbom, 1ES SPDX 2.2)
+├── sbom.spdx3.json                (with -IncludeTargetSbom, 1ES SPDX 3.0)
+├── libazurecosmosdriver.spdx.json (with -IncludeTargetSbom, component SPDX 2.3)
+├── NOTICE.txt                     (with -NoticeRoot)
 └── libazurecosmosdriver.a
 ```
 

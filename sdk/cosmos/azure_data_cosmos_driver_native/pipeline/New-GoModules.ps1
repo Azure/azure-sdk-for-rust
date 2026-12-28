@@ -18,6 +18,10 @@
         <module_path>/link_<goos>_<goarch>.go
         <module_path>/libazurecosmosdriver.a
         <module_path>/azurecosmosdriver.h
+        <module_path>/NOTICE.txt              (only with -NoticeRoot)
+        <module_path>/sbom.spdx.json          (only with -IncludeTargetSbom)
+        <module_path>/sbom.spdx3.json         (only with -IncludeTargetSbom)
+        <module_path>/libazurecosmosdriver.spdx.json (only with -IncludeTargetSbom)
 
     The captured `native-static-libs` from each metadata file and any
     target-specific static runtime flags from build-matrix.json are spliced into
@@ -42,6 +46,21 @@
 .PARAMETER SkipNativeCopy
     Skip copying the static archive (e.g. when it is fetched separately in CI).
     The header and per-target metadata remain required.
+
+.PARAMETER NoticeRoot
+    Directory containing <module_path>/NOTICE.txt for every selected target,
+    produced by the third-party notice generator. When set, each module gets
+    its NOTICE.txt and provenance.json moves to schema 3, binding every notice
+    by SHA256. Run this before 1ES SBOM generation so the signature covers
+    the notices.
+
+.PARAMETER IncludeTargetSbom
+    Copy each target's 1ES SBOMs, <ArtifactRoot>/<target-id>/_manifest/
+    spdx_2.2/manifest.spdx.json and spdx_3.0/manifest.spdx.json, into its
+    module as sbom.spdx.json and sbom.spdx3.json, alongside the SPDX 2.3
+    libazurecosmosdriver.spdx.json from New-NativeDriverSbom.ps1. Bind all
+    three in schema 3 provenance. The original 1ES bytes are needed to
+    resolve the combined SBOM's external document references.
 #>
 [CmdletBinding()]
 param(
@@ -50,7 +69,9 @@ param(
     [string[]] $TargetId,
     [switch]   $SkipNativeCopy,
     [string]   $MatrixPath = (Join-Path $PSScriptRoot 'build-matrix.json'),
-    [string]   $ToolchainConfigPath
+    [string]   $ToolchainConfigPath,
+    [string]   $NoticeRoot,
+    [switch]   $IncludeTargetSbom
 )
 
 Set-StrictMode -Version 3.0
@@ -458,6 +479,12 @@ foreach ($row in $rows) {
     }
 }
 
+$targetSboms = @(
+    @{ Source = '_manifest/spdx_2.2/manifest.spdx.json'; File = 'sbom.spdx.json'; Field = 'sbom_sha256' }
+    @{ Source = '_manifest/spdx_3.0/manifest.spdx.json'; File = 'sbom.spdx3.json'; Field = 'sbom_spdx3_sha256' }
+    @{ Source = 'libazurecosmosdriver.spdx.json'; File = 'libazurecosmosdriver.spdx.json'; Field = 'component_sbom_sha256' }
+)
+
 New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
 
 $writtenGoMods = @{}
@@ -498,6 +525,24 @@ go $($matrix.go_version)
 
     if (-not $SkipNativeCopy) {
         Copy-Item $aSrc $moduleDir -Force
+    }
+
+    if ($NoticeRoot) {
+        $noticeSource = Join-Path $NoticeRoot ($row.module_path -replace '/', [IO.Path]::DirectorySeparatorChar) 'NOTICE.txt'
+        if (-not (Test-Path $noticeSource -PathType Leaf)) {
+            throw "[$($row.id)] missing generated notice: $noticeSource"
+        }
+        Copy-Item $noticeSource $moduleDir -Force
+    }
+
+    if ($IncludeTargetSbom) {
+        foreach ($sbom in $targetSboms) {
+            $sbomSource = Join-Path $ArtifactRoot $row.id $sbom.Source
+            if (-not (Test-Path $sbomSource -PathType Leaf)) {
+                throw "[$($row.id)] missing target SBOM: $sbomSource"
+            }
+            Copy-Item $sbomSource (Join-Path $moduleDir $sbom.File) -Force
+        }
     }
 
     # Build constraint + cgo link file.
@@ -548,19 +593,29 @@ import "C"
 # the verification loop above, so it is the single agreed release identity.
 $provenanceTargets = foreach ($row in $rows) {
     $targetMetadata = $verifiedArtifacts[$row.id].Metadata
-    [ordered]@{
+    $provenanceTarget = [ordered]@{
         id                    = [string]$row.id
         triple                = [string]$row.triple
         module_path           = [string]$row.module_path
         static_library_path   = "$($row.module_path)/$($matrix.static_lib_filename)"
         static_library_sha256 = ([string]$targetMetadata.static_library.sha256).ToLowerInvariant()
         header_sha256         = ([string]$targetMetadata.header.sha256).ToLowerInvariant()
-        toolchain              = $verifiedArtifacts[$row.id].Toolchain
     }
+    $moduleOutput = Join-Path $OutputRoot ($row.module_path -replace '/', [IO.Path]::DirectorySeparatorChar)
+    if ($NoticeRoot) {
+        $provenanceTarget['notice_sha256'] = (Get-FileHash (Join-Path $moduleOutput 'NOTICE.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    if ($IncludeTargetSbom) {
+        foreach ($sbom in $targetSboms) {
+            $provenanceTarget[$sbom.Field] = (Get-FileHash (Join-Path $moduleOutput $sbom.File) -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
+    $provenanceTarget['toolchain'] = $verifiedArtifacts[$row.id].Toolchain
+    $provenanceTarget
 }
 
 $provenance = [ordered]@{
-    schema_version           = 2
+    schema_version           = if ($NoticeRoot -or $IncludeTargetSbom) { 3 } else { 2 }
     source_commit            = $releaseIdentity['source_commit']
     native_interface_crate   = [string]$matrix.native_interface_crate
     native_interface_version = $releaseIdentity['native_interface_version']

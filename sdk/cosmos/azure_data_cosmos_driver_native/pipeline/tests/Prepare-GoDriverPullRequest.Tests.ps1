@@ -126,6 +126,51 @@ import "C"
                 -Path (Join-Path $Root 'provenance.json') `
                 -Content ($provenance | ConvertTo-Json -Depth 6)
         }
+
+        function Add-TestModuleEvidence {
+            param(
+                [Parameter(Mandatory = $true)]
+                [string]$Root,
+
+                [Parameter(Mandatory = $true)]
+                [string]$File,
+
+                [Parameter(Mandatory = $true)]
+                [string]$Field
+            )
+
+            $provenancePath = Join-Path $Root 'provenance.json'
+            $provenance = Get-Content $provenancePath -Raw | ConvertFrom-Json
+            $provenance.schema_version = 3
+            foreach ($target in @($provenance.targets)) {
+                $evidencePath = Join-Path $Root $target.module_path $File
+                Write-TestFile -Path $evidencePath -Content "$File for $($target.id)`n"
+                $target | Add-Member -NotePropertyName $Field -NotePropertyValue (
+                    (Get-FileHash $evidencePath -Algorithm SHA256).Hash.ToLowerInvariant()
+                )
+            }
+            Write-TestFile -Path $provenancePath -Content ($provenance | ConvertTo-Json -Depth 6)
+        }
+
+        function Add-TestNotices {
+            param(
+                [Parameter(Mandatory = $true)]
+                [string]$Root
+            )
+
+            Add-TestModuleEvidence -Root $Root -File 'NOTICE.txt' -Field 'notice_sha256'
+        }
+
+        function Add-TestSboms {
+            param(
+                [Parameter(Mandatory = $true)]
+                [string]$Root
+            )
+
+            Add-TestModuleEvidence -Root $Root -File 'sbom.spdx.json' -Field 'sbom_sha256'
+            Add-TestModuleEvidence -Root $Root -File 'sbom.spdx3.json' -Field 'sbom_spdx3_sha256'
+            Add-TestModuleEvidence -Root $Root -File 'libazurecosmosdriver.spdx.json' -Field 'component_sbom_sha256'
+        }
     }
 
     BeforeEach {
@@ -217,6 +262,109 @@ import "C"
                 -CheckoutRoot $CheckoutRoot `
                 -MatrixPath $MatrixPath
         } | Should -Throw '*invalid static_library_path*'
+    }
+
+    It 'stages per-module notices bound by schema 3 provenance' {
+        Add-TestNotices -Root $GeneratedRoot
+
+        & $ScriptPath `
+            -GeneratedRoot $GeneratedRoot `
+            -CheckoutRoot $CheckoutRoot `
+            -MatrixPath $MatrixPath
+
+        $stagedChanges = @(& git -C $CheckoutRoot diff --cached --name-status)
+        foreach ($modulePath in @($Matrix.targets.module_path | Sort-Object -Unique)) {
+            $stagedChanges | Should -Contain "A`t$modulePath/NOTICE.txt"
+        }
+    }
+
+    It 'rejects a notice whose bytes differ from provenance' {
+        Add-TestNotices -Root $GeneratedRoot
+        Write-TestFile -Path (Join-Path $GeneratedRoot 'linux/amd64/NOTICE.txt') -Content "edited`n"
+
+        {
+            & $ScriptPath `
+                -GeneratedRoot $GeneratedRoot `
+                -CheckoutRoot $CheckoutRoot `
+                -MatrixPath $MatrixPath
+        } | Should -Throw '*invalid notice_sha256*'
+    }
+
+    It 'rejects a notice that schema 2 provenance does not bind' {
+        Write-TestFile -Path (Join-Path $GeneratedRoot 'linux/amd64/NOTICE.txt') -Content "notices`n"
+
+        {
+            & $ScriptPath `
+                -GeneratedRoot $GeneratedRoot `
+                -CheckoutRoot $CheckoutRoot `
+                -MatrixPath $MatrixPath
+        } | Should -Throw '*unexpected*linux/amd64/NOTICE.txt*'
+    }
+
+    It 'stages per-module SBOMs bound by schema 3 provenance alongside notices' {
+        Add-TestNotices -Root $GeneratedRoot
+        Add-TestSboms -Root $GeneratedRoot
+
+        & $ScriptPath `
+            -GeneratedRoot $GeneratedRoot `
+            -CheckoutRoot $CheckoutRoot `
+            -MatrixPath $MatrixPath
+
+        $stagedChanges = @(& git -C $CheckoutRoot diff --cached --name-status)
+        foreach ($modulePath in @($Matrix.targets.module_path | Sort-Object -Unique)) {
+            foreach ($file in 'NOTICE.txt', 'sbom.spdx.json', 'sbom.spdx3.json', 'libazurecosmosdriver.spdx.json') {
+                $stagedChanges | Should -Contain "A`t$modulePath/$file"
+            }
+        }
+    }
+
+    It 'stages per-module SBOMs without notices' {
+        Add-TestSboms -Root $GeneratedRoot
+
+        & $ScriptPath `
+            -GeneratedRoot $GeneratedRoot `
+            -CheckoutRoot $CheckoutRoot `
+            -MatrixPath $MatrixPath
+
+        $stagedChanges = @(& git -C $CheckoutRoot diff --cached --name-status)
+        $stagedChanges | Should -Contain "A`tlinux/amd64/sbom.spdx3.json"
+        $stagedChanges | Should -Contain "A`tlinux/amd64/libazurecosmosdriver.spdx.json"
+        $stagedChanges | Where-Object { $_ -match 'NOTICE\.txt$' } | Should -BeNullOrEmpty
+    }
+
+    It 'rejects an incomplete SBOM bundle even when all its files match provenance' {
+        Add-TestModuleEvidence -Root $GeneratedRoot -File 'sbom.spdx.json' -Field 'sbom_sha256'
+        Add-TestModuleEvidence -Root $GeneratedRoot -File 'sbom.spdx3.json' -Field 'sbom_spdx3_sha256'
+
+        {
+            & $ScriptPath -GeneratedRoot $GeneratedRoot -CheckoutRoot $CheckoutRoot -MatrixPath $MatrixPath
+        } | Should -Throw '*must bind all three SBOMs*'
+    }
+
+    It 'rejects <File> whose bytes differ from provenance' -ForEach @(
+        @{ File = 'sbom.spdx3.json'; Field = 'sbom_spdx3_sha256' }
+        @{ File = 'libazurecosmosdriver.spdx.json'; Field = 'component_sbom_sha256' }
+    ) {
+        Add-TestSboms -Root $GeneratedRoot
+        Write-TestFile -Path (Join-Path $GeneratedRoot 'darwin/arm64' $File) -Content "edited`n"
+
+        {
+            & $ScriptPath `
+                -GeneratedRoot $GeneratedRoot `
+                -CheckoutRoot $CheckoutRoot `
+                -MatrixPath $MatrixPath
+        } | Should -Throw "*invalid $Field*"
+    }
+
+    It 'rejects an SBOM that schema 2 provenance does not bind' {
+        Write-TestFile -Path (Join-Path $GeneratedRoot 'linux/amd64/sbom.spdx.json') -Content "{}`n"
+
+        {
+            & $ScriptPath `
+                -GeneratedRoot $GeneratedRoot `
+                -CheckoutRoot $CheckoutRoot `
+                -MatrixPath $MatrixPath
+        } | Should -Throw '*unexpected*linux/amd64/sbom.spdx.json*'
     }
 
     It 'rejects unexpected files outside the managed roots' {
