@@ -1213,6 +1213,7 @@ pub mod processor {
     impl PartitionClient {
         pub async fn close(self) -> Result<()>;
         pub fn get_partition_id(&self) -> &str;
+        pub async fn get_partition_properties(&self) -> Result<EventHubPartitionProperties>;
         pub fn stream_events(&self) -> impl Stream<Item = Result<ReceivedEventData>> + '_;
         pub async fn update_checkpoint(&self, event_data: &ReceivedEventData) -> Result<()>;
     }

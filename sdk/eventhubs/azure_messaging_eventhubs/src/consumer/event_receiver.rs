@@ -2,7 +2,10 @@
 // Licensed under the MIT license.
 
 use crate::{
-    common::recoverable::{ReceiverCell, RecoverableConnection},
+    common::{
+        recoverable::{ReceiverCell, RecoverableConnection},
+        ManagementInstance,
+    },
     consumer::{StartLocation, StartPosition},
     error::{find_link_stolen, ErrorKind, EventHubsError, Result},
     models::ReceivedEventData,
@@ -190,6 +193,10 @@ impl EventReceiver {
     /// Returns the partition ID of the receiver.
     pub fn partition_id(&self) -> &str {
         &self.partition_id
+    }
+
+    pub(crate) fn management_instance(&self) -> Arc<ManagementInstance> {
+        ManagementInstance::new(self.connection.clone())
     }
 
     /// Receives events from the Event Hub partition.

@@ -225,10 +225,9 @@ async fn get_all_partition_clients(ctx: TestContext) -> Result<()> {
     info!("Received {} partition clients", partition_clients.len());
 
     for client in partition_clients.iter() {
-        info!(
-            "Received partition client for partition {}",
-            client.get_partition_id()
-        );
+        let properties = client.get_partition_properties().await?;
+        assert_eq!(properties.id, client.get_partition_id());
+        assert_eq!(properties.eventhub, eh_properties.name);
     }
 
     {

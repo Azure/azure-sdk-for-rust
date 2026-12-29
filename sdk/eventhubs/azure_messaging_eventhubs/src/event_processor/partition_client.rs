@@ -4,7 +4,7 @@
 use super::processor::ProcessorConsumersMap;
 use crate::{
     error::{ErrorKind, Result},
-    models::{Checkpoint, ConsumerClientDetails, ReceivedEventData},
+    models::{Checkpoint, ConsumerClientDetails, EventHubPartitionProperties, ReceivedEventData},
     processor::CheckpointStore,
     EventHubsError, EventReceiver,
 };
@@ -22,13 +22,13 @@ use tracing::{debug, trace, warn};
 
 /// Represents a client for interacting with a specific partition in Event Hubs.
 ///
-/// The `PartitionClient` provides methods for receiving events, updating checkpoints,
-/// and managing the lifecycle of the client for a specific partition.
+/// Use this client to receive events, read partition properties, and update checkpoints.
 ///
 /// When the partition is reassigned, the processor shuts down, or the broker
 /// disconnects the receiver via epoch, [`stream_events()`](Self::stream_events)
 /// yields [`ErrorKind::ConsumerDisconnected`]. Once the processor closes this
-/// client, [`update_checkpoint()`](Self::update_checkpoint) also returns that error.
+/// client, [`get_partition_properties()`](Self::get_partition_properties) and
+/// [`update_checkpoint()`](Self::update_checkpoint) also return that error.
 /// Reacquire a client via
 /// [`EventProcessor::next_partition_client()`](crate::EventProcessor::next_partition_client).
 pub struct PartitionClient {
@@ -69,6 +69,47 @@ impl PartitionClient {
     /// A reference to the partition ID as a String slice.
     pub fn get_partition_id(&self) -> &str {
         &self.partition_id
+    }
+
+    /// Returns the current properties of this partition, including the sequence
+    /// number and offset of the last enqueued event.
+    ///
+    /// You can read properties before calling [`stream_events()`](Self::stream_events).
+    /// This operation doesn't receive events or advance the checkpoint.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::ConsumerDisconnected`] if the processor has already
+    /// closed this client. Returns an error if the management request fails or
+    /// the service returns an invalid response.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use azure_messaging_eventhubs::{EventProcessor, Result};
+    /// # async fn example(processor: &EventProcessor) -> Result<()> {
+    /// let client = processor.next_partition_client().await?;
+    /// let properties = client.get_partition_properties().await?;
+    /// assert_eq!(properties.id, client.get_partition_id());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_partition_properties(&self) -> Result<EventHubPartitionProperties> {
+        if self.is_closed() {
+            return Err(ErrorKind::ConsumerDisconnected(None).into());
+        }
+
+        let receiver = self.event_receiver.get().ok_or_else(|| {
+            EventHubsError::with_message(format!(
+                "Event receiver is not set for partition {}.",
+                self.partition_id
+            ))
+        })?;
+        receiver
+            .management_instance()
+            .get_eventhub_partition_properties(
+                &self.client_details.eventhub_name,
+                &self.partition_id,
+            )
+            .await
     }
 
     /// Stops delivery immediately and returns best-effort receiver cleanup.
@@ -263,11 +304,16 @@ mod tests {
     };
     use crate::{
         error::ErrorKind, event_processor::Ownership,
-        in_memory_checkpoint_store::InMemoryCheckpointStore,
+        in_memory_checkpoint_store::InMemoryCheckpointStore, ConsumerClient,
     };
     // Every AMQP name this module needs is declared here, not inherited from
     // the parent module, so the tests survive a change to the parent imports.
-    use azure_core_amqp::{message::AmqpAnnotations, AmqpMessage, AmqpSymbol, AmqpValue};
+    use azure_core::http::StatusCode;
+    use azure_core_amqp::{
+        error::AmqpErrorKind, message::AmqpAnnotations, AmqpError, AmqpMessage, AmqpSymbol,
+        AmqpValue,
+    };
+    use azure_core_test::credentials::MockCredential;
     use futures::poll;
     use std::sync::{Arc, Weak};
     use tokio::sync::Notify;
@@ -391,6 +437,53 @@ mod tests {
             }
             self.inner.update_checkpoint(checkpoint).await
         }
+    }
+
+    async fn client_with_receiver(partition_id: &str) -> (PartitionClient, ConsumerClient) {
+        let consumer = ConsumerClient::new_unconnected(
+            TEST_NAMESPACE,
+            TEST_EVENT_HUB,
+            Arc::new(MockCredential),
+        )
+        .unwrap();
+        let (client, _) = client_with_store(partition_id);
+        let receiver = consumer
+            .open_receiver_on_partition(partition_id.to_string(), None)
+            .await
+            .unwrap();
+        client.set_event_receiver(receiver).unwrap();
+        (client, consumer)
+    }
+
+    #[tokio::test]
+    async fn get_partition_properties_uses_the_consumer_connection_before_streaming() {
+        let (client, consumer) = client_with_receiver("3").await;
+        consumer
+            .force_error(AmqpError::new_management_error(StatusCode::NotFound, None))
+            .unwrap();
+
+        let error = client.get_partition_properties().await.unwrap_err();
+        assert!(matches!(
+            error.kind,
+            ErrorKind::AmqpError(e)
+                if matches!(e.kind(), AmqpErrorKind::ManagementStatusCode(StatusCode::NotFound, _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_partition_properties_rejects_a_closed_client() {
+        let (client, consumer) = client_with_receiver("3").await;
+        consumer
+            .force_error(AmqpError::with_message("offline"))
+            .unwrap();
+        let closing = client.request_close_receiver();
+        let error = client.get_partition_properties().await.unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::ConsumerDisconnected(None)));
+        assert!(consumer
+            .recoverable_connection()
+            .get_forced_error()
+            .is_err());
+        closing.await;
     }
 
     #[tokio::test]
