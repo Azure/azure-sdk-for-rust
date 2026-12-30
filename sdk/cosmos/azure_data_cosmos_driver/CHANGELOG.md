@@ -10,7 +10,7 @@
 
 ### Bugs Fixed
 
-- Prevent duplicate query results when a hierarchical partition key query plan contains point ranges already covered by a prefix range.
+- Prevent duplicate query results when a hierarchical partition key query plan contains point ranges already covered by a prefix range. ([#5850](https://github.com/Azure/azure-sdk-for-rust/pull/5850))
 
 ### Other Changes
 
