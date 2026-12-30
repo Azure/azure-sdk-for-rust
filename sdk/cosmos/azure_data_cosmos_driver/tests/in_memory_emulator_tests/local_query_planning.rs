@@ -12,7 +12,10 @@ use azure_data_cosmos_driver::{
         ConsistencyLevel, ContainerConfig, InMemoryEmulatorHttpClient, VirtualAccountConfig,
         VirtualRegion,
     },
-    models::{AccountReference, CosmosOperation, FeedRange, PartitionKeyDefinition, ResponseBody},
+    models::{
+        AccountReference, CosmosOperation, FeedRange, ItemReference, PartitionKey,
+        PartitionKeyDefinition, ResponseBody,
+    },
     options::{DriverOptions, OperationOptions, PlanOptions, QueryPlanMode},
 };
 
@@ -457,18 +460,163 @@ async fn vector_queries_plan_natively_or_fall_back_once() {
     }
 }
 
+#[tokio::test]
+async fn hpk_point_and_same_tenant_prefix_are_read_once_per_planner() {
+    let (emulator, recorder, driver) = setup().await;
+    let definition: PartitionKeyDefinition = ("/tenant", "/id").into();
+    emulator
+        .store()
+        .create_container("testdb", "hpk", definition.clone());
+    let container = driver
+        .resolve_container("testdb", "hpk", OperationOptions::default())
+        .await
+        .unwrap();
+    for (tenant, id) in [
+        ("t1", "exact"),
+        ("t1", "prefix"),
+        ("t1", "miss"),
+        ("t2", "prefix"),
+    ] {
+        driver
+            .execute_singleton_operation(
+                CosmosOperation::create_item(ItemReference::from_name(
+                    &container,
+                    PartitionKey::from((tenant, id)),
+                    id,
+                ))
+                .with_body(
+                    serde_json::to_vec(&serde_json::json!({"tenant": tenant, "id": id})).unwrap(),
+                ),
+                OperationOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Distribute the tenant constraint over OR so the Rust planner extracts
+    // both the full key and its prefix, not just the common tenant constraint.
+    let prefix = FeedRange::for_partition("t1".into(), &definition);
+    let point = FeedRange::for_partition(("t1", "exact").into(), &definition);
+    for predicate in [
+        "c.id > 'n'",
+        "c.id >= 'n' AND c.id <= 'z'",
+        "STARTSWITH(c.id, 'pre')",
+        "c.id LIKE 'pre%'",
+        "CONTAINS(c.id, 'ref')",
+        "ENDSWITH(c.id, 'fix')",
+        "LOWER(c.id) = 'prefix'",
+        "UPPER(c.id) = 'PREFIX'",
+        "LEFT(c.id, 2) = 'pr'",
+        "SUBSTRING(c.id, 0, 2) = 'pr'",
+    ] {
+        let sql = format!(
+            "SELECT VALUE c.id FROM c WHERE (c.tenant = 't1' AND c.id = 'exact') \
+             OR (c.tenant = 't1' AND {predicate})"
+        );
+        let body = serde_json::to_vec(&serde_json::json!({"query": sql})).unwrap();
+        #[cfg(feature = "__internal_testing")]
+        {
+            let local =
+                azure_data_cosmos_driver::query::__test_only_generate_production_query_plan(
+                    &body,
+                    &definition,
+                )
+                .unwrap();
+            let ranges = local["queryRanges"].as_array().unwrap();
+            assert!(
+                ranges.iter().any(|range| {
+                    range["min"] == prefix.min_inclusive().to_hex()
+                        && range["max"] == prefix.max_exclusive().to_hex()
+                }),
+                "{sql}: {ranges:?}"
+            );
+        }
+        let request =
+            CosmosOperation::query_plan(container.clone(), Cow::Borrowed("NonValueAggregate"))
+                .with_body(body);
+        let raw: serde_json::Value = driver
+            .execute_operation(request, OperationOptions::default())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_body()
+            .into_single()
+            .unwrap();
+        let ranges = raw["queryRanges"].as_array().unwrap();
+        assert_eq!(ranges.len(), 2, "{sql}: {ranges:?}");
+        for expected in [&prefix, &point] {
+            assert!(
+                ranges
+                    .iter()
+                    .any(|r| r["min"] == expected.min_inclusive().to_hex()
+                        && r["max"] == expected.max_exclusive().to_hex()),
+                "{sql}: {ranges:?}"
+            );
+        }
+
+        for mode in [QueryPlanMode::LocalPreferred, QueryPlanMode::GatewayOnly] {
+            recorder.clear();
+            let mut rows = run_query_with_options(
+                &driver,
+                &container,
+                &sql,
+                &PlanOptions::default()
+                    .with_query_plan_mode(mode)
+                    .with_max_fan_out(1),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?}: {sql}: {error}"));
+            assert_eq!(
+                recorder.query_plan_count(),
+                usize::from(mode == QueryPlanMode::GatewayOnly),
+                "{mode:?}: {sql}"
+            );
+            assert_eq!(recorder.document_query_count(), 1, "{mode:?}: {sql}");
+            rows.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            assert_eq!(rows, ["exact", "prefix"], "{mode:?}: {sql}");
+        }
+    }
+
+    // A subquery FROM is ineligible for the Rust planner. With native planning
+    // disabled, LocalPreferred must use the gateway's overlapping inner ranges.
+    let count = "SELECT VALUE COUNT(1) FROM (SELECT DISTINCT VALUE c.id FROM c \
+                 WHERE (c.tenant = 't1' AND c.id = 'exact') OR \
+                 (c.tenant = 't1' AND STARTSWITH(c.id, 'pre'))) AS t";
+    recorder.clear();
+    let rows = run_query_with_options(
+        &driver,
+        &container,
+        count,
+        &PlanOptions::default().with_max_fan_out(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorder.query_plan_count(), expected_gateway_plans(true));
+    assert_eq!(recorder.document_query_count(), 1);
+    assert_eq!(rows, [serde_json::json!(2)]);
+}
+
 /// Plans and drains `text`, returning every row or the first error.
 async fn run_query(
     driver: &CosmosDriver,
     container: &azure_data_cosmos_driver::models::ContainerReference,
     text: &str,
 ) -> azure_data_cosmos_driver::error::Result<Vec<serde_json::Value>> {
+    run_query_with_options(driver, container, text, &PlanOptions::default()).await
+}
+
+async fn run_query_with_options(
+    driver: &CosmosDriver,
+    container: &azure_data_cosmos_driver::models::ContainerReference,
+    text: &str,
+    options: &PlanOptions,
+) -> azure_data_cosmos_driver::error::Result<Vec<serde_json::Value>> {
     let mut plan = driver
         .plan_operation(
             query(container, text),
             &OperationOptions::default(),
             None,
-            &PlanOptions::default(),
+            options,
         )
         .await?;
     let mut rows = Vec::new();

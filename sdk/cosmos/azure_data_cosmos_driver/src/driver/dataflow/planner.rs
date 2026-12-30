@@ -1373,6 +1373,14 @@ fn scoped_query_ranges(
             None => ranges.push(plan_range),
         }
     }
+    // Visit wider ranges first for the same lower bound so the last retained
+    // range always has the furthest upper bound. Only remove contained ranges.
+    ranges.sort_by(|a, b| {
+        a.min_inclusive()
+            .cmp(b.min_inclusive())
+            .then_with(|| b.max_exclusive().cmp(a.max_exclusive()))
+    });
+    ranges.dedup_by(|range, covering| range.is_subset_of(covering));
     Ok(ranges)
 }
 
@@ -2226,6 +2234,16 @@ mod tests {
             .with_body(br#"{"query":"SELECT * FROM c"}"#.to_vec())
     }
 
+    fn hpk_query_operation() -> CosmosOperation {
+        let props = ContainerProperties {
+            partition_key: ("/tenant", "/id").into(),
+            ..test_container_props()
+        };
+        let container =
+            ContainerReference::new(test_account(), "db", "db_rid", "coll", "coll_rid", &props);
+        CosmosOperation::query_items(container, Some(FeedRange::full()))
+    }
+
     /// A cross-partition query scoped to an explicit EPK feed-range target,
     /// e.g. `FeedScope::range([min, max))`.
     fn query_operation_with_target(min: &str, max: &str) -> crate::error::Result<CosmosOperation> {
@@ -2724,6 +2742,98 @@ mod tests {
             pipeline,
             &[("", "40", "pkrange-A"), ("80", "FF", "pkrange-C")],
         )
+    }
+
+    #[tokio::test]
+    async fn contained_query_plan_points_do_not_create_extra_requests() -> crate::error::Result<()>
+    {
+        let closed_point = |epk| QueryRange {
+            is_max_inclusive: true,
+            ..qr(epk, epk)
+        };
+        let prefix = "1234567890ABCDEF1234567890ABCDEF";
+        let prefix_end = "1234567890ABCDEF1234567890ABCDEF80";
+        let plan = plan_with_ranges(vec![
+            closed_point("1234567890ABCDEF1234567890ABCDEF01"),
+            qr(prefix, prefix_end),
+            closed_point("1234567890ABCDEF1234567890ABCDEF0000"),
+            qr("40", "80"),
+        ]);
+        let op = Arc::new(hpk_query_operation());
+        let mut topology =
+            PhysicalTopologyProvider::new(vec![rr("", "40", "0")?, rr("40", "FF", "1")?]);
+
+        let pipeline = build_sequential_drain(&plan, &mut topology, &op, None)
+            .await
+            .unwrap();
+        assert_drain_requests_with_partitions(
+            pipeline,
+            &[
+                (prefix, prefix_end, "0", "", "40"),
+                ("40", "80", "1", "40", "FF"),
+            ],
+        )
+    }
+
+    #[cfg(all(
+        any(target_os = "windows", target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(target_env = "musl")
+    ))]
+    #[test]
+    fn native_hpk_mixed_predicates_route_the_tenant_prefix_once() {
+        let provider = crate::query_plan_native::NativeQueryPlanProvider::new();
+        let op = hpk_query_operation();
+        let definition = op.container().unwrap().partition_key_definition();
+        let prefix = FeedRange::for_partition("t1".into(), definition);
+        let expected = FeedRange::new(
+            prefix.min_inclusive().clone(),
+            prefix.max_exclusive().clone(),
+        )
+        .unwrap();
+        for predicate in [
+            "STRINGEQUALS(c.id, '1122ab', true) OR STRINGEQUALS(c.id, 'abcdef12', true)",
+            "c.id = 'exact' OR c.id > 'm'",
+            "c.id = 'exact' OR STARTSWITH(c.id, 'pre')",
+        ] {
+            let spec = serde_json::json!({
+                "query": format!("SELECT * FROM c WHERE c.tenant = 't1' AND ({predicate})"),
+                "parameters": [],
+            });
+            let plan = provider
+                .get_query_plan(&spec.to_string(), definition, None, "{}")
+                .unwrap_or_else(|error| panic!("{predicate}: {error}"));
+            assert_eq!(
+                scoped_query_ranges(&plan, &op, op.target()).unwrap(),
+                std::slice::from_ref(&expected),
+                "{predicate}: {:?}",
+                plan.query_ranges,
+            );
+        }
+    }
+
+    #[test]
+    fn query_plan_partial_overlaps_and_excluded_upper_bound_are_preserved(
+    ) -> crate::error::Result<()> {
+        let plan = plan_with_ranges(vec![
+            qr("20", "40"),
+            qr("30", "50"),
+            QueryRange {
+                is_max_inclusive: true,
+                ..qr("50", "50")
+            },
+        ]);
+        let ranges = scoped_query_ranges(&plan, &cross_partition_query_operation(), None)?;
+        let upper_bound = EffectivePartitionKey::try_from("50")?;
+        assert_eq!(
+            ranges,
+            [
+                rr("20", "40", "0")?.range,
+                rr("30", "50", "0")?.range,
+                FeedRange::new(upper_bound.clone(), upper_bound.normalized_successor(16))?,
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -10,6 +10,8 @@
 
 ### Bugs Fixed
 
+- Prevent duplicate query results when a hierarchical partition key query plan contains point ranges already covered by a prefix range.
+
 ### Other Changes
 
 ## 1.1.2 (2026-12-18)

@@ -171,6 +171,11 @@ predicate. The query plan may reduce contacted partitions; the routing layer
 must consume that plan rather than independently parse SQL. **Synthesizing PK or
 PPK headers from SQL values is not required.**
 
+When a query plan includes a range fully covered by another plan range, route the
+covered EPKs only once. For example, a complete-key point inside an HPK prefix
+range does not require a separate request. This does not merge partially
+overlapping ranges.
+
 When no explicit or correctness-required range needs enforcement, prefer SQL
 filtering over an EPK range filter, except for the PPK compatibility fallback.
 For example, a WHERE-only tenant equality
