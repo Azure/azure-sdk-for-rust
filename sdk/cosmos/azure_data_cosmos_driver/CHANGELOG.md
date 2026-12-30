@@ -10,7 +10,7 @@
 
 ### Bugs Fixed
 
-- `resolve_all_partition_key_ranges` now reports service errors on initial loads and forced refreshes. Previously, these failures could return `Ok(None)` or stale ranges. ([#5729](https://github.com/Azure/azure-sdk-for-rust/issues/5729), [#5637](https://github.com/Azure/azure-sdk-for-rust/issues/5637))
+- `resolve_all_partition_key_ranges` now reports service errors on initial loads and forced refreshes. Previously, these failures could return `Ok(None)` or stale ranges. ([#5729](https://github.com/Azure/azure-sdk-for-rust/issues/5729), [#5637](https://github.com/Azure/azure-sdk-for-rust/issues/5637), [#5845](https://github.com/Azure/azure-sdk-for-rust/pull/5845))
 
 ### Other Changes
 

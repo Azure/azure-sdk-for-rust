@@ -585,11 +585,14 @@ async fn eager_mode_fails_name_and_rid_resolution_when_topology_load_fails() {
         .resolve_container("testdb", "testcoll", OperationOptions::default())
         .await
         .expect("lazy resolution should not load topology");
-    assert!(lazy_with_fault
+    let lazy_error = lazy_with_fault
         .resolve_all_partition_key_ranges(&lazy_container, false)
         .await
-        .unwrap()
-        .is_none());
+        .unwrap_err();
+    assert_eq!(
+        lazy_error.status().status_code(),
+        azure_core::http::StatusCode::ServiceUnavailable
+    );
 
     let eager_by_name = runtime
         .create_driver(options(PartitionTopologyCacheMode::Eager))
