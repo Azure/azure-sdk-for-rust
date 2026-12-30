@@ -25,6 +25,10 @@ parameters:
   - name: EnableGoInternalModuleProxy
     type: boolean
     default: false
+  # Keep the default-allow network isolation policy. Only for pipelines with unavoidable outreach DefaultDeny would block.
+  - name: UsePermissiveNetworkIsolation
+    type: boolean
+    default: false
 
 extends:
   ${{ if and(parameters.Use1ESOfficial, eq(parameters.oneESTemplateTag, 'canary')) }}:
@@ -46,7 +50,10 @@ extends:
           internalModuleProxy:
             enabled: true
     settings:
-      networkIsolationPolicy: Permissive, CFSClean, CFSClean2
+      ${{ if parameters.UsePermissiveNetworkIsolation }}:
+        networkIsolationPolicy: Permissive, CFSClean, CFSClean2
+      ${{ else }}:
+        networkIsolationPolicy: DefaultDeny, CFSClean, CFSClean2, CFSClean3
       skipBuildTagsForGitHubPullRequests: true
       # only enable autoBaseline for the internal build of rust-core on main branch
       featureFlags:

@@ -38,9 +38,15 @@ parameters:
 - name: PreTestRunSteps
   type: object
   default: []
+- name: UseValidationJobs
+  type: boolean
+  default: false
 
 jobs:
 - job:
+  ${{ if parameters.UseValidationJobs }}:
+    templateContext:
+      type: validationJob
   displayName: "Test"
   condition: and(succeeded(), ne(variables['Skip.Tests'],'true'), ne(${{ parameters.Matrix }}, '{}'))
   timeoutInMinutes: ${{ parameters.TimeoutInMinutes }}
@@ -57,6 +63,9 @@ jobs:
       vmImage: $(OSVmImage)
     ${{ else }}:
       image: $(OSVmImage)
+      # 1ES doesn't convert `image` to an ImageOverride demand for validation jobs
+      ${{ if parameters.UseValidationJobs }}:
+        demands: ImageOverride -equals $(OSVmImage)
     os: ${{ parameters.OSName }}
 
   variables:
