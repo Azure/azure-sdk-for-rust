@@ -52,6 +52,9 @@ pub(crate) trait PartitionedDownloadBehavior {
 ///
 /// Dropping a [`SpawnedTask`] only detaches it. Its request would go on after the caller has
 /// dropped the download.
+///
+/// The runtime must be able to abort a task, as Tokio can. A task of the `std::thread` runtime
+/// still runs to its end.
 struct DownloadTask(SpawnedTask);
 
 impl DownloadTask {
@@ -85,7 +88,7 @@ impl Drop for DownloadTask {
 /// resource while not wasting a roundtrip just for a HEAD request. It then determines the
 /// correct set of additional ranges to download and queues them up. The returned `Stream`
 /// executes these downloads, maintaining limits for parallel downloads and buffer count.
-/// Dropping the stream aborts the downloads that are still running.
+/// Dropping the stream aborts the downloads that are still running, if the runtime can abort a task.
 pub(crate) async fn download<Behavior>(
     range: Option<HttpRange>,
     parallel: NonZero<usize>,
