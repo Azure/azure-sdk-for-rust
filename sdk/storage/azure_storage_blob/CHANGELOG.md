@@ -16,6 +16,7 @@
 ### Bugs Fixed
 
 - Layout-aware downloads fall back to normal routing when the service returns HTTP 204 instead of a blob layout.
+- Dropping the response of `BlobClient::download()` or the future of `BlobClient::download_into()` now stops the partitioned requests that are still running.
 
 ### Other Changes
 

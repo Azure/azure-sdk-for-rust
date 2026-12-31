@@ -4,11 +4,14 @@
 use std::{
     cmp::min,
     collections::VecDeque,
+    future::Future,
     ops::Range,
+    pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    task::{Context, Poll},
 };
 
 use crate::models::HttpRange;
@@ -45,6 +48,33 @@ pub(crate) trait PartitionedDownloadBehavior {
         -> AzureResult<()>;
 }
 
+/// A spawned task of a download, which is aborted when it is dropped.
+///
+/// Dropping a [`SpawnedTask`] only detaches it. Its request would go on after the caller has
+/// dropped the download.
+struct DownloadTask(SpawnedTask);
+
+impl DownloadTask {
+    fn spawn(f: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self(get_async_runtime().spawn(Box::pin(f)))
+    }
+}
+
+impl Future for DownloadTask {
+    type Output = <SpawnedTask as Future>::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0.as_mut().poll(cx)
+    }
+}
+
+impl Drop for DownloadTask {
+    fn drop(&mut self) {
+        // This does nothing if the task has completed.
+        self.0.abort();
+    }
+}
+
 /// Returns a stream that runs up to parallel-many ranged downloads at a time.
 ///
 /// Downloads are stored in-order. The returned stream will produce an item only when the next
@@ -55,6 +85,7 @@ pub(crate) trait PartitionedDownloadBehavior {
 /// resource while not wasting a roundtrip just for a HEAD request. It then determines the
 /// correct set of additional ranges to download and queues them up. The returned `Stream`
 /// executes these downloads, maintaining limits for parallel downloads and buffer count.
+/// Dropping the stream aborts the downloads that are still running.
 pub(crate) async fn download<Behavior>(
     range: Option<HttpRange>,
     parallel: NonZero<usize>,
@@ -237,7 +268,7 @@ where
      */
     let (mut tx, mut rx) = mpsc::unbounded();
     // worker that does nothing but monitor active download workers and spawn new ones
-    let downloads_manager_handle = get_async_runtime().spawn(Box::pin(async move {
+    let downloads_manager_handle = DownloadTask::spawn(async move {
         // the starting offset of the overall download range
         // bytes at this position are written to position 0 of `buffer`
         let src_offset = response_analysis.overall_download_range.start;
@@ -264,7 +295,7 @@ where
         if let Err(error) = future::try_join_all(download_workers).await {
             _ = tx.send(Err(map_spawned_task_error(error))).await;
         }
-    }));
+    });
 
     let mut total_read = 0;
     while let Ok(msg) = rx.recv().await {
@@ -336,8 +367,8 @@ where
 /// - Returns Err if joined task closed with an error.
 async fn await_message_while_joining_workers<T>(
     receiver: &mut UnboundedReceiver<T>,
-    mut task_bucket: Vec<SpawnedTask>,
-) -> AzureResult<(T, Vec<SpawnedTask>)> {
+    mut task_bucket: Vec<DownloadTask>,
+) -> AzureResult<(T, Vec<DownloadTask>)> {
     let on_recv_err = |_| {
         Error::with_message(
             ErrorKind::Other,
@@ -370,8 +401,8 @@ fn start_initial_download_task_buffer(
     mut sender: UnboundedSender<Result<(usize, Bytes), Error>>,
     active_tasks_counter: Arc<AtomicUsize>,
     partition_size: usize,
-) -> SpawnedTask {
-    get_async_runtime().spawn(Box::pin(async move {
+) -> DownloadTask {
+    DownloadTask::spawn(async move {
         let mut dst = vec![0u8; partition_size];
         let res = initial_response
             .into_body()
@@ -381,7 +412,7 @@ fn start_initial_download_task_buffer(
             .map(|_| (0usize, dst.into()));
         active_tasks_counter.fetch_sub(1, Ordering::Relaxed);
         let _send_res = sender.send(res).await;
-    }))
+    })
 }
 
 /// Spawns a worker to request the given range and stream it into a buffer.
@@ -393,8 +424,8 @@ fn start_download_task_buffer<Behavior: PartitionedDownloadBehavior + Send + Syn
     mut sender: UnboundedSender<Result<(usize, Bytes), Error>>,
     active_tasks_counter: Arc<AtomicUsize>,
     chunk_idx: usize,
-) -> SpawnedTask {
-    get_async_runtime().spawn(Box::pin(async move {
+) -> DownloadTask {
+    DownloadTask::spawn(async move {
         let mut dst = vec![0u8; range.len()];
         let res = async {
             client
@@ -410,7 +441,7 @@ fn start_download_task_buffer<Behavior: PartitionedDownloadBehavior + Send + Syn
         }
         active_tasks_counter.fetch_sub(1, Ordering::Relaxed);
         let _send_res = sender.send(res.map(|_| (chunk_idx, dst.into()))).await;
-    }))
+    })
 }
 
 /// Spawns a worker to take the given raw response and stream it through a channel.
@@ -427,10 +458,10 @@ fn start_initial_download_task_channel(
     initial_response: AsyncRawResponse,
     destination_offset: usize,
     sender: UnboundedSender<Result<(usize, Bytes), Error>>,
-) -> SpawnedTask {
-    get_async_runtime().spawn(Box::pin(async move {
+) -> DownloadTask {
+    DownloadTask::spawn(async move {
         _ = body_to_channel(initial_response.into_body(), destination_offset, sender).await;
-    }))
+    })
 }
 
 /// Spawns a worker to request the given range and stream it through a channel.
@@ -451,13 +482,13 @@ fn start_download_task_channel<Behavior: PartitionedDownloadBehavior + Send + Sy
     destination_offset: usize,
     etag_lock: Option<Etag>,
     mut sender: UnboundedSender<Result<(usize, Bytes), Error>>,
-) -> SpawnedTask {
-    get_async_runtime().spawn(Box::pin(async move {
+) -> DownloadTask {
+    DownloadTask::spawn(async move {
         _ = match client.transfer_range(Some(range), etag_lock).await {
             Ok(response) => body_to_channel(response.into_body(), destination_offset, sender).await,
             Err(err) => sender.send(Err(err)).await,
         };
-    }))
+    })
 }
 
 /// Takes an AsyncResponseBody and streams it through a channel, using the given `destination_offset`
@@ -1275,6 +1306,129 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    /// Answers the first request. All other requests never complete.
+    struct StalledDownloadBehavior {
+        first: MockPartitionedDownloadBehavior,
+        stalled_requests: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl PartitionedDownloadBehavior for StalledDownloadBehavior {
+        async fn prepare(
+            &self,
+            _initial_headers: &Headers,
+            _etag_lock: Option<&Etag>,
+        ) -> AzureResult<()> {
+            Ok(())
+        }
+
+        async fn transfer_range(
+            &self,
+            requested_range: Option<Range<usize>>,
+            etag_lock: Option<Etag>,
+        ) -> AzureResult<AsyncRawResponse> {
+            if requested_range.as_ref().is_some_and(|r| r.start == 0) {
+                return self.first.transfer_range(requested_range, etag_lock).await;
+            }
+            self.stalled_requests.fetch_add(1, Ordering::Relaxed);
+            future::pending().await
+        }
+    }
+
+    impl StalledDownloadBehavior {
+        fn new(data: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                first: MockPartitionedDownloadBehavior::new(data, None),
+                stalled_requests: AtomicUsize::new(0),
+            })
+        }
+
+        /// Waits until this many requests are in progress.
+        async fn wait_for_stalled_requests(&self, count: usize) {
+            while self.stalled_requests.load(Ordering::Relaxed) < count {
+                sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// Each running task holds a reference to the client, so none is left once this
+        /// reference is the only one.
+        async fn assert_no_running_tasks(self: &Arc<Self>) {
+            for _ in 0..1000 {
+                if Arc::strong_count(self) == 1 {
+                    return;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+            panic!(
+                "{} references to the client are left",
+                Arc::strong_count(self) - 1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_drop_aborts_tasks() -> AzureResult<()> {
+        const PARTITION_LEN: usize = 16;
+        const PARALLEL: usize = 4;
+        let data = get_random_data(PARTITION_LEN * 32);
+        let mock = StalledDownloadBehavior::new(data.clone());
+
+        let mut body = download(
+            None,
+            NonZero::new(PARALLEL).unwrap(),
+            NonZero::new(PARTITION_LEN).unwrap(),
+            mock.clone(),
+        )
+        .await?
+        .into_body();
+        assert_eq!(body.try_next().await?.unwrap(), data[..PARTITION_LEN]);
+
+        // Drop the body while it waits for the next partition.
+        {
+            let next = body.try_next();
+            let requests = mock.wait_for_stalled_requests(PARALLEL);
+            futures::pin_mut!(next, requests);
+            assert!(matches!(
+                future::select(next, requests).await,
+                Either::Right(_)
+            ));
+        }
+        drop(body);
+
+        mock.assert_no_running_tasks().await;
+        assert_eq!(mock.stalled_requests.load(Ordering::Relaxed), PARALLEL);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_into_drop_aborts_tasks() -> AzureResult<()> {
+        const PARTITION_LEN: usize = 16;
+        const PARALLEL: usize = 4;
+        let data = get_random_data(PARTITION_LEN * 32);
+        let mock = StalledDownloadBehavior::new(data.clone());
+        let mut buffer = vec![0; data.len()];
+
+        {
+            let download = download_into(
+                &mut buffer,
+                None,
+                NonZero::new(PARALLEL).unwrap(),
+                NonZero::new(PARTITION_LEN).unwrap(),
+                mock.clone(),
+            );
+            let requests = mock.wait_for_stalled_requests(PARALLEL);
+            futures::pin_mut!(download, requests);
+            assert!(matches!(
+                future::select(download, requests).await,
+                Either::Right(_)
+            ));
+        }
+
+        mock.assert_no_running_tasks().await;
+        assert_eq!(mock.stalled_requests.load(Ordering::Relaxed), PARALLEL);
         Ok(())
     }
 
