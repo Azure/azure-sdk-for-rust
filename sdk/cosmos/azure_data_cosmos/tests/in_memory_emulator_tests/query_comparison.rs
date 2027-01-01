@@ -25,7 +25,8 @@ use azure_data_cosmos::{
     CosmosRuntimeBuilder, FeedScope, PartitionKey, Query, RoutingStrategy,
 };
 use azure_data_cosmos_driver::{
-    driver::CosmosDriverRuntime,
+    diagnostics::RequestSentStatus,
+    driver::{CosmosDriverRuntime, CosmosDriverRuntimeBuilder},
     error::{status_codes, CosmosError},
     in_memory_emulator::{
         ConsistencyLevel, ContainerConfig, InMemoryEmulatorHttpClient, VirtualAccountConfig,
@@ -38,6 +39,10 @@ use azure_data_cosmos_driver::{
         EffectivePartitionKey,
     },
     options::{DriverOptions, OperationOptions as DriverOperationOptions},
+    test::{
+        HttpClientConfig, HttpClientFactory, HttpRequest, HttpResponse, TransportClient,
+        TransportError,
+    },
     CosmosDriver,
 };
 use futures::StreamExt;
@@ -52,6 +57,62 @@ const TEST_MODE_ENV_VAR: &str = "AZURE_COSMOS_TEST_MODE";
 const AUTH_MODE_ENV_VAR: &str = "AZURE_COSMOS_AUTH_MODE";
 const EMULATOR_CONNECTION_STRING: &str = "AccountEndpoint=https://127.0.0.1:8081;AccountKey=C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==;";
 const HUB_REGION: Region = Region::EAST_US_2;
+
+#[derive(Clone, Debug)]
+struct OverlappingPlanTransport {
+    emulator: Arc<InMemoryEmulatorHttpClient>,
+    ranges: Value,
+}
+
+impl HttpClientFactory for OverlappingPlanTransport {
+    fn build(
+        &self,
+        _: &ConnectionPoolOptions,
+        _: HttpClientConfig,
+    ) -> azure_data_cosmos_driver::error::Result<Arc<dyn TransportClient>> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+#[async_trait::async_trait]
+impl TransportClient for OverlappingPlanTransport {
+    async fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let mut core_request = Request::new(request.url.clone(), request.method);
+        for (name, value) in request.headers.iter() {
+            core_request
+                .headers_mut()
+                .insert(name.clone(), value.clone());
+        }
+        if let Some(body) = &request.body {
+            core_request.set_body(body.to_vec());
+        }
+        let response = self
+            .emulator
+            .execute_request(&core_request)
+            .await
+            .map_err(|error| TransportError::new(error, RequestSentStatus::Unknown))?
+            .try_into_raw_response()
+            .await
+            .expect("in-memory emulator response body");
+        let body = if request
+            .headers
+            .iter()
+            .any(|(name, _)| name.as_str() == "x-ms-cosmos-is-query-plan-request")
+        {
+            assert_eq!(response.status(), StatusCode::Ok);
+            let mut plan: Value = serde_json::from_slice(response.body().as_ref()).unwrap();
+            plan["queryRanges"] = self.ranges.clone();
+            serde_json::to_vec(&plan).unwrap()
+        } else {
+            response.body().as_ref().to_vec()
+        };
+        Ok(HttpResponse {
+            status: u16::from(response.status()),
+            headers: response.headers().clone(),
+            body,
+        })
+    }
+}
 
 struct Backend {
     client: CosmosClient,
@@ -843,6 +904,70 @@ async fn query_results_match_across_physical_partition_topologies() -> Result<()
     )
     .await?;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_hpk_query_plan_with_contained_point_returns_each_item_once(
+) -> Result<(), Box<dyn Error>> {
+    let harness = QueryComparisonHarness::setup_in_memory_only().await?;
+    let db_name = "overlapping-query-plan";
+    let fixture = provision_fixture(&harness, db_name, FixtureKind::Hpk).await?;
+    let prefix = FeedRange::for_partition("tenant-a".into(), &fixture.pk_definition);
+    let logical = FeedRange::for_partition(
+        ("tenant-a", "user-1", "session-1").into(),
+        &fixture.pk_definition,
+    );
+    let point = logical.min_inclusive().to_hex();
+    let transport = OverlappingPlanTransport {
+        emulator: Arc::clone(&harness.emulator_http),
+        ranges: json!([
+            {
+                "min": point, "max": point,
+                "isMinInclusive": true, "isMaxInclusive": true
+            },
+            {
+                "min": prefix.min_inclusive().to_hex(), "max": prefix.max_exclusive().to_hex(),
+                "isMinInclusive": true, "isMaxInclusive": false
+            }
+        ]),
+    };
+    let runtime = CosmosRuntimeBuilder::from(
+        CosmosDriverRuntimeBuilder::new().with_mock_http_client_factory(Arc::new(transport)),
+    )
+    .build()
+    .await?;
+    let account = AccountReference::with_authentication_key(
+        EMULATOR_GATEWAY_URL.parse()?,
+        Secret::new("dGVzdGtleQ=="),
+    );
+    let client = CosmosClientBuilder::new()
+        .with_runtime(runtime)
+        .build(account, RoutingStrategy::ProximityTo(Region::EAST_US))
+        .await?;
+    let container = client
+        .database_client(db_name)
+        .container_client(FixtureKind::Hpk.container_name(), None)
+        .await?;
+    let options = query_options(None).with_query_plan_mode(QueryPlanMode::GatewayOnly);
+    let mut pages = container
+        .query_items::<String>(
+            "SELECT VALUE c.id FROM c WHERE c.tenant = 'tenant-a' AND \
+             ((c.user = 'user-1' AND c.session = 'session-1') OR c.user > 'user-2')",
+            FeedScope::full_container(),
+            Some(options),
+        )
+        .await?
+        .into_pages();
+    let mut ids = Vec::new();
+    while let Some(page) = pages.next().await {
+        ids.extend(page?.into_items());
+    }
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        ["hpk-a-u1-s1", "hpk-a-u3-s1", "hpk-a-u3-s2", "hpk-a-u4-s1"]
+    );
     Ok(())
 }
 

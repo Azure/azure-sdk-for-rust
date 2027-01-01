@@ -13,7 +13,7 @@
 // Use the shared test framework declared in `tests/emulator_tests/mod.rs`.
 use super::framework;
 
-use std::error::Error;
+use std::{error::Error, num::NonZeroU32};
 
 use azure_core::http::StatusCode;
 use azure_data_cosmos::clients::{ContainerClient, DatabaseClient};
@@ -21,11 +21,13 @@ use azure_data_cosmos::feed::FeedScope;
 use azure_data_cosmos::models::{ContainerProperties, PartitionKeyKind};
 #[cfg(feature = "unstable_patch")]
 use azure_data_cosmos::models::{PatchInstructions, PatchOperation};
+use azure_data_cosmos::options::{MaxItemCountHint, QueryOptions, QueryPlanMode};
 use azure_data_cosmos::{PartitionKey, Query, TransactionalBatch};
 use framework::{TestClient, TestOptions, TestRunContext};
 use futures::{StreamExt, TryStreamExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 /// An item keyed by a three-level hierarchical partition key
 /// (`/country/state/city`).
@@ -963,6 +965,158 @@ pub async fn hpk_query_full_key_equality_cross_partition() -> Result<(), Box<dyn
             assert_eq!(items.len(), 3, "full-key equality should route to and return the 3 LA items");
             assert!(items.iter().all(|i| i.city == "LosAngeles"));
 
+            Ok(())
+        },
+        Some(TestOptions::for_emulator()),
+    )
+    .await
+}
+
+async fn check_hpk_ids(
+    container: &ContainerClient,
+    query: Query,
+    mode: QueryPlanMode,
+    mut expected: [&str; 2],
+    case: &str,
+) -> Result<(), Box<dyn Error>> {
+    let options = QueryOptions::default()
+        .with_query_plan_mode(mode)
+        .with_max_item_count(MaxItemCountHint::Limit(NonZeroU32::new(1).unwrap()));
+    let mut pages = container
+        .query_items::<String>(query, FeedScope::full_container(), Some(options))
+        .await
+        .map_err(|error| format!("{mode:?}: {case}: {error}"))?
+        .into_pages();
+    let mut ids = Vec::new();
+    while let Some(page) = pages.next().await {
+        ids.extend(
+            page.map_err(|error| format!("{mode:?}: {case}: {error}"))?
+                .into_items(),
+        );
+    }
+    expected.sort_unstable();
+    ids.sort_unstable();
+    if ids != expected {
+        return Err(format!("{mode:?}: {case}: expected {expected:?}, got {ids:?}").into());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(any(test_category = "emulator", test_category = "emulator_vnext")),
+    ignore = "requires test_category 'emulator' or 'emulator_vnext'"
+)]
+async fn hpk_query_parameterized_string_equals_returns_each_id_once() -> Result<(), Box<dyn Error>>
+{
+    TestClient::run_with_unique_db(
+        async |run_context, db_client| {
+            let properties = ContainerProperties::new("HpkIds", ("/_pk", "/id").into());
+            let container = run_context
+                .create_container(db_client, properties, None)
+                .await?;
+            // The number of case permutations can change a point lookup into a prefix scan.
+            let low = "1122ab";
+            let high = "abcdef12";
+            for id in [low, "1122cd", high, "fedcba98", "123abcde", "12abcdef"] {
+                for tenant in ["t1", "t2"] {
+                    let item = json!({"_pk": tenant, "id": id});
+                    container
+                        .create_item(PartitionKey::from((tenant, id)), id, &item, None)
+                        .await?;
+                }
+            }
+            for (id, field) in [(low, "_isSoftDeleted"), (high, "auxStoreSoftDeleteDateTime")] {
+                let id = id.to_ascii_uppercase();
+                let item = json!({"_pk": "t1", "id": id, (field): true});
+                container
+                    .create_item(PartitionKey::from(("t1", &id)), &id, &item, None)
+                    .await?;
+            }
+
+            for (first, second, ignore_case, concat) in [
+                (high, "fedcba98", true, false),
+                (low, "1122cd", true, false),
+                (low, high, true, false),
+                (high, low, true, false),
+                (low, high, true, true),
+                (low, high, false, false),
+                ("123abcde", "12abcdef", true, false),
+            ] {
+                let id = if concat { "CONCAT(c.id, '')" } else { "c.id" };
+                let query = Query::from(format!(
+                    "SELECT VALUE c.id FROM c WHERE c._pk = @tenant \
+                     AND NOT IS_DEFINED(c._isSoftDeleted) AND NOT IS_DEFINED(c.auxStoreSoftDeleteDateTime) \
+                     AND ((STRINGEQUALS({id}, @first, @ignoreCase) AND IS_DEFINED(c.id) AND c.id != null) \
+                     OR (STRINGEQUALS({id}, @second, @ignoreCase) AND IS_DEFINED(c.id) AND c.id != null))"
+                ))
+                .with_parameter("@tenant", "t1")?
+                .with_parameter("@first", first)?
+                .with_parameter("@second", second)?
+                .with_parameter("@ignoreCase", ignore_case)?;
+                let case = format!("{first}, {second}, ignore_case={ignore_case}, concat={concat}");
+                for mode in [QueryPlanMode::GatewayOnly, QueryPlanMode::LocalPreferred] {
+                    check_hpk_ids(&container, query.clone(), mode, [first, second], &case).await?;
+                }
+            }
+            Ok(())
+        },
+        Some(TestOptions::for_emulator()),
+    )
+    .await
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(any(test_category = "emulator", test_category = "emulator_vnext")),
+    ignore = "requires test_category 'emulator' or 'emulator_vnext'"
+)]
+async fn hpk_gateway_mixed_predicates_return_each_id_once() -> Result<(), Box<dyn Error>> {
+    TestClient::run_with_unique_db(
+        async |run_context, db_client| {
+            // Use a separate second component so numeric keys are valid even though IDs must be strings.
+            let container = create_two_level(run_context, db_client).await?;
+            for key in ["exact", "prefix", "miss", "2020-01-01T00:00:00Z", "2025-01-01T00:00:00Z"] {
+                let item = TenantItem::new(key, "t1", key, 0);
+                container
+                    .create_item(item.partition_key(), &item.id, &item, None)
+                    .await?;
+            }
+            for key in [1, 5] {
+                let id = key.to_string();
+                let item = json!({"id": id, "tenantId": "t1", "userId": key});
+                container
+                    .create_item(PartitionKey::from(("t1", key)), &id, &item, None)
+                    .await?;
+            }
+            let strings = ["exact", "prefix"];
+            let numbers = ["1", "5"];
+            let dates = ["2020-01-01T00:00:00Z", "2025-01-01T00:00:00Z"];
+            for (predicate, expected) in [
+                ("LOWER(c.userId) = 'exact' OR LOWER(c.userId) = 'prefix'", strings),
+                ("UPPER(c.userId) = 'EXACT' OR UPPER(c.userId) = 'PREFIX'", strings),
+                ("STRINGEQUALS(c.userId, 'exact', true) OR STRINGEQUALS(c.userId, 'prefix', true)", strings),
+                ("c.userId = 'exact' OR c.userId > 'n'", strings),
+                ("c.userId = 'exact' OR (c.userId >= 'n' AND c.userId <= 'z')", strings),
+                ("c.userId = 'exact' OR STARTSWITH(c.userId, 'pre')", strings),
+                ("c.userId = 'exact' OR c.userId LIKE 'pre%'", strings),
+                ("c.userId = 'exact' OR CONTAINS(c.userId, 'ref')", strings),
+                ("c.userId = 'exact' OR ENDSWITH(c.userId, 'fix')", strings),
+                ("c.userId = 'exact' OR RegexMatch(c.userId, '^pre')", strings),
+                ("c.userId = 'exact' OR LEFT(c.userId, 2) = 'pr'", strings),
+                ("c.userId = 'exact' OR SUBSTRING(c.userId, 0, 2) = 'pr'", strings),
+                ("c.userId = 1 OR FLOOR(c.userId) = 5", numbers),
+                ("c.userId = 1 OR CEILING(c.userId) = 5", numbers),
+                ("c.userId = 1 OR ROUND(c.userId) = 5", numbers),
+                ("c.userId = 1 OR TRUNC(c.userId) = 5", numbers),
+                ("c.userId = 1 OR IS_NUMBER(c.userId)", numbers),
+                ("c.userId = '2020-01-01T00:00:00Z' OR DateTimePart('yyyy', c.userId) = 2025", dates),
+            ] {
+                let query = Query::from(format!(
+                    "SELECT VALUE c.id FROM c WHERE c.tenantId = 't1' AND ({predicate})"
+                ));
+                check_hpk_ids(&container, query, QueryPlanMode::GatewayOnly, expected, predicate).await?;
+            }
             Ok(())
         },
         Some(TestOptions::for_emulator()),
