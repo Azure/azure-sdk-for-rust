@@ -83,16 +83,15 @@ static int create_fixture(fault_fixture_t *fixture)
     REQUIRE(rc == COSMOS_STATUS_SUCCESS && account != NULL,
             "account constructed (rc=%d)", rc);
 
-    cosmos_driver_options_config_v2_t config =
-        cosmos_driver_options_config_v2_default();
+    cosmos_driver_options_config_t config = {0};
     config.fault_injection_rules = rules;
     config.fault_injection_rules_len = 2;
     config.fault_injection_rule_stride = sizeof(rules[0]);
-    rc = cosmos_driver_options_build_v2(account, &config, &options);
+    rc = cosmos_driver_options_build(account, &config, &options, &error);
     REQUIRE(rc == COSMOS_STATUS_SUCCESS && options != NULL,
-            "v2 options constructed (rc=%d)", rc);
+            "options constructed (rc=%d)", rc);
 
-    // Every nested pointer is borrowed only for build_v2. Destroy the source
+    // Every nested pointer is borrowed only for build. Destroy the source
     // bytes before driver creation to prove the options handle owns copies.
     memset(rules, 0xA5, sizeof(rules));
     memset(conditions, 0xA5, sizeof(conditions));
@@ -158,14 +157,13 @@ static int create_connection_error_fixture(fault_fixture_t *fixture)
     REQUIRE(rc == COSMOS_STATUS_SUCCESS && account != NULL,
             "account constructed (rc=%d)", rc);
 
-    cosmos_driver_options_config_v2_t config =
-        cosmos_driver_options_config_v2_default();
+    cosmos_driver_options_config_t config = {0};
     config.fault_injection_rules = &rule;
     config.fault_injection_rules_len = 1;
     config.fault_injection_rule_stride = sizeof(rule);
-    rc = cosmos_driver_options_build_v2(account, &config, &options);
+    rc = cosmos_driver_options_build(account, &config, &options, &error);
     REQUIRE(rc == COSMOS_STATUS_SUCCESS && options != NULL,
-            "v2 options constructed (rc=%d)", rc);
+            "options constructed (rc=%d)", rc);
 
     rc = __test_only_create_fault_injection_fixture(
         options, &fixture->runtime, &fixture->driver, &fixture->container);

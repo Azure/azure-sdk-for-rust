@@ -42,7 +42,7 @@ matter for versioning and support expectations.
 | --- | --- | --- |
 | Supported SDK | `azure_data_cosmos` | Full Microsoft support. Strict semantic versioning with multi-year backward compatibility per major version. |
 | Public engine | `azure_data_cosmos_driver`, `azure_data_cosmos_macros` | Public APIs with community/GitHub support only. Semantic versioning, but major versions can move faster than the SDK's. |
-| Cross-language interop | `azure_data_cosmos_driver_native` | Internal, unpublished. Stability is defined by the C ABI contract, not by crates.io semver. |
+| Cross-language interop | `azure_data_cosmos_driver_native` | Internal crate, not published to crates.io; native 0.4.0 platform modules have been released. Stability is defined by the C ABI contract. |
 | Engineering tools | `azure_data_cosmos_emulator`, `azure_data_cosmos_observability_harness`, `azure_data_cosmos_perf`, `azure_data_cosmos_benchmarks` | Unpublished developer tools. No service compatibility, durability, performance, or support guarantees. |
 
 The emulator in particular is a test double for SDK development, **not** the

@@ -13,11 +13,9 @@ use crate::{
         cosmos_operation_handle_state, CompletionQueue, CosmosCompletion, CosmosCompletionOutcome,
         CosmosCompletionQueueState, CosmosOperationHandleState,
     },
+    configuration::{cosmos_driver_options_build, CosmosDriverOptionsConfig},
     driver::{cosmos_driver_free, DriverHandle},
-    driver_options::{
-        cosmos_driver_options_build_v2, cosmos_driver_options_config_v2_default,
-        cosmos_driver_options_free, DriverOptionsHandle,
-    },
+    driver_options::{cosmos_driver_options_free, DriverOptionsHandle},
     error::{CosmosErrorCode, CosmosStatusCode, COSMOS_STATUS_SUCCESS},
     fault_injection::{
         cosmos_fault_injection_condition_default, cosmos_fault_injection_result_default,
@@ -220,12 +218,13 @@ fn fixture_with_native_fault_rule(
         "https://counted-strings.invalid/",
         "dGVzdA==",
     );
-    let mut config = cosmos_driver_options_config_v2_default();
+    let mut config = CosmosDriverOptionsConfig::default();
     config.fault_injection_rules = rule;
     config.fault_injection_rules_len = 1;
+    config.fault_injection_rule_stride = std::mem::size_of::<CosmosFaultInjectionRule>();
     let mut options = ptr::null_mut();
     assert_eq!(
-        cosmos_driver_options_build_v2(account, &config, &mut options),
+        cosmos_driver_options_build(account, &config, &mut options, ptr::null_mut()),
         COSMOS_STATUS_SUCCESS
     );
     let options_arc = DriverOptionsHandle::inner_arc(options).unwrap();

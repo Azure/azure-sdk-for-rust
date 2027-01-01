@@ -1,5 +1,22 @@
 # Release History
 
+## 0.5.0 (Unreleased)
+
+### Features Added
+
+- Added flat runtime and client configuration for transport, diagnostics retention, topology/failover, ordered backup endpoints, per-client identity, and shared nanosecond-precision operation-duration defaults. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
+
+### Breaking Changes
+
+- Consolidated `cosmos_runtime_options_t` and `cosmos_driver_options_config_t` into unversioned layouts; removed `cosmos_runtime_options_v2_t`, `cosmos_driver_options_config_v2_t`, `cosmos_driver_options_config_v3_t`, `cosmos_runtime_options_default`, `cosmos_runtime_build_v2`, `cosmos_driver_options_config_default`, `cosmos_driver_options_config_v2_default`, `cosmos_driver_options_build_v2`, and `cosmos_driver_options_build_v3`. `cosmos_driver_options_build` now accepts an error output. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
+- Consolidated endpoint-unavailability TTL, throttle-wait, and hedge-threshold durations in `cosmos_operation_options_t`; runtime and client records configure them through `operation_options`. ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
+
+### Bugs Fixed
+
+- Fixed `cosmos_runtime_build` aborting the host process when driver runtime construction panics; it now returns status 500 and sub-status `COSMOS_SUB_STATUS_CLIENT_FFI_RUNTIME_BUILD_FAILED` (20361). ([#5658](https://github.com/Azure/azure-sdk-for-rust/pull/5658))
+
+### Other Changes
+
 ## 0.4.0 (2026-12-07)
 
 ### Features Added

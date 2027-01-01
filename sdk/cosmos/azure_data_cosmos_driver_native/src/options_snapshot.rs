@@ -191,10 +191,12 @@ mod tests {
         cosmos_runtime_set_operation_options, OperationOptionsSnapshot,
     };
     use crate::{
+        configuration::CosmosDuration,
         error::CosmosErrorCode,
         op_request::{cosmos_operation_options_default, CosmosOperationOptions},
         runtime::{__test_only_create_default_runtime, cosmos_runtime_free, RuntimeContext},
     };
+    use azure_data_cosmos_driver::options::AvailabilityStrategy;
     use std::{ptr, time::Duration};
 
     fn capture(
@@ -227,9 +229,17 @@ mod tests {
         defaults.throughput_bucket = i64::from(u32::MAX);
         defaults.priority_level = 1;
         defaults.max_throttle_retry_count = 9;
-        defaults.max_throttle_retry_wait_time_ms = 1234;
+        defaults.max_throttle_retry_wait_time = CosmosDuration {
+            is_set: 1,
+            seconds: 1,
+            nanoseconds: 234_000_000,
+        };
         defaults.end_to_end_timeout_ms = 4000;
-        defaults.endpoint_unavailability_ttl_ms = 555;
+        defaults.endpoint_unavailability_ttl = CosmosDuration {
+            is_set: 1,
+            seconds: 0,
+            nanoseconds: 555_000_000,
+        };
         defaults.binary_encoding_enabled = 1;
         // SAFETY: runtime and defaults are live.
         unsafe {
@@ -242,7 +252,10 @@ mod tests {
         client.priority_level = 2;
         client.max_throttle_retry_count = 7;
         let mut request = cosmos_operation_options_default();
-        request.max_throttle_retry_wait_time_ms = 0;
+        request.max_throttle_retry_wait_time = CosmosDuration {
+            is_set: 1,
+            ..CosmosDuration::default()
+        };
         request.binary_encoding_request_text_response = 2;
         let (old, timeout) = capture(runtime, &client, &request);
         assert_eq!(timeout, 4000);
@@ -282,6 +295,66 @@ mod tests {
         // Binary flags replace the entire group: request's unspecified enabled uses its own default.
         assert!(old_view.binary_encoding().unwrap().enabled);
         assert!(old_view.binary_encoding().unwrap().request_text_response);
+        cosmos_runtime_free(runtime);
+    }
+
+    #[test]
+    fn exact_durations_follow_operation_client_runtime_precedence() {
+        fn nanos(value: u32) -> CosmosDuration {
+            CosmosDuration {
+                is_set: 1,
+                seconds: 0,
+                nanoseconds: value,
+            }
+        }
+
+        let runtime = __test_only_create_default_runtime();
+        let mut defaults = cosmos_operation_options_default();
+        defaults.endpoint_unavailability_ttl = nanos(11);
+        defaults.max_throttle_retry_wait_time = nanos(12);
+        defaults.hedge_threshold = nanos(13);
+        // SAFETY: runtime and defaults remain live through the call.
+        unsafe {
+            assert_eq!(
+                cosmos_runtime_set_operation_options(runtime, &defaults),
+                CosmosErrorCode::CosmosErrorCodeSuccess.as_status_code()
+            );
+        }
+        let mut client = cosmos_operation_options_default();
+        client.endpoint_unavailability_ttl = nanos(21);
+        client.max_throttle_retry_wait_time = nanos(22);
+        client.hedge_threshold = nanos(23);
+        let mut operation = cosmos_operation_options_default();
+        operation.endpoint_unavailability_ttl = nanos(31);
+        operation.max_throttle_retry_wait_time = nanos(0);
+        operation.hedge_threshold = nanos(33);
+
+        for (client, operation, ttl, wait, hedge) in [
+            (
+                cosmos_operation_options_default(),
+                cosmos_operation_options_default(),
+                11,
+                12,
+                13,
+            ),
+            (client, cosmos_operation_options_default(), 21, 22, 23),
+            (client, operation, 31, 0, 33),
+        ] {
+            let (snapshot, _) = capture(runtime, &client, &operation);
+            let view = snapshot.options.resolution_snapshot_view().unwrap();
+            assert_eq!(
+                view.endpoint_unavailability_ttl(),
+                Some(&Duration::from_nanos(ttl))
+            );
+            assert_eq!(
+                view.throttling_retry_options().max_retry_wait_time(),
+                Some(&Duration::from_nanos(wait))
+            );
+            assert!(
+                matches!(view.availability_strategy(), Some(AvailabilityStrategy::Hedging(strategy))
+                    if strategy.threshold().get() == Duration::from_nanos(hedge))
+            );
+        }
         cosmos_runtime_free(runtime);
     }
 
