@@ -19,9 +19,9 @@ use crate::{
     driver::{
         cache::{ContainerRoutingMap, PartitionKeyRangeCache, PkRangeFetchResult},
         dataflow::{
-            planner, CachedTopologyProvider, DrainedLeaf, OperationPlan, PartitionRoutingRefresh,
-            Pipeline, PipelineContext, PipelineNodeState, PipelineResponse, RequestExecutor,
-            RequestTarget, TopologyProvider,
+            intersect_feed_ranges, planner, CachedTopologyProvider, DrainedLeaf, OperationPlan,
+            PartitionRoutingRefresh, Pipeline, PipelineContext, PipelineNodeState,
+            PipelineResponse, RequestExecutor, RequestTarget, TopologyProvider,
         },
         pipeline::{
             hedge_budget::HedgeBudget,
@@ -262,6 +262,7 @@ impl Drop for PkRangeDrainPinGuard {
 fn request_target_overrides(
     target: RequestTarget,
     continuation: Option<String>,
+    scope: Option<&FeedRange>,
 ) -> OperationOverrides {
     match target {
         RequestTarget::LogicalPartitionKey {
@@ -280,12 +281,19 @@ fn request_target_overrides(
             partition_key_range_id,
             partition_key_range_parents,
             range,
+            sql_enforced,
             partition_key_range,
         } => OperationOverrides {
             partition_key_range_id: Some(partition_key_range_id),
             resolved_partition_key_range_parents: partition_key_range_parents,
-            // The leaf range already includes the logical-prefix intersection.
-            feed_range: range,
+            // SQL replaces only the plan filter, never the caller's prefix.
+            feed_range: if sql_enforced {
+                scope
+                    .filter(|scope| !partition_key_range.is_subset_of(scope))
+                    .and_then(|scope| intersect_feed_ranges(scope, &partition_key_range))
+            } else {
+                range
+            },
             pkrange_bounds: Some(partition_key_range),
             continuation,
             ..Default::default()
@@ -394,7 +402,7 @@ impl RequestExecutor for DriverRequestExecutor<'_> {
         continuation: Option<String>,
     ) -> BoxFuture<'a, crate::error::Result<PipelineResponse>> {
         let driver = self.driver;
-        let mut overrides = request_target_overrides(target, continuation);
+        let mut overrides = request_target_overrides(target, continuation, operation.target());
         overrides.container_recreation_recovery_disabled =
             self.container_recreation_recovery_disabled;
         overrides.container_recreation_recovery_tracker =
@@ -6818,6 +6826,7 @@ mod tests {
                 vec!["6".to_string()],
             ),
             None,
+            None,
         );
 
         assert_eq!(overrides.partition_key.as_ref(), Some(&pk));
@@ -6831,6 +6840,33 @@ mod tests {
         );
         assert_eq!(overrides.partition_key_range_id, None);
         assert_eq!(overrides.effective_partition_key_range_id(), Some("7"));
+    }
+
+    #[test]
+    fn sql_filter_keeps_the_callers_prefix_but_not_the_plan_window() -> crate::error::Result<()> {
+        let definition = crate::models::PartitionKeyDefinition::from(("/tenant", "/id"));
+        let prefix = FeedRange::for_partition("one".into(), &definition);
+        let point = FeedRange::for_partition(("one", "a").into(), &definition);
+        let start = point.min_inclusive();
+        let window = FeedRange::new(start.clone(), start.normalized_successor(32))?;
+        let target = RequestTarget::EffectivePartitionKeyRange {
+            range: Some(window),
+            sql_enforced: true,
+            partition_key_range_id: "7".into(),
+            partition_key_range_parents: Vec::new(),
+            partition_key_range: FeedRange::full(),
+        };
+        let unscoped = request_target_overrides(target.clone(), None, Some(&FeedRange::full()));
+        assert_eq!(unscoped.feed_range, None);
+        assert_eq!(unscoped.partition_key_range_id.as_deref(), Some("7"));
+        assert_eq!(unscoped.pkrange_bounds, Some(FeedRange::full()));
+        let scoped = request_target_overrides(target, None, Some(&prefix));
+        let filter = scoped
+            .feed_range
+            .expect("the caller's prefix must still apply");
+        assert_eq!(filter.min_inclusive(), prefix.min_inclusive());
+        assert_eq!(filter.max_exclusive(), prefix.max_exclusive());
+        Ok(())
     }
 
     #[test]
@@ -6851,6 +6887,7 @@ mod tests {
                 pkrange.clone(),
             ),
             Some("ct".to_string()),
+            None,
         );
 
         assert_eq!(overrides.partition_key_range_id.as_deref(), Some("merged"));
@@ -6879,6 +6916,7 @@ mod tests {
                 range.clone(),
             ),
             None,
+            None,
         );
 
         assert_eq!(overrides.partition_key_range_id.as_deref(), Some("pkrange"));
@@ -6900,6 +6938,7 @@ mod tests {
                 "pkrange".to_string(),
                 range.clone(),
             ),
+            None,
             None,
         );
 

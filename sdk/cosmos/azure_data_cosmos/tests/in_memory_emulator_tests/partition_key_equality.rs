@@ -5,17 +5,9 @@
 //! the partition key with an equality (`c.pk = @v`) or `IN` (`c.pk IN (@a, @b)`)
 //! predicate, driven through the public SDK against the in-memory emulator.
 //!
-//! These exercise the fix for issues #4574 / #4638 (Option B): the gateway
-//! query plan returns a *closed* point EPK range `[X, X]` per pinned value, and
-//! the planner normalizes each to the half-open window `[X, successor(X))`
-//! (zero-extended to full partition-key width) and routes it as an
-//! `x-ms-start-epk`/`x-ms-end-epk` pair with
-//! `x-ms-read-key-type: EffectivePartitionKeyRange`. Before the fix an equality
-//! point collapsed to an empty intersection and panicked the planner.
-//!
-//! The in-memory emulator honors `x-ms-start-epk`/`x-ms-end-epk` filtering and
-//! rejects windowed reads that declare the point key type, so a green result
-//! here proves the emitted window and key-type header are both correct.
+//! The planner normalizes each closed point `[X, X]` to `[X, successor(X))`
+//! for routing. SQL filters a single window on a partition. Multiple windows
+//! on the same partition need separate EPK filters to avoid duplicate rows.
 
 use azure_core::credentials::Secret;
 use azure_core::http::Url;
