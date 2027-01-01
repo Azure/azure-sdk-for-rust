@@ -1415,6 +1415,13 @@ impl Deserializable<AmqpMessage> for AmqpMessage {
             .map_err(|e| AmqpError::from(Fe2o3SerializationError(e)))?;
             Ok((&value.0).into())
         }
+        #[cfg(not(feature = "fe2o3_amqp"))]
+        {
+            let _ = data;
+            Err(crate::AmqpError::with_message(
+                "Deserializing AMQP messages requires the fe2o3_amqp feature",
+            ))
+        }
     }
 }
 
