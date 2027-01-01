@@ -63,38 +63,39 @@ pub(super) fn build_request_frame<'a>(
     if let Some(EpkPayload::Point(epk)) = epk_payload.as_ref() {
         metadata.push(Token::effective_partition_key(epk.clone()));
     }
-    // Per-partition routing tokens for thin-client queries.
-    // `StartEpkHash`/`EndEpkHash` (Bytes) are emitted when there is a resolved
-    // partition key range and NO partition key — the two forms are mutually
-    // exclusive. The Rust pipeline surfaces
-    // pkrange boundaries as the `x-ms-start-epk`/`x-ms-end-epk` HTTP headers
-    // (lower-hex strings), so decode and forward them here when we did NOT
-    // already emit an `EffectivePartitionKey` point token. Empty string is a
-    // valid value — it means the partition's min EPK boundary (`MinValue`
-    // sentinel), which serializes to a zero-byte token.
+    // The prefix fallback can span partitions. Route by the staged leaf bounds
+    // instead, including an empty minimum (a zero-byte hash).
     if !emitted_point_epk {
-        // Prefer explicit narrowed bounds; otherwise use the physical partition's routing bounds.
-        let start_epk_header = HeaderName::from_static(request_header_names::START_EPK);
-        let start_fallback = HeaderName::from_static(request_header_names::THINCLIENT_PKRANGE_MIN);
-        if let Some(epk_hex) = request
-            .headers
-            .get_optional_str(&start_epk_header)
-            .or_else(|| request.headers.get_optional_str(&start_fallback))
-        {
-            if let Some(bytes) = decode_epk_hex(epk_hex) {
-                metadata.push(Token::start_epk_hash(bytes));
-            }
+        let prefix = request.headers.get_optional_str(&HeaderName::from_static(
+            request_header_names::PARTIAL_PARTITION_KEY,
+        ));
+        let routing_hash = |filter, route| {
+            let (first, second) = if prefix.is_some() {
+                (route, filter)
+            } else {
+                (filter, route)
+            };
+            request
+                .headers
+                .get_optional_str(&HeaderName::from_static(first))
+                .or_else(|| {
+                    request
+                        .headers
+                        .get_optional_str(&HeaderName::from_static(second))
+                })
+                .and_then(decode_epk_hex)
+        };
+        if let Some(bytes) = routing_hash(
+            request_header_names::START_EPK,
+            request_header_names::THINCLIENT_PKRANGE_MIN,
+        ) {
+            metadata.push(Token::start_epk_hash(bytes));
         }
-        let end_epk_header = HeaderName::from_static(request_header_names::END_EPK);
-        let end_fallback = HeaderName::from_static(request_header_names::THINCLIENT_PKRANGE_MAX);
-        if let Some(epk_hex) = request
-            .headers
-            .get_optional_str(&end_epk_header)
-            .or_else(|| request.headers.get_optional_str(&end_fallback))
-        {
-            if let Some(bytes) = decode_epk_hex(epk_hex) {
-                metadata.push(Token::end_epk_hash(bytes));
-            }
+        if let Some(bytes) = routing_hash(
+            request_header_names::END_EPK,
+            request_header_names::THINCLIENT_PKRANGE_MAX,
+        ) {
+            metadata.push(Token::end_epk_hash(bytes));
         }
     }
     metadata.push(Token::global_database_account_name(account_name.to_owned()));
@@ -196,10 +197,20 @@ fn append_partition_tokens(request: &HttpRequest, metadata: &mut Vec<Token>) {
     // EffectivePartitionKey. The V1 request already carries it as the
     // x-ms-documentdb-partitionkey header, so forward that JSON unchanged.
     let pk_header = HeaderName::from_static(request_header_names::PARTITION_KEY);
-    if let Some(pk_json) = request.headers.get_optional_str(&pk_header) {
-        if !pk_json.is_empty() {
-            metadata.push(Token::partition_key(pk_json.to_owned()));
-        }
+    if let Some(pk_json) = request
+        .headers
+        .get_optional_str(&pk_header)
+        .filter(|v| !v.is_empty())
+    {
+        metadata.push(Token::partition_key(pk_json.to_owned()));
+    } else if let Some(prefix) = request
+        .headers
+        .get_optional_str(&HeaderName::from_static(
+            request_header_names::PARTIAL_PARTITION_KEY,
+        ))
+        .filter(|v| !v.is_empty())
+    {
+        metadata.push(Token::partial_partition_key(prefix.to_owned()));
     }
     // PartitionKeyRangeId (0x002C) — filled from the
     // `x-ms-documentdb-partitionkeyrangeid` HTTP header. The thin-client proxy

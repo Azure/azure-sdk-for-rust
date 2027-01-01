@@ -443,6 +443,13 @@ impl Token {
         Self::new(RntbdRequestToken::PartitionKey, TokenValue::String(value))
     }
 
+    pub(crate) fn partial_partition_key(value: String) -> Self {
+        Self::new(
+            RntbdRequestToken::PartialPartitionKey,
+            TokenValue::String(value),
+        )
+    }
+
     pub(crate) fn document_name(value: String) -> Self {
         Self::new(RntbdRequestToken::DocumentName, TokenValue::String(value))
     }
@@ -700,6 +707,7 @@ pub(crate) enum RntbdRequestToken {
     DocumentName,
     TransportRequestId,
     PartitionKey,
+    PartialPartitionKey,
     PartitionKeyRangeId,
     AIm,
     IfModifiedSince,
@@ -760,6 +768,7 @@ impl TryFrom<u16> for RntbdRequestToken {
             0x00FE => Ok(Self::ReadConsistencyStrategy),
             0x00FF => Ok(Self::SupportedQueryFeatures),
             0x0100 => Ok(Self::QueryVersion),
+            0x0108 => Ok(Self::PartialPartitionKey),
             0x00D2 => Ok(Self::StartEpkHash),
             0x00D3 => Ok(Self::EndEpkHash),
             _ => Err(()),
@@ -803,6 +812,7 @@ impl From<RntbdRequestToken> for u16 {
             RntbdRequestToken::ReadConsistencyStrategy => 0x00FE,
             RntbdRequestToken::SupportedQueryFeatures => 0x00FF,
             RntbdRequestToken::QueryVersion => 0x0100,
+            RntbdRequestToken::PartialPartitionKey => 0x0108,
             RntbdRequestToken::StartEpkHash => 0x00D2,
             RntbdRequestToken::EndEpkHash => 0x00D3,
         }

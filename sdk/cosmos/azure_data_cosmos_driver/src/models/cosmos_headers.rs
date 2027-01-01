@@ -3,6 +3,8 @@
 
 //! Cosmos DB request/response header models.
 
+// cspell:ignore partialpartitionkey
+
 use std::borrow::Cow;
 
 use crate::models::{ActivityId, Precondition, RequestCharge, SessionToken, SubStatusCode};
@@ -93,8 +95,8 @@ pub(crate) mod request_header_names {
     /// tokens. Legacy gateway ignores unknown headers, so they're inert there.
     pub const THINCLIENT_PKRANGE_MIN: &str = "x-ms-thinclient-pkrange-min";
     pub const THINCLIENT_PKRANGE_MAX: &str = "x-ms-thinclient-pkrange-max";
-    #[allow(dead_code)] // Reserved for future direct partition-key header writes.
     pub const PARTITION_KEY: &str = "x-ms-documentdb-partitionkey";
+    pub const PARTIAL_PARTITION_KEY: &str = "x-ms-documentdb-partialpartitionkey";
     pub const PARTITION_KEY_RANGE_ID: &str = "x-ms-documentdb-partitionkeyrangeid";
     /// Request-only header that asks the backend, on retries after a
     /// `404 / 1002 (READ_SESSION_NOT_AVAILABLE)` on single-master accounts,

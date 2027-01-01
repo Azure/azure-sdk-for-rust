@@ -538,6 +538,7 @@ fn decode_metadata(
             }
             RntbdRequestToken::AuthorizationToken
             | RntbdRequestToken::CollectionRid
+            | RntbdRequestToken::PartialPartitionKey
             | RntbdRequestToken::GlobalDatabaseAccountName => {
                 expect_string(kind, token.value)?;
             }

@@ -13,7 +13,7 @@ use std::{
 };
 
 use azure_core::http::{
-    headers::{HeaderName, HeaderValue},
+    headers::{HeaderName, HeaderValue, Headers},
     Method, Request, Url,
 };
 use azure_data_cosmos_driver::{
@@ -46,6 +46,7 @@ static FORMATS: HeaderName = HeaderName::from_static("x-ms-cosmos-supported-seri
 struct Recorder {
     store: Mutex<Option<Arc<EmulatorStore>>>,
     queries: Mutex<Vec<(String, Option<String>, bool)>>,
+    query_headers: Mutex<Vec<Headers>>,
     split: AtomicBool,
 }
 
@@ -56,6 +57,7 @@ impl RequestObserver for Recorder {
             return;
         }
         let range = headers.get_optional_str(&RANGE).unwrap_or("").to_owned();
+        self.query_headers.lock().unwrap().push(headers.clone());
         let token = headers.get_optional_str(&CONTINUATION).map(str::to_owned);
         let binary = headers
             .get_optional_str(&FORMATS)
@@ -242,6 +244,7 @@ async fn execute_operation(
     binary: bool,
 ) -> Vec<Value> {
     context.recorder.queries.lock().unwrap().clear();
+    context.recorder.query_headers.lock().unwrap().clear();
     let options = options(binary);
     let mut plan = context
         .driver
@@ -288,6 +291,79 @@ async fn execute_operation(
         normalize_numbers(value);
     }
     values
+}
+
+#[tokio::test]
+async fn count_sends_only_explicit_hierarchical_prefixes() {
+    let mut context = setup(vec![]).await;
+    let definition = PartitionKeyDefinition::from(("/tenant", "/id"));
+    context.emulator.store().create_container_with_config(
+        "testdb",
+        "hpk",
+        definition.clone(),
+        ContainerConfig::new()
+            .with_partition_count(1)
+            .build()
+            .unwrap(),
+    );
+    context.container = context
+        .driver
+        .resolve_container("testdb", "hpk", OperationOptions::default())
+        .await
+        .unwrap();
+    for (id, tenant) in [("a", "one"), ("b", "one"), ("c", "two")] {
+        let item =
+            ItemReference::from_name(&context.container, PartitionKey::from((tenant, id)), id);
+        context
+            .driver
+            .execute_singleton_operation(
+                CosmosOperation::create_item(item)
+                    .with_body(serde_json::to_vec(&json!({"id": id, "tenant": tenant})).unwrap()),
+                OperationOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let prefix = FeedRange::for_partition("one".into(), &definition);
+    for (query, scope, explicit) in [
+        ("SELECT VALUE COUNT(1) FROM c", FeedRange::full(), false),
+        ("SELECT VALUE COUNT(1) FROM c", prefix.clone(), true),
+        (
+            "SELECT VALUE COUNT(1) FROM c WHERE c.tenant = 'one'",
+            prefix.clone(),
+            true,
+        ),
+    ] {
+        let operation = CosmosOperation::query_items(context.container.clone(), Some(scope))
+            .with_body(serde_json::to_vec(&json!({"query":query,"parameters":[]})).unwrap());
+        assert_eq!(
+            execute_operation(&context, operation, false).await,
+            vec![json!(if explicit { 2 } else { 3 })]
+        );
+        let requests = context.recorder.query_headers.lock().unwrap();
+        assert!(!requests.is_empty());
+        for headers in requests.iter() {
+            let header = |name| headers.get_optional_str(&HeaderName::from_static(name));
+            assert!(headers.get_optional_str(&RANGE).is_some());
+            assert_eq!(header("x-ms-documentdb-partitionkey"), None);
+            assert_eq!(
+                header("x-ms-documentdb-partialpartitionkey"),
+                explicit.then_some(r#"["one"]"#)
+            );
+            assert_eq!(
+                header("x-ms-read-key-type"),
+                explicit.then_some("EffectivePartitionKeyRange")
+            );
+            assert_eq!(
+                header("x-ms-start-epk"),
+                explicit.then(|| prefix.min_inclusive().to_hex()).as_deref()
+            );
+            assert_eq!(
+                header("x-ms-end-epk"),
+                explicit.then(|| prefix.max_exclusive().to_hex()).as_deref()
+            );
+        }
+    }
 }
 
 #[tokio::test]

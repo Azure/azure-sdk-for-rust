@@ -36,8 +36,8 @@ use crate::{
         cosmos_headers::{PATCH_CONTENT_TYPE, QUERY_CONTENT_TYPE},
         effective_partition_key::EffectivePartitionKey,
         request_header_names, AccountEndpoint, ActivityId, CosmosOperation, CosmosResponse,
-        Credential, DefaultConsistencyLevel, OperationType, ResourceType, SessionToken,
-        SubStatusCode,
+        Credential, DefaultConsistencyLevel, FeedRange, OperationType, PartitionKey,
+        PartitionKeyKind, ResourceType, SessionToken, SubStatusCode,
     },
     options::{
         resolve_effective_consistency, HedgeThreshold, OperationOptions, OperationOptionsView,
@@ -586,9 +586,31 @@ impl OperationOverrides {
         &self,
         headers: &mut azure_core::http::headers::Headers,
         continuation_as_if_none_match: bool,
+        query_prefix: Option<(&PartitionKey, &FeedRange)>,
     ) -> crate::error::Result<()> {
-        if let Some(feed_range) = &self.feed_range {
-            // Narrowed slices need explicit filters in addition to physical routing.
+        let mut filter = self.feed_range.as_ref();
+        let mut route = self
+            .pkrange_bounds
+            .as_ref()
+            .map(|r| (r.min_inclusive(), r.max_exclusive()));
+        if let Some((key, prefix)) = query_prefix {
+            for (_, value) in key.as_headers()? {
+                headers.insert(request_header_names::PARTIAL_PARTITION_KEY, value);
+            }
+            // The backend can prefer the logical prefix only with an unclipped
+            // fallback. A narrower checkpoint still needs its exact filter.
+            if let Some((min, max)) = route {
+                let start = min.max(prefix.min_inclusive());
+                let end = max.min(prefix.max_exclusive());
+                if filter.is_none_or(|r| r.min_inclusive() == start && r.max_exclusive() == end) {
+                    filter = Some(prefix);
+                    route = Some((start, end));
+                } else {
+                    route = filter.map(|r| (r.min_inclusive(), r.max_exclusive()));
+                }
+            }
+        }
+        if let Some(feed_range) = filter {
             headers.insert(
                 HeaderName::from_static(request_header_names::START_EPK),
                 HeaderValue::from(feed_range.min_inclusive().to_hex()),
@@ -608,17 +630,14 @@ impl OperationOverrides {
             );
         }
 
-        if let Some(bounds) = &self.pkrange_bounds {
-            // Internal-only headers consumed by the GW_V2 dispatcher to
-            // synthesize `StartEpkHash`/`EndEpkHash` RNTBD tokens for the
-            // full-pkrange XPK case. Legacy gateway ignores unknown headers.
+        if let Some((start, end)) = route {
             headers.insert(
                 HeaderName::from_static(request_header_names::THINCLIENT_PKRANGE_MIN),
-                HeaderValue::from(bounds.min_inclusive().to_hex()),
+                HeaderValue::from(start.to_hex()),
             );
             headers.insert(
                 HeaderName::from_static(request_header_names::THINCLIENT_PKRANGE_MAX),
-                HeaderValue::from(bounds.max_exclusive().to_hex()),
+                HeaderValue::from(end.to_hex()),
             );
         }
 
@@ -2456,6 +2475,27 @@ fn build_transport_request(
     )
 }
 
+fn query_prefix<'a>(
+    operation: &'a CosmosOperation,
+    overrides: &OperationOverrides,
+) -> Option<(&'a PartitionKey, &'a FeedRange)> {
+    if operation.operation_type() != OperationType::Query
+        || operation.resource_type() != ResourceType::Document
+        || overrides.partition_key_range_id.is_none()
+        || overrides.pkrange_bounds.is_none()
+        || overrides.partition_key.is_some()
+    {
+        return None;
+    }
+    let scope = operation.target()?;
+    let key = scope.partition_key()?;
+    let definition = operation.container()?.partition_key_definition();
+    (definition.kind() == PartitionKeyKind::MultiHash
+        && !key.is_empty()
+        && key.len() < definition.paths().len())
+    .then_some((key, scope))
+}
+
 fn build_transport_request_with_fault_injection(
     operation: &CosmosOperation,
     overrides: &OperationOverrides,
@@ -2502,6 +2542,10 @@ fn build_transport_request_with_fault_injection(
         for (name, value) in custom {
             headers.insert(name.clone(), value.clone());
         }
+        // Only a scoped document query may supply the logical prefix.
+        headers.remove(HeaderName::from_static(
+            request_header_names::PARTIAL_PARTITION_KEY,
+        ));
     }
     operation.request_headers().write_to_headers(&mut headers);
     if matches!(ctx.routing.transport_mode, TransportMode::Gateway) {
@@ -2642,11 +2686,15 @@ fn build_transport_request_with_fault_injection(
     // (e.g., an override partition key replaces the operation's partition key).
     // Change feed reads carry their continuation via `If-None-Match`, not
     // `x-ms-continuation`.
-    overrides.apply_headers(&mut headers, operation.is_change_feed())?;
+    overrides.apply_headers(
+        &mut headers,
+        operation.is_change_feed(),
+        query_prefix(operation, overrides),
+    )?;
 
     let effective_partition_key = effective_partition_key_for_request(operation)?;
     let effective_partition_key = if overrides.partition_key_range_id.is_some() {
-        // Range targets already preserve the logical scope in their EPK bounds.
+        // A range request must never carry a complete logical key or point EPK.
         headers.remove(HeaderName::from_static(request_header_names::PARTITION_KEY));
         None
     } else {
@@ -6055,7 +6103,7 @@ mod tests {
         let mut headers = azure_core::http::headers::Headers::new();
 
         overrides
-            .apply_headers(&mut headers, false)
+            .apply_headers(&mut headers, false, None)
             .expect("apply_headers should succeed");
 
         assert_eq!(overrides.effective_partition_key_range_id(), Some("7"));
@@ -6768,7 +6816,7 @@ mod tests {
     }
 
     #[test]
-    fn range_requests_keep_exact_scope_without_logical_selectors_on_every_attempt() {
+    fn prefix_queries_keep_the_logical_prefix_and_fallback_on_every_attempt() {
         let mut properties = test_container_props();
         properties.partition_key = serde_json::from_value(serde_json::json!({
             "paths": ["/tenant", "/user", "/session"], "kind": "MultiHash", "version": 2
@@ -6863,6 +6911,10 @@ mod tests {
                     ))
                     .is_none());
                 for (name, expected) in [
+                    (
+                        request_header_names::PARTIAL_PARTITION_KEY,
+                        r#"["tenant"]"#.into(),
+                    ),
                     (
                         request_header_names::START_EPK,
                         prefix.min_inclusive().to_hex(),
@@ -7164,7 +7216,7 @@ mod tests {
         };
         let mut headers = azure_core::http::headers::Headers::new();
         overrides
-            .apply_headers(&mut headers, false)
+            .apply_headers(&mut headers, false, None)
             .expect("apply_headers should succeed");
 
         assert_eq!(
@@ -7205,7 +7257,7 @@ mod tests {
         };
         let mut headers = azure_core::http::headers::Headers::new();
         overrides
-            .apply_headers(&mut headers, false)
+            .apply_headers(&mut headers, false, None)
             .expect("apply_headers should succeed");
 
         assert_eq!(
@@ -7681,6 +7733,90 @@ mod tests {
     }
 
     #[test]
+    fn prefix_query_separates_backend_filters_from_split_and_merged_routes() -> crate::Result<()> {
+        let mut properties = test_container_props();
+        properties.partition_key = ("/tenant", "/user", "/device").into();
+        let container = ContainerReference::new(
+            test_account(),
+            "db",
+            "db_rid",
+            "coll",
+            "coll_rid",
+            &properties,
+        );
+        let prefix =
+            FeedRange::for_partition(PartitionKey::from(("café", 42)), &properties.partition_key);
+        let operation = CosmosOperation::query_items(container, Some(prefix.clone()));
+        let start = prefix.min_inclusive();
+        let end = prefix.max_exclusive();
+        let middle = EffectivePartitionKey::try_from(format!("{}10", start.to_hex()))?;
+        let left = FeedRange::new(start.clone(), middle.clone())?;
+        let right = FeedRange::new(middle.clone(), end.clone())?;
+        let routing = test_routing();
+        let activity_id = ActivityId::from_string("00000000-0000-4000-8000-000000000001".into());
+        let ctx = TransportRequestContext {
+            routing: &routing,
+            activity_id: &activity_id,
+            execution_context: ExecutionContext::OperationRetry,
+            deadline: None,
+            effective_consistency: DefaultConsistencyLevel::Session,
+            read_consistency_strategy: ReadConsistencyStrategy::Default,
+            resolved_session_token: None,
+            throughput_control: None,
+        };
+        for (physical, owned, filter) in [
+            (
+                FeedRange::new(EffectivePartitionKey::MIN, middle.clone())?,
+                &left,
+                &prefix,
+            ),
+            (
+                FeedRange::new(middle, EffectivePartitionKey::MAX)?,
+                &right,
+                &prefix,
+            ),
+            (left.clone(), &left, &prefix),
+            (FeedRange::full(), &right, &right),
+        ] {
+            let overrides = OperationOverrides {
+                partition_key_range_id: Some("7".into()),
+                feed_range: (&physical != owned).then(|| owned.clone()),
+                pkrange_bounds: Some(physical),
+                continuation: Some("checkpoint".into()),
+                ..Default::default()
+            };
+            let request = build_transport_request(&operation, &overrides, None, &ctx)?;
+            let header = |name| {
+                request
+                    .headers
+                    .get_optional_str(&HeaderName::from_static(name))
+            };
+            assert_eq!(
+                header(request_header_names::PARTIAL_PARTITION_KEY),
+                Some(r#"["caf\u00e9",42]"#)
+            );
+            assert_eq!(header(request_header_names::PARTITION_KEY), None);
+            assert_eq!(
+                header(request_header_names::START_EPK),
+                Some(filter.min_inclusive().to_hex().as_str())
+            );
+            assert_eq!(
+                header(request_header_names::END_EPK),
+                Some(filter.max_exclusive().to_hex().as_str())
+            );
+            assert_eq!(
+                header(request_header_names::THINCLIENT_PKRANGE_MIN),
+                Some(owned.min_inclusive().to_hex().as_str())
+            );
+            assert_eq!(
+                header(request_header_names::THINCLIENT_PKRANGE_MAX),
+                Some(owned.max_exclusive().to_hex().as_str())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn prefix_change_feed_transport_preserves_leaf_bounds_in_gateway_v2() {
         let mut properties = test_container_props();
         properties.partition_key = ("/tenant", "/user", "/device").into();
@@ -7729,6 +7865,12 @@ mod tests {
             };
             let mut request = build_transport_request(&operation, &overrides, None, &ctx).unwrap();
             assert!(request.effective_partition_key.is_none());
+            assert!(request
+                .headers
+                .get_optional_str(&HeaderName::from_static(
+                    request_header_names::PARTIAL_PARTITION_KEY
+                ))
+                .is_none());
             request.headers.insert(
                 azure_core::http::headers::AUTHORIZATION,
                 "test-authorization",

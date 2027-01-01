@@ -356,6 +356,67 @@ fn wrap_omits_collection_rid_and_resource_id_when_not_supplied() {
 }
 
 #[test]
+fn prefix_query_routes_by_leaf_but_filters_by_full_prefix() {
+    let mut request = signed_request(None);
+    for (name, value) in [
+        (
+            request_header_names::PARTIAL_PARTITION_KEY,
+            r#"["tenant",42]"#,
+        ),
+        (request_header_names::PARTITION_KEY_RANGE_ID, "7"),
+        (request_header_names::START_EPK, "10"),
+        (request_header_names::END_EPK, "10FF"),
+        (
+            request_header_names::READ_FEED_KEY_TYPE,
+            "EffectivePartitionKeyRange",
+        ),
+        (request_header_names::THINCLIENT_PKRANGE_MIN, "1010"),
+        (request_header_names::THINCLIENT_PKRANGE_MAX, "1020"),
+    ] {
+        request.headers.insert(HeaderName::from_static(name), value);
+    }
+    let auth = AuthorizationContext::new(
+        Method::Post,
+        ResourceType::Document,
+        "dbs/db1/colls/coll1/docs",
+    );
+    let wrapped =
+        wrap_request_for_gateway_v2(request, &wrap_inputs(&auth, OperationType::Query, None))
+            .unwrap();
+    let parsed = parse_wrapped_request(&wrapped, 0);
+    assert_eq!(
+        parsed.tokens[&0x0108],
+        ParsedTokenValue::String(r#"["tenant",42]"#.into())
+    );
+    assert_eq!(parsed.tokens[&0x002C], ParsedTokenValue::String("7".into()));
+    assert_eq!(
+        parsed.tokens[&0x00D2],
+        ParsedTokenValue::Bytes(vec![0x10, 0x10])
+    );
+    assert_eq!(
+        parsed.tokens[&0x00D3],
+        ParsedTokenValue::Bytes(vec![0x10, 0x20])
+    );
+    assert_eq!(
+        parsed.tokens[&0x0062],
+        ParsedTokenValue::Bytes(b"10".to_vec())
+    );
+    assert_eq!(
+        parsed.tokens[&0x0063],
+        ParsedTokenValue::Bytes(b"10FF".to_vec())
+    );
+    assert_eq!(parsed.tokens[&0x0064], ParsedTokenValue::Byte(3));
+    assert!(!parsed.tokens.contains_key(&0x002B));
+    assert!(!parsed.tokens.contains_key(&0x005A));
+    assert!(wrapped
+        .headers
+        .get_optional_str(&HeaderName::from_static(
+            request_header_names::PARTIAL_PARTITION_KEY
+        ))
+        .is_none());
+}
+
+#[test]
 fn wrap_preserves_range_filters_separately_from_routing_hashes() {
     for operation in [OperationType::Query, OperationType::ReadFeed] {
         let mut request = signed_request(None);
