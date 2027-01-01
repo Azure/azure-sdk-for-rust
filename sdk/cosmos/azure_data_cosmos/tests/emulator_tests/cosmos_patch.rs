@@ -800,6 +800,135 @@ pub async fn patch_item_server_and_client_strategies_match_service_errors(
     .await
 }
 
+// Characterization tests for current compatibility gaps, not desired parity.
+// The in-memory backend shares the local evaluator and is not a service oracle.
+async fn assert_increment_strategy_difference(
+    initial_value: Option<serde_json::Value>,
+    expected_server_value: f64,
+    client_error_fragment: &str,
+) -> Result<(), Box<dyn Error>> {
+    TestClient::run_with_shared_db(
+        async |run_context, db_client| {
+            let container = create_container_in_database(run_context, db_client).await?;
+            let item_id = format!("patch-increment-{}", Uuid::new_v4());
+            let pk = "increment-strategy";
+            let mut initial = serde_json::json!({
+                "id": item_id,
+                "partition_key": pk,
+                "untouched": "preserved"
+            });
+            if let Some(value) = &initial_value {
+                initial["value"] = value.clone();
+            }
+            container.create_item(pk, &item_id, &initial, None).await?;
+            let before: serde_json::Value = container
+                .read_item(pk, &item_id, None)
+                .await?
+                .into_model()?;
+            let instructions =
+                PatchInstructions::from(vec![PatchOperation::increment("/value", 1i64)]);
+
+            for strategy in [PatchStrategy::ClientSide, PatchStrategy::Auto] {
+                let error = container
+                    .patch_item(
+                        pk,
+                        &item_id,
+                        instructions.clone(),
+                        Some(PatchItemOptions::default().with_strategy(strategy)),
+                    )
+                    .await
+                    .expect_err("current client-side evaluator must reject this increment");
+                assert_eq!(
+                    error.status().status_code(),
+                    StatusCode::BadRequest,
+                    "{strategy:?}: {error}"
+                );
+                assert!(!error.is_from_wire(), "{strategy:?}: {error}");
+                assert!(
+                    error.to_string().contains(client_error_fragment),
+                    "{strategy:?}: expected {client_error_fragment:?}, got {error}"
+                );
+                let after: serde_json::Value = container
+                    .read_item(pk, &item_id, None)
+                    .await?
+                    .into_model()?;
+                assert_eq!(
+                    after, before,
+                    "{strategy:?} must leave the entire item, ETag, and tracking state unchanged"
+                );
+                println!("{strategy:?}: input={before}, rejected with {error}");
+            }
+
+            let response = container
+                .patch_item(
+                    pk,
+                    &item_id,
+                    instructions,
+                    Some(PatchItemOptions::default().with_strategy(PatchStrategy::ServerSide)),
+                )
+                .await?;
+            assert_eq!(response.status().status_code(), StatusCode::Ok);
+            assert!(response.patch_tracking_id().is_none());
+            let post_image: serde_json::Value = response.into_model()?;
+            let stored: serde_json::Value = container
+                .read_item(pk, &item_id, None)
+                .await?
+                .into_model()?;
+            assert_eq!(post_image["value"].as_f64(), Some(expected_server_value));
+            let mut expected = strip_system_properties(before.clone());
+            expected["value"] = post_image["value"].clone();
+            assert_eq!(strip_system_properties(post_image.clone()), expected);
+            assert_eq!(strip_system_properties(stored.clone()), expected);
+            assert!(stored.get(PATCH_TRACKING_PROPERTY).is_none());
+            assert_ne!(stored["_etag"], before["_etag"]);
+            println!("ServerSide: response={post_image}, stored={stored}");
+            Ok(())
+        },
+        Some(TestOptions::for_emulator()),
+    )
+    .await
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(any(test_category = "emulator", test_category = "emulator_vnext")),
+    ignore = "requires a service-backed emulator or live account, not the in-memory backend"
+)]
+async fn patch_increment_integer_delta_on_fractional_value_differs_by_strategy(
+) -> Result<(), Box<dyn Error>> {
+    assert_increment_strategy_difference(
+        Some(serde_json::json!(5.5)),
+        6.5,
+        "expected integer number, got fractional number",
+    )
+    .await
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(any(test_category = "emulator", test_category = "emulator_vnext")),
+    ignore = "requires a service-backed emulator or live account, not the in-memory backend"
+)]
+async fn patch_increment_missing_field_differs_by_strategy() -> Result<(), Box<dyn Error>> {
+    assert_increment_strategy_difference(None, 1.0, "missing path: '/value'").await
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(any(test_category = "emulator", test_category = "emulator_vnext")),
+    ignore = "requires a service-backed emulator or live account, not the in-memory backend"
+)]
+async fn patch_increment_beyond_i64_differs_by_strategy() -> Result<(), Box<dyn Error>> {
+    // A service Read can already represent i64::MAX as a float, changing the
+    // local rejection from checked integer overflow to an int/float mismatch.
+    assert_increment_strategy_difference(
+        Some(serde_json::json!(i64::MAX)),
+        9.223372036854776e18,
+        "type mismatch at '/value'",
+    )
+    .await
+}
+
 #[tokio::test]
 #[cfg_attr(
     not(any(
