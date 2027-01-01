@@ -83,35 +83,34 @@ impl EventDataBatchInner {
             );
         }
 
-        let message_len = AmqpMessage::serialize(&message)?.len();
-        if self.serialized_messages.is_empty() {
-            // The first message serialized is the batch envelope - we capture the parameters from the first message to use for the batch
-            self.size_in_bytes = self
-                .size_in_bytes
-                .checked_add(message_len as u64)
-                .ok_or_else(Self::arithmetic_error)?;
-            self.batch_envelope = Some(Self::create_batch_envelope(&message));
-        }
         let serialized_message = AmqpMessage::serialize(&message)?;
         let actual_message_size =
             Self::calculate_actual_size_for_payload(serialized_message.len())?;
-        if self
-            .size_in_bytes
+        // Only the first event contributes the outer envelope. Its body is
+        // already included in the serialized message above.
+        let (size, envelope) = if self.serialized_messages.is_empty() {
+            let envelope = Self::create_batch_envelope(&message);
+            (
+                AmqpMessage::serialize(&envelope)?.len() as u64,
+                Some(envelope),
+            )
+        } else {
+            (self.size_in_bytes, None)
+        };
+        let new_size = size
             .checked_add(actual_message_size)
-            .ok_or_else(Self::arithmetic_error)?
-            > self.max_size_in_bytes
-        {
+            .ok_or_else(Self::arithmetic_error)?;
+        if new_size > self.max_size_in_bytes {
             debug!("Batch is full. Cannot add more messages.");
             debug!("Message size: {actual_message_size}");
             debug!("Current batch size: {:?}", self.size_in_bytes);
             debug!("Max batch size: {:?}", self.max_size_in_bytes);
-            if self.serialized_messages.is_empty() {
-                self.batch_envelope = None;
-                self.size_in_bytes = 0;
-            }
             return Ok(false);
         }
-        self.size_in_bytes += actual_message_size;
+        if let Some(envelope) = envelope {
+            self.batch_envelope = Some(envelope);
+        }
+        self.size_in_bytes = new_size;
         self.serialized_messages.push(serialized_message);
 
         Ok(true)
@@ -169,7 +168,9 @@ impl EventDataBatchInner {
             batch_builder = batch_builder.with_footer(footer.clone());
         }
 
-        batch_builder.build()
+        // An AMQP Empty body serializes as a null value. Use zero data
+        // sections so the envelope contributes only its metadata to size().
+        batch_builder.with_body(Vec::<Vec<u8>>::new()).build()
     }
 }
 
@@ -614,6 +615,20 @@ mod tests {
             accepted < 16,
             "a {MAX_SIZE} byte batch accepted {accepted} events of 128 bytes, so the cap was ignored"
         );
+    }
+
+    #[test]
+    fn batch_size_matches_the_serialized_envelope() {
+        let producer = offline_producer();
+        for sizes in [&[600 * 1024][..], &[128, 1000], &[1000, 128]] {
+            let batch = EventDataBatch::new(&producer, None, LINK_MAX_SIZE);
+            for &size in sizes {
+                assert!(batch.try_add_event_data(vec![b'x'; size], None).unwrap());
+            }
+            let size = batch.size();
+            let encoded = AmqpMessage::serialize(&batch.get_messages()).unwrap();
+            assert_eq!(size, encoded.len() as u64);
+        }
     }
 
     // With no request the batch takes the link maximum, and it is the link
