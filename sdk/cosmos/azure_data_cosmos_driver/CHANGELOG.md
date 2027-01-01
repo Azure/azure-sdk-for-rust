@@ -10,6 +10,8 @@
 
 ### Bugs Fixed
 
+- Enabling automatic failover on the account no longer turns on a per-partition circuit breaker disabled by the driver option. `AZURE_COSMOS_PPCB_ENABLED_OVERRIDE` still takes precedence. ([#4631](https://github.com/Azure/azure-sdk-for-rust/issues/4631))
+
 ### Other Changes
 
 ## 1.1.2 (2026-12-18)

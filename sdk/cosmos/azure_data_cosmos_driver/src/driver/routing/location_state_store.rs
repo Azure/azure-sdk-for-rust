@@ -914,23 +914,14 @@ impl LocationStateStore {
             *last_etag = properties.etag.clone();
         }
 
-        // Update partition-level PPAF/PPCB flags from account properties.
+        // The account controls automatic failover independently of the circuit breaker.
         let per_partition_automatic_failover_enabled =
             properties.enable_per_partition_failover_behavior;
 
         *self.last_synced_properties.lock().unwrap() = Some(properties);
         self.apply_partition(|previous| {
-            // The incident kill switch (`AZURE_COSMOS_PPCB_ENABLED_OVERRIDE`) is
-            // authoritative: when set it wins over both the account property and
-            // the base option. Only when it is unset does PPCB fall back to
-            // `account property || option`.
-            let per_partition_circuit_breaker_enabled = previous
-                .config
-                .circuit_breaker_enabled_override()
-                .unwrap_or_else(|| {
-                    per_partition_automatic_failover_enabled
-                        || previous.config.circuit_breaker_enabled()
-                });
+            let per_partition_circuit_breaker_enabled =
+                previous.config.effective_circuit_breaker_enabled();
             if previous.per_partition_automatic_failover_enabled
                 == per_partition_automatic_failover_enabled
                 && previous.per_partition_circuit_breaker_enabled
@@ -965,11 +956,7 @@ impl LocationStateStore {
             if previous.per_partition_circuit_breaker_enabled
                 != next.per_partition_circuit_breaker_enabled
             {
-                // Same rationale as the PPAF clear above, applied to the PPCB
-                // override map. Note that PPCB tracks PPAF here (PPCB is
-                // implicitly on whenever PPAF is on), so an isolated PPAF
-                // flip also flips PPCB and clears both maps -- exactly the
-                // intended invariant.
+                // A change to PPAF alone preserves PPCB overrides and hedge history.
                 next.circuit_breaker_overrides.clear();
                 next.consecutive_hedge_wins.clear();
             }
@@ -3288,17 +3275,71 @@ mod tests {
     }
 
     #[test]
+    fn account_failover_does_not_change_circuit_breaker_enablement() {
+        let disabled = PartitionFailoverOptions::builder().with_circuit_breaker_enabled(false);
+        for (options, expected) in [
+            (PartitionFailoverOptions::default(), true),
+            (disabled.clone().build_from_env(&|_| None).unwrap(), false),
+            (
+                disabled
+                    .with_circuit_breaker_enabled_override(true)
+                    .build_from_env(&|_| None)
+                    .unwrap(),
+                true,
+            ),
+            (
+                PartitionFailoverOptions::builder()
+                    .with_circuit_breaker_enabled(true)
+                    .with_circuit_breaker_enabled_override(false)
+                    .build_from_env(&|_| None)
+                    .unwrap(),
+                false,
+            ),
+        ] {
+            let store = build_store_for_ppaf_tests();
+            let endpoint = store.default_endpoint().clone();
+            store.apply_partition(|_| {
+                PartitionStateUpdate::Updated(PartitionEndpointState::new(options.clone()))
+            });
+            assert_eq!(
+                store
+                    .snapshot()
+                    .partitions
+                    .per_partition_circuit_breaker_enabled,
+                expected
+            );
+            for (enabled, etag) in [(false, "off"), (true, "on"), (false, "off-again")] {
+                store.sync_account_properties(
+                    Arc::new(test_payload_with_ppaf(enabled, etag)),
+                    &endpoint,
+                );
+                let snapshot = store.snapshot();
+                assert_eq!(
+                    snapshot.partitions.per_partition_automatic_failover_enabled,
+                    enabled
+                );
+                assert_eq!(
+                    snapshot.partitions.per_partition_circuit_breaker_enabled,
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ppcb_enablement_edges_clear_hedge_history() {
         let store = build_store_for_ppaf_tests();
         let endpoint = store.default_endpoint().clone();
-        store.apply_partition(|current| {
-            let mut next = current.clone();
-            next.config = PartitionFailoverOptions::builder()
-                .with_circuit_breaker_enabled(false)
-                .build()
-                .unwrap();
-            PartitionStateUpdate::Updated(next)
-        });
+        let set_breaker = |enabled| {
+            store.apply_partition(|current| {
+                let mut next = current.clone();
+                next.config = PartitionFailoverOptions::builder()
+                    .with_circuit_breaker_enabled(enabled)
+                    .build_from_env(&|_| None)
+                    .unwrap();
+                PartitionStateUpdate::Updated(next)
+            });
+        };
         let key = "0".parse().unwrap();
         store.sync_account_properties(Arc::new(test_payload_with_ppaf(true, "enabled")), &endpoint);
         store.record_consecutive_hedge_win(&key, None);
@@ -3313,6 +3354,13 @@ mod tests {
         );
         assert_eq!(pointer, store.partitions.load(Ordering::Acquire, &guard));
 
+        store.sync_account_properties(
+            Arc::new(test_payload_with_ppaf(false, "failover-off")),
+            &endpoint,
+        );
+        assert_eq!(store.snapshot().partitions.consecutive_hedge_wins.len(), 1);
+
+        set_breaker(false);
         store.sync_account_properties(
             Arc::new(test_payload_with_ppaf(false, "disabled")),
             &endpoint,
@@ -3329,8 +3377,9 @@ mod tests {
             .consecutive_hedge_wins
             .is_empty());
         store.record_consecutive_hedge_win(&key, None);
+        set_breaker(true);
         store.sync_account_properties(
-            Arc::new(test_payload_with_ppaf(true, "reenabled")),
+            Arc::new(test_payload_with_ppaf(false, "reenabled")),
             &endpoint,
         );
         assert!(store

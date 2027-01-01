@@ -49,7 +49,7 @@ pub(crate) struct PartitionEndpointState {
     /// PPAF enabled (from `AccountProperties.enable_per_partition_failover_behavior`).
     pub per_partition_automatic_failover_enabled: bool,
 
-    /// PPCB enabled (from env var + account property).
+    /// PPCB enabled after applying the incident override to the driver option.
     pub per_partition_circuit_breaker_enabled: bool,
 
     /// Per-`(partition, primary_region)` count of consecutive alternate-region
@@ -84,14 +84,8 @@ pub(crate) struct PartitionEndpointState {
 impl PartitionEndpointState {
     /// Creates a new `PartitionEndpointState` from the given partition failover options.
     pub fn new(config: PartitionFailoverOptions) -> Self {
-        // The incident kill switch (`AZURE_COSMOS_PPCB_ENABLED_OVERRIDE`), when
-        // set, is authoritative over the base option here. It also wins over the
-        // account property later in `LocationStateStore` when properties refresh.
-        let per_partition_circuit_breaker_enabled = config
-            .circuit_breaker_enabled_override()
-            .unwrap_or_else(|| config.circuit_breaker_enabled());
         Self {
-            per_partition_circuit_breaker_enabled,
+            per_partition_circuit_breaker_enabled: config.effective_circuit_breaker_enabled(),
             failover_overrides: HashMap::new(),
             circuit_breaker_overrides: HashMap::new(),
             consecutive_hedge_wins: HashMap::new(),

@@ -256,7 +256,7 @@ async fn lazy_partition_features_load_topology_only_for_eligible_operations() {
         (2, false, true, false, false, false),
         (2, true, true, false, false, true),
         (2, false, false, true, false, true),
-        (2, false, false, true, true, true),
+        (2, false, false, true, true, false),
     ] {
         let recorder = HostRecorder::new();
         let locations = [
@@ -399,7 +399,7 @@ async fn lazy_logical_topology_recovery_does_not_fetch_optional_identity() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn lazy_query_rechecks_feature_requirements_between_pages() {
+async fn lazy_query_keeps_breaker_disabled_after_account_failover_changes() {
     let recorder = HostRecorder::new();
     let config = VirtualAccountConfig::new(vec![
         VirtualRegion::new("East US", Url::parse(GATEWAY_URL).unwrap()),
@@ -442,11 +442,25 @@ async fn lazy_query_rechecks_feature_requirements_between_pages() {
     tokio::time::sleep(std::time::Duration::from_secs(600)).await;
     assert!(driver.is_per_partition_automatic_failover_enabled_for_testing());
     let second = driver
-        .execute_plan(&mut plan, Some(container), OperationOptions::default())
+        .execute_plan(
+            &mut plan,
+            Some(container.clone()),
+            OperationOptions::default(),
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(page_document_values(second).len(), 1);
+    // The account flag enables failover for writes. It must not enable
+    // the circuit breaker and force a topology fetch on the second read.
+    assert_eq!(recorder.routing_metadata_count(), 0);
+    let item = ItemReference::from_name(&container, PartitionKey::from("key"), "after".to_owned());
+    let write =
+        CosmosOperation::create_item(item).with_body(br#"{"id":"after","pk":"key"}"#.to_vec());
+    driver
+        .execute_singleton_operation(write, OperationOptions::default())
+        .await
+        .unwrap();
     assert_eq!(recorder.routing_metadata_count(), 2);
 }
 
