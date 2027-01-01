@@ -3,6 +3,8 @@ name: update-rust
 description: Update the pinned stable and nightly Rust toolchain versions used by the repository
 ---
 
+# Update rust toolchains
+
 Run `eng/scripts/Update-Rust.ps1` to update the pinned Rust toolchain versions.
 
 ## What the script does

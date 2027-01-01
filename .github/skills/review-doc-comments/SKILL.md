@@ -5,88 +5,53 @@ description: Write and review Rust public API documentation for clarity, accurac
 
 # Review public API doc comments
 
-Write precise, standalone reference documentation for developers using the public API.
-Prioritize human understanding while keeping comments easy for LLMs to interpret. Explain
-what the API does, when to use it, and what callers must know. Avoid marketing, conversation,
-keyword stuffing, and unnecessary detail.
+Write precise, standalone reference docs for public API users, readable by humans and LLMs. Explain what the API does, when to use it, and what callers must know. No marketing, conversation, keyword stuffing, or unnecessary detail.
 
-## When to use
+Use when writing or revising public API docs, or reviewing changes to public signatures, types, fields, variants, behavior, errors, panics, or feature availability, even if no doc comments changed.
 
-Use this skill when writing or revising public API documentation. Also use it when reviewing
-changes to public signatures, types, fields, variants, behavior, errors, panics, or feature
-availability, even if no doc comments changed.
+## Workflow
 
-## Review workflow
+1. Identify the affected public surface, including re-exports and observable behavior changed by private code. Stay in scope.
+2. Read each affected API's full docs (`///`, `//!`, doc attributes) plus relevant implementation, tests, and type or module docs.
+3. Apply every criterion below. Verify claims against code; never invent guarantees, errors, panics, or safety requirements.
+4. Reviews report findings without editing. Fixes preserve meaning with focused edits. Never edit `generated/`; route issues to the TypeSpec spec or generator.
+5. Validate links and examples when possible. State what was checked and limitations; never assume code compiles.
 
-1. Identify the affected public surface, including re-exports and observable behavior changed
-   by private implementation. Stay within the requested scope.
-2. Read each affected API's complete documentation and relevant implementation, tests, and
-   surrounding type or module docs. Include `///`, `//!`, and documentation attributes.
-3. Apply every criterion below. Verify claims against code; do not invent guarantees, errors,
-   panics, or safety requirements.
-4. For reviews, report findings without editing. When asked to fix docs, preserve meaning and
-   make focused edits. Never edit `generated/`; report the issue and route it to the TypeSpec
-   specification or generator.
-5. Validate relevant links and examples when possible. State what was checked and any
-   limitations; never assume code compiles.
+## Criteria
 
-## Review criteria
+### 1. Microsoft style
 
-### 1. Apply Microsoft style to reference documentation
-
-Apply these guidelines directly:
-
-1. **Express ideas simply.** Remove needless words and complexity without losing required
-   constraints or qualifications.
-2. **Use natural language.** Prefer familiar words and direct sentences. Explain necessary
-   domain terms and avoid unexplained jargon.
-3. **Be approachable.** Use contractions when natural and unambiguous, but avoid banter and
-   forced familiarity.
-4. **Lead with the useful fact.** Start with the API's purpose or behavior. Surface important
-   requirements and caller actions early.
-5. **Include enough, not everything.** Keep details needed to choose and use the API; remove
-   repetition, filler, and cryptic compression.
-6. **Use sentence case.** Preserve proper names and exact Rust identifier casing.
-7. **Punctuate by context.** Punctuate sentences, not headings. Keep list punctuation
-   consistent.
-8. **Use serial commas.** Include the comma before the final conjunction in lists of three or
-   more items.
-9. **Use conventional spacing.** Use one space after sentences and colons, no spaces around
-   em dashes, and preserve meaningful Markdown formatting.
-10. **Write directly.** Prefer active voice and meaningful verbs. Remove openings such as
-    "You can" and "There is". Use natural summaries such as "Returns", "Creates", or
-    "Deletes" where appropriate.
+1. Express ideas simply; cut needless words without losing constraints or qualifications.
+2. Use familiar words and direct sentences; explain necessary domain terms.
+3. Be approachable: natural, unambiguous contractions; no banter or forced familiarity.
+4. Lead with purpose or behavior; surface requirements and caller actions early.
+5. Include what's needed to choose and use the API; cut repetition, filler, and cryptic compression.
+6. Use sentence case; preserve proper names and exact Rust identifier casing.
+7. Punctuate sentences, not headings; keep list punctuation consistent.
+8. Use serial commas.
+9. One space after sentences and colons, no spaces around em dashes; preserve meaningful Markdown.
+10. Prefer active voice and meaningful verbs. Drop openings like "You can" and "There is". Use summaries like "Returns", "Creates", or "Deletes".
 
 Favor accuracy and readability over mechanical compliance.
 
-### 2. Keep the focus on the caller
+### 2. Caller focus
 
-- Document observable behavior, inputs, outputs, defaults, units, limits, ownership effects,
-  and usage requirements when relevant.
-- Remove internal names, mechanics, and maintainer jargon unless callers need them.
-- Ensure the comment is understandable without reading private code.
+- Document observable behavior, inputs, outputs, defaults, units, limits, ownership effects, and usage requirements when relevant.
+- Remove internal names, mechanics, and maintainer jargon callers don't need. Docs must make sense without private code.
 
-### 3. Remove irrelevant background and references
+### 3. No irrelevant background
 
-- Remove internal specifications, meeting history, issue discussions, implementation phases,
-  and historical rationale that do not help callers.
-- Put useful maintainer rationale in implementation comments or design documents.
-- Keep relevant public protocol, service, compatibility, and deprecation guidance. Explain
-  why linked material matters rather than making readers reconstruct the contract.
+- Remove internal specs, meeting history, issue discussions, implementation phases, and historical rationale. Move useful maintainer rationale to implementation comments or design docs.
+- Keep relevant public protocol, service, compatibility, and deprecation guidance; explain why linked material matters.
 
-### 4. Avoid LLM-like prose
+### 4. No LLM-like prose
 
-- Remove empty praise and inflated claims such as "seamlessly", "powerful", and "robust".
-- Remove conversational lead-ins such as "Let's dive in", "Great question", "As mentioned
-  earlier", and "It's worth noting that".
-- Avoid rhetorical questions, slogans, excessive emphasis, repetitive summaries, elaborate
-  headings, and patterns such as "Not X, not Y, Z."
-- Make explanations standalone; do not rely on chat history, patch descriptions, or unstated
-  antecedents.
-- Preserve clear prose. Do not report subjective rewrites as bugs or speculate about
-  authorship.
+- Remove empty praise ("seamlessly", "powerful", "robust") and lead-ins ("Let's dive in", "Great question", "As mentioned earlier", "It's worth noting that").
+- Avoid rhetorical questions, slogans, excess emphasis, repetitive summaries, elaborate headings, and "Not X, not Y, Z." patterns.
+- Be standalone; don't rely on chat history, patch descriptions, or unstated antecedents.
+- Keep clear prose. Don't report subjective rewrites as bugs or speculate about authorship.
 
-For example, replace internal, promotional wording with the caller-visible behavior:
+Replace internal, promotional wording with caller-visible behavior, verifying behavior and symbol resolution first:
 
 ```text
 /// Downloads the blob's contents.
@@ -94,61 +59,46 @@ For example, replace internal, promotional wording with the caller-visible behav
 /// Create a [`StorageClient`] to access blobs in a storage account.
 ```
 
-Verify the behavior and symbol resolution before proposing text.
-
 ### 5. Link Rust symbols
 
-- Use rustdoc intra-doc links for linkable public items: `` [`StorageClient`] `` rather than
-  plain text or code formatting.
-- Qualify or disambiguate targets when needed. Include `()` in function and method link text,
-  such as `` [`StorageClient::new()`] `` or `` [`new()`](StorageClient::new) ``; rustdoc
-  ignores the parentheses when resolving links.
-- Verify links resolve from the documenting item's scope to public documentation.
-- Format parameters, variables, and literals as code, not links. Do not place Markdown links
-  in code fences.
+- Use intra-doc links for linkable public items: `` [`StorageClient`] ``, not plain text or code.
+- Qualify or disambiguate as needed. Include `()` in function link text: `` [`StorageClient::new()`] `` or `` [`new()`](StorageClient::new) ``.
+- Verify links resolve from the item's scope to public docs.
+- Format parameters, variables, and literals as code, not links. No Markdown links in code fences.
 
-### 6. Document the contract with conventional sections
+### 6. Conventional sections
 
-Start with a concise summary, then a blank line and useful details. Add only applicable
-rustdoc sections:
+Start with a concise summary, a blank line, then useful details. Add only applicable sections:
 
-- **`# Errors`**: meaningful failure conditions and relevant propagated errors, not generic
-  statements.
-- **`# Panics`**: verified direct or propagated panic conditions.
-- **`# Safety`**: caller obligations for `unsafe` APIs and implementor obligations for unsafe
-  traits.
-- **`# Examples`**: self-contained usage examples when helpful.
+- `# Errors`: meaningful failure conditions and relevant propagated errors, not generic statements.
+- `# Panics`: verified direct or propagated panics.
+- `# Safety`: caller obligations for `unsafe` APIs; implementor obligations for unsafe traits.
+- `# Examples`: self-contained usage when helpful.
 
-Keep errors, panics, and safety obligations distinct. Document other important contract
-details, such as cancellation or feature requirements, without empty boilerplate. Follow
-surrounding conventions.
+Keep errors, panics, and safety distinct. Document other key contract details (cancellation, feature requirements) without boilerplate. Follow surrounding conventions.
 
-### 7. Make examples executable or at least buildable
+### 7. Buildable examples
 
-- Prefer runnable doctests with useful assertions when no external resources are required.
-- Use `rust,no_run` for examples requiring Azure services, credentials, networking, or other
-  setup. They must still compile. Explain prerequisites without exposing secrets.
-- Verify imports, features, public signatures, async runtime setup, and error handling. Use
-  hidden `#` lines only for supporting scaffolding.
-- Do not present placeholders or pseudocode as buildable Rust.
-- Do not use `ignore`, `text`, or `compile_fail` to hide broken examples. Reserve
-  `compile_fail` for intentional rejected-code demonstrations.
-- Validate each affected package from the repository root:
+- Prefer runnable doctests with useful assertions when no external resources are needed.
+- Use `rust,no_run` for examples needing Azure services, credentials, networking, or setup; they must still compile. Explain prerequisites without exposing secrets.
+- Verify imports, features, signatures, async runtime setup, and error handling. Use hidden `#` lines only for scaffolding.
+- Don't present placeholders or pseudocode as buildable Rust, or use `ignore`, `text`, or `compile_fail` to hide broken examples. Reserve `compile_fail` for intentional rejected-code demos.
+- Validate each affected package from the repo root, then inspect warnings, rendered headings, and examples:
 
   ```bash
   cargo test -p <package-name> --doc --all-features
   cargo doc -p <package-name> --no-deps --all-features
   ```
 
-Inspect warnings, rendered headings, and examples. Test promised feature combinations
-separately; `--all-features` does not verify them. Do not run live Azure operations solely
-for documentation review.
+- Test promised feature combinations separately; `--all-features` doesn't verify them. Don't run live Azure operations for doc review.
 
-## Review output
+### 8. Markdown formatting
 
-For each finding, give the API and location, unmet criterion, caller impact, and a concrete
-correction. Distinguish incorrect contracts, broken links, and non-compiling examples from
-lower-priority style issues. Follow the surrounding review's severity threshold.
+- Blank lines around headings, lists, and code fences; no extra blank lines or trailing spaces.
+- No skipped heading levels. Consistent list markers, indentation, and fence style; sequential ordered-list numbers and language-labeled fences.
 
-Summarize the reviewed scope, including unchanged comments, and validation results or
-limitations. If nothing actionable is found, say so without inventing style nits.
+## Output
+
+For each finding, give the API and location, unmet criterion, caller impact, and concrete correction. Distinguish incorrect contracts, broken links, and non-compiling examples from lower-priority style issues. Follow the review's severity threshold.
+
+Summarize reviewed scope (including unchanged comments) and validation results or limitations. If nothing is actionable, say so without inventing nits.

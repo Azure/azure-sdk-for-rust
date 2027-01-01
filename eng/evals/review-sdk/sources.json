@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "sources": [
+    { "id": "rust-introduction", "url": "https://azure.github.io/azure-sdk/rust_introduction.html" },
+    { "id": "rust-implementation", "url": "https://azure.github.io/azure-sdk/rust_implementation.html" },
+    { "id": "general-design", "url": "https://azure.github.io/azure-sdk/general_design.html" },
+    { "id": "general-implementation", "url": "https://azure.github.io/azure-sdk/general_implementation.html" },
+    { "id": "general-documentation", "url": "https://azure.github.io/azure-sdk/general_documentation.html" },
+    { "id": "general-azurecore", "url": "https://azure.github.io/azure-sdk/general_azurecore.html" }
+  ]
+}
