@@ -57,6 +57,13 @@
 # Client Libraries
 ####################
 
+# PRLabel: %App Configuration
+/sdk/appconfiguration/    @avanigupta @jimmyca15 @mrm9084 @yuanqu72
+
+# AzureSDKOwners: @mrm9084
+# ServiceLabel: %App Configuration
+# ServiceOwners: @avanigupta @mrm9084
+
 # PRLabel: %Cosmos
 /sdk/cosmos/             @Azure/azure-cosmos-sdk
 
