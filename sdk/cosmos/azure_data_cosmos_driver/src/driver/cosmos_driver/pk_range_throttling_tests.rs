@@ -940,6 +940,56 @@ async fn cold_page_retries_keep_request_identity_on_primary_and_hedged_paths() {
 }
 
 #[tokio::test]
+async fn feed_range_discovery_preserves_service_errors_and_cached_routing() {
+    for cached in [false, true] {
+        let (driver, client, container) = setup(false, false).await;
+        if cached {
+            let initial = driver
+                .resolve_all_partition_key_ranges(&container, false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(initial.len(), 2);
+            // Fail the incremental request so the cache retries from scratch.
+            client.fail_pinned.store(true, Ordering::SeqCst);
+        }
+        *client.cold_replies.lock().unwrap() = Some(vec![
+            ColdReply {
+                status: 403,
+                substatus: Some(1001),
+                delay: Duration::ZERO,
+                pending: false,
+            };
+            2
+        ]);
+
+        let error = driver
+            .resolve_all_partition_key_ranges(&container, cached)
+            .await
+            .unwrap_err();
+        assert_eq!(u16::from(error.status().status_code()), 403);
+        assert_eq!(error.status().sub_status().unwrap().value(), 1001);
+        if cached {
+            // Ordinary routing can still use the last good map.
+            let map = driver
+                .lookup_partition_topology(&container, false, OperationOptions::default())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(map.ranges().len(), 2);
+        }
+
+        *client.cold_replies.lock().unwrap() = None;
+        let recovered = driver
+            .resolve_all_partition_key_ranges(&container, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn non_throttle_pinned_failure_still_restarts_cold() {
     let (driver, client, container) = setup(false, false).await;
     let original = driver

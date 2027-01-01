@@ -21,10 +21,12 @@
 #![cfg(feature = "fault_injection")]
 
 use crate::framework::DriverTestClient;
+use azure_core::http::StatusCode;
 use azure_data_cosmos_driver::fault_injection::*;
 use azure_data_cosmos_driver::options::{
     OperationOptionsBuilder, PartitionFailoverOptions, PartitionTopologyCacheMode,
 };
+use azure_data_cosmos_driver::CosmosError;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -107,7 +109,7 @@ pub async fn lazy_point_operations_do_not_fetch_optional_partition_topology(
     ignore = "requires test_category 'emulator'"
 )]
 pub async fn pkrange_fetch_transient_failure_then_recovers() -> Result<(), Box<dyn Error>> {
-    // Only fail the first 3 pkrange fetch attempts, then let subsequent ones succeed.
+    const HIT_LIMIT: u32 = 3;
     let condition = FaultInjectionConditionBuilder::new()
         .with_operation_type(FaultOperationType::MetadataPartitionKeyRanges)
         .build();
@@ -120,7 +122,7 @@ pub async fn pkrange_fetch_transient_failure_then_recovers() -> Result<(), Box<d
     let rule = Arc::new(
         FaultInjectionRuleBuilder::new("pkrange-503-transient", result)
             .with_condition(condition)
-            .with_hit_limit(3)
+            .with_hit_limit(HIT_LIMIT)
             .build(),
     );
     // Eager container resolution requires topology; inject only after setup.
@@ -152,11 +154,25 @@ pub async fn pkrange_fetch_transient_failure_then_recovers() -> Result<(), Box<d
             rule.enable();
 
             for i in 0..5 {
-                let refreshed = context
+                // A single refresh can retry without the cached continuation.
+                let fault_active = rule.hit_count() < HIT_LIMIT;
+                let refresh = context
                     .resolve_all_partition_key_ranges(&container, true)
-                    .await?
-                    .expect("transient refresh failures must retain the previous routing map");
-                assert_eq!(refreshed, original);
+                    .await;
+                let ranges = if fault_active {
+                    let error = refresh.expect_err("forced refresh must report the injected fault");
+                    let error = error
+                        .downcast_ref::<CosmosError>()
+                        .expect("expected a Cosmos error");
+                    assert_eq!(error.status().status_code(), StatusCode::ServiceUnavailable);
+                    context
+                        .resolve_all_partition_key_ranges(&container, false)
+                        .await?
+                        .expect("the cached routing map must survive a failed refresh")
+                } else {
+                    refresh?.expect("forced refresh must recover after the fault limit")
+                };
+                assert_eq!(ranges, original);
                 let body =
                     format!(r#"{{"id": "pkrange-transient-{i}", "pk": "pk1", "value": "test"}}"#);
                 context
@@ -170,12 +186,7 @@ pub async fn pkrange_fetch_transient_failure_then_recovers() -> Result<(), Box<d
                     .expect("CreateItem must succeed even with transient pkrange failures");
             }
 
-            // The rule should have been hit (up to its limit of 3).
-            assert_eq!(
-                rule.hit_count(),
-                3,
-                "pkrange fault should have been hit exactly 3 times (the hit limit)"
-            );
+            assert_eq!(rule.hit_count(), HIT_LIMIT);
 
             // After the limit is exhausted, reads should succeed normally.
             let read_result = context
