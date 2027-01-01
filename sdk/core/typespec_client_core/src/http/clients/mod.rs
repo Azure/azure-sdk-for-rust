@@ -22,8 +22,8 @@ pub struct HttpClientOptions {
     ///
     /// # Notes
     ///
-    /// Only affects the built-in `reqwest::Client` if the `reqwest` feature is enabled,
-    /// and only if either the `reqwest_deflate` or `reqwest_gzip` feature are enabled.
+    /// Set this to `false` to disable all decoders on the built-in `reqwest` client,
+    /// including those enabled by other dependencies.
     pub automatic_decompression: bool,
 }
 
@@ -40,9 +40,8 @@ impl Default for HttpClientOptions {
 /// # Arguments
 ///
 /// * `options` - Optional configuration for the [`Client`](::reqwest::Client).
-///   Automatic decompression is enabled if `reqwest_gzip` or `reqwest_deflate` are enabled.
-///   Client libraries can disable this without impacting other client libraries by disabling it
-///   when calling this function.
+///   Set [`HttpClientOptions::automatic_decompression`] to `false` to preserve encoded
+///   response bodies for this client.
 #[cfg_attr(not(feature = "reqwest"), allow(unused_variables))]
 pub fn new_http_client(options: Option<HttpClientOptions>) -> Arc<dyn HttpClient> {
     #[cfg(feature = "reqwest")]
