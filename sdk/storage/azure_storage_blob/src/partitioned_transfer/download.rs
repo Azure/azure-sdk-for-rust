@@ -377,8 +377,11 @@ fn start_initial_download_task_buffer(
             .into_body()
             .collect_into(&mut dst)
             .await
-            // this is the initial download task, it's chunk index is 0
-            .map(|_| (0usize, dst.into()));
+            .map(|count| {
+                // The service may return less than the requested partition.
+                dst.truncate(count);
+                (0usize, dst.into())
+            });
         active_tasks_counter.fetch_sub(1, Ordering::Relaxed);
         let _send_res = sender.send(res).await;
     }))
@@ -610,6 +613,7 @@ mod tests {
     struct MockPartitionedDownloadBehavior {
         pub invocations: Mutex<Vec<MockPartitionedDownloadBehaviorInvocation>>,
         pub data: Bytes,
+        first_response_limit: Option<usize>,
         pub delay_millis: Option<Range<u64>>,
         pub etag: Mutex<Option<Etag>>,
     }
@@ -628,6 +632,7 @@ mod tests {
             Self {
                 invocations: Mutex::new(vec![]),
                 data: data.into(),
+                first_response_limit: None,
                 delay_millis: options.clone().and_then(|o| o.delay_millis_range),
                 etag: Mutex::new(options.clone().and_then(|o| o.etag)),
             }
@@ -695,7 +700,12 @@ mod tests {
                         }
                         .into_error());
                     }
-                    let range = range.start..min(range.end, data_len);
+                    let end = if range.start == 0 {
+                        min(range.end, self.first_response_limit.unwrap_or(range.end))
+                    } else {
+                        range.end
+                    };
+                    let range = range.start..min(end, data_len);
                     if !range.is_empty() {
                         headers.add(ContentRange {
                             range: Some((range.start, range.end - 1)),
@@ -905,6 +915,26 @@ mod tests {
         }
 
         combos
+    }
+
+    #[tokio::test]
+    async fn download_does_not_pad_a_short_initial_range() -> AzureResult<()> {
+        let data = Bytes::from_static(b"0123456789abcdefghij");
+        let mut mock = MockPartitionedDownloadBehavior::new(data.clone(), None);
+        mock.first_response_limit = Some(4);
+
+        // The first request asks for eight bytes but the service returns
+        // only four. The next request resumes at byte four.
+        let mut body = download(
+            None,
+            2.try_into().unwrap(),
+            8.try_into().unwrap(),
+            Arc::new(mock),
+        )
+        .await?
+        .into_body();
+        assert_eq!(body.buffer_all().await?, data);
+        Ok(())
     }
 
     #[tokio::test]
