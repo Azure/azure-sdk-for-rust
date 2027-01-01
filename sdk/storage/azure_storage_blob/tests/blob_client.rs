@@ -321,7 +321,7 @@ async fn test_start_copy_from_url_across_accounts(ctx: TestContext) -> Result<()
     )?
     .blob(source_container_name, &source_blob_name)
     .read()
-    .build();
+    .build()?;
     let mut source_url = source_blob_client.url().clone();
     source_url.set_query(Some(&sas));
 

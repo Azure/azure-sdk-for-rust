@@ -48,7 +48,7 @@ let token = SasBuilder::new(
     .blob(container_name, blob_name)
     .read()
     .content_type("image/jpeg")
-    .build();
+    .build()?;
 
 // `set_query` overwrites any existing query; if the URL already has one
 // (e.g. version/snapshot), the token must be appended instead.
@@ -80,7 +80,7 @@ let sas = SasBuilder::new(
         start: Ipv4Addr::new(10, 0, 0, 1),
         end: Ipv4Addr::new(10, 0, 0, 255),
     })
-    .build();
+    .build()?;
 ```
 
 ## Next steps

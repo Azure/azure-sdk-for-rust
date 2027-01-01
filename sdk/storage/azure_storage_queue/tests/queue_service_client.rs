@@ -758,7 +758,7 @@ async fn test_queue_user_delegation_sas(ctx: TestContext) -> Result<()> {
         .read()
         .add()
         .process()
-        .build();
+        .build()?;
     let mut sas_url = queue_client.url().clone();
     sas_url.set_query(Some(&token));
 
@@ -825,7 +825,7 @@ async fn test_queue_user_delegation_sas_message_lifecycle(ctx: TestContext) -> R
         .add()
         .update()
         .process()
-        .build();
+        .build()?;
     let mut sas_url = queue_client.url().clone();
     sas_url.set_query(Some(&token));
     let sas_client = QueueClient::new(sas_url, None, None)?;

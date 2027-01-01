@@ -18,7 +18,7 @@
 //!     .blob("images", "photo.jpg")
 //!     .read()
 //!     .content_type("image/jpeg")
-//!     .build();
+//!     .build()?;
 //! # Ok(())
 //! # }
 //! ```
@@ -36,7 +36,7 @@
 //!     .container("logs")
 //!     .read()
 //!     .list()
-//!     .build();
+//!     .build()?;
 //! # Ok(())
 //! # }
 //! ```
@@ -59,7 +59,7 @@ pub(crate) use directory_resource::DirectoryResource;
 
 use crate::builder::SasBuilder;
 use crate::common::sealed::Sealed;
-use crate::common::{CommonFields, SasResource, ValidatedKey};
+use crate::common::{ensure_no_newline, CommonFields, SasResource, ValidatedKey};
 use crate::SAS_VERSION;
 use options_access::BlobOptions;
 use std::collections::BTreeMap;
@@ -119,6 +119,35 @@ pub(crate) struct BlobSasOptions {
 }
 
 impl BlobSasOptions {
+    /// Validates every caller-supplied option that is included in the string-to-sign.
+    pub fn validate(&self) -> azure_core::Result<()> {
+        let optional = [
+            ("encryption_scope", &self.encryption_scope),
+            ("cache_control", &self.cache_control),
+            ("content_disposition", &self.content_disposition),
+            ("content_encoding", &self.content_encoding),
+            ("content_language", &self.content_language),
+            ("content_type", &self.content_type),
+            ("authorized_object_id", &self.authorized_object_id),
+            ("unauthorized_object_id", &self.unauthorized_object_id),
+            ("correlation_id", &self.correlation_id),
+        ];
+        for (field, value) in optional {
+            if let Some(v) = value {
+                ensure_no_newline(field, v)?;
+            }
+        }
+        for (k, v) in self.signed_request_headers.iter().flatten() {
+            ensure_no_newline("signed_request_header key", k)?;
+            ensure_no_newline("signed_request_header value", v)?;
+        }
+        for (k, v) in self.signed_request_query_parameters.iter().flatten() {
+            ensure_no_newline("signed_request_query_parameter key", k)?;
+            ensure_no_newline("signed_request_query_parameter value", v)?;
+        }
+        Ok(())
+    }
+
     pub fn encryption_scope_str(&self) -> String {
         self.encryption_scope.clone().unwrap_or_default()
     }
@@ -509,6 +538,11 @@ impl<S: ContainerPermsAccess> SasBuilder<'_, S> {
 }
 
 impl SasResource for BlobState {
+    fn validate(&self) -> azure_core::Result<()> {
+        self.resource.validate()?;
+        self.options.validate()
+    }
+
     fn string_to_sign(&self, common: &CommonFields, key: &ValidatedKey<'_>) -> String {
         let sp = self.permissions.to_sas_str();
         let canonical = self.resource.canonicalized_resource(&common.account);
@@ -547,6 +581,11 @@ impl SasResource for BlobState {
 }
 
 impl SasResource for ContainerState {
+    fn validate(&self) -> azure_core::Result<()> {
+        self.resource.validate()?;
+        self.options.validate()
+    }
+
     fn string_to_sign(&self, common: &CommonFields, key: &ValidatedKey<'_>) -> String {
         let sp = self.permissions.to_sas_str();
         let canonical = self.resource.canonicalized_resource(&common.account);
@@ -565,6 +604,11 @@ impl SasResource for ContainerState {
 }
 
 impl SasResource for DirectoryState {
+    fn validate(&self) -> azure_core::Result<()> {
+        self.resource.validate()?;
+        self.options.validate()
+    }
+
     fn string_to_sign(&self, common: &CommonFields, key: &ValidatedKey<'_>) -> String {
         let sp = self.permissions.to_sas_str();
         let canonical = self.resource.canonicalized_resource(&common.account);

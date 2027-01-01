@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+use crate::common::ensure_no_newline;
+
 /// A container resource for user delegation SAS.
 #[derive(Debug)]
 pub(crate) struct ContainerResource {
@@ -17,6 +19,10 @@ impl ContainerResource {
 
     pub(crate) fn canonicalized_resource(&self, account: &str) -> String {
         format!("/blob/{}/{}", account, self.container)
+    }
+
+    pub(crate) fn validate(&self) -> azure_core::Result<()> {
+        ensure_no_newline("container", &self.container)
     }
 }
 

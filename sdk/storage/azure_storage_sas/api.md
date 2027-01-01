@@ -16,7 +16,7 @@ pub struct SasBuilder<'a, S = Untyped> {
 }
 #[allow(private_bounds)]
 impl<S: SasResource> SasBuilder<'_, S> {
-    pub fn build(&self) -> String;
+    pub fn build(&self) -> azure_core::Result<String>;
 }
 impl<S> SasBuilder<'_, S> {
     pub fn delegated_user_object_id<impl Into<String>: Into<String>>(self, value: impl Into<String>) -> Self;

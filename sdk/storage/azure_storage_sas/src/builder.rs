@@ -5,7 +5,7 @@ use crate::blob::{
     BlobPermissions, BlobResource, BlobSasOptions, BlobState, ContainerPermissions,
     ContainerResource, ContainerState, DirectoryResource, DirectoryState,
 };
-use crate::common::{sign, CommonFields, SasResource, ValidatedKey};
+use crate::common::{ensure_no_newline, sign, CommonFields, SasResource, ValidatedKey};
 use crate::ip_range::SasIpRange;
 use crate::protocol::SasProtocol;
 use crate::queue::{QueuePermissions, QueueResource, QueueState};
@@ -38,16 +38,19 @@ impl<'a> SasBuilder<'a, Untyped> {
     /// # Errors
     ///
     /// Returns an error if `key` is missing any required field
-    /// (e.g., `signed_oid`, `signed_start`, `value`).
+    /// (e.g., `signed_oid`, `signed_start`, `value`), or if `account` or any
+    /// string field of `key` contains a newline (`\n`).
     pub fn new(
         account: impl Into<String>,
         key: &'a UserDelegationKey,
         expiry: OffsetDateTime,
     ) -> azure_core::Result<Self> {
+        let account = account.into();
+        ensure_no_newline("account", &account)?;
         Ok(Self {
             key: ValidatedKey::from_key(key)?,
             common: CommonFields {
-                account: account.into(),
+                account,
                 start: None,
                 expiry,
                 protocol: None,
@@ -154,11 +157,23 @@ impl<S> SasBuilder<'_, S> {
 #[allow(private_bounds)]
 impl<S: SasResource> SasBuilder<'_, S> {
     /// Signs the SAS and returns the token.
-    pub fn build(&self) -> String {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any string value set on the builder (resource names,
+    /// snapshot or version, response header overrides, object IDs, encryption
+    /// scope, or signed request header and query parameter keys and values)
+    /// contains a newline (`\n`). The string-to-sign uses `\n` to separate
+    /// fields, so a newline inside a value would change the meaning of the
+    /// signature.
+    pub fn build(&self) -> azure_core::Result<String> {
+        self.common.validate()?;
+        self.state.validate()?;
         let sts = self.state.string_to_sign(&self.common, &self.key);
         let signature = sign(self.key.value, &sts);
-        self.state
-            .query_parameters(&self.common, &self.key, &signature)
+        Ok(self
+            .state
+            .query_parameters(&self.common, &self.key, &signature))
     }
 }
 
@@ -180,7 +195,8 @@ mod tests {
             .blob("mycontainer", "myblob.txt")
             .read()
             .write()
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("sp=rw"));
         assert!(qp.contains("sr=b"));
@@ -199,7 +215,8 @@ mod tests {
             .blob("mycontainer", "myblob.txt")
             .read()
             .cache_control("no-cache")
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.starts_with(&format!("sv={SAS_VERSION}&sr=b&")));
         assert!(qp.contains("sp=r"));
@@ -218,7 +235,8 @@ mod tests {
             .container("mycontainer")
             .read()
             .list()
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.starts_with(&format!("sv={SAS_VERSION}&sr=c&")));
         assert!(qp.contains("sp=rl"));
@@ -235,7 +253,8 @@ mod tests {
             .queue("myqueue")
             .read()
             .add()
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.starts_with(&format!("sv={SAS_VERSION}&")));
         assert!(qp.contains("sp=ra"));
@@ -257,7 +276,8 @@ mod tests {
             .delegated_user_object_id("user/oid")
             .queue("q")
             .read()
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("skdutid=tenant%20id"), "got: {qp}");
         assert!(qp.contains("sduoid=user%2Foid"), "got: {qp}");
@@ -282,7 +302,8 @@ mod tests {
             .authorized_object_id("saoid")
             .unauthorized_object_id("suoid")
             .correlation_id("scid")
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("skdutid=dtid"));
         assert!(qp.contains("sduoid=duoid"));
@@ -303,7 +324,8 @@ mod tests {
             .blob("c", "b")
             .snapshot("2025-01-15T12:00:00.0000000Z")
             .read()
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("sr=bs"));
         // The `:` characters in the snapshot timestamp are percent-encoded
@@ -322,7 +344,8 @@ mod tests {
             .read()
             .content_type("image/jpeg")
             .content_disposition("attachment; filename=\"my file.txt\"")
-            .build();
+            .build()
+            .unwrap();
 
         // `/`, `;`, spaces, and quotes in user-supplied values must be
         // percent-encoded so the resulting URL remains parseable.
@@ -348,7 +371,8 @@ mod tests {
             .authorized_object_id("saoid/value")
             .unauthorized_object_id("suoid value")
             .correlation_id("scid id")
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("ses=scope%20name"), "got: {qp}");
         assert!(qp.contains("skdutid=tenant%20id"), "got: {qp}");
@@ -368,7 +392,8 @@ mod tests {
             .blob("c", "b")
             .version("2025-01-15T12:00:00.0000000Z")
             .read()
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("sr=bv"));
     }
@@ -384,7 +409,8 @@ mod tests {
                 .blob("c", "b")
                 .version(version)
                 .read()
-                .build();
+                .build()
+                .unwrap();
             qp.split("sig=").nth(1).unwrap().to_string()
         };
 
@@ -408,7 +434,8 @@ mod tests {
             .unwrap()
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("skdutid=delegated-tenant"), "got: {qp}");
     }
@@ -423,7 +450,8 @@ mod tests {
             .unwrap()
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
 
         assert!(!qp.contains("skdutid="), "got: {qp}");
     }
@@ -457,8 +485,8 @@ mod tests {
             .blob("c", "b")
             .read();
 
-        let first = builder.build();
-        let second = builder.build();
+        let first = builder.build().unwrap();
+        let second = builder.build().unwrap();
         assert_eq!(first, second);
     }
 
@@ -474,7 +502,8 @@ mod tests {
             .blob("c", "b")
             .read()
             .start(datetime!(2025-01-15 00:00:00 UTC))
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("spr=https"));
         assert!(qp.contains("st=2025-01-15T00:00:00Z"));
@@ -494,6 +523,113 @@ mod tests {
     }
 
     #[test]
+    fn new_rejects_newline_in_account_and_key_fields() {
+        let expiry = datetime!(2025-06-01 12:00:00 UTC);
+        let bad = "a\nb";
+
+        let udk = test_udk();
+        let mut cases: Vec<(&str, azure_core::Result<()>)> =
+            vec![("account", SasBuilder::new(bad, &udk, expiry).map(|_| ()))];
+
+        type Setter = fn(&mut UserDelegationKey, &str);
+        let key_cases: [(&str, Setter); 5] = [
+            ("signed_oid", |k, v| k.signed_oid = Some(v.into())),
+            ("signed_tid", |k, v| k.signed_tid = Some(v.into())),
+            ("signed_service", |k, v| k.signed_service = Some(v.into())),
+            ("signed_version", |k, v| k.signed_version = Some(v.into())),
+            ("signed_delegated_user_tid", |k, v| {
+                k.signed_delegated_user_tid = Some(v.into())
+            }),
+        ];
+        for (field, set) in key_cases {
+            let mut udk = test_udk();
+            set(&mut udk, bad);
+            cases.push((field, SasBuilder::new("acct", &udk, expiry).map(|_| ())));
+        }
+
+        for (field, result) in cases {
+            let err = result.expect_err(field).to_string();
+            assert!(err.contains(&format!("`{field}`")), "{field}: {err}");
+            assert!(!err.contains(bad), "{field}: error must not echo the value");
+        }
+    }
+
+    #[test]
+    fn build_rejects_newline_in_signed_fields() {
+        let udk = test_udk();
+        let expiry = datetime!(2025-06-01 12:00:00 UTC);
+        let bad = "a\nb";
+        let base = || SasBuilder::new("acct", &udk, expiry).unwrap();
+        let blob = || base().blob("c", "b").read();
+
+        let cases: Vec<(&str, azure_core::Result<String>)> = vec![
+            (
+                "delegated_user_object_id",
+                base()
+                    .delegated_user_object_id(bad)
+                    .queue("q")
+                    .read()
+                    .build(),
+            ),
+            ("container", base().container(bad).read().build()),
+            ("container", base().directory(bad, "d").read().build()),
+            ("blob", base().blob("c", bad).read().build()),
+            ("directory", base().directory("fs", bad).read().build()),
+            ("queue", base().queue(bad).read().build()),
+            ("snapshot", blob().snapshot(bad).build()),
+            ("version", blob().version(bad).build()),
+            ("encryption_scope", blob().encryption_scope(bad).build()),
+            ("cache_control", blob().cache_control(bad).build()),
+            (
+                "content_disposition",
+                blob().content_disposition(bad).build(),
+            ),
+            ("content_encoding", blob().content_encoding(bad).build()),
+            ("content_language", blob().content_language(bad).build()),
+            ("content_type", blob().content_type(bad).build()),
+            (
+                "authorized_object_id",
+                blob().authorized_object_id(bad).build(),
+            ),
+            (
+                "unauthorized_object_id",
+                blob().unauthorized_object_id(bad).build(),
+            ),
+            ("correlation_id", blob().correlation_id(bad).build()),
+            (
+                "signed_request_header key",
+                blob().signed_request_header(bad, "v").build(),
+            ),
+            (
+                "signed_request_header value",
+                blob().signed_request_header("k", bad).build(),
+            ),
+            (
+                "signed_request_query_parameter key",
+                base()
+                    .container("c")
+                    .read()
+                    .signed_request_query_parameter(bad, "v")
+                    .build(),
+            ),
+            (
+                "signed_request_query_parameter value",
+                base()
+                    .directory("fs", "d")
+                    .read()
+                    .signed_request_query_parameter("k", bad)
+                    .build(),
+            ),
+        ];
+
+        for (field, result) in cases {
+            let err = result.expect_err(field).to_string();
+            assert!(err.contains(&format!("`{field}`")), "{field}: {err}");
+            assert!(!err.contains(bad), "{field}: error must not echo the value");
+        }
+    }
+
+    #[test]
     fn signed_request_header_in_blob_sas() {
         let udk = test_udk();
         let expiry = datetime!(2025-06-01 12:00:00 UTC);
@@ -503,7 +639,8 @@ mod tests {
             .blob("c", "b")
             .read()
             .signed_request_header("x-ms-blob-content-type", "application/json")
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("srh=x-ms-blob-content-type"), "got: {qp}");
         assert!(qp.contains("sig="), "got: {qp}");
@@ -519,7 +656,8 @@ mod tests {
             .blob("c", "b")
             .read()
             .signed_request_query_parameter("comp", "list")
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("srq=comp"), "got: {qp}");
         assert!(qp.contains("sig="), "got: {qp}");
@@ -536,7 +674,8 @@ mod tests {
             .read()
             .signed_request_header("x-ms-blob-type", "BlockBlob")
             .signed_request_header("x-ms-blob-content-type", "text/plain")
-            .build();
+            .build()
+            .unwrap();
 
         // BTreeMap sorts keys: x-ms-blob-content-type < x-ms-blob-type.
         // Commas between keys are structural separators and must NOT be
@@ -556,14 +695,16 @@ mod tests {
             .unwrap()
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
 
         let with_headers = SasBuilder::new("acct", &udk, expiry)
             .unwrap()
             .blob("c", "b")
             .read()
             .signed_request_header("x-ms-blob-content-type", "application/json")
-            .build();
+            .build()
+            .unwrap();
 
         // Different string-to-sign must produce a different signature
         let sig_without = without.split("sig=").nth(1).unwrap();
@@ -582,7 +723,8 @@ mod tests {
             .read()
             .list()
             .signed_request_header("x-ms-blob-content-type", "text/plain")
-            .build();
+            .build()
+            .unwrap();
 
         assert!(qp.contains("srh=x-ms-blob-content-type"), "got: {qp}");
     }
@@ -596,7 +738,8 @@ mod tests {
             .unwrap()
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
 
         assert!(!qp.contains("srh="), "got: {qp}");
         assert!(!qp.contains("srq="), "got: {qp}");
@@ -611,7 +754,8 @@ mod tests {
             .blob("c", "b")
             .version("2025-01-15T12:00:00.0000000Z")
             .read()
-            .build();
+            .build()
+            .unwrap();
         assert!(qp.contains("sr=bv"));
         assert!(
             !qp.contains("snapshot="),
@@ -628,7 +772,8 @@ mod tests {
             .blob("c", "b")
             .snapshot("2025-01-15T12:00:00.0000000Z")
             .read()
-            .build();
+            .build()
+            .unwrap();
         assert!(qp.contains("sr=bs"));
         assert!(qp.contains("snapshot=2025-01-15T12%3A00%3A00.0000000Z"));
         assert!(!qp.contains("versionid="), "got: {qp}");
@@ -642,7 +787,8 @@ mod tests {
             .unwrap()
             .directory("fs", "a/b/c")
             .read()
-            .build();
+            .build()
+            .unwrap();
         assert!(qp.contains("sr=d"), "got: {qp}");
         assert!(qp.contains("sdd=3"), "got: {qp}");
     }
@@ -655,7 +801,8 @@ mod tests {
             .unwrap()
             .directory("fs", "")
             .read()
-            .build();
+            .build()
+            .unwrap();
         assert!(qp.contains("sdd=0"), "got: {qp}");
     }
 
@@ -669,7 +816,8 @@ mod tests {
             .ip_range(SasIpRange::Address(Ipv4Addr::new(1, 2, 3, 4)))
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
         assert!(qp.contains("sip=1.2.3.4"), "got: {qp}");
     }
 
@@ -686,7 +834,8 @@ mod tests {
             })
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
         // The `-` between addresses must not be percent-encoded.
         assert!(qp.contains("sip=10.0.0.1-10.0.0.255"), "got: {qp}");
     }
@@ -700,7 +849,8 @@ mod tests {
             .protocol(SasProtocol::Https)
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
         assert!(qp.contains("spr=https"), "got: {qp}");
         assert!(!qp.contains("spr=https,"), "got: {qp}");
     }
@@ -713,7 +863,8 @@ mod tests {
             .unwrap()
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
         for absent in [
             "st=",
             "sip=",
@@ -759,7 +910,8 @@ mod tests {
             .create()
             .add()
             .read()
-            .build();
+            .build()
+            .unwrap();
         assert!(qp.contains("sp=racwdxytmeopi"), "got: {qp}");
     }
 
@@ -771,7 +923,8 @@ mod tests {
             .unwrap()
             .queue("q")
             .read()
-            .build();
+            .build()
+            .unwrap();
         for absent in ["sr=", "snapshot=", "sdd=", "rscc=", "ses="] {
             assert!(!qp.contains(absent), "unexpected `{absent}` in: {qp}");
         }
@@ -786,7 +939,8 @@ mod tests {
             .start(datetime!(2025-05-01 08:00:00 UTC))
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
         assert!(qp.contains("st=2025-05-01T08:00:00Z"), "got: {qp}");
     }
 
@@ -801,7 +955,8 @@ mod tests {
             .unwrap()
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
 
         let mut udk_some = test_udk();
         udk_some.signed_delegated_user_tid = Some("tenant".into());
@@ -809,7 +964,8 @@ mod tests {
             .unwrap()
             .blob("c", "b")
             .read()
-            .build();
+            .build()
+            .unwrap();
 
         let a = sig_none.split("sig=").nth(1).unwrap();
         let b = sig_some.split("sig=").nth(1).unwrap();
