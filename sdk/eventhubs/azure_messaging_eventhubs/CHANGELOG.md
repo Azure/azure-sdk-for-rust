@@ -6,6 +6,8 @@
 
 ### Features Added
 
+- Added `PartitionClient::get_partition_properties` to read properties for the assigned partition without retaining the parent `ConsumerClient`. ([#5756](https://github.com/Azure/azure-sdk-for-rust/issues/5756))
+
 ### Breaking Changes
 
 ### Bugs Fixed
