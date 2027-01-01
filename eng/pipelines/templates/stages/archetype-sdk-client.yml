@@ -101,10 +101,17 @@ parameters:
 - name: VariableGroups
   type: object
   default: []
+- name: UseValidationJobs
+  type: boolean
+  default: true
+- name: UsePermissiveNetworkIsolation
+  type: boolean
+  default: false
 
 extends:
   template: /eng/pipelines/templates/stages/1es-redirect.yml
   parameters:
+    UsePermissiveNetworkIsolation: ${{ parameters.UsePermissiveNetworkIsolation }}
     AutoBaseline: ${{ and(eq(variables['Build.DefinitionName'], 'rust - core'), eq(replace(variables['Build.SourceBranchName'], 'refs/heads/', ''), 'main'), eq(variables['System.TeamProject'], 'internal')) }}
     stages:
     - ${{ if and(eq(parameters.SkipPrValidation, true), eq(variables['Build.Reason'], 'Manual')) }}:
@@ -171,6 +178,7 @@ extends:
                     Location: ${{ parameters.Location }}
                     UseFederatedAuth: ${{ parameters.UseFederatedAuth }}
                     PersistOidcToken: ${{ parameters.PersistOidcToken }}
+                    UseValidationJobs: ${{ and(parameters.UseValidationJobs, eq(variables['System.TeamProject'], 'internal')) }}
                   MatrixConfigs:
                   # Enumerate platforms and additional platforms based on supported clouds (sparse platform<-->cloud matrix).
                   - ${{ parameters.LiveTestMatrixConfigs }}
@@ -206,6 +214,7 @@ extends:
                       PersistOidcToken: false
                       DisableAzureResourceCreation: true
                       PreTestRunSteps: ${{ parameters.PreTestRunSteps }}
+                      UseValidationJobs: ${{ and(parameters.UseValidationJobs, eq(variables['System.TeamProject'], 'internal')) }}
                     MatrixConfigs:
                     - ${{ parameters.FixedAccountMatrixConfigs }}
                     MatrixFilters:
