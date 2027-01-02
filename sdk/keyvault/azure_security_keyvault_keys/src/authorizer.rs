@@ -21,16 +21,28 @@ use std::sync::Arc;
 /// authorization to prompt an authentication challenge.
 #[derive(Debug)]
 pub(crate) struct KeyVaultAuthorizer {
+    endpoint: Url,
     scope: RwLock<String>,
     verify_challenge_resource: bool,
 }
 
 impl KeyVaultAuthorizer {
-    pub fn new(verify_challenge_resource: bool) -> Arc<Self> {
+    pub fn new(endpoint: Url, verify_challenge_resource: bool) -> Arc<Self> {
         Arc::new(Self {
+            endpoint,
             scope: RwLock::new(String::new()),
             verify_challenge_resource,
         })
+    }
+
+    fn validate_request_origin(&self, request: &Request) -> Result<()> {
+        if request.url().origin() != self.endpoint.origin() {
+            return Err(Error::with_message(
+                ErrorKind::Other,
+                "request URL origin does not match the Key Vault client endpoint origin",
+            ));
+        }
+        Ok(())
     }
 
     // Parses authentication parameters from a Key Vault authentication challenge.
@@ -79,6 +91,7 @@ impl OnRequest for KeyVaultAuthorizer {
         request: &mut Request,
         authorizer: &dyn Authorizer,
     ) -> azure_core::Result<()> {
+        self.validate_request_origin(request)?;
         let scope = self.scope.read().await;
         if scope.is_empty() {
             if request.body().is_empty() != Some(true) {
@@ -118,6 +131,8 @@ impl OnChallenge for KeyVaultAuthorizer {
         authorizer: &dyn Authorizer,
         headers: &Headers,
     ) -> Result<()> {
+        // Challenge retries do not invoke on_request again.
+        self.validate_request_origin(request)?;
         let challenge = headers.get_str(&WWW_AUTHENTICATE)?;
         let scope = KeyVaultAuthorizer::parse_scope_from_challenge(challenge)?;
         if self.verify_challenge_resource {
@@ -182,7 +197,7 @@ mod tests {
         credentials::{AccessToken, Secret, TokenCredential, TokenRequestOptions},
         http::{
             headers::{HeaderName, Headers, WWW_AUTHENTICATE},
-            policies::{auth::BearerTokenAuthorizationPolicy, Policy},
+            policies::{auth::BearerTokenAuthorizationPolicy, Policy, PolicyResult},
             AsyncRawResponse, Context, Method, Pipeline, Request, StatusCode, Transport, Url,
         },
         time::{Duration, OffsetDateTime},
@@ -239,6 +254,154 @@ mod tests {
         }
     }
 
+    #[test]
+    fn request_origin_matches_configured_endpoint() {
+        for (endpoint, request_url, matches) in [
+            (
+                "https://vault.vault.azure.net",
+                "https://vault.vault.azure.net/secrets?api-version=1",
+                true,
+            ),
+            (
+                "https://vault.vault.azure.net:443/base",
+                "https://VAULT.VAULT.AZURE.NET/keys",
+                true,
+            ),
+            (
+                "https://vault.vault.azure.net",
+                "https://other.vault.azure.net/secrets",
+                false,
+            ),
+            (
+                "https://vault.vault.azure.net",
+                "https://vault.vault.azure.net.example.com/secrets",
+                false,
+            ),
+            (
+                "https://vault.vault.azure.net",
+                "http://vault.vault.azure.net/secrets",
+                false,
+            ),
+            (
+                "https://vault.vault.azure.net",
+                "https://vault.vault.azure.net:444/secrets",
+                false,
+            ),
+            (
+                "https://vault.vault.usgovcloudapi.net",
+                "https://vault.vault.usgovcloudapi.net/secrets",
+                true,
+            ),
+            (
+                "https://vault.vault.azure.cn",
+                "https://vault.vault.azure.cn/secrets",
+                true,
+            ),
+            (
+                "https://my-hsm.managedhsm.azure.net",
+                "https://my-hsm.managedhsm.azure.net/keys",
+                true,
+            ),
+            (
+                "https://my-hsm.managedhsm.usgovcloudapi.net",
+                "https://my-hsm.managedhsm.usgovcloudapi.net/keys",
+                true,
+            ),
+            (
+                "https://my-hsm.managedhsm.azure.cn",
+                "https://my-hsm.managedhsm.azure.cn/keys",
+                true,
+            ),
+            (
+                "https://private.example:8443",
+                "https://private.example:8443/keys",
+                true,
+            ),
+            (
+                "https://private.example:8443",
+                "https://private.example/keys",
+                false,
+            ),
+        ] {
+            for verify_challenge_resource in [true, false] {
+                let authorizer = KeyVaultAuthorizer::new(
+                    Url::parse(endpoint).unwrap(),
+                    verify_challenge_resource,
+                );
+                let request = Request::new(Url::parse(request_url).unwrap(), Method::Get);
+                assert_eq!(
+                    authorizer.validate_request_origin(&request).is_ok(),
+                    matches,
+                    "endpoint {endpoint}, request {request_url}, verify challenge {verify_challenge_resource}",
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn challenge_rechecks_origin_before_authorizing() {
+        #[derive(Debug)]
+        struct ChangeOrigin;
+
+        #[async_trait]
+        impl Policy for ChangeOrigin {
+            async fn send(
+                &self,
+                _: &Context,
+                request: &mut Request,
+                _: &[Arc<dyn Policy>],
+            ) -> PolicyResult {
+                *request.url_mut() = Url::parse("https://other.vault.azure.net/keys").unwrap();
+                let mut headers = Headers::new();
+                headers.insert(
+                    WWW_AUTHENTICATE,
+                    r#"Bearer resource="https://vault.azure.net""#,
+                );
+                Ok(AsyncRawResponse::from_bytes(
+                    StatusCode::Unauthorized,
+                    headers,
+                    Bytes::new(),
+                ))
+            }
+        }
+
+        let credential = Arc::new(MockCredential::new(
+            Vec::new(),
+            "https://vault.azure.net/.default".to_string(),
+        ));
+        let authorizer =
+            KeyVaultAuthorizer::new(Url::parse("https://vault.vault.azure.net").unwrap(), true);
+        let auth_policy = Arc::new(
+            BearerTokenAuthorizationPolicy::new(credential.clone(), Vec::<String>::new())
+                .with_on_request(authorizer.clone())
+                .with_on_challenge(authorizer),
+        );
+        let pipeline = Pipeline::new(
+            option_env!("CARGO_PKG_NAME"),
+            option_env!("CARGO_PKG_VERSION"),
+            azure_core::http::ClientOptions::default(),
+            Vec::new(),
+            vec![auth_policy, Arc::new(ChangeOrigin)],
+            None,
+        );
+        let mut request = Request::new(
+            Url::parse("https://vault.vault.azure.net/keys").unwrap(),
+            Method::Get,
+        );
+        let err = pipeline
+            .send(&Context::default(), &mut request, None)
+            .await
+            .expect_err("changed origins must not be authorized");
+        assert!(
+            err.get_ref()
+                .expect("retry policy should retain the original error")
+                .to_string()
+                .contains("origin"),
+            "{err:?}",
+        );
+        assert_eq!(credential.call_count(), 0);
+    }
+
     #[tokio::test]
     async fn challenge_retries_with_original_body() {
         let expected_body = json!({
@@ -293,7 +456,7 @@ mod tests {
             "https://a.b/.default".to_string(),
         ));
 
-        let authorizer = KeyVaultAuthorizer::new(true);
+        let authorizer = KeyVaultAuthorizer::new(Url::parse("https://vault.a.b").unwrap(), true);
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(mock_credential.clone(), Vec::<String>::new())
                 .with_on_request(authorizer.clone())
@@ -379,7 +542,7 @@ mod tests {
             ..Default::default()
         };
 
-        let authorizer = KeyVaultAuthorizer::new(true);
+        let authorizer = KeyVaultAuthorizer::new(Url::parse("https://vault.c.d").unwrap(), true);
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(mock_credential.clone(), Vec::<String>::new())
                 .with_on_request(authorizer.clone())
@@ -451,7 +614,7 @@ mod tests {
             ..Default::default()
         };
 
-        let authorizer = KeyVaultAuthorizer::new(true);
+        let authorizer = KeyVaultAuthorizer::new(Url::parse("https://vault.c.d").unwrap(), true);
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(mock_credential.clone(), Vec::<String>::new())
                 .with_on_request(authorizer.clone())
@@ -560,7 +723,7 @@ mod tests {
             ..Default::default()
         };
 
-        let authorizer = KeyVaultAuthorizer::new(true);
+        let authorizer = KeyVaultAuthorizer::new(Url::parse("https://vault.a.b").unwrap(), true);
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(mock_credential.clone(), Vec::<String>::new())
                 .with_on_request(authorizer.clone())
@@ -681,7 +844,7 @@ mod tests {
             "https://a.b/.default".to_string(),
         ));
 
-        let authorizer = KeyVaultAuthorizer::new(true);
+        let authorizer = KeyVaultAuthorizer::new(Url::parse("https://vault.a.b").unwrap(), true);
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(mock_credential.clone(), Vec::<String>::new())
                 .with_on_request(authorizer.clone())
@@ -827,7 +990,7 @@ mod tests {
             challenge_scope,
         ));
 
-        let authorizer = KeyVaultAuthorizer::new(true);
+        let authorizer = KeyVaultAuthorizer::new(Url::parse(request_url).unwrap(), true);
         let auth_policy: Arc<dyn Policy> = Arc::new(
             BearerTokenAuthorizationPolicy::new(mock_credential, Vec::<String>::new())
                 .with_on_request(authorizer.clone())
